@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.7.7 — 2026-11-30
+
+- macOS 上没装浏览器扩展时，用 Chrome 地址栏打开网址不再反复打转：先聚焦地址栏，再输入完整网址，核对地址栏里确实是这个网址后只回车一次，每一步都看新截图。macOS 的 helper 协议号从 22 升到 23，插件更新后会换上新 helper。
+- 截图模式下一次发了多个动作、或带了不该带的参数时，会明确说明「没有发送任何输入」以及该怎么改，模型不再误以为已经点过。
+- On macOS without the browser extension, opening a URL from Chrome's address bar no longer loops: the agent focuses the address bar, types the full URL, checks that the address bar holds exactly that URL, and presses Return once, looking at a fresh screenshot after each step. The macOS helper protocol goes from 22 to 23, and the plugin installs the new helper after it updates.
+- In screenshot-only mode, when a call sends several actions or an argument it should not, the result now says that no input was sent and how to fix the call, so the model no longer assumes the click went through.
+
 ## 0.7.6 — 2026-11-26
 
 - 网页任务可以在每个对话单独的无界面 Chrome / Helium 里后台进行，不需要浏览器扩展或桌面授权；要用已登录的账号时，连接你自己的浏览器。严格后台模式默认开启，你改过的设置照旧。
