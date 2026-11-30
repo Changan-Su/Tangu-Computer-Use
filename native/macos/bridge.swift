@@ -417,7 +417,6 @@ final class ArrivalBudgetBox {
 }
 
 final class Bridge {
-	private let protocolVersion = 24
 	/// 截图里变了超过这么多像素(缩到最长边 800 后)才算「画面变了」:光标闪烁、JPEG 噪声在这之下。
 	static let pixelChangeThreshold = 12
 	/// NSEvent 带窗口号造出来的 CGEvent 里,窗口号在这个字段(CGEventTypes.h 没有它)。
@@ -604,7 +603,7 @@ final class Bridge {
 			object["cmd"] as? String == "recordSubscribe"
 		else { return nil }
 		let id = (object["id"] as? String) ?? "invalid"
-		guard let failure = ActivityRecorder.shared.subscribe(fd: client, id: id, policy: object["policy"], protocolVersion: protocolVersion, browserBundleIds: browserBundleIds) else {
+		guard let failure = ActivityRecorder.shared.subscribe(fd: client, id: id, policy: object["policy"], protocolVersion: MacosWireProtocol(request: object).rawValue, browserBundleIds: browserBundleIds) else {
 			return true
 		}
 		send(["id": id, "ok": false, "error": ["message": failure.message, "code": failure.code]], to: client)
@@ -947,10 +946,11 @@ final class Bridge {
 
 	private func handleRequest(_ request: [String: Any], client: Int32?) throws -> Any {
 		let cmd = try stringArg(request, "cmd")
+		let wireProtocol = MacosWireProtocol(request: request)
 
 		switch cmd {
 		case "diagnostics":
-			return diagnostics()
+			return diagnostics(wireProtocol: wireProtocol.rawValue)
 		case "permissionStatus":
 			return permissionStatus()
 		case "checkPermissions":
@@ -976,7 +976,7 @@ final class Bridge {
 			return try listRoots(pid: optionalIntArg(request, "pid").map { Int32($0) }, title: optionalStringArg(request, "title"))
 		case "getFrontmost":
 			if boolArg(request, "pidOnly") == true { return ["pid": NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0] }
-			return try getFrontmost(requireExactWindow: boolArg(request, "requireExactWindow") == true)
+			return try getFrontmost(requireExactWindow: wireProtocol.windowBoundKeys && boolArg(request, "requireExactWindow") == true)
 		case "reportLaunchForeground":
 			let pid = Int32(try intArg(request, "pid"))
 			guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return ["active": false] }
@@ -1001,10 +1001,10 @@ final class Bridge {
 			return try look(request)
 		case "act":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
-			return try act(request, client: client)
+			return try act(request, client: client, wireProtocol: wireProtocol)
 		case "actBatch":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
-			return try actBatch(request)
+			return try actBatch(request, wireProtocol: wireProtocol)
 		case "liveView":
 			return try liveView(request)
 		case "overlayTurn":
@@ -1110,7 +1110,7 @@ final class Bridge {
 		processPath(pid: pid).map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent }
 	}
 
-	private func diagnostics() -> [String: Any] {
+	private func diagnostics(wireProtocol: Int) -> [String: Any] {
 		// Cheap booleans only — diagnostics doubles as the daemon liveness
 		// probe (1s client timeout), so it must not run the ScreenCaptureKit
 		// capturable check (up to 3s when ungranted). Permission truth comes
@@ -1133,7 +1133,7 @@ final class Bridge {
 		let parentApp = NSRunningApplication(processIdentifier: parentPid)
 		let parentPath = processPath(pid: parentPid)
 		var output: [String: Any] = [
-			"protocolVersion": protocolVersion,
+			"protocolVersion": wireProtocol,
 			"architectureVersion": 1,
 			"invariants": ["state-scoped-observations", "bounded-observation-history", "multi-root-forest", "progressive-disclosure", "atomic-physical-input", "concurrent-requests", "transactional-batching"],
 			"pid": Int32(getpid()),
@@ -2504,7 +2504,7 @@ final class Bridge {
 	}
 
 	/// arrivalBudget:这一批为等光标还能花的时间(actBatch 传同一个进来;单条 act 自己开一个,见 ArrivalBudget)。
-	private func act(_ request: [String: Any], client: Int32? = nil, arrivalBudget: ArrivalBudgetBox = ArrivalBudgetBox()) throws -> [String: Any] {
+	private func act(_ request: [String: Any], client: Int32? = nil, arrivalBudget: ArrivalBudgetBox = ArrivalBudgetBox(), wireProtocol: MacosWireProtocol) throws -> [String: Any] {
 		let lookId = try stringArg(request, "lookId")
 		guard let record = lookRecord(for: lookId) else {
 			throw BridgeFailure(message: "Look id '\(lookId)' is no longer available", code: "stale_look")
@@ -2549,7 +2549,7 @@ final class Bridge {
 		}()
 
 		// A coordinate names a window, never a field. macOS routes PID key events through the app's key window.
-		let keyWindow = target["x"] != nil && (action == "keypress" || action == "typeText") ? inputWindowId : nil
+		let keyWindow = wireProtocol.windowBoundKeys && target["x"] != nil && (action == "keypress" || action == "typeText") ? inputWindowId : nil
 		if keyWindow != nil && params["preserveFocus"] as? Bool != true && NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.google.Chrome" {
 			throw BridgeFailure(message: "For native Chrome, use the focused window and send keys without coordinates. No input sent.", code: "chrome_focus_required")
 		}
@@ -2845,8 +2845,11 @@ final class Bridge {
 			if element == nil, delivery != "hid", backgroundPressAtPoint(point) { return }
 			performed["grounding"] = "coordinates"
 			if delivery == "pid" { performed["verification"] = "caller_required" }
-			// pid 投递的事件带上窗口号(没带的 AppKit 一律丢掉,见 postEvent)。拖拽还没在真机上验过,照旧不带。
-			let window = delivery == "pid" && action != "drag" ? pointerWindow(target: record.windowId, pid: pid, at: point) : nil
+			// PID pointer events carry the window number. Protocol 24 also binds background drag to its starting window.
+			let window = delivery == "pid" && (action != "drag" || wireProtocol == .windowBoundInput) ? pointerWindow(target: record.windowId, pid: pid, at: point) : nil
+			if delivery == "pid" && action == "drag" && wireProtocol == .windowBoundInput && window == nil {
+				throw BridgeFailure(message: "Cannot address this window for a background drag. No input sent.", code: "window_not_found")
+			}
 			if let window { performed["window"] = Int(window.id) }
 			// 投给后台窗口的点击 / 滚轮,App 不回话:投之前隔 150ms 截两张(两张之间就在变的格子 = 播放进度、动图,不算),
 			// 再记下 App 有哪些窗口;投完比画面和窗口表(零位移的滚轮是垫的,不比)。截图慢(> 1.5s)就不判,免得拖过整个动作的超时。
@@ -2907,7 +2910,7 @@ final class Bridge {
 					return lookPoint(record: record, x: x, y: y)
 				}
 				cue(.drag(points: points), at: points.first ?? point)
-				try postMouseDrag(points: points, pid: pid, delivery: delivery)
+				try postMouseDrag(points: points, pid: pid, delivery: delivery, window: window)
 			default:
 				throw BridgeFailure(message: "Action \(action) cannot use coordinate grounding", code: "invalid_args")
 			}
@@ -3077,7 +3080,7 @@ final class Bridge {
 		return finish(response)
 	}
 
-	private func actBatch(_ request: [String: Any]) throws -> [String: Any] {
+	private func actBatch(_ request: [String: Any], wireProtocol: MacosWireProtocol) throws -> [String: Any] {
 		guard let actions = request["actions"] as? [[String: Any]], !actions.isEmpty, actions.count <= 20 else {
 			throw BridgeFailure(message: "actBatch requires 1...20 actions", code: "invalid_args")
 		}
@@ -3112,7 +3115,7 @@ final class Bridge {
 				if let value = request[key] { deferred[key] = value }
 			}
 			do {
-				let step = try act(deferred, arrivalBudget: arrivalBudget)
+				let step = try act(deferred, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol)
 				steps.append(step)
 				if (step["outcome"] as? String) == "didnt" { stoppedAt = index; break }
 			} catch let failure as BridgeFailure {

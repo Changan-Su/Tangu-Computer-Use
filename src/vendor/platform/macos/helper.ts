@@ -140,6 +140,7 @@ export class MacosHelperClient {
 	private daemonAvailable = false;
 	private requestSequence = 0;
 	private diagnosticsCache?: PlatformDiagnostics;
+	private protocolRepair?: Promise<void>;
 
 	get diagnostics(): PlatformDiagnostics | undefined {
 		return this.diagnosticsCache;
@@ -154,6 +155,10 @@ export class MacosHelperClient {
 			return;
 		}
 
+		await this.installBundledHelper(signal);
+	}
+
+	private async installBundledHelper(signal?: AbortSignal): Promise<void> {
 		// Re-enter Electron and Bun standalone hosts as their JavaScript runtimes.
 		await runProcess(process.execPath, [SETUP_HELPER_SCRIPT, "--runtime"], HELPER_SETUP_TIMEOUT_MS, signal, {
 			...process.env,
@@ -185,7 +190,7 @@ export class MacosHelperClient {
 			const onAbort = () => { socket.destroy(); cleanup(); reject(new Error("Operation aborted.")); };
 			signal?.addEventListener("abort", onAbort, { once: true });
 			socket.setEncoding("utf8");
-			socket.on("connect", () => socket.write(`${JSON.stringify({ id, cmd, ...args })}\n`));
+			socket.on("connect", () => socket.write(`${JSON.stringify({ id, cmd, ...args, protocolVersion: HELPER_PROTOCOL_VERSION })}\n`));
 			socket.on("data", (chunk) => {
 				buffer += chunk;
 				const newline = buffer.indexOf("\n");
@@ -272,17 +277,22 @@ export class MacosHelperClient {
 		const executableMatches = await isResolvedHelperExecutable(diagnostics.executablePath);
 		if (diagnostics.protocolVersion === HELPER_PROTOCOL_VERSION && executableMatches) return diagnostics;
 
-		// The helper daemon outlives Pi, so restarting/reloading Pi alone does not
-		// replace a stale daemon or one launched from the legacy system location.
-		// Stop it through the backwards-compatible command channel and relaunch
-		// the exact app bundle that ensureInstalled() resolved.
-		await this.restart(signal);
+		// An older package can reinstall its own sealed helper on a cold start.
+		// Repair the shared bundle before relaunching so both protocols work again.
+		if (!usingExternalHelperSocket) {
+			this.protocolRepair ??= (async () => {
+				if (diagnostics.protocolVersion !== HELPER_PROTOCOL_VERSION) await this.installBundledHelper();
+				await this.restart();
+			})().finally(() => { this.protocolRepair = undefined; });
+			await this.protocolRepair;
+		}
+		throwIfAborted(signal);
 		diagnostics = await this.diagnosticsCommand(signal);
 		const relaunchedExecutableMatches = await isResolvedHelperExecutable(diagnostics.executablePath);
 		if (diagnostics.protocolVersion !== HELPER_PROTOCOL_VERSION || !relaunchedExecutableMatches) {
 			this.daemonAvailable = false;
 			throw new Error(
-				`tangu-computer-use helper mismatch after relaunch: expected protocol ${HELPER_PROTOCOL_VERSION} and executable ${HELPER_APP_EXECUTABLE_PATH}; got protocol ${diagnostics.protocolVersion} and executable ${diagnostics.executablePath ?? "unknown"}. Reinstall or rebuild the helper app at ${HELPER_APP_PATH}.`,
+				`tangu-computer-use helper protocol or executable mismatch: expected protocol ${HELPER_PROTOCOL_VERSION} and executable ${HELPER_APP_EXECUTABLE_PATH}; got protocol ${diagnostics.protocolVersion} and executable ${diagnostics.executablePath ?? "unknown"}. Reinstall or rebuild the helper app at ${HELPER_APP_PATH}.`,
 			);
 		}
 		return diagnostics;

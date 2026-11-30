@@ -66,7 +66,7 @@ function connect() {
         socket,
         lines,
         get closed() { return closed; },
-        send(object) { socket.write(`${JSON.stringify(object)}\n`); },
+        send(object) { socket.write(`${JSON.stringify({ ...object, protocolVersion: nativeProtocolVersion() })}\n`); },
         async next(timeoutMs = 3000) {
           const deadline = Date.now() + timeoutMs;
           while (lines.length === 0) {

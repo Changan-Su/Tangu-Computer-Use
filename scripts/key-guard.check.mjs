@@ -11,6 +11,7 @@
  *
  * 跑法:node scripts/key-guard.check.mjs(PI_COMPUTER_USE_HELPER_APP_PATH 可指定 helper;要辅助功能 + 录屏授权)
  */
+import { runtimeProtocolVersion } from './helper-protocol.mjs'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
@@ -42,7 +43,7 @@ const ask = (cmd, args = {}) => new Promise((resolve, reject) => {
     s.end()
     resolve(JSON.parse(text.split('\n')[0]))
   })
-  s.write(`${JSON.stringify({ id: `kg-${Date.now()}`, cmd, ...args })}\n`)
+  s.write(`${JSON.stringify({ id: `kg-${Date.now()}`, cmd, ...args, protocolVersion: runtimeProtocolVersion() })}\n`)
 })
 
 const statePath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cu-key-guard-')), 'melody.json')

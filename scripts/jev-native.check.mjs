@@ -25,7 +25,7 @@ const ask = cmd => new Promise((resolve, reject) => {
   const timer = setTimeout(() => { s.destroy(); reject(new Error(`helper timeout: ${cmd}`)); }, 5000);
   s.on('error', e => { clearTimeout(timer); reject(e); });
   s.on('data', d => { text += d; if (!text.includes('\n')) return; clearTimeout(timer); s.end(); const m = JSON.parse(text.split('\n')[0]); m.ok ? resolve(m.result) : reject(new Error(m.error?.message)); });
-  s.write(JSON.stringify({ id: `jev-${Date.now()}`, cmd }) + '\n');
+  s.write(JSON.stringify({ id: `jev-${Date.now()}`, cmd, protocolVersion: runtimeProtocolVersion() }) + '\n');
 });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function until(fn) { const end = Date.now() + 10000; while (Date.now() < end) { try { const r = await fn(); if (r) return r; } catch {} await sleep(150); } throw new Error('Fixture timeout'); }

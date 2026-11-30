@@ -48,7 +48,7 @@ const ask = (cmd, args = {}) => new Promise((resolve, reject) => {
     s.end()
     resolve(JSON.parse(text.split('\n')[0]))
   })
-  s.write(`${JSON.stringify({ id: `fc-${Date.now()}`, cmd, ...args })}\n`)
+  s.write(`${JSON.stringify({ id: `fc-${Date.now()}`, cmd, ...args, protocolVersion: runtimeProtocolVersion() })}\n`)
 })
 
 const findNode = (node, pred) => {

@@ -1303,6 +1303,7 @@ async function helperAct(
 	headless: boolean,
 	signal?: AbortSignal,
 	pressedInCall?: Map<string, "accessibility" | "real">,
+	keysFollow = false,
 ): Promise<ExecutionTrace> {
 	const checked = (candidate: HelperActResult): HelperActResult => {
 		if (!candidate || !["worked", "didnt", "unknown"].includes(candidate.outcome)) {
@@ -1313,9 +1314,11 @@ async function helperAct(
 	const textTimeout = "text" in action.params ? action.params.text.length * 25 + 4_000 : COMMAND_TIMEOUT_MS;
 	const timeoutMs = Math.max(COMMAND_TIMEOUT_MS, textTimeout);
 	if (currentPlatformBackend.name === "macos" && !target.isOnscreen) headless = true;
-	const pointer = isBackgroundPointer(action);
+	const macos = currentPlatformBackend.name === "macos";
+	const pointer = isBackgroundPointer(action) || (macos && "x" in action.target &&
+		(action.action === "click" || action.action === "press"));
 	const look = currentLookOrThrow();
-	const point = currentPlatformBackend.name === "macos" && pointer && action.action !== "scroll" && "x" in action.target && look.image
+	const point = macos && pointer && action.action !== "scroll" && "x" in action.target && look.image
 		? { x: action.target.x / look.image.width, y: action.target.y / look.image.height } : undefined;
 	let receipt = clickReceipt(target);
 	if (receipt?.phase === "blocked") throw recoveryExhausted("No input sent. The exact window could not be recovered. Report the blocked step.");
@@ -1335,10 +1338,6 @@ async function helperAct(
 		throw new Error(`No input sent. This control has already been clicked twice without confirmation. If the requested change is absent, use ${recoveryCall} once, then inspect the new screenshot. Do not try more nearby coordinates.`);
 	}
 	if (point && receipt?.phase === "foreground") {
-		const snapshot = operationState().currentCapture;
-		if (!snapshot || !receipt.freshCapture || (snapshot.stateId !== receipt.freshCapture.stateId && snapshot.timestamp <= receipt.freshCapture.timestamp)) {
-			throw new Error("No click sent. Use the new screenshot stateId returned by foreground recovery, or observe the window again.");
-		}
 		receipt.phase = "blocked";
 		if (headless || !await targetHoldsFocus(target, signal)) throw new Error("No input sent. The recovered window lost focus. Stop and report the blocked step.");
 		const sent = checked(await currentPlatformBackend.act({ ...helperActRequest(target, action, "foreground"), recoveredWindow: target.windowId }, { signal, timeoutMs }));
@@ -1360,7 +1359,12 @@ async function helperAct(
 	const accessibilityPress = pressKey !== undefined && (inCall ? inCall === "accessibility" : pressKey !== lastAccessibilityPress);
 	// The repeat is the real click the result promised. Through background first it can land as a hover-less pid click and then be replayed.
 	const repeatedPress = pressKey !== undefined && !accessibilityPress;
-	if ((action.usesCurrentFocus || action.needsForeground || repeatedPress) && !headless) {
+	// Focus-following input can use the already focused window without raising it.
+	// Every other macOS HID action needs the recovery receipt handled above.
+	if (macos && action.usesCurrentFocus && (headless || !await targetHoldsFocus(target, signal))) {
+		throw new Error("No keyboard input sent. The exact target window does not hold focus.");
+	}
+	if ((action.usesCurrentFocus || (!macos && (action.needsForeground || repeatedPress))) && !headless) {
 		const sent = await wheelAction(target, action, signal);
 		const foreground = checked(await currentPlatformBackend.act(helperActRequest(target, sent, "foreground"), { signal, timeoutMs }));
 		if (repeatedPress && !inCall) pressedInCall?.set(pressKey!, "real");
@@ -1377,7 +1381,7 @@ async function helperAct(
 			if (!inCall) pressedInCall?.set(pressKey!, "accessibility");
 		}
 		if (pointer) result.outcome = backgroundPointerOutcome(result, target.pid);
-		if (!point && canRetryInForeground(action, result.outcome, headless)) {
+		if (!macos && !point && canRetryInForeground(action, result.outcome, headless)) {
 			const retry = pointer ? await wheelAction(target, action, signal) : action;
 			const foreground = checked(await currentPlatformBackend.act(helperActRequest(target, retry, "foreground"), { signal, timeoutMs }));
 			const trace = executionTraceFromAct(foreground, "foreground");
@@ -1392,7 +1396,8 @@ async function helperAct(
 		const trace = executionTraceFromAct(result, "background");
 		trace.backgroundFirst = true;
 		trace.accessibilityPress = accessibilityPress;
-		if (point && !trace.error && trace.outcome !== "worked" && (trace.delivery === "pid" || trace.delivery === "ax")
+		if (point && !trace.error && (trace.outcome !== "worked" || (keysFollow && !await targetHoldsFocus(target, signal)))
+			&& (trace.delivery === "pid" || trace.delivery === "ax")
 			&& !trace.rootDelta?.some(delta => delta.change === "appeared" || delta.change === "closed")) {
 			const exact = look.window.windowId === target.windowId && (look.window.rootRef === `cgwindow:${target.pid}:${target.windowId}`
 				|| (look.window.metadata?.pairing as {confidence?: string} | undefined)?.confidence === "exact");
@@ -1404,7 +1409,7 @@ async function helperAct(
 		return trace;
 	} catch (error) {
 		const code = (error as Error & { code?: string })?.code;
-		if (code !== "foreground_required" || headless) throw error;
+		if (code !== "foreground_required" || headless || macos) throw error;
 		const foreground = checked(await currentPlatformBackend.act(helperActRequest(target, action, "foreground"), { signal, timeoutMs }));
 		const trace = executionTraceFromAct(foreground, "foreground");
 		trace.backgroundFirst = true;
@@ -2131,14 +2136,32 @@ function scrollInPoints(action: NativePreparedAction, target: ResolvedTarget, lo
 }
 
 async function dispatchUiAction(action: UiAction, target: ResolvedTarget, look: LookResponse, headless: boolean, state: ActionState, signal?: AbortSignal, pressedInCall?: Map<string, "accessibility" | "real">): Promise<ExecutionTrace> {
-	const requested = prepareUiAction(action, state, look, headless);
+	let requested = prepareUiAction(action, state, look, headless);
+	if (currentPlatformBackend.name === "macos" && (requested.action === "press" || requested.action === "click")
+		&& requested.accessibilityPress !== undefined && action.ref && look.image) {
+		const key = `${target.pid}:${target.windowId}:${requested.accessibilityPress}`;
+		const route = pressedInCall?.get(key);
+		if (route === "real" || (route === undefined && key === lastAccessibilityPress)) {
+			const point = outlineNodeCenter(outlineNodeByRef(action.ref.trim()));
+			requested = prepareUiAction({ ...action, ref: undefined, ...point }, state, look, headless);
+			pressedInCall?.set(key, "real");
+		}
+	}
 	const prepared = requested.action === "wait" ? requested : scrollInPoints(requested, target, look);
 	if (prepared.action === "wait") {
 		await sleep(prepared.params.ms, signal);
 		return executionTrace("wait", "stealth", { outcome: "worked" });
 	}
-	const trace = await helperAct(target, prepared, headless, signal, pressedInCall);
-	if (!headless && (prepared.establishesFocus || (prepared.action === "click" && "x" in prepared.target))) {
+	const trace = await helperAct(target, prepared, headless, signal, pressedInCall, state.keysFollow);
+	const clickFocus = prepared.establishesFocus || (prepared.action === "click" && "x" in prepared.target);
+	if (!headless && currentPlatformBackend.name === "macos" && (action.action === "click" || action.action === "press")) {
+		state.currentFocus = clickFocus && !trace.error && trace.outcome !== "didnt" && target.isOnscreen
+			&& (trace.delivery === "pid" || trace.delivery === "hid" || trace.delivery === "ax")
+			&& await targetHoldsFocus(target, signal);
+		if (state.keysFollow && !state.currentFocus && !trace.error) {
+			trace.error = { code: "foreground_required", message: "The click did not establish focus in the exact target window. No follow-up keyboard input was sent." };
+		}
+	} else if (!headless && clickFocus) {
 		state.currentFocus = true;
 	}
 	return trace;
@@ -2407,14 +2430,29 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 	}
 	const scopeNode = condition ? conditionScopeNode(look.parsedOutline!, condition) : undefined;
 	const target = await ensureTargetWindowId(await resolveCurrentTarget(signal), signal);
-	for (const action of actions) {
+	const nativeChrome = currentPlatformBackend.name === "macos" && target.bundleId === "com.google.Chrome";
+	let precedingClick = false;
+	const dispatchedActions = actions.map((action) => {
 		validateKeyboardTarget(action);
 		if ((action.action === "typeText" || action.action === "keypress") && action.x !== undefined && action.y !== undefined) {
 			ensurePointIsInLookImage(action.x, action.y, look);
-			if (currentPlatformBackend.name === "macos" && target.bundleId === "com.google.Chrome") {
-				throw new Error("For native Chrome, use the focused window and send keys without coordinates. No input sent.");
+			if (nativeChrome) {
+				if (!precedingClick || isHeadlessMode()) {
+					throw new Error("For native Chrome, use the focused window and send keys without coordinates. No input sent.");
+				}
+				// Legacy batches supplied a point even though the keys follow the click.
+				// Dispatch requires the click to establish focus in this exact window.
+				return { ...action, x: undefined, y: undefined };
 			}
 		}
+		if (action.action === "click" || action.action === "press") precedingClick = action.action === "click" && (action.button === undefined || action.button === "left");
+		return action;
+	});
+	const receipt = clickReceipt(target);
+	const snapshot = state.currentCapture!;
+	if (receipt?.phase === "foreground" && (!receipt.freshCapture ||
+		(snapshot.stateId !== receipt.freshCapture.stateId && snapshot.timestamp <= receipt.freshCapture.timestamp))) {
+		throw new Error("No input sent. Use the new screenshot stateId returned by foreground recovery, or observe the window again.");
 	}
 	const noteBefore = state.currentNote;
 	return await withWindowWriteLock(target, async () => {
@@ -2425,7 +2463,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 		// down cannot leave it standing while this action changes the page.
 		unconfirmedPress = undefined;
 		pressActedSince(actions, target, look, baseView);
-		const execution = await dispatchUiTransaction(actions, target, look, headless, signal);
+		const execution = await dispatchUiTransaction(dispatchedActions, target, look, headless, signal);
 		const executedActions = actions.slice(0, execution.actionCount ?? actions.length);
 		// Forsion patch, see UPSTREAM.md (pressBaseline). Before anything below can throw: the page as it was before the
 		// press this call just sent. A call that pressed something else among other actions leaves no baseline behind.
@@ -2481,13 +2519,12 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			}
 			// Forsion patch, see UPSTREAM.md. A covered page takes an AXPress but stops reporting and repainting. The helper asks
 			// the page before each read (webFlush), which gets the tree back without touching the window, so this read normally
-			// shows the change. What is left is a press that changed nothing, a change that is only painted, and a page that
-			// could not be asked: only then is the window brought forward, where a page reports and repaints by itself. A press
-			// that still shows nothing is never sent again here; it is remembered for earlierPressTookEffect().
+			// shows the change. On macOS leave an unconfirmed press for the caller to inspect; taking the foreground
+			// requires exact-window recovery. An unconfirmed press is remembered for earlierPressTookEffect().
 			const pressedSteps = execution.steps?.length ? execution.steps : [execution];
 			const pressed = pressedSteps.filter((step) => step.accessibilityPress);
 			if (pressed.length > 0 && !execution.rootDelta?.length && (!execution.error || execution.error.code === "postcondition_failed") && !webContentChanged(baseView.outline, capture.outline)) {
-				const activated = target.isOnscreen && !isHeadlessMode() && await currentPlatformBackend.activateWindow?.(nativeWindowRequest(target), signal);
+				const activated = currentPlatformBackend.name !== "macos" && target.isOnscreen && !isHeadlessMode() && await currentPlatformBackend.activateWindow?.(nativeWindowRequest(target), signal);
 				if (activated) {
 					await sleep(COVERED_PAGE_REPAINT_MS, signal);
 					capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
