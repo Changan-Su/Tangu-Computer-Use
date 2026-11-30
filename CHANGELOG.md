@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.7.8 — 2026-11-30
+
+- 去掉了「严格后台」开关：以前存过的开启状态不再挡住 Mini 恢复。普通操作照旧先在后台做，确实要切到前台时，走审批和精确的窗口恢复，拿到新截图确认后才发输入，不会一上来就抢走你正在用的窗口。
+- macOS 上的键盘输入直接送到截图里的那个窗口，发之前核对它确实是当前的按键窗口；窗口恢复不了时明确报错，切换桌面（Space）途中会在同一个窗口上重新观察一次。
+- 原生 Chrome 里「先点输入框、再按坐标输入」的旧写法照常可用。
+- macOS 的 helper 协议号从 23 升到 24；同一台电脑上还在用旧版插件的进程（协议 23）在升级后照样能观察和输入。
+- The "Strict background" switch is gone: a previously saved "on" no longer blocks Mini recovery. Ordinary actions still try the background first; when the foreground is really needed, the agent goes through approval and exact window recovery and sends input only after a fresh screenshot confirms it, so it never grabs the window you are using up front.
+- On macOS, keyboard input goes straight to the window in the screenshot, after checking that it is the current key window. When a window cannot be restored the call says so, and during a Space switch the agent looks at the same window again.
+- In native Chrome, the older pattern of clicking a field and then typing at coordinates keeps working.
+- The macOS helper protocol goes from 23 to 24. Processes on the same Mac that still run an older plugin (protocol 23) keep observing and typing after the upgrade.
+
 ## 0.7.7 — 2026-11-30
 
 - macOS 上没装浏览器扩展时，用 Chrome 地址栏打开网址不再反复打转：先聚焦地址栏，再输入完整网址，核对地址栏里确实是这个网址后只回车一次，每一步都看新截图。macOS 的 helper 协议号从 22 升到 23，插件更新后会换上新 helper。
