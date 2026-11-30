@@ -57,17 +57,17 @@ const { prepareAction, followsFocus, needsFrontmostProbe, targetIsFrontmost, can
   const store = (values) => ({ getScopeSettings: () => values });
   settings.syncSettings(store({ headless: true, cursor_overlay: false, browser_use: false, managed_browser: 'helium' }));
   settings.loadComputerUseConfig(os.tmpdir()); // 每次工具调用都会发生的那一下
-  assert.deepEqual({ ...settings.getComputerUseConfig() }, { browser_use: false, headless: true, cursor_overlay: false, managed_browser: 'helium' }, '设置在 vendor 重新加载配置之后必须还在');
+  assert.deepEqual({ ...settings.getComputerUseConfig() }, { browser_use: false, headless: false, cursor_overlay: false, managed_browser: 'helium' }, '设置在 vendor 重新加载配置之后必须还在');
   settings.syncSettings(store({ headless: false }));
   settings.loadComputerUseConfig(os.tmpdir());
-  assert.equal(settings.getComputerUseConfig().headless, false, '关掉严格后台也要跟得上');
+  assert.equal(settings.getComputerUseConfig().headless, false, '忽略旧严格后台设置');
   assert.equal(process.env.PI_COMPUTER_USE_CURSOR_OVERLAY, undefined, '这次没给的项:上次写的环境变量撤掉');
   assert.equal(settings.getComputerUseConfig().cursor_overlay, true, '撤掉之后回到缺省值');
   process.env.PI_COMPUTER_USE_BROWSER_USE = 'false'; // 不是 syncSettings 写的(用户自己设的)
   settings.syncSettings(store({}));
   assert.equal(process.env.PI_COMPUTER_USE_BROWSER_USE, 'false', '不是我们写的环境变量不碰');
   delete process.env.PI_COMPUTER_USE_BROWSER_USE;
-  console.log('✓ 插件设置(严格后台等)活过 vendor 的配置重新加载');
+  console.log('✓ 插件设置重新加载后保留，旧严格后台设置不参与投递');
 }
 
 // 7) src/wheel.ts:Mos 的设置 → 发给 helper 的滚动量。实测的那组设置(reverse=1 / smooth=1 / speed=3)下 -100 滚 +267。
@@ -137,12 +137,17 @@ for (const action of [{ action: 'keypress', keys: ['UP'] }, { action: 'typeText'
   assert.match(lost, /frontmost/, `${name}: error says why`);
 
   // 自带坐标的不吃「在前台」这条:照旧按坐标目标走(后台优先),坐标照旧要过校验
+  const seated = fresh({ frontmost: true, clicked: true });
+  assert.deepEqual(prepareAction({ ...action, x: 10, y: 20 }, seated, env()).target, { x: 10, y: 20 });
+  assert.equal(prepareAction({ ...action, x: 10, y: 20 }, seated, env({ preserveBatchKeyboardFocus: true })).usesCurrentFocus, true, "Windows keeps the focus established by a preceding click");
+  for (const partial of [{ x: 10 }, { y: 20 }, { x: NaN, y: 20 }]) {
+    assert.throws(() => prepareAction({ ...action, ...partial }, seated, env()), /both x and y/);
+  }
   const pointed = prepareAction({ ...action, x: 10, y: 20 }, fresh({ frontmost: true }), env());
   assert.equal(pointed.usesCurrentFocus, false, `${name}: x/y on a frontmost window stays a point target`);
   assert.deepEqual(pointed.target, { x: 10, y: 20 });
   assert.match(message(() => prepareAction({ ...action, x: -1, y: -1 }, fresh({ frontmost: true }), env())), /outside the look image/, `${name}: x/y is still validated`);
-  // 上游原有行为不变:本批点击建立焦点后,自带坐标的按键也跟随焦点
-  assert.equal(prepareAction({ ...action, x: 10, y: 20 }, fresh({ clicked: true }), env()).usesCurrentFocus, true, `${name}: upstream behaviour after an in-batch click is unchanged`);
+  assert.equal(prepareAction(action, fresh({ clicked: true }), env()).usesCurrentFocus, true, `${name}: untargeted keys still follow an in-batch click`);
 
   // 「在前台」只管到本批第一个 click / press 为止:那一下可能把前台交给别的 App,之后的字就会打错地方
   for (const click of [{ action: 'press', ref: '@e1' }, { action: 'click', ref: '@e1' }, { action: 'click', x: 5, y: 5 }]) {
@@ -163,7 +168,7 @@ for (const action of [{ action: 'keypress', keys: ['UP'] }, { action: 'typeText'
   for (const state of [fresh({ clicked: true }), fresh({ frontmost: true })]) {
     const strict = message(() => prepareAction(action, state, env({ headless: true })));
     assert.match(strict, /requires either ref or both x and y/, `${name}: headless still demands a target`);
-    assert.match(strict, /Strict background/, `${name}: headless error says why`);
+    assert.match(strict, /Foreground input is unavailable/, `${name}: headless error says why`);
     assert.doesNotMatch(strict, /same act_ui call/, `${name}: headless error does not suggest a click (it would not help)`);
   }
   assert.equal(prepareAction({ ...action, x: 10, y: 20 }, fresh({ clicked: true, frontmost: true }), env({ headless: true })).usesCurrentFocus, false, `${name}: headless never uses the focus`);

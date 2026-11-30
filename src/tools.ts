@@ -1,3 +1,4 @@
+import { targetIsFrontmost } from './vendor/actions.ts';
 import { clickReceipt, recoveryExhausted } from './backgroundRecovery.ts';
 /**
  * 上游与 Tangu 的工具通过同一套执行策略注册。翻译要点:
@@ -22,7 +23,7 @@ import {
   executeAct, executeReadText, executeWaitFor, executeLaunchBrowser, executeNavigateBrowser,
   executeEvaluateBrowser, ensureComputerUseSetup, toolSurface, pixelBinding,
 } from './vendor/bridge.ts';
-import { getComputerUseConfig, loadComputerUseConfig } from './vendor/config.ts';
+import { getComputerUseConfig } from './vendor/config.ts';
 import { currentPlatformBackend } from './vendor/platform/index.ts';
 import { isSupportedPlatform } from './helperState.ts';
 import { autoInstallFailed, ensureHelperCurrent, guideMissingPermissions } from './onboarding.ts';
@@ -77,6 +78,12 @@ const point = {
   y: N('Pixels from the top edge of the same screenshot'),
 };
 
+const keyboardTarget = {
+  ref: S('Editable outline ref. Omit when using screenshot coordinates or the current focus.'),
+  x: N('Native window: supply both x and y from the latest screenshot to direct keys to the window. This does not click or focus the field. For typing, verify the intended caret first.'),
+  y: N('Native window screenshot y paired with x. For a managed browser page use its focused field without coordinates.'),
+};
+
 // act_ui 的 actions:上游 uiAction union(8 变体)→ anyOf
 const uiAction = {
   anyOf: [
@@ -84,8 +91,8 @@ const uiAction = {
     obj({ action: { const: 'click' }, ref: S('Actionable outline ref'), button: mouseButton, clickCount }, ['action', 'ref']),
     obj({ action: { const: 'click' }, ...point, button: mouseButton, clickCount }, ['action', 'x', 'y']),
     obj({ action: { const: 'setText' }, ref: S('Editable outline ref'), text: { type: 'string' } }, ['action', 'ref', 'text']),
-    obj({ action: { const: 'typeText' }, ref: S('Omit to type into the current focus: needs a click earlier in this same call, or a target window that is already frontmost'), text: { type: 'string' } }, ['action', 'text']),
-    obj({ action: { const: 'keypress' }, ref: S('Omit to send keys to the current focus: needs a click earlier in this same call, or a target window that is already frontmost'), keys: { type: 'array', items: { type: 'string' }, minItems: 1 } }, ['action', 'keys']),
+    obj({ action: { const: 'typeText' }, ...keyboardTarget, text: { type: 'string' } }, ['action', 'text']),
+    obj({ action: { const: 'keypress' }, ...keyboardTarget, keys: { type: 'array', items: { type: 'string' }, minItems: 1 } }, ['action', 'keys']),
     obj({ action: { const: 'scroll' }, ref: S('Outline ref to scroll. Without ref or x/y it scrolls where the previous click/moveMouse of this same call landed'), ...point, scrollX: N('Horizontal distance. For a coordinate scroll on macOS: pixels of the latest screenshot, the same scale as x / y'), scrollY: N('Vertical distance, positive scrolls down. For a coordinate scroll on macOS: pixels of the latest screenshot, the same scale as x / y') }, ['action']),
     obj({ action: { const: 'drag' }, path: { type: 'array', items: obj(point, ['x', 'y']), minItems: 2 } }, ['action', 'path']),
     obj({ action: { const: 'moveMouse' }, ...point }, ['action', 'x', 'y']),
@@ -178,7 +185,7 @@ const toolSpecs = (compact: boolean, panels = false): ToolSpec[] => [
     description: 'Perform one or more precisely targeted checked actions and return the successor state. '
       + (compact ? 'For a single left click in a browser screenshot, pass click:[x,y] and its view or stateId. ' : '')
       + (panels ? 'For an unfamiliar icon on a live page, hover:[x,y] can reveal its tooltip or status text before you click. ' : '')
-      + 'When the state says Screenshot only, send exactly ONE action without ref, inspect the successor image, and use its new stateId. In native macOS Chrome, opening a known URL takes three separate screenshot calls. Start with only the Mod+L keypress. After address_focus type the complete URL. After address_value request Return. Follow the navigation receipt. For other states, batch only actions whose targets are already present in this state (for example focus then type). After navigation or opening a popup, inspect the successor state before targeting a newly revealed control; do not guess its coordinates from the old screenshot. Use expect for observable completion. expect reads accessibility text only, never the pixels: on a window whose outline has almost no text it will rarely match, so prefer leaving it out there and judging from the attached screenshot. Coordinates (x / y, drag path) are pixels in the latest attached screenshot, whose size the result states on an [image] line. After clicking an editable region in the same call, omit ref from typeText/keypress so input follows that focus; a later call can omit ref only while the target window is still frontmost, otherwise click again first. To fill a text field prefer a single setText action — it writes the value in the background without taking focus; only click the field first (which takes the foreground) if setText reports it did not take, as happens on some web/Electron inputs. When any action takes the foreground the result says so on a [foreground] line. For strict background-only runs, turn on the plugin\'s "strict background" setting.',
+      + 'When the state says Screenshot only, send exactly ONE action without ref, inspect the successor image, and use its new stateId. In native macOS Chrome, opening a known URL takes three separate screenshot calls. Start with only the Mod+L keypress. After address_focus type the complete URL. After address_value request Return. Follow the navigation receipt. For other states, batch only actions whose targets are already present in this state (for example focus then type). After navigation or opening a popup, inspect the successor state before targeting a newly revealed control; do not guess its coordinates from the old screenshot. Use expect for observable completion. expect reads accessibility text only, never the pixels: on a window whose outline has almost no text it will rarely match, so prefer leaving it out there and judging from the attached screenshot. Coordinates (x / y, drag path) are pixels in the latest attached screenshot, whose size the result states on an [image] line. After clicking an editable region in the same call, omit ref from typeText/keypress so input follows that focus; a later call can omit ref only while the target window is still frontmost, otherwise click again first. To fill a text field prefer a single setText action — it writes the value in the background without taking focus; only click the field first (which takes the foreground) if setText reports it did not take, as happens on some web/Electron inputs. When any action takes the foreground the result says so on a [foreground] line. Follow a window-specific recovery hint once if the requested result is missing.',
     parameters: obj({
       ...(compact ? { view, click: screenshotPoint('Single left click at [x,y] in the identified screenshot.') } : {}),
       ...(panels ? { hover: screenshotPoint('Move the browser pointer to [x,y] without clicking and capture the full page viewport after a short dwell.') } : {}),
@@ -209,7 +216,7 @@ const toolSpecs = (compact: boolean, panels = false): ToolSpec[] => [
   {
     name: 'launch_browser', exec: executeLaunchBrowser as PiExecute, sideEffect: 'browser', approval: 'command', browserOnly: true, timeoutMs: 60_000,
     description: 'Open a fresh background browser for this conversation. No Chrome extension or desktop permissions are needed. For a URL or web form, start here and use the returned state with act_ui. This separate profile has no personal tabs or logins. Use browser_tabs when the user needs their existing browser.',
-    parameters: obj({ url: S('Initial URL', 8192), mode: { type:'string', enum:['auto','pixels'], description:'pixels for screenshot-only control (canvas, remote desktop, or when explicitly requested). Launch and each action return an image. Click or drag at image coordinates.' }, visible: { type: 'boolean', description: 'Show a window on the user’s desktop only when requested. Screenshots work without this flag. Requires strict background to be off and approval for this task.' } }),
+    parameters: obj({ url: S('Initial URL', 8192), mode: { type:'string', enum:['auto','pixels'], description:'pixels for screenshot-only control (canvas, remote desktop, or when explicitly requested). Launch and each action return an image. Click or drag at image coordinates.' }, visible: { type: 'boolean', description: 'Show a window on the user’s desktop only when requested. Screenshots work without this flag. Uses the normal host tool permission.' } }),
   },
   {
     name: 'navigate_browser', exec: executeNavigateBrowser as PiExecute, sideEffect: 'browser', approval: 'command', browserOnly: true, timeoutMs: 60_000,
@@ -225,7 +232,7 @@ const toolSpecs = (compact: boolean, panels = false): ToolSpec[] => [
 
 /** 把 pluginStore 的设置注入 vendor 的配置。
  *  ⚠️只改 activeConfig 不够:vendor 每次工具调用都重新加载配置(ensureReady → loadComputerUseConfig = 缺省值 + 配置文件 +
- *  环境变量,整个对象换新),刚注入的值在执行器跑起来之前就被冲掉 —— 实测「严格后台」「光标动画」等开关因此从未生效(10-11)。
+ *  环境变量,整个对象换新),刚注入的值在执行器跑起来之前就被冲掉 —— 实测「光标动画」等开关因此从未生效(10-11)。
  *  所以同时写进它每次加载都会重读、且优先级最高的那组环境变量;vendor 一行不用改。 */
 export function syncSettings(store: PluginStore): void {
   const s = store.getScopeSettings(PLUGIN_ID, 'global');
@@ -235,7 +242,6 @@ export function syncSettings(store: PluginStore): void {
   // 这次没给的项:把我们上次写的环境变量撤掉(不撤的话旧值会一直压着);不是我们写的不碰。
   const unset = (key: string) => { if (owned.delete(key)) delete process.env[env(key)]; };
   if (typeof s.browser_use === 'boolean') set('browser_use', s.browser_use); else unset('browser_use');
-  if (typeof s.headless === 'boolean') set('headless', s.headless); else unset('headless');
   if (typeof s.cursor_overlay === 'boolean') set('cursor_overlay', s.cursor_overlay); else unset('cursor_overlay');
   if (s.managed_browser === 'chrome' || s.managed_browser === 'helium') set('managed_browser', s.managed_browser); else unset('managed_browser');
 }
@@ -290,37 +296,41 @@ export function render(result: AgentToolResult, tcx: ToolContext, args?: Record<
 }
 
 /** Inspect a running app in place. Cold starts use a background launch when settings allow it. */
-const nativeDiscovery = { activate: currentPlatformBackend.activateWindow, screenLocked: macScreenLocked, listApps: (signal?: AbortSignal) => currentPlatformBackend.listApps(signal), find: executeFind, observe: executeObserve };
+const nativeDiscovery = { getFrontmost: currentPlatformBackend.getFrontmost, activate: currentPlatformBackend.activateWindow, screenLocked: macScreenLocked, listApps: (signal?: AbortSignal) => currentPlatformBackend.listApps(signal), find: executeFind, observe: executeObserve };
 export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, pctx: ExtensionContext, discovery = nativeDiscovery): Promise<string> {
+  const foregroundRoot = args.foregroundRoot;
+  const unavailable = (message: string): string => {
+    if (foregroundRoot !== undefined) throw new Error(message);
+    return message;
+  };
   if (process.platform !== 'darwin') {
-    return 'ensure_app (background launch) is macOS-only. On other platforms, launch the app yourself, then use observe_ui.';
+    return unavailable('ensure_app (background launch) is macOS-only. On other platforms, launch the app yourself, then use observe_ui.');
   }
   let bundleId = typeof args.bundleId === 'string' ? args.bundleId.trim() : '';
   const app = typeof args.app === 'string' ? args.app.trim() : '';
-  if (!bundleId && !app) return 'ensure_app requires "app" or "bundleId".';
-  const foregroundRoot = args.foregroundRoot;
-  if (foregroundRoot !== undefined && (typeof foregroundRoot !== 'string' || !/^@r\d+$/.test(foregroundRoot))) return 'Choose an exact window root returned by discovery.';
-  if (foregroundRoot && (!tcx.runId || !pctx.foregroundAllowed)) return 'Foreground access is unavailable for this run.';
+  if (!bundleId && !app) return unavailable('ensure_app requires "app" or "bundleId".');
+  if (foregroundRoot !== undefined && (typeof foregroundRoot !== 'string' || !/^@r\d+$/.test(foregroundRoot))) throw new Error('Choose an exact window root returned by discovery.');
+  if (foregroundRoot && (!tcx.runId || !pctx.foregroundAllowed)) throw new Error('Foreground access is unavailable for this run.');
   const mode = args.mode ?? 'visual';
   if (!['visual', 'pixels', 'roots'].includes(mode)) throw new Error('Choose visual, pixels, or roots.');
   const absolute = app.startsWith('/');
-  if (absolute && bundleId) return 'Choose one app path or one bundleId.';
+  if (absolute && bundleId) return unavailable('Choose one app path or one bundleId.');
   let pathPids = absolute ? await macAppPathPids(app, tcx.signal) : [];
   const appName = app.replace(/\/+$/, '').split('/').pop()!.replace(/\.app$/i, '');
   const apps = () => discovery.listApps(tcx.signal);
   const running = await apps();
   const byName = running.filter(a => a.appName.toLowerCase() === appName.toLowerCase());
   if (!bundleId && !app.startsWith('/') && new Set(byName.map(a => a.bundleId)).size > 1)
-    return 'Several running apps have that name. Choose a bundleId: ' + byName.map(a => a.bundleId).join(', ');
+    return unavailable('Several running apps have that name. Choose a bundleId: ' + byName.map(a => a.bundleId).join(', '));
   if (!bundleId && (!byName.length || app.startsWith('/'))) {
     const matches = await macAppIdentifiers(app, tcx.signal).catch(() => {
       tcx.signal?.throwIfAborted();
       return [];
     });
-    if (matches.length > 1) return 'Several installed apps have that name. Choose a bundleId: ' + matches.join(', ');
+    if (matches.length > 1) return unavailable('Several installed apps have that name. Choose a bundleId: ' + matches.join(', '));
     bundleId = matches[0] ?? '';
   }
-  if (pathPids.length > 1) return 'Several processes use that app path. Choose a window with find_roots.';
+  if (pathPids.length > 1) return unavailable('Several processes use that app path. Choose a window with find_roots.');
   const mine = (a: { appName: string; bundleId?: string; pid: number }) => absolute ? pathPids.includes(a.pid) : bundleId ? a.bundleId === bundleId : a.appName.toLowerCase() === appName.toLowerCase();
   let wasRunning = running.some(mine);
   if (!bundleId && !wasRunning && !app.startsWith('/')) {
@@ -338,21 +348,21 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
       bundleId = exact[0].bundleId;
       wasRunning = true;
     } else if (exact.length) {
-      return 'Matching window titles were found under other app names. Choose the intended owner before acting.\n' +
-        exact.map(w => `${w.windowRef} ${w.app} (${w.bundleId || w.pid})`).join('\n');
+      return unavailable('Matching window titles were found under other app names. Choose the intended owner before acting.\n' +
+        exact.map(w => `${w.windowRef} ${w.app} (${w.bundleId || w.pid})`).join('\n'));
     }
   }
   const name = bundleId || app;
   const lockedMessage = `[screen_locked] macOS is locked and ${name} has no observable window. Stop this desktop task and tell the user to unlock their Mac. Wait for their reply before any further tool calls.`;
   // -g:启动但不置前台。execFile 传 argv(非 shell),bundleId/app 作单参无注入。
   const openInBackground = () => execFileP('open', ['-g', ...(bundleId && !absolute ? ['-b', bundleId] : ['-a', app])], { timeout: 8000, signal: tcx.signal });
-  const strict = loadComputerUseConfig(pctx.cwd).config.headless;
+  const backgroundOnly = pctx.foregroundAllowed === false;
   // 查找已运行的 App 时不重复发送 open 事件，有的 App 收到它会自己跳到前台。
-  if (foregroundRoot && (strict || !wasRunning)) return 'The requested window cannot be raised in this run.';
+  if (foregroundRoot && (backgroundOnly || !wasRunning)) throw new Error('The requested window cannot be raised in this run.');
   if (!wasRunning) {
-    if (await discovery.screenLocked(tcx.signal)) return lockedMessage;
+    if (await discovery.screenLocked(tcx.signal)) return unavailable(lockedMessage);
     if (absolute && running.some(a => bundleId && a.bundleId === bundleId)) return 'Another installed copy is running. Open the requested copy manually and retry with its path.';
-    if (strict) return `${name} is not running. Strict background is enabled; ask the user to open it before observing.`;
+    if (backgroundOnly) return `${name} is not running. This operation can only observe running apps.`;
     try {
       await openInBackground();
     } catch (e: any) {
@@ -363,7 +373,7 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
   let captureLost = false;
   let launchSignalled = false;
   while (Date.now() - started < 12_000) {
-    if (tcx.signal?.aborted) return 'ensure_app aborted.';
+    tcx.signal?.throwIfAborted();
     if (absolute && !pathPids.length) pathPids = await macAppPathPids(app, tcx.signal);
     if (!wasRunning && !launchSignalled && tcx.runId && Date.now() - started < 2000) {
       const launched = (await apps()).find(a => mine(a) && a.isFrontmost);
@@ -376,43 +386,55 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
     if (found) {
       if (foregroundRoot) {
         const window = found.windows.find(w => w.windowRef === foregroundRoot);
-        if (!window?.windowId) return 'Window unavailable. Stop the blocked step.';
+        if (!window?.windowId) throw new Error('Window unavailable. Stop the blocked step.');
         const target = { pid: window.pid, windowId: window.windowId };
         const receipt = clickReceipt(target);
         if (receipt) {
-          if (!receipt.verifiedWindow) return 'Original window identity unavailable. Stop the blocked step.';
+          if (!receipt.verifiedWindow) throw recoveryExhausted('Original window identity unavailable. Stop the blocked step.');
           if (receipt.phase === 'blocked' || receipt.phase === 'sent') throw recoveryExhausted('Recovery was already attempted. No further input was sent. Report the blocked step.');
-          if (receipt.phase !== 'background') return 'The window is already being recovered. Inspect the latest screenshot before acting.';
+          if (receipt.phase !== 'background') throw new Error('The window is already being recovered. Inspect the latest screenshot before acting.');
           receipt.phase = 'raising';
           try {
             const raised = await discovery.activate?.({ ...target, recoverBackgroundClick: true }, tcx.signal);
-            if (!raised) return 'macOS could not focus this exact window. Stop the blocked step. No click was replayed.';
+            if (!raised) throw recoveryExhausted('macOS could not focus this exact window. Stop the blocked step. No click was replayed.');
             // During a Space transition AX can withdraw the old root before publishing the visible one.
             // Retry only the observation, on this pid/windowId, while the target still owns the foreground.
             const until = Date.now() + 2_000;
             do {
               tcx.signal?.throwIfAborted();
-              if (!(await apps()).some(a => a.pid === target.pid && a.isFrontmost)) return 'Foreground changed during recovery. Stop the blocked step. No click was replayed.';
+              if (!(await apps()).some(a => a.pid === target.pid && a.isFrontmost)) throw recoveryExhausted('Foreground changed during recovery. Stop the blocked step. No click was replayed.');
               try {
                 const image = await discovery.observe('', { root: foregroundRoot, mode: 'pixels' }, tcx.signal, undefined, pctx);
-                if (!('target' in image.details) || image.details.target.pid !== target.pid || image.details.target.windowId !== target.windowId) return 'The recovered window changed. Stop the blocked step.';
+                if (!('target' in image.details) || image.details.target.pid !== target.pid || image.details.target.windowId !== target.windowId) throw recoveryExhausted('The recovered window changed. Stop the blocked step.');
+                if (!image.details.capture?.stateId) throw recoveryExhausted('No fresh screenshot state after recovery. Stop the blocked step.');
+                const focused = await discovery.getFrontmost(tcx.signal, true);
+                if (focused.pid === target.pid && !focused.windowId) throw Object.assign(new Error('Window focus is still settling.'), {code:'focus_pending'});
+                if (!targetIsFrontmost(focused, target)) throw recoveryExhausted('The exact window lost focus during capture. Stop the blocked step. No click was replayed.');
+                if (!tcx.collectImage || !image.content.some(block => block.type === 'image' && block.data)) throw recoveryExhausted('Screenshot unavailable after recovery. Stop the blocked step.');
                 const seen = render(image, tcx);
-                if (seen.startsWith('Screenshot unavailable')) return 'Screenshot unavailable after recovery. Stop the blocked step.';
                 receipt.freshCapture = image.details.capture;
                 receipt.phase = 'foreground';
+                if (seen.startsWith('Screenshot unavailable')) throw Object.assign(new Error('The window was recovered but the image queue is full. Observe this exact root in pixels mode in a new round before sending input. No click was replayed.'), {code:'image_queue_full'});
                 return `[foreground] Mini recovery brought ${name} forward. Inspect the new image before clicking. Once the task result is visible, finish your reply. Desktop handles returning to the original chat automatically, including its Space. Do not locate or click the chat to return.\n${seen}`;
               } catch (error) {
                 tcx.signal?.throwIfAborted();
-                if (!/stale|no longer available|root_not_found|window_not_found/i.test(String(error))) throw error;
+                const code = (error as {code?: string})?.code;
+                if (!['root_not_found', 'window_not_found', 'capture_failed', 'capture_timeout', 'focus_pending'].includes(code ?? '') && !/stale|no longer available|root_not_found|window_not_found/i.test(String(error))) throw error;
               }
               await sleep(120);
             } while (Date.now() < until);
-            return 'The recovered window did not provide a fresh screenshot. Stop the blocked step. No click was replayed.';
+            throw recoveryExhausted('The recovered window did not provide a fresh screenshot. Stop the blocked step. No click was replayed.');
+          } catch (error) {
+            tcx.signal?.throwIfAborted();
+            const code = (error as {code?: string})?.code;
+            if (code === 'image_queue_full' || code === 'computer_use_recovery_exhausted') throw error;
+            throw recoveryExhausted(`Window recovery failed: ${error instanceof Error ? error.message : String(error)}. No click was replayed.`);
           } finally { if (receipt.phase === 'raising') receipt.phase = 'blocked'; }
         }
-        if (!window.isOnscreen) return 'This off-Space window must be tried in the background first.';
+        if (!window.isOnscreen) throw new Error('This off-Space window must be tried in the background first.');
         const raised = await discovery.activate?.({ pid: window.pid, windowId: window.windowId }, tcx.signal);
-        return raised ? `[foreground] Brought ${name} ${foregroundRoot} forward.` : 'The requested window could not be brought forward on this desktop.';
+        if (!raised || !targetIsFrontmost(await discovery.getFrontmost(tcx.signal, true), target)) throw new Error('The requested window could not be brought forward on this desktop.');
+        return `[foreground] Brought ${name} ${foregroundRoot} forward.`;
       }
       if (found.windows.length) {
         const running = await apps();
@@ -441,14 +463,14 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
         return `${how}\n${summary}\n${seen}${next}`;
       }
       if (wasRunning && Date.now() - started > 1500) {
-        if (await discovery.screenLocked(tcx.signal)) return lockedMessage;
+        if (await discovery.screenLocked(tcx.signal)) return unavailable(lockedMessage);
         return `${name} is running but has no observable window. Leave it in its Space. Ask the user to show a window and wait for their reply before trying again.`;
       }
     }
     await sleep(400);
   }
-  if (await discovery.screenLocked(tcx.signal)) return lockedMessage;
-  return `${captureLost ? 'The window changed during capture' : 'No observable window yet'} for ${name}. Retry ensure_app with the same app identity.`;
+  if (await discovery.screenLocked(tcx.signal)) return unavailable(lockedMessage);
+  return unavailable(`${captureLost ? 'The window changed during capture' : 'No observable window yet'} for ${name}. Retry ensure_app with the same app identity.`);
 }
 
 /** Exact app identities keep the first captured window tied to the requested application. */
@@ -545,8 +567,7 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       syncSettings(store);
       const pctx = makePiCtx(tcx, false);
       pctx.jevEnabled = store.getScopeSettings(PLUGIN_ID, 'global').jev_enabled === true;
-      const strict = loadComputerUseConfig(pctx.cwd).config.headless;
-      pctx.foregroundAllowed = !strict && spec.approval === 'command';
+      pctx.foregroundAllowed = spec.approval === 'command';
       const mode = browserMode();
       pctx.compactBrowserControls = mode !== 'standard';
       pctx.browserPanelZoom = mode === 'panels';
@@ -587,7 +608,9 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
           const fallback = autoInstallFailed()
             ? `Computer Use is not ready: ${e?.message || e}\nAutomatic helper installation failed — run \`tangu computer-use setup\` in a terminal to see why.`
             : `Computer Use is not ready: ${e?.message || e}`;
-          return [installNote, guidance ?? fallback].filter(Boolean).join('\n');
+          const message = [installNote, guidance ?? fallback].filter(Boolean).join('\n');
+          if (spec.name === 'ensure_app' && args.foregroundRoot !== undefined) throw new Error(message);
+          return message;
         }
       }
       // 装/升级过就在结果里说一句 —— 用户装了什么、agent 替他做了什么,不该是暗箱。

@@ -102,7 +102,7 @@ try {
   let diagnostics;
   for (let attempt = 0; attempt < 100 && !diagnostics; attempt++) {
     if (child.exitCode !== null) throw new Error(`helper exited early (code ${child.exitCode})`);
-    try { diagnostics = await request({ id: 'diag-0', cmd: 'diagnostics' }); } catch { await pause(100); }
+    try { diagnostics = await request({ id: 'diag-0', cmd: 'diagnostics', protocolVersion: nativeProtocolVersion() }); } catch { await pause(100); }
   }
   assert.equal(diagnostics?.ok, true, 'helper must answer diagnostics');
   const protocol = nativeProtocolVersion();

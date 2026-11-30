@@ -1,5 +1,6 @@
 // Probe actual packaged bits, not Swift source or an injected foreground.json.
 // Optional first argument checks a different installed/packaged executable.
+import { runtimeProtocolVersion } from './helper-protocol.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
@@ -14,12 +15,12 @@ const temp = mkdtempSync(path.join(os.tmpdir(), 'cu-signal-')), socket = path.jo
 const app = process.argv[2] ? undefined : path.join(temp, appName);
 const executable = process.argv[2] || path.join(app, 'Contents/MacOS/bridge');
 const pause = ms => new Promise(r => setTimeout(r, ms));
-function request(cmd) {
+function request(cmd, args = {}) {
   return new Promise((resolve, reject) => {
     const s = net.createConnection(socket); let data = '';
     const finish = (error, result) => { clearTimeout(timer); s.destroy(); error ? reject(error) : resolve(result); };
     const timer = setTimeout(() => finish(new Error('helper timeout')), 2000);
-    s.on('connect', () => s.write(JSON.stringify({ id: 'signal-probe', cmd }) + '\n'));
+    s.on('connect', () => s.write(JSON.stringify({ id: 'signal-probe', cmd, ...args }) + '\n'));
     s.on('error', error => finish(error));
     s.on('data', chunk => { data += chunk; if (data.includes('\n')) { try { finish(null, JSON.parse(data.split('\n')[0])); } catch(error) { finish(error); } } });
   });
@@ -38,6 +39,10 @@ try {
     try { diagnostics = await request('diagnostics'); break; } catch { await pause(100); }
   }
   assert.equal(diagnostics?.ok, true, 'native helper must start');
+  assert.equal(diagnostics.result.protocolVersion, 23, 'the released client requires an exact match');
+  const modern = await request('diagnostics', { protocolVersion: runtimeProtocolVersion() });
+  assert.equal(modern.result.protocolVersion, runtimeProtocolVersion());
+  assert.equal(modern.result.pid, diagnostics.result.pid, 'both clients use the same daemon');
   const status = await request('permissionStatus');
   assert.equal(status.ok, true);
   if (app) {
