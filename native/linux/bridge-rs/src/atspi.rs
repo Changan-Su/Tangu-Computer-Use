@@ -316,7 +316,7 @@ impl AtspiClient {
             .map_err(atspi_error)
     }
 
-    pub async fn press(&self, node: &NodeSnapshot) -> Result<bool, ProtocolError> {
+    pub async fn press(&self, node: &NodeSnapshot) -> Result<Option<bool>, ProtocolError> {
         if !node.interfaces.contains(ACTION) {
             return Err(ProtocolError::new(
                 "Target does not expose the AT-SPI Action interface",
@@ -337,11 +337,12 @@ impl AtspiClient {
             }
         }
         let Some(action_index) = selected_action_index(action_count, &names) else {
-            return Ok(false);
+            return Ok(None);
         };
         proxy
             .call("DoAction", &(action_index))
             .await
+            .map(Some)
             .map_err(atspi_error)
     }
 

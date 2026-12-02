@@ -353,17 +353,19 @@ export class CdpTab {
 		await this.send("Input.insertText", { text });
 	}
 
-	async keypress(keys: string[], backendNodeId?: number): Promise<void> {
+	async keypress(keys: string[], backendNodeId?: number): Promise<boolean> {
 		if (backendNodeId !== undefined) await this.withBackendNode(backendNodeId, `function() {
 			this.focus();
 			if (!this.isConnected || this.getRootNode().activeElement !== this) throw Error('The requested control did not receive focus.');
 		}`);
 		const modifierBits: Record<string, number> = { alt: 1, option: 1, control: 2, ctrl: 2, meta: 4, command: 4, cmd: 4, shift: 8 };
 		const modifiers = keys.reduce((bits, key) => bits | (modifierBits[key.toLowerCase()] ?? 0), 0);
-		for (const key of keys.filter((candidate) => modifierBits[candidate.toLowerCase()] === undefined)) {
+		const dispatchableKeys = keys.filter((key) => modifierBits[key.toLowerCase()] === undefined);
+		for (const key of dispatchableKeys) {
 			await this.send("Input.dispatchKeyEvent", { type: "keyDown", key, code: key, text: key.length === 1 && modifiers === 0 ? key : undefined, modifiers });
 			await this.send("Input.dispatchKeyEvent", { type: "keyUp", key, code: key, modifiers });
 		}
+		return dispatchableKeys.length > 0;
 	}
 
 	async mouseAt(x: number, y: number, type: "mouseMoved" | "mousePressed" | "mouseReleased", button: "left" | "right" | "middle" = "left", clickCount = 1): Promise<void> {
@@ -602,8 +604,9 @@ export async function cdpTypeFocusedForContext(contextId: string, text: string):
 	return (await withCdpContextTab(contextId, async (tab) => { await tab.typeIntoFocused(text); return true; })) === true;
 }
 
-export async function cdpKeypressForContext(contextId: string, keys: string[], backendNodeId?: number): Promise<boolean> {
-	return (await withCdpContextTab(contextId, async (tab) => { await tab.keypress(keys, backendNodeId); return true; })) === true;
+/** False means the available page accepted the request without dispatching a key. */
+export async function cdpKeypressForContext(contextId: string, keys: string[], backendNodeId?: number): Promise<boolean | undefined> {
+	return await withCdpContextTab(contextId, (tab) => tab.keypress(keys, backendNodeId));
 }
 
 export async function cdpMouseForContext(contextId: string, x: number, y: number, type: "mouseMoved" | "mousePressed" | "mouseReleased", button: "left" | "right" | "middle" = "left", clickCount = 1): Promise<boolean> {

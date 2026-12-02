@@ -1,3 +1,4 @@
+import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
 import { clickReceipt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
@@ -1215,6 +1216,19 @@ function executionTraceFromAct(result: HelperActResult, policy = currentDelivery
 	});
 }
 
+function nativeDispatchKind(request: PlatformActRequest) {
+	if (currentPlatformBackend.name === "macos" && request.action === "typeText" && "x" in request.target &&
+		request.params.delivery === "pid" && request.expectedWindowId !== undefined) {
+		return request.params.text.length === 0 ? "empty_window_text" : "window_text";
+	}
+	return "dispatch";
+}
+
+function sendNativeAction(request: PlatformActRequest, options: { signal?: AbortSignal; timeoutMs?: number }): Promise<HelperActResult> {
+	beginActDispatch(nativeDispatchKind(request));
+	return currentPlatformBackend.act(request, options);
+}
+
 /**
  * A coordinate scroll about to go out as real wheel input (macOS). Two things first:
  * 1. Send a zero-distance wheel event to the same point. Measured with a smooth-scrolling mouse utility
@@ -1228,7 +1242,7 @@ function executionTraceFromAct(result: HelperActResult, policy = currentDelivery
 async function wheelAction(target: ResolvedTarget, action: NativePreparedAction, signal?: AbortSignal, policy: DeliveryPolicy = "foreground"): Promise<NativePreparedAction> {
 	if (currentPlatformBackend.name !== "macos" || action.action !== "scroll" || !("x" in action.target)) return action;
 	const primer: NativePreparedAction = { ...action, params: { scrollX: 0, scrollY: 0 } };
-	await currentPlatformBackend.act(helperActRequest(target, primer, policy), { signal, timeoutMs: COMMAND_TIMEOUT_MS }).catch(() => undefined);
+	await sendNativeAction(helperActRequest(target, primer, policy), { signal, timeoutMs: COMMAND_TIMEOUT_MS }).catch(() => undefined);
 	const fix = await wheelFix(target.pid);
 	const params = action.params as { scrollX: number; scrollY: number };
 	return { ...action, params: { scrollX: applyWheelFix(params.scrollX, fix), scrollY: applyWheelFix(params.scrollY, fix) } };
@@ -1338,12 +1352,12 @@ async function helperAct(
 	if (same && receipt?.phase === "background" && receipt.retries >= 2) {
 		if (strict || !receipt.verifiedWindow || receipt.repeatRefused) throw recoveryExhausted("No input sent. Repeated background click could not be verified. Stop and report the blocked step.");
 		receipt.repeatRefused = true;
-		throw new Error(`No input sent. This control has already been clicked twice without confirmation. If the requested change is absent, use ${recoveryCall} once, then inspect the new screenshot. Do not try more nearby coordinates.`);
+		throw new Error(`No input sent. This control has already been clicked twice without confirmation. For an attempted submission or a background-only task, stop and report the unresolved result. For reversible navigation, if switching windows is acceptable, use ${recoveryCall} once and inspect the new screenshot.`);
 	}
 	if (point && receipt?.phase === "foreground") {
 		receipt.phase = "blocked";
 		if (headless || !await targetHoldsFocus(target, signal)) throw new Error("No input sent. The recovered window lost focus. Stop and report the blocked step.");
-		const sent = checked(await currentPlatformBackend.act({ ...helperActRequest(target, action, "foreground"), recoveredWindow: target.windowId }, { signal, timeoutMs }));
+		const sent = checked(await sendNativeAction({ ...helperActRequest(target, action, "foreground"), recoveredWindow: target.windowId }, { signal, timeoutMs }));
 		const trace = executionTraceFromAct(sent, "foreground");
 		if (!trace.error) { receipt.phase = "sent"; receipt.point = point; receipt.picture = look.image?.grid; }
 		trace.backgroundFirst = true;
@@ -1369,7 +1383,7 @@ async function helperAct(
 	}
 	if ((action.usesCurrentFocus || (!macos && (action.needsForeground || repeatedPress))) && !headless) {
 		const sent = await wheelAction(target, action, signal);
-		const foreground = checked(await currentPlatformBackend.act(helperActRequest(target, sent, "foreground"), { signal, timeoutMs }));
+		const foreground = checked(await sendNativeAction(helperActRequest(target, sent, "foreground"), { signal, timeoutMs }));
 		if (repeatedPress && !inCall) pressedInCall?.set(pressKey!, "real");
 		const trace = executionTraceFromAct(foreground, "foreground");
 		trace.backgroundFirst = false;
@@ -1378,7 +1392,7 @@ async function helperAct(
 	try {
 		const initialPolicy = headless || accessibilityPress ? "ax_only" : "background";
 		const sent = pointer ? await wheelAction(target, action, signal, initialPolicy) : action;
-		const result = checked(await currentPlatformBackend.act(helperActRequest(target, sent, initialPolicy), { signal, timeoutMs }));
+		const result = checked(await sendNativeAction(helperActRequest(target, sent, initialPolicy), { signal, timeoutMs }));
 		if (accessibilityPress) { // only once the helper answered: a stale ref sent nothing
 			lastAccessibilityPress = pressKey;
 			if (!inCall) pressedInCall?.set(pressKey!, "accessibility");
@@ -1386,7 +1400,7 @@ async function helperAct(
 		if (pointer) result.outcome = backgroundPointerOutcome(result, target.pid);
 		if (!macos && !point && canRetryInForeground(action, result.outcome, headless)) {
 			const retry = pointer ? await wheelAction(target, action, signal) : action;
-			const foreground = checked(await currentPlatformBackend.act(helperActRequest(target, retry, "foreground"), { signal, timeoutMs }));
+			const foreground = checked(await sendNativeAction(helperActRequest(target, retry, "foreground"), { signal, timeoutMs }));
 			const trace = executionTraceFromAct(foreground, "foreground");
 			trace.backgroundFirst = true;
 			trace.escalatedToForeground = true;
@@ -1408,15 +1422,15 @@ async function helperAct(
 			if (operationState().pixelsOnly && target.isOnscreen && result.outcome === "worked" && !keysFollow) return trace;
 			trace.recoveryHint = !exact ? "The original window identity could not be verified. If the requested result is missing, stop the blocked step." : strict
 				? "If the requested change is absent after observing, stop and report the blocked step. Foreground input is unavailable for this operation."
-				: operationState().pixelsOnly && target.isOnscreen && !same
-				? "Inspect the attached image. If the intended caret is visible, type into this window in the background. If a send or submit was attempted, check for its result and stop if uncertain."
-				: `If the requested change is absent on the successor screenshot, use ${recoveryCall} once. It can switch Spaces and shows Mini. Inspect the fresh image before clicking. If recovery fails, stop and report the blocked step.`;
+				: target.isOnscreen && !same
+				? "Check this window in place. If needed, use observe_ui on its root in pixels mode. A visible caret allows background typing. After Send or Submit, check once and report any remaining uncertainty."
+				: `After Send or Submit, or when the task must stay in the background, observe this root once in place and report any remaining uncertainty. For reversible navigation only, if the change is absent and switching windows is acceptable, use ${recoveryCall} once and inspect the fresh image. It can switch Spaces.`;
 		} else if (point) forgetClick(target);
 		return trace;
 	} catch (error) {
 		const code = (error as Error & { code?: string })?.code;
 		if (code !== "foreground_required" || headless || macos) throw error;
-		const foreground = checked(await currentPlatformBackend.act(helperActRequest(target, action, "foreground"), { signal, timeoutMs }));
+		const foreground = checked(await sendNativeAction(helperActRequest(target, action, "foreground"), { signal, timeoutMs }));
 		const trace = executionTraceFromAct(foreground, "foreground");
 		trace.backgroundFirst = true;
 		trace.escalatedToForeground = true;
@@ -1929,8 +1943,20 @@ function sameRootIdentity(a: CurrentTarget, b: CurrentTarget): boolean {
 	return normalizeText(a.windowTitle) === normalizeText(b.windowTitle);
 }
 
+const standardWindowButtons = new Set(["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]);
+
+// Some custom-drawn windows expose only their outer frame, OCR boxes and the standard window buttons.
+// Keep every other native role (including static text, editable fields and lazy web areas) in visual mode.
+function windowOnlyOutline(outline: Outline): boolean {
+	if (outline.root.role !== "AXWindow" || outline.root.truncated) return false;
+	return outline.nodes.every(node => node === outline.root || node.pictureOnly || standardWindowButtons.has(node.subrole)
+		|| (node.role === "AXGroup" && !node.truncated && !node.title && !node.description && !node.value &&
+			!node.actions.length && !node.canPress && !node.canFocus && !node.canSetValue &&
+			!node.canScroll && !node.canIncrement && !node.canDecrement && !node.isTextInput));
+}
+
 /** Side effects: captures/updates current target, capture state, look, and parsed outline. */
-async function performObserve(params: ObserveParams, signal?: AbortSignal): Promise<AgentToolResult<ComputerUseDetails | BrowserObservationDetails>> {
+async function performObserve(params: ObserveParams, signal?: AbortSignal, preserveNativeOutline = false): Promise<AgentToolResult<ComputerUseDetails | BrowserObservationDetails>> {
 	const requestedRoot = typeof params.root === "string" ? params.root : undefined;
 	if (requestedRoot && !/^@r\d+$/.test(requestedRoot)) throw new Error("observe_ui.root must be an exact @r ref issued by find_roots.");
 	const browserContextId = requestedRoot ? runtimeState.browserContextByRoot.get(requestedRoot) : undefined;
@@ -1998,6 +2024,10 @@ async function performObserve(params: ObserveParams, signal?: AbortSignal): Prom
 		throw new Error(
 			`Observation target drifted from the requested selection. Requested ${requestedTarget.appName} — ${requestedTarget.windowTitle}, captured ${captureResult.target.appName} — ${captureResult.target.windowTitle}. Call observe_ui again or specify a more exact window title.`,
 		);
+	}
+	if (!preserveNativeOutline && mode === "visual" && currentPlatformBackend.name === "macos" && captureResult.look.image?.jpegBase64 &&
+		!currentPlatformBackend.isBrowserApp(captureResult.target.appName, captureResult.target.bundleId) && windowOnlyOutline(captureResult.outline)) {
+		state.pixelsOnly = true;
 	}
 	const summary = `Observed ${mode} ${captureResult.target.windowRef ? `${captureResult.target.windowRef} ` : ""}${captureResult.target.appName} — ${captureResult.target.windowTitle}. Returned the latest outline state.`;
 	return await buildToolResult("observe_ui", summary, captureResult, executionTrace("look", "stealth"), signal, imageMode);
@@ -2205,6 +2235,7 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 		const actionState: ActionState = { currentFocus: false };
 		const requests = actions.map((action) => helperActRequest(target, scrollInPoints(prepareUiAction(action, actionState, look, true) as NativePreparedAction, target, look), "ax_only"));
 		const textLength = actions.reduce((sum, action) => sum + (action.text?.length ?? 0), 0);
+		beginActDispatch();
 		const result = await currentPlatformBackend.actBatch(requests, { signal, timeoutMs: Math.max(COMMAND_TIMEOUT_MS, textLength * 25 + 6_000) });
 		if (!result.steps || result.steps.length === 0) throw new Error("Native action transaction returned no checked steps.");
 		// The helper collects window changes once per transaction. Only a single dispatched
@@ -2215,6 +2246,10 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 			if (step.outcome !== outcome) step.outcome = result.outcome = outcome;
 		}
 		const execution = aggregateExecutions(result.steps.map((step) => executionTraceFromAct(step, "ax_only")));
+		for (const [index, step] of result.steps.entries()) {
+			if (requests[index]) beginActDispatch(nativeDispatchKind(requests[index]));
+			finishNativeStep(step, currentPlatformBackend.name === "macos");
+		}
 		const batchTrace = executionTraceFromAct(result, "ax_only");
 		if (result.outcome !== "worked") execution.outcome = result.outcome;
 		execution.performed = result.performed;
@@ -2233,6 +2268,7 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 		actionState.keysFollow = keysFollow(actions, index);
 		const step = await dispatchUiAction(action, target, look, headless, actionState, signal, pressedInCall);
 		steps.push(step);
+		finishNativeStep(step);
 		// A partially delivered gesture can remain unknown while its release
 		// failed. Its error must halt the sequence before any later input.
 		if (step.outcome === "didnt" || step.error) break;
@@ -2481,6 +2517,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 		}
 		if (currentPlatformBackend.name === "macos" && !nativeChrome && input.action === "typeText" && input.x !== undefined
 			&& /[\x00-\x1f\x7f-\x9f\u2028\u2029\uf700-\uf8ff]/u.test(input.text ?? "")) {
+			actReason("unsafe_text");
 			throw new Error("No input sent. This window can interpret control characters as commands. Enter a single-line draft or use setText on a writable text control.");
 		}
 		if ((action.action === "typeText" || action.action === "keypress") && action.x !== undefined && action.y !== undefined) {
@@ -2678,7 +2715,9 @@ async function performBrowserTransaction(params: ActParams, actions: UiAction[],
 					throw new Error("The page or viewport moved since the screenshot. Observe again in visual mode before coordinate input.");
 				}
 				throwIfAborted(signal);
+				beginActDispatch();
 				let worked = false;
+				let dispatched = true;
 				if (action.action === "press" || (action.action === "click" && action.ref)) {
 					worked = await cdpClickForContext(contextId, target!.backendNodeId!, action.clickCount ?? 1);
 				} else if (action.action === "click") {
@@ -2688,12 +2727,16 @@ async function performBrowserTransaction(params: ActParams, actions: UiAction[],
 				else if (action.action === "typeText") worked = target?.backendNodeId
 					? await cdpTypeForContext(contextId, target.backendNodeId, action.text ?? "", false)
 					: await cdpTypeFocusedForContext(contextId, action.text ?? "");
-				else if (action.action === "keypress") worked = await cdpKeypressForContext(contextId, action.keys ?? [], target?.backendNodeId);
-				else if (action.action === "scroll") worked = await cdpScrollForContext(contextId, toFiniteNumber(action.scrollX, 0), toFiniteNumber(action.scrollY, 0), target?.backendNodeId, action.x !== undefined && action.y !== undefined ? {x:action.x, y:action.y} : undefined);
+				else if (action.action === "keypress") {
+					const keysDispatched = await cdpKeypressForContext(contextId, action.keys ?? [], target?.backendNodeId);
+					worked = keysDispatched !== undefined;
+					dispatched = keysDispatched === true;
+				} else if (action.action === "scroll") worked = await cdpScrollForContext(contextId, toFiniteNumber(action.scrollX, 0), toFiniteNumber(action.scrollY, 0), target?.backendNodeId, action.x !== undefined && action.y !== undefined ? {x:action.x, y:action.y} : undefined);
 				else if (action.action === "drag") worked = await cdpDragForContext(contextId, normalizeActionPath(action.path));
 				else if (action.action === "moveMouse") worked = await cdpMouseForContext(contextId, action.x!, action.y!, "mouseMoved");
 				if (!worked) throw new Error("The browser root became unavailable during the action transaction. Observe it again.");
-				completed++;
+				finishActStep(dispatched ? "sent_unverified" : "not_sent");
+				if (dispatched) completed++;
 			}
 		} catch (error) {
 			if (!completed) throw error;
@@ -2712,7 +2755,9 @@ async function performBrowserTransaction(params: ActParams, actions: UiAction[],
 				}
 				await sleep(100, signal);
 			} while (Date.now() < deadline);
-			throw new Error(`The browser action was delivered but its postcondition was not satisfied within ${condition.timeoutMs}ms.`);
+			throw new Error(completed
+				? `The browser action was delivered but its postcondition was not satisfied within ${condition.timeoutMs}ms.`
+				: `No browser input was sent and the postcondition was not satisfied within ${condition.timeoutMs}ms.`);
 		}
 		try {
 			const single = baseSnapshot.pixelsOnly && prepared.length === 1 ? prepared[0].action : undefined;
@@ -2744,6 +2789,7 @@ function validateActionTarget(action: UiAction): void {
 
 async function performAct(params: ActParams, signal?: AbortSignal): Promise<AgentToolResult<ComputerUseDetails | TerminalDesktopActionDetails | BrowserObservationDetails>> {
 	const actions = Array.isArray(params.actions) ? params.actions : [];
+	expectActSteps(actions.length);
 	if (actions.length === 0) throw new Error("act_ui.actions must contain at least one action.");
 	if (actions.length > 20) throw new Error("act_ui supports at most 20 actions per transaction.");
 	for (const action of actions) validateActionTarget(action);
@@ -2892,6 +2938,7 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 	const requestedStateId = outputRef ? undefined : trimOrUndefined((params as { stateId?: string } | undefined)?.stateId);
 	const stateRecord = requestedStateId ? savedStates.get(requestedStateId) : undefined;
 	if (requestedStateId && !stateRecord) {
+		actReason("stale_state");
 		throw new Error(`State '${requestedStateId}' is unavailable or was evicted. Observe the root again.`);
 	}
 	const operation = savedStates.hydrate(stateRecord);
@@ -2907,7 +2954,10 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 					&& runtimeState.browserContextByRoot.get((params as ObserveParams).root ?? "") === stateRecord.value.snapshot.contextId)) {
 				throw new Error("Screenshot-only browser state. Inspect the image or request another with observe_ui.");
 			}
-			if (!isBrowserUseEnabled()) throw new Error("Browser use is disabled in Computer Use settings.");
+			if (!isBrowserUseEnabled()) {
+				actReason("policy");
+				throw new Error("Browser use is disabled in Computer Use settings.");
+			}
 		} else if (surface === "desktop") {
 			await resourceScheduler.read("session-lifecycle", async () => await ensureReady(ctx, signal));
 		}
@@ -2943,6 +2993,8 @@ export const executeFind = makeToolExecutor("find_roots", performListWindows);
 export const executeReadText = makeToolExecutor("read_text", performReadText);
 export const executeWaitFor = makeToolExecutor("wait_for", performWaitFor);
 export const executeObserve = makeToolExecutor("observe_ui", performObserve);
+// Jev consumes native identity and outline metadata even for its own vision-grounded actions.
+export const executeObserveWithOutline = makeToolExecutor("observe_ui", (params: ObserveParams, signal?: AbortSignal) => performObserve(params, signal, true));
 export const executeSearchUi = makeToolExecutor("search_ui", performSearchUi);
 export const executeExpandUi = makeToolExecutor("expand_ui", performExpandUi);
 export const executeInspectUi = makeToolExecutor("inspect_ui", performInspectUi);

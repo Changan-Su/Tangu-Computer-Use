@@ -1,3 +1,4 @@
+import { actReason } from "../actOutcome.ts";
 import type { MouseButtonName, UiAction } from "./contract.ts";
 import type { HelperActResult } from "./platform/types.ts";
 import type { OutlineNode } from "./outline.ts";
@@ -108,6 +109,7 @@ export function targetIsFrontmost(front: { pid: number; windowId?: number }, tar
 // Read by the model: say how to fix the call, not just what is missing.
 function missingTarget(operation: PreparedAction["action"], env: ActionEnvironment): Error {
 	if (isKeyboard(operation)) {
+		actReason(env.headless ? "policy" : "focus_changed");
 		if (env.pixelsOnly && !env.headless) return new Error(`${operation} has no focus to follow. No input sent. Use one action per screenshot. Supply both x and y from the latest native screenshot to route keys to that window. Coordinates do not focus a field. Check the intended caret before typing; if focus is uncertain, observe or request exact-window recovery.`);
 		return new Error(env.headless
 			? `${operation} requires either ref or both x and y. Foreground input is unavailable for this operation, so focus cannot be used.`

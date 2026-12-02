@@ -64,8 +64,8 @@ assert.equal(await webContentWait(105, shell, chromium(true)), 0, 'long enough a
 console.log('✓ 首读等待');
 
 const details = (step) => ({ config: { headless: false }, execution: { outcome: 'unknown', steps: [{ outcome: 'unknown', delivery: 'ax', ...step }] } });
-assert.match(executionNote(details({ accessibilityPress: true })), /press the same element again/);
-assert.match(executionNote(details({ accessibilityPress: true })), /while the page still shows no change, the repeat goes out as a real click/, 'the real click is promised only while the page has not changed');
+assert.match(executionNote(details({ accessibilityPress: true })), /send or submit, observe once and report/);
+assert.match(executionNote(details({ accessibilityPress: true })), /For reversible navigation only, when switching windows is acceptable/, 'a foreground retry is limited to reversible navigation');
 // 页面上看得到这一下起了作用:再按同一个是新的一下、还在后台,不能再许诺真实点击
 const acted = executionNote(details({ accessibilityPress: true, pressConfirmed: true }));
 assert.match(acted, /the page changed after it/);
@@ -92,7 +92,7 @@ assert.match(executionNote(details({ accessibilityPress: true, pressUnconfirmed:
 const held = (how) => ({ config: { headless: false }, execution: { strategy: 'act', outcome: 'worked', actionCount: 0, earlierPressTookEffect: how } });
 assert.match(executionNote(held('tree')), /Nothing was sent this time/);
 assert.match(executionNote(held('tree')), /the page has changed \(see the changes in this result\), so that press most likely took effect late/);
-assert.match(executionNote(held('tree')), /If it shows the press did nothing, press the element once more/, 'the changed page is evidence, the model still decides');
+assert.match(executionNote(held('tree')), /After a send or submit, observe once and report/, 'a repaint cannot justify repeating a submission');
 assert.match(executionNote(held('picture')), /picture around the element has changed/);
 assert.doesNotMatch(executionNote(held('tree')), /confirmed this action/);
 assert.match(executionNote(held('tree')), /"steps":\[\]/);

@@ -48,6 +48,8 @@ const server = createServer(async (req, res) => {
     <div style="height:200vh"></div>
     <script>
     let fixturePointerDowns = 0;
+    let fixtureKeyDowns = 0;
+    document.addEventListener('keydown', () => { fixtureKeyDowns++; }, true);
     document.addEventListener('pointerdown', () => { fixturePointerDowns++; }, true);
     probe.onpointerdown = cornerProbe.onpointerdown = stripes.onpointerdown = e => fetch('/detail-event', {method:'POST',body:JSON.stringify([e.clientX,e.clientY,scrollY,e.isTrusted])});
     redirect.select = () => field.focus();
@@ -125,7 +127,23 @@ try {
   assert.deepEqual(events, [['input','Blue Finch',true],['apply','Blue Finch',true]]);
   await assert.rejects(run('act_ui', {stateId:state(a), actions:[{action:'click',ref:ref(a,'button','Apply')}]}), /stale|epoch/i);
   const observe = () => run('observe_ui', {root:root(a)});
+  const keyReceipts = [];
+  const keypress = async (keys) => {
+    const view = await observe();
+    await byName.get('act_ui').execute({stateId:state(view), actions:[{action:'keypress', keys}]}, {
+      appId:'fixture', userId:'fixture', sessionId:'A', execMode:'host',
+      reportComputerUseOutcome: receipt => keyReceipts.push(receipt),
+    });
+  };
+  await keypress(['Shift']);
+  assert.deepEqual(keyReceipts, [{version:1,outcome:'not_sent'}]);
   let view = await observe();
+  assert.match(await run('evaluate_browser', {stateId:state(view),expression:'fixtureKeyDowns'}), /Evaluation value: 0/);
+  await keypress(['Shift','F8']);
+  assert.deepEqual(keyReceipts.at(-1), {version:1,outcome:'sent_unverified'});
+  view = await observe();
+  assert.match(await run('evaluate_browser', {stateId:state(view),expression:'fixtureKeyDowns'}), /Evaluation value: 1/);
+  view = await observe();
   await assert.rejects(run('act_ui', {stateId:state(view),actions:[{action:'click',ref:ref(view,'button','Locked')}]}), /obscured/);
   view = await observe();
   await assert.rejects(run('act_ui', {stateId:state(view), actions:[{action:'setText',ref:ref(view,'textbox','Read only'),text:'wrong'}]}), /not editable/);

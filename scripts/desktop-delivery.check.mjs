@@ -12,9 +12,11 @@ try {
   await build({
     stdin: { contents: `
       export { executeFind, executeObserve, executeAct } from './src/vendor/bridge.ts';
-      export { runEnsureApp, syncSettings } from './src/tools.ts';
+      export { buildToolProvider, runEnsureApp, syncSettings } from './src/tools.ts';
       export { clickReceipt } from './src/backgroundRecovery.ts';
       export { withOverlayRun } from './src/overlayState.ts';
+      export { jevRuntime } from './src/jevRun.ts';
+      export { withActOutcome } from './src/actOutcome.ts';
       export { fixture } from './src/vendor/platform/index.ts';
     `, resolveDir: process.cwd() },
     outfile: out, platform: 'node', bundle: true, format: 'esm',
@@ -23,6 +25,13 @@ try {
     plugins: [{
       name: 'fixture-native-backend',
       setup(b) {
+        b.onResolve({ filter: /onboarding\.ts$/ }, () => ({path: 'onboarding', namespace: 'setup-fixture'}));
+        b.onLoad({ filter: /.*/, namespace: 'setup-fixture' }, () => ({resolveDir: process.cwd(), contents: `
+          import {fixture} from './src/vendor/platform/index.ts';
+          export const autoInstallFailed = () => false;
+          export const ensureHelperCurrent = async () => undefined;
+          export const guideMissingPermissions = async () => fixture.permissions;
+        `}));
         b.onResolve({ filter: /platform\/index\.ts$/ }, () => ({ path: 'platform', namespace: 'fixture' }));
         b.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({
           resolveDir: process.cwd(),
@@ -36,8 +45,11 @@ try {
             let look = 0;
             export const currentPlatformBackend = {
               name: 'macos',
-              ensureReady: async (_, ready) => ready,
-              isBrowserApp: () => false,
+              ensureReady: async (_, ready) => {
+                if (fixture.setupError) throw fixture.setupError;
+                return ready;
+              },
+              isBrowserApp: (_app, id) => id === 'com.google.Chrome',
               isChromeFamilyApp: () => false,
               listApps: async () => [{ ...target, isFrontmost: fixture.front.pid === target.pid }],
               listRoots: async () => [target],
@@ -49,11 +61,18 @@ try {
               },
               observe: async () => parseLookResponse({
                 lookId: 'look-' + ++look, window: target,
-                outline: { role: 'AXWindow', title: 'Document', children: [{ role: 'AXTextArea', title: 'Body' }] },
+                outline: fixture.outline ?? { role: 'AXWindow', title: 'Document', children: [{ role: 'AXTextArea', title: 'Body' }] },
                 image: { width: 100, height: 100, jpegBase64: 'Zg==', grid: { cols: 2, rows: 2, cell: 50, data: Buffer.alloc(4,fixture.frame).toString('base64') } }
               }),
+              actBatch: async (requests) => {
+                fixture.requests.push(...requests);
+                return fixture.batchReply;
+              },
               act: async (request) => {
                 fixture.requests.push(request);
+                const reply = fixture.replies?.shift();
+                if (reply instanceof Error) throw reply;
+                if (reply) return reply;
                 if (fixture.repaint) fixture.frame = 255 - fixture.frame;
                 return { outcome: request.action === 'click' ? fixture.clickOutcome : 'worked', performed: { delivery: request.params.delivery, verification: 'pixels' } };
               },
@@ -63,7 +82,7 @@ try {
       },
     }],
   });
-  const { executeFind, executeObserve, executeAct, runEnsureApp, syncSettings, withOverlayRun, clickReceipt, fixture } =
+  const { executeFind, executeObserve, executeAct, buildToolProvider, runEnsureApp, syncSettings, withOverlayRun, clickReceipt, jevRuntime, withActOutcome, fixture } =
     await import(pathToFileURL(out).href);
   const pctx = { cwd: dir, foregroundAllowed: true };
   const tcx = (runId, collectImage = () => true) => ({ runId, collectImage });
@@ -81,7 +100,7 @@ try {
     const roots = await executeFind('', { bundleId }, undefined, undefined, pctx);
     const root = roots.details.windows[0].windowRef;
     const frame = await executeObserve('', { root, mode }, undefined, undefined, pctx);
-    return { root, stateId: frame.details.capture.stateId };
+    return { root, stateId: frame.details.capture.stateId, frame };
   }
   const act = (stateId, actions) => executeAct('', { stateId, actions }, undefined, undefined, pctx);
 
@@ -177,7 +196,150 @@ try {
     assert.deepEqual(fixture.activations, []);
   });
 
-  console.log(`${4 - failures.length} passed, ${failures.length} failed`);
+  await check('visual observation preserves screenshots for native windows without semantic content', async () => {
+    fixture.front = { pid: 99, windowId: 98 };
+    fixture.repaint = true;
+    fixture.clickOutcome = 'worked';
+    const capture = async (bundle = 'test.local', mode = 'visual') => (await observe(bundle, mode)).frame;
+    try {
+      for (const outline of [
+        {role:'AXWindow', pictureOnly:true},
+        {role:'AXWindow', children:[{role:'AXGroup', children:[{role:'AXButton', subrole:'AXCloseButton', canPress:true}]}]},
+      ]) {
+        fixture.outline = outline;
+        const initial = await capture();
+        assert.equal(initial.details.pixelsOnly, true);
+        assert.ok(initial.content.some(b => b.type === 'image'));
+        await assert.rejects(act(initial.details.capture.stateId, [click,type]), /only the first action/);
+        const successor = await act(initial.details.capture.stateId, [click]);
+        assert.equal(successor.details.pixelsOnly, true);
+        assert.ok(successor.content.some(b => b.type === 'image'));
+        const draft = await act(successor.details.capture.stateId, [type]);
+        assert.ok(draft.content.some(b => b.type === 'image'));
+        assert.equal(fixture.requests.at(-1).params.delivery, 'pid');
+      }
+      for (const child of [{role:'AXTextArea'}, {role:'AXStaticText',value:'Document text'}, {role:'AXWebArea'}]) {
+        fixture.outline = {role:'AXWindow', children:[child]};
+        assert.notEqual((await capture()).details.pixelsOnly, true);
+      }
+      fixture.outline = {role:'AXWindow', pictureOnly:true};
+      assert.notEqual((await capture('com.google.Chrome')).details.pixelsOnly, true);
+      assert.notEqual((await capture('test.local','semantic')).details.pixelsOnly, true);
+      assert.notEqual((await capture('test.local','fused')).details.pixelsOnly, true);
+      const {root} = await observe('test.local');
+      const jev = await jevRuntime.observe(root, true, pctx, new AbortController().signal);
+      assert.ok(jev.details.outline.root && jev.details.capture.stateId && jev.details.target.windowId);
+      assert.ok(jev.content.some(block => block.type === 'image'));
+      const images = [];
+      const context = tcx('empty-native-window', image => images.push(image));
+      assert.match(await runEnsureApp({bundleId:'test.local'}, context, pctx), /Screenshot only/);
+      assert.equal(images.length, 1);
+      await runEnsureApp({bundleId:'test.local',mode:'roots'}, context, pctx);
+      assert.equal(images.length, 1);
+    } finally { delete fixture.outline; }
+  });
+
+  await check('registered act_ui reports one bounded outcome for each call', async () => {
+    const store = { getScopeSettings: () => ({}), isPluginEnabledSync: () => true };
+    const tools = buildToolProvider(store).tools();
+    const action = tools.find(tool => tool.name === 'act_ui');
+    const receipts = [];
+    const ctx = { appId: 'fixture', userId: 'local', sessionId: 'local', cwd: dir, runId: 'outcomes',
+      reportComputerUseOutcome: r => receipts.push(r) };
+    const checkReceipt = (outcome, reason) => assert.deepEqual(receipts.splice(0), [
+      {version: 1, outcome, ...(reason && {reason})},
+    ]);
+    const invoke = (stateId, actions, overrides = {}) => action.execute({stateId, actions}, {...ctx, ...overrides});
+    const noFrame = () => invoke('unavailable-state', [click]);
+    const observed = async () => (await observe('test.local')).stateId;
+    fixture.front = { pid: 99, windowId: 98 };
+    fixture.setupError = new Error('private diagnostic detail');
+    fixture.permissions = 'Open fixture permissions';
+    assert.equal(await noFrame(), fixture.permissions);
+    checkReceipt('not_sent', 'policy');
+    fixture.permissions = undefined;
+    assert.match(await noFrame(), /private diagnostic detail/);
+    checkReceipt('not_sent', 'helper_unavailable');
+    fixture.setupError = undefined;
+    await assert.rejects(noFrame(), /unavailable/);
+    checkReceipt('not_sent', 'stale_state');
+    await assert.rejects(invoke(await observed(), []), /at least one/);
+    checkReceipt('not_sent');
+    const key = {...type, x: 14, y: 22};
+    const reply = (outcome, extra = {}) => ({outcome, performed:{delivery:'pid', grounding:'coordinates'}, ...extra});
+    const nativeError = code => Object.assign(new Error('private helper detail'), {code});
+    for (const [result, expected] of [
+      [reply('worked'), 'confirmed'], [reply('unknown'), 'sent_unverified'],
+      [reply('didnt'), 'sent_unverified'], [{outcome:'unknown'}, 'unknown'],
+      [reply('worked', {performed:{delivery:'none',verification:'document_already_open'}}), 'not_sent'],
+    ]) {
+      fixture.replies = [result];
+      await invoke(await observed(), [key]);
+      checkReceipt(expected);
+    }
+    for (const [input,result,expected] of [
+      [{...key,text:''}, reply('unknown'), 'not_sent'],
+      [{...key,action:'setText',text:''}, reply('worked'), 'confirmed'],
+      [{...key,text:''}, reply('worked',{performed:{delivery:'ax',grounding:'description'}}), 'confirmed'],
+    ]) {
+      fixture.replies = [result];
+      await invoke(await observed(), [input]);
+      checkReceipt(expected);
+    }
+    await assert.rejects(invoke(await observed(), [type]), /focus/);
+    checkReceipt('not_sent', 'focus_changed');
+    await assert.rejects(invoke(await observed(), [{...key,text:'private\nmessage'}]), /control characters/);
+    checkReceipt('not_sent', 'unsafe_text');
+    for (const [code,outcome,reason] of [
+      ['partial_text_input','partial',undefined], ['keyboard_field_changed','not_sent','focus_changed'],
+      ['transport_lost','unknown',undefined],
+    ]) {
+      fixture.replies = [nativeError(code)];
+      await assert.rejects(invoke(await observed(), [key]), /private helper detail/);
+      checkReceipt(outcome, reason);
+    }
+    fixture.replies = [reply('worked'),nativeError('keyboard_window_changed')];
+    await assert.rejects(invoke(await observed(), [key,key]), /private helper detail/);
+    checkReceipt('partial','focus_changed');
+    fixture.replies = [reply('worked')];
+    await invoke(await observed(), [click,type]);
+    checkReceipt('partial','focus_changed');
+    // Use the actual strict native executor. Mac actBatch stops after a step that throws,
+    // and explicitly returns that step's code without a performed record.
+    for (const [code,prefix,performed,expected] of [
+      ['stale_ref',false,undefined,'not_sent'], ['stale_look',false,undefined,'not_sent'],
+      ['stale_ref',true,undefined,'partial'], ['transport_lost',true,undefined,'unknown'],
+      ['stale_ref',false,{delivery:'pid'},'unknown'],
+    ]) {
+      const frame = await observed();
+      const rejected = {outcome:'didnt',error:{code},performed};
+      fixture.batchReply = {outcome:'didnt', stoppedAt:prefix ? 1 : 0, steps:prefix ? [reply('worked'),rejected] : [rejected]};
+      await withActOutcome('act_ui', ctx, () => executeAct('', {stateId:frame,actions:[key,key]}, undefined, undefined, {...pctx,foregroundAllowed:false}));
+      assert.equal(fixture.requests[0].policy, 'ax_only');
+      checkReceipt(expected, code === 'transport_lost' ? undefined : 'stale_state');
+    }
+    let loseReply;
+    const controller = new AbortController();
+    const frame = await observed();
+    fixture.replies = [new Promise((_, reject) => { loseReply = reject; })];
+    const inflight = invoke(frame, [key], {userConfirmedCall:true, userTurnSignal: controller.signal});
+    for (let i = 0; !fixture.requests.length && i < 1000; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(fixture.requests.length, 1, 'wait for dispatch before cancelling');
+    controller.abort();
+    loseReply(new Error('connection lost after write'));
+    await assert.rejects(inflight, /turn has changed/);
+    checkReceipt('unknown','cancelled');
+    const stopped = AbortSignal.abort();
+    await assert.rejects(invoke(await observed(), [key], {userTurnSignal: stopped}), /turn has changed/);
+    checkReceipt('not_sent','cancelled');
+    fixture.replies = [reply('worked')];
+    assert.equal(typeof await invoke(await observed(), [key], {reportComputerUseOutcome: () => { throw new Error('local collector failed'); }}), 'string');
+    fixture.replies = [reply('worked')];
+    assert.equal(typeof await invoke(await observed(), [key], {reportComputerUseOutcome: undefined}), 'string');
+    assert.deepEqual(receipts, []);
+  });
+
+  console.log(`${6 - failures.length} passed, ${failures.length} failed`);
   if (failures.length) process.exitCode = 1;
 } finally {
   rmSync(dir, { recursive: true, force: true });

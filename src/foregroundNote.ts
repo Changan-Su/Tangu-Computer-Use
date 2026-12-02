@@ -63,12 +63,12 @@ function accessibilityPressNote(steps: Array<{ accessibilityPress?: boolean; pre
   // 这时不能再说「再按一次就是真实点击」——那句只在没看到效果时成立。
   if (!unconfirmed && steps.some((s) => s.pressConfirmed)) return 'This press went through accessibility, in the background, and the page changed after it. Pressing the same element again is a new press: it also goes through accessibility and stays in the background.\n';
   // 没看到效果(只有焦点移过去):再按同一个就是真实点击——前提是到那时页面还是没变;变了说明上一下已经生效(只是慢),再按算新的一下。
-  if (!unconfirmed) return steps.some((s) => s.accessibilityPress) ? 'This press went through accessibility, in the background. If the returned state shows it changed nothing, press the same element again: while the page still shows no change, the repeat goes out as a real click and takes the foreground.\n' : '';
+  if (!unconfirmed) return steps.some((s) => s.accessibilityPress) ? 'This press went through accessibility, in the background. Check its effect in place. For a send or submit, observe once and report any remaining uncertainty. For reversible navigation only, when switching windows is acceptable and the effect is visibly absent, a repeat can send a real click and take the foreground.\n' : '';
   // 页面读之前已经问过(helper 的 webFlush),窗口也提上来过:到这里还没变化,是没生效还是界面没刷新分不出来。
   // 只叫模型看,不叫它再按;它真要再按同一个元素,bridge 会先比窗口变没变(earlierPressTookEffect)。
   const sent = 'This press was sent through accessibility and nothing in the page has changed yet. That does NOT mean it failed: the interface may not have refreshed. Do not press again now.';
   return unconfirmed === 'current_screenshot'
-    ? `${sent} The window was brought forward and the attached screenshot is current. Next, only look: read the screenshot, or call observe_ui again (wait first if the page may still be loading). If you later press the same element again, the window is compared with this result first, and a real click goes out only if nothing has changed.\n`
+    ? `${sent} The window was brought forward and the attached screenshot is current. Next, only look: read the screenshot, or call observe_ui again (wait first if the page may still be loading). After a submission, report any remaining uncertainty. Only reversible navigation can be retried when switching windows is acceptable.\n`
     : `${sent} The window could not be brought forward, so nothing here shows whether it landed. Next, only look: call observe_ui again. If it still shows no change, ask the user to check the window.\n`;
 }
 
@@ -91,7 +91,7 @@ export function executionNote(details: unknown): string {
   if (summary.earlierPressTookEffect) {
     // 页面变了是证据,不是定论(页面上的时钟也会动):说清楚变了什么,让模型看了再定;它再按一次就发出去。
     const moved = summary.earlierPressTookEffect === 'picture' ? 'the picture around the element has changed (a current screenshot is attached)' : 'the page has changed (see the changes in this result)';
-    return `[execution] ${JSON.stringify(summary)}\nNothing was sent this time. The earlier press of this element showed no change in its result; since then ${moved}, so that press most likely took effect late. Check the returned state before anything else: if it shows the result you wanted, continue. If it shows the press did nothing, press the element once more; that one goes out as a real click.\n` + strict;
+    return `[execution] ${JSON.stringify(summary)}\nNothing was sent this time. The earlier press of this element showed no change in its result; since then ${moved}, so that press most likely took effect late. Check the returned state before anything else: if it shows the result you wanted, continue. After a send or submit, observe once and report any remaining uncertainty. Repeat only a reversible action whose missing effect you can verify.\n` + strict;
   }
   const navigation = navigationNotes[summary.steps.at(-1)?.verification ?? ''];
   if (navigation) return `[execution] ${JSON.stringify(summary)}\n${navigation}\n` + strict;
@@ -101,9 +101,9 @@ export function executionNote(details: unknown): string {
     return `[execution] ${JSON.stringify(summary)}\n${frame}Check the attached screenshot for the intended result. Continue from what is visible. After an uncertain submission, check once for confirmation. If it remains unclear, stop and report that.\n` + (hint ? hint + '\n' : '') + strict;
   }
   const meaning = summary.error || summary.outcome === 'didnt'
-    ? 'The executor reported a failure. Check any new window and the current screenshot before another action. Keep input in Computer Use so its native helper can manage foreground fallback. Do not use shell commands to activate the application.'
+    ? 'The executor reported a failure. Inspect the current screenshot and any new window before another action. After a submission, verify once in place and report any remaining uncertainty.'
     : summary.outcome === 'unknown'
-      ? 'The input was attempted; its effect is UNVERIFIED, not proven failed. A canvas can change without accessibility confirmation. Inspect the returned state before any retry, including a retry with another tool.'
+      ? 'The input was attempted; its effect is UNVERIFIED. Inspect the returned state. After a send or submit, check once in place using observe_ui and report any remaining uncertainty. Keep background-only tasks in the background.'
       : 'The native executor confirmed this action; still verify the requested task result.';
   return `[execution] ${JSON.stringify(summary)}\n${meaning} Jev and act_ui use the SAME executor and foreground policy. A missing foreground transition does not mean Jev is background-only.\n`
     + (summary.steps.at(-1)?.recoveryHint ? summary.steps.at(-1)!.recoveryHint + '\n' : accessibilityPressNote(summary.steps))
