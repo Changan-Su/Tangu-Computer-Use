@@ -3,6 +3,13 @@
 import AppKit
 import Carbon
 
+// Preflight is read-only and exits before constructing an application or any windows.
+if CommandLine.arguments.contains("--session-state") {
+    guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { exit(1) }
+    print(session["CGSSessionScreenIsLocked"] as? Bool == true ? "locked" : "unlocked")
+    exit(0)
+}
+
 final class CandidatePanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -48,9 +55,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
                 violations += 1
             }
         }
-        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         let state: [String: Any] = [
-            "screenLocked": session?["CGSSessionScreenIsLocked"] as? Bool ?? false,
             "pid": Int(getpid()), "windowNumber": window.windowNumber, "ready": window.isVisible,
             "active": app.isActive, "editorFocused": window.isKeyWindow && window.firstResponder === editor,
             "phase": phase, "samples": samples, "violations": violations, "keyEvents": keyEvents,

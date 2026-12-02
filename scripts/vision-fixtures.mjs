@@ -7,7 +7,7 @@
  *   layout [{kind, label, rect, partial?}] —— 当前画面上看得见的条目,窗口坐标(左上角原点、点),直接对应整窗截图
  *   events [{t, kind, detail}] —— 过程记录;catalog(Melody)/ contacts(Chatter)—— 答案表
  *
- * ⚠️安全:只用 `open -g -n` 后台启动(不抢前台),只按状态文件里的 pid 结束自己起的进程,绝不 pkill。
+ * 缺省用 `open -g -n` 后台启动。模拟前台用户的测试可显式传 foreground；结束进程只认夹具状态文件里的 pid。
  */
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -111,7 +111,7 @@ export async function waitForState(statePath, predicate = () => true, { timeoutM
 }
 
 /**
- * 后台启动(`open -g -n`,不抢前台),等到第一帧画完(state.ready)再返回那时的状态。
+ * 缺省后台启动，foreground=true 时令新实例成为前台应用。等到第一帧画完(state.ready)再返回状态。
  * frame: {x,y,w,h} 或 [x,y,w,h],全局屏幕点、左上角原点(与 CGWindowList bounds 同一约定),指整个窗口。
  * page / play(Melody)/ sent(Chatter)只给截图校准用;behind = 窗口放到所有窗口后面(截图不受遮挡,不挡用户的屏幕)。
  */

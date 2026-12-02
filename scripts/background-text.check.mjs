@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { resolveMacosHelperAppPath } from '../src/vendor/platform/macos/helper-path.mjs';
 import { runtimeProtocolVersion } from './helper-protocol.mjs';
-import { buildFixture, launchFixture, quitFixture, readState, waitForState } from './vision-fixtures.mjs';
+import { buildFixture, fixtureExecutable, launchFixture, quitFixture, readState, waitForState } from './vision-fixtures.mjs';
 
 if (process.platform !== 'darwin') {
   console.log('Background text check requires macOS.');
@@ -60,6 +60,8 @@ async function startHelper() {
 let chatter, cover, native;
 try {
   const [chatterApp, coverApp] = await Promise.all(['chatter', 'composition'].map(name => buildFixture(name)));
+  const session = await exec(fixtureExecutable(coverApp), ['--session-state']);
+  assert.equal(session.stdout.trim(), 'unlocked', 'background integration checks require an unlocked graphical session');
   const initialDaemon = await startHelper();
   const frame = { x: 100, y: 90, w: 900, h: 640 };
   const nativeApp = await buildFixture('firstmouse');
