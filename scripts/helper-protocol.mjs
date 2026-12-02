@@ -19,4 +19,4 @@ function read(file, pattern) {
 export const runtimeProtocolVersion = () => read('src/vendor/platform/macos/helper.ts', /^const HELPER_PROTOCOL_VERSION = (\d+);/m);
 
 /** helper 源码自报的协议号:diagnostics 和 recordSubscribe 的回包里带的就是它。 */
-export const nativeProtocolVersion = () => read('native/macos/wire_protocol.swift', /^\s*case windowBoundInput = (\d+)\s*$/m);
+export const nativeProtocolVersion = () => read('native/macos/wire_protocol.swift', /^\s*case literalWindowText = (\d+)\s*$/m);

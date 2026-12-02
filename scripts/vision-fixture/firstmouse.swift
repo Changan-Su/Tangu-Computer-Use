@@ -15,6 +15,7 @@ if let i = argv.firstIndex(of: "--frame"), i + 1 < argv.count {
 
 let siblingTest = argv.contains("--keyboard-sibling")
 var sibling: NSWindow?
+var siblingField: NSTextField?
 var events: [[String: Any]] = []
 var clicks = 0
 func log(_ kind: String) {
@@ -45,6 +46,7 @@ let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backi
 func save() {
 	var state: [String: Any] = ["pid": Int(getpid()), "windowNumber": window.windowNumber, "ready": window.isVisible, "active": NSApp.isActive, "clicks": clicks, "events": events]
 	if let sibling { state["siblingId"] = sibling.windowNumber }
+	if let siblingField { state["fieldValue"] = siblingField.stringValue }
 	try? JSONSerialization.data(withJSONObject: state).write(to: URL(fileURLWithPath: statePath), options: .atomic)
 }
 
@@ -64,6 +66,8 @@ final class Delegate: NSObject, NSApplicationDelegate {
 			sibling = other
 			other.title = "Sibling keyboard receiver"
 			let field = NSTextField(frame: NSRect(x: 20, y: 30, width: 200, height: 36))
+			siblingField = field
+			NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: field, queue: .main) { _ in save() }
 			other.contentView?.addSubview(field)
 			NSApp.activate()
 			other.makeKeyAndOrderFront(nil)

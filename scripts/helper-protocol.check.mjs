@@ -24,6 +24,7 @@ try {
         ["cmd": "diagnostics", "protocolVersion": ${runtimeProtocolVersion()}],
         ["cmd": "act", "protocolVersion": ${runtimeProtocolVersion()}],
         ["cmd": "actBatch", "protocolVersion": ${runtimeProtocolVersion()}],
+        ["cmd": "act", "protocolVersion": 24], ["cmd": "diagnostics", "protocolVersion": 24],
         ["cmd": "act", "protocolVersion": 23]
     ]
     for request in requests {
@@ -34,8 +35,8 @@ try {
   execFileSync('xcrun', ['swiftc', '-module-cache-path', path.join(dir, 'cache'),
     'native/macos/wire_protocol.swift', probe, '-o', binary], { stdio: 'inherit' });
   const result = execFileSync(binary, { encoding: 'utf8' }).trim().split('\n');
-  assert.deepEqual(result, ['23:false', '23:false', '23:false', '24:true', '24:true', '24:true', '23:false']);
-  console.log('PASS protocol 23 and 24 share the daemon without enabling window-bound input for protocol 23');
+  assert.deepEqual(result, ['23:false', '23:false', '23:false', '25:true', '25:true', '25:true', '24:true', '24:true', '23:false']);
+  console.log('PASS protocols 23, 24 and 25 negotiate per request');
 
   // Run the real client packet and version check against an in-memory transport.
   const clientModule = path.join(dir, 'client.mjs');
@@ -56,7 +57,7 @@ try {
               write(line) {
                 const request = JSON.parse(line);
                 fixture.requests.push(request);
-                const protocolVersion = fixture.version === 24 && request.protocolVersion === 24 ? 24 : 23;
+                const protocolVersion = request.protocolVersion <= fixture.version ? request.protocolVersion : 23;
                 socket.emit('data', JSON.stringify({ id: request.id, ok: true, result: { protocolVersion } }) + '\\n');
               },
             });
@@ -69,16 +70,19 @@ try {
     }],
   });
   const { MacosHelperClient, fixture } = await import(pathToFileURL(clientModule).href);
-  const client = new MacosHelperClient();
-  const repair = [];
-  client.installBundledHelper = async () => { repair.push('install'); };
-  client.restart = async () => { repair.push('restart'); fixture.version = runtimeProtocolVersion(); };
-  assert.equal((await client.ensureProtocol()).protocolVersion, runtimeProtocolVersion());
-  assert.deepEqual(repair, ['install', 'restart']);
-  assert.ok(fixture.requests.every(packet => packet.protocolVersion === runtimeProtocolVersion()));
-  assert.equal((await client.ensureProtocol()).protocolVersion, runtimeProtocolVersion());
-  assert.deepEqual(repair, ['install', 'restart'], 'a negotiated daemon stays running');
-  console.log('PASS protocol 24 client repairs a v23-only install and keeps a compatible daemon running');
+  for (const version of [23, 24]) {
+    fixture.version = version;
+    const client = new MacosHelperClient();
+    const repair = [];
+    client.installBundledHelper = async () => { repair.push('install'); };
+    client.restart = async () => { repair.push('restart'); fixture.version = runtimeProtocolVersion(); };
+    assert.equal((await client.ensureProtocol()).protocolVersion, runtimeProtocolVersion());
+    assert.deepEqual(repair, ['install', 'restart']);
+    assert.ok(fixture.requests.every(packet => packet.protocolVersion === runtimeProtocolVersion()));
+    assert.equal((await client.ensureProtocol()).protocolVersion, runtimeProtocolVersion());
+    assert.deepEqual(repair, ['install', 'restart'], 'a negotiated daemon stays running');
+  }
+  console.log('PASS protocol 25 client repairs v23/v24 installs and keeps a compatible daemon running');
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

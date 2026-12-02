@@ -147,10 +147,13 @@ an actual tool result. On Windows, honor the shell tool's stated shell and quoti
 - **To fill a text field, prefer a single `setText`.** It writes the value in the background without
   taking focus. Only click the field first if `setText` reports it did not take (some web/Electron
   inputs).
-- After clicking an editable region, omit `ref` from `typeText`/`keypress` so input follows the focus
-  that click established. The click must be **in the same `act_ui` call**: a later call can omit `ref`
-  only while the target window is still frontmost, otherwise it fails and you click again first. Strict
-  background mode never follows the focus; give `ref` or `x`/`y` there.
+- On macOS, click the field once. If the successor screenshot offers background typing and
+  shows the caret in the intended field, send one `typeText` with its stateId and no coordinates.
+  The helper verifies the exact keyboard window before delivering text there. For another screenshot
+  of the same focused field, supply both x and y. Keep native Chrome on its focused-window path.
+  In other modes, use an editable ref or follow a click in the same call.
+- Check the visible recipient and draft before sending once. If delivery is uncertain, look for the
+  outgoing message once. If it is still unclear, report that and stop.
 - `scroll` takes `ref` or `x`/`y`. With neither, it scrolls where the previous `click`/`moveMouse` of
   the same call landed; on its own it fails. Positive `scrollY` scrolls down. For a coordinate scroll
   on macOS the distance is in the screenshot's pixels, the same scale as `x`/`y`: to bring something

@@ -27,7 +27,7 @@ struct Options {
 	var frame: NSRect?
 	var page: String?
 	var sent: String?
-	var behind = false, selftest = false, hold = false, popup = false
+	var behind = false, selftest = false, hold = false, popup = false, composeLetterS = false
 }
 
 let options: Options = {
@@ -47,6 +47,7 @@ let options: Options = {
 		case "--selftest": o.selftest = true
 		case "--hold": o.hold = true
 		case "--popup": o.popup = true
+		case "--compose-letter-s": o.composeLetterS = true
 		default: if i == 0 && !arg.hasPrefix("--") { o.statePath = arg }
 		}
 		i += 1
@@ -695,6 +696,13 @@ final class Canvas: NSView {
 		handleScroll(convert(event.locationInWindow, from: nil), dx: event.scrollingDeltaX * k, dy: event.scrollingDeltaY * k)
 	}
 	override func keyDown(with event: NSEvent) {
+		// Stand-in for a composing input source that consumes a physical S keystroke.
+		// A literal text event carries its string independently of the S key on a US layout.
+		if options.composeLetterS && event.keyCode == 1 && event.charactersIgnoringModifiers?.lowercased() == "s" {
+			log("composition", "physical S")
+			changed()
+			return
+		}
 		handleKey(event.characters ?? "", ignoring: event.charactersIgnoringModifiers ?? "", code: event.keyCode, flags: event.modifierFlags)
 	}
 

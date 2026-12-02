@@ -1,5 +1,5 @@
 import { clickReceipt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
-import { reportLaunchForeground } from "../overlayState.ts";
+import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
@@ -7,7 +7,7 @@ import { access } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AgentToolResult, AgentToolUpdateCallback, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { canRetryInForeground, isBackgroundPointer, keysFollow, needsFrontmostProbe, backgroundPointerOutcome, outcomeAfterCheck, outcomeAfterObservedValues, prepareAction, validateKeyboardTarget, targetIsFrontmost, type ActionState, type PreparedAction } from "./actions.ts";
+import { canRetryInForeground, followsFocus, isBackgroundPointer, keysFollow, needsFrontmostProbe, backgroundPointerOutcome, outcomeAfterCheck, outcomeAfterObservedValues, prepareAction, validateKeyboardTarget, targetIsFrontmost, type ActionState, type PreparedAction } from "./actions.ts";
 import { cdpClickForContext, cdpDragForContext, cdpEvaluateForContext, cdpKeypressForContext, cdpMouseForContext, cdpNavigateContext, cdpScrollForContext, cdpSnapshotForContext, cdpViewportForContext, cdpViewportStamp, cdpTabForWindow, cdpTypeFocusedForContext, cdpTypeForContext, disconnectCdp, listCdpPageContexts, type CdpConsoleEntry, type CdpPageSnapshot } from "./cdp.ts";
 import { getComputerUseConfig, isBrowserUseEnabled, isHeadlessMode, loadComputerUseConfig, operationConfig } from "./config.ts";
 import { applyWheelFix, wheelFix } from "../wheel.ts"; // Forsion patch, see UPSTREAM.md
@@ -58,6 +58,7 @@ interface ExecutionTrace {
 	actionCount?: number;
 	stoppedAt?: number;
 	recoveryHint?: string;
+	frameChange?: "changed" | "similar";
 	backgroundFirst?: boolean;
 	accessibilityPress?: boolean;
 	/** Forsion patch. This press showed no change in the page: "current_screenshot" after its window was brought forward, "no_screenshot" when it could not be. */
@@ -404,7 +405,7 @@ function executionTrace(
 function settleMsForExecution(execution: ExecutionTrace): number {
 	// Any deltaSource means the helper already awaited UI quiescence; the
 	// bridge must not double-pay with its own settle sleep.
-	if (execution.performed?.deltaSource) return 0;
+	if (execution.performed?.deltaSource || execution.steps?.at(-1)?.performed?.deltaSource) return 0;
 	if (execution.variant === "stealth") {
 		switch (execution.strategy) {
 			case "browser_open_location":
@@ -1036,6 +1037,7 @@ async function captureCurrentTarget(signal?: AbortSignal, readText: "auto" | "al
 
 	setCurrentTarget(target);
 	state.currentCapture = capture;
+	state.backgroundTextPoint = undefined;
 	state.currentStateTarget = { pid: target.pid, windowId: target.windowId, windowRef: target.windowRef };
 	state.currentLook = look;
 	state.currentOutline = outline;
@@ -1067,7 +1069,8 @@ async function buildToolResult(
 		if (!image?.jpegBase64) throw new Error("The target window did not supply a screenshot. Observe it again before acting.");
 		const opened = (execution.rootDelta ?? []).filter(delta => delta.change === "appeared" && delta.pid === result.target.pid && delta.ref);
 		const nextWindows = opened.map(delta => `New root: ${delta.kind} (${delta.ref}). Use observe_ui with this root and mode "pixels" to inspect its screenshot before another click.`);
-		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Use one action with the image coordinates. Check the next image for the outcome.` + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
+		const typing = state.backgroundTextPoint ? " If the intended caret is visible, send typeText alone with this stateId. The helper will type into this window in the background." : "";
+		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Use one action with the image coordinates. Check the next image for the outcome.` + typing + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
 		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64}],
 			details:{tool, pixelsOnly:true, root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
 				capture:{...result.capture, coordinateSpace:"window-relative-screenshot-pixels"}, view:"full", activation:result.activation,
@@ -1396,14 +1399,17 @@ async function helperAct(
 		const trace = executionTraceFromAct(result, "background");
 		trace.backgroundFirst = true;
 		trace.accessibilityPress = accessibilityPress;
-		if (point && !trace.error && (trace.outcome !== "worked" || (keysFollow && !await targetHoldsFocus(target, signal)))
+		// A native repaint is useful evidence for a screenshot user, even though the requested effect still needs visual verification.
+		const clickOutcome = operationState().pixelsOnly && target.isOnscreen ? result.outcome : trace.outcome;
+		if (point && !trace.error && (clickOutcome !== "worked" || (keysFollow && !await targetHoldsFocus(target, signal)))
 			&& (trace.delivery === "pid" || trace.delivery === "ax")
 			&& !trace.rootDelta?.some(delta => delta.change === "appeared" || delta.change === "closed")) {
-			const exact = look.window.windowId === target.windowId && (look.window.rootRef === `cgwindow:${target.pid}:${target.windowId}`
-				|| (look.window.metadata?.pairing as {confidence?: string} | undefined)?.confidence === "exact");
+			const exact = exactObservedWindow(look, target);
 			rememberClick(target, point, look.image?.grid, exact);
 			trace.recoveryHint = !exact ? "The original window identity could not be verified. If the requested result is missing, stop the blocked step." : strict
 				? "If the requested change is absent after observing, stop and report the blocked step. Foreground input is unavailable for this operation."
+				: operationState().pixelsOnly && target.isOnscreen && !same
+				? "Inspect the attached image. If the intended caret is visible, type into this window in the background. If a send or submit was attempted, check for its result and stop if uncertain."
 				: `If the requested change is absent on the successor screenshot, use ${recoveryCall} once. It can switch Spaces and shows Mini. Inspect the fresh image before clicking. If recovery fails, stop and report the blocked step.`;
 		} else if (point) forgetClick(target);
 		return trace;
@@ -1418,6 +1424,11 @@ async function helperAct(
 		trace.backgroundAttempt = { outcome: "foreground_required", reason: error instanceof Error ? error.message : String(error) };
 		return trace;
 	}
+}
+
+function exactObservedWindow(look: LookResponse, target: ResolvedTarget): boolean {
+	return target.windowId > 0 && look.window.windowId === target.windowId && (look.window.rootRef === `cgwindow:${target.pid}:${target.windowId}`
+		|| (look.window.metadata?.pairing as { confidence?: string } | undefined)?.confidence === "exact");
 }
 
 function helperActRequest(target: ResolvedTarget, action: NativePreparedAction, policy = currentDeliveryPolicy()): PlatformActRequest {
@@ -2155,7 +2166,7 @@ async function dispatchUiAction(action: UiAction, target: ResolvedTarget, look: 
 	const trace = await helperAct(target, prepared, headless, signal, pressedInCall, state.keysFollow);
 	const clickFocus = prepared.establishesFocus || (prepared.action === "click" && "x" in prepared.target);
 	if (!headless && currentPlatformBackend.name === "macos" && (action.action === "click" || action.action === "press")) {
-		state.currentFocus = clickFocus && !trace.error && trace.outcome !== "didnt" && target.isOnscreen
+		state.currentFocus = !!state.keysFollow && clickFocus && !trace.error && trace.outcome !== "didnt" && target.isOnscreen
 			&& (trace.delivery === "pid" || trace.delivery === "hid" || trace.delivery === "ax")
 			&& await targetHoldsFocus(target, signal);
 		if (state.keysFollow && !state.currentFocus && !trace.error) {
@@ -2178,7 +2189,7 @@ async function targetHoldsFocus(target: ResolvedTarget, signal?: AbortSignal): P
 	return await currentPlatformBackend.getFrontmost(signal, true).then((front) => targetIsFrontmost(front, target), () => false);
 }
 
-async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget, look: LookResponse, headless: boolean, signal?: AbortSignal): Promise<ExecutionTrace> {
+async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget, look: LookResponse, headless: boolean, signal?: AbortSignal, checkedFrontmost?: boolean): Promise<ExecutionTrace> {
 	// Strict-headless batches have one immutable delivery class. When foreground
 	// fallback is permitted, decide independently per action so a completed
 	// background prefix is never replayed as part of a foreground batch.
@@ -2208,7 +2219,7 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 	// A keypress/typeText that names no target follows the focus. A click in this batch establishes it;
 	// a batch that starts with none (the click was in the previous act_ui call) may still follow it while
 	// the target window is frontmost. Probed live, never remembered: the user can switch apps between calls.
-	const frontmost = !headless && needsFrontmostProbe(actions) && await targetHoldsFocus(target, signal);
+	const frontmost = checkedFrontmost ?? (!headless && needsFrontmostProbe(actions) && await targetHoldsFocus(target, signal));
 	const actionState: ActionState = { currentFocus: false, frontmost };
 	const pressedInCall = new Map<string, "accessibility" | "real">(); // Forsion patch, see helperAct
 	for (const [index, action] of actions.entries()) {
@@ -2416,6 +2427,27 @@ function solePressKey(actions: UiAction[], execution: ExecutionTrace, target: Re
 	return keys.size === 1 ? key : undefined;
 }
 
+// Pixel changes describe the window image. They cannot confirm a send or identify a focused field.
+function recordScreenshotFeedback(state: OperationState, before: LookResponse, after: CaptureResult, action: UiAction | undefined, execution: ExecutionTrace): void {
+	const image = before.image;
+	const next = after.look.image;
+	if (!image || !next || image.width !== next.width || image.height !== next.height || before.window.windowId !== after.look.window.windowId) return;
+	if (execution.outcome === "unknown") {
+		const changed = pictureChangedNear(image.grid, next.grid, { x: 0, y: 0, w: image.width, h: image.height }, 0);
+		if (changed !== undefined) execution.frameChange = changed ? "changed" : "similar";
+	}
+	// Only the successor of a plain click may reuse its point to route text.
+	// Native window binding verifies keyboard focus again at delivery.
+	const target = after.target;
+	if (currentPlatformBackend.name !== "macos" || target.bundleId === "com.google.Chrome" || !target.isOnscreen) return;
+	if (action?.action !== "click" || (action.button ?? "left") !== "left" || (action.clickCount ?? 1) !== 1 || action.x === undefined || action.y === undefined) return;
+	if (execution.error || execution.outcome === "didnt" || execution.rootDelta?.some(delta => delta.change === "appeared" || delta.change === "closed")) return;
+	const run = currentOverlayRunId();
+	if (run && exactObservedWindow(before, target) && exactObservedWindow(after.look, target)) {
+		state.backgroundTextPoint = { x: action.x, y: action.y, run };
+	}
+}
+
 async function performDesktopTransaction(params: ActParams, actions: UiAction[], signal?: AbortSignal): Promise<AgentToolResult<ComputerUseDetails | TerminalDesktopActionDetails>> {
 	const state = operationState();
 	state.currentImageMode = state.pixelsOnly ? "always" : "auto";
@@ -2434,6 +2466,16 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 	let precedingClick = false;
 	const dispatchedActions = actions.map((action) => {
 		validateKeyboardTarget(action);
+		const point = state.backgroundTextPoint;
+		let input = action;
+		if (action.action === "typeText" && followsFocus(action) && point && point.run === currentOverlayRunId()
+			&& target.isOnscreen && exactObservedWindow(look, target)) {
+			input = { ...action, x: point.x, y: point.y };
+		}
+		if (currentPlatformBackend.name === "macos" && !nativeChrome && input.action === "typeText" && input.x !== undefined
+			&& /[\x00-\x1f\x7f-\x9f\u2028\u2029\uf700-\uf8ff]/u.test(input.text ?? "")) {
+			throw new Error("No input sent. This window can interpret control characters as commands. Enter a single-line draft or use setText on a writable text control.");
+		}
 		if ((action.action === "typeText" || action.action === "keypress") && action.x !== undefined && action.y !== undefined) {
 			ensurePointIsInLookImage(action.x, action.y, look);
 			if (nativeChrome) {
@@ -2446,7 +2488,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			}
 		}
 		if (action.action === "click" || action.action === "press") precedingClick = action.action === "click" && (action.button === undefined || action.button === "left");
-		return action;
+		return input;
 	});
 	const receipt = clickReceipt(target);
 	const snapshot = state.currentCapture!;
@@ -2454,16 +2496,23 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 		(snapshot.stateId !== receipt.freshCapture.stateId && snapshot.timestamp <= receipt.freshCapture.timestamp))) {
 		throw new Error("No input sent. Use the new screenshot stateId returned by foreground recovery, or observe the window again.");
 	}
+	// A targetless key rejected before any dispatch must leave the screenshot usable for
+	// the corrected call. The native guard still rechecks actual focus at delivery.
+	const headless = getComputerUseConfig().headless;
+	let checkedFrontmost: boolean | undefined;
+	if (currentPlatformBackend.name === "macos" && dispatchedActions.length === 1 && followsFocus(dispatchedActions[0])) {
+		checkedFrontmost = !headless && await targetHoldsFocus(target, signal);
+		prepareUiAction(dispatchedActions[0], { currentFocus: false, frontmost: checkedFrontmost }, look, headless);
+	}
 	const noteBefore = state.currentNote;
 	return await withWindowWriteLock(target, async () => {
-		const headless = getComputerUseConfig().headless;
 		const alreadyApplied = await earlierPressTookEffect(actions, target, look, baseView, signal);
 		if (alreadyApplied) return alreadyApplied;
 		// Kept for the next action only, and that is this one: forget it before anything is sent, so a failure further
 		// down cannot leave it standing while this action changes the page.
 		unconfirmedPress = undefined;
 		pressActedSince(actions, target, look, baseView);
-		const execution = await dispatchUiTransaction(dispatchedActions, target, look, headless, signal);
+		const execution = await dispatchUiTransaction(dispatchedActions, target, look, headless, signal, checkedFrontmost);
 		const executedActions = actions.slice(0, execution.actionCount ?? actions.length);
 		// Forsion patch, see UPSTREAM.md (pressBaseline). Before anything below can throw: the page as it was before the
 		// press this call just sent. A call that pressed something else among other actions leaves no baseline behind.
@@ -2516,6 +2565,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 					capture = next;
 					if (settled) break;
 				} while (Date.now() < deadline);
+				recordScreenshotFeedback(state, look, capture, executedActions[0], execution);
 			}
 			// Forsion patch, see UPSTREAM.md. A covered page takes an AXPress but stops reporting and repainting. The helper asks
 			// the page before each read (webFlush), which gets the tree back without touching the window, so this read normally

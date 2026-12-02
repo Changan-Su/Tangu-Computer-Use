@@ -2846,8 +2846,8 @@ final class Bridge {
 			performed["grounding"] = "coordinates"
 			if delivery == "pid" { performed["verification"] = "caller_required" }
 			// PID pointer events carry the window number. Protocol 24 also binds background drag to its starting window.
-			let window = delivery == "pid" && (action != "drag" || wireProtocol == .windowBoundInput) ? pointerWindow(target: record.windowId, pid: pid, at: point) : nil
-			if delivery == "pid" && action == "drag" && wireProtocol == .windowBoundInput && window == nil {
+			let window = delivery == "pid" && (action != "drag" || wireProtocol.windowBoundKeys) ? pointerWindow(target: record.windowId, pid: pid, at: point) : nil
+			if delivery == "pid" && action == "drag" && wireProtocol.windowBoundKeys && window == nil {
 				throw BridgeFailure(message: "Cannot address this window for a background drag. No input sent.", code: "window_not_found")
 			}
 			if let window { performed["window"] = Int(window.id) }
@@ -3003,7 +3003,8 @@ final class Bridge {
 			let text = params["text"] as? String ?? ""
 			if let scope = addressScope, let result = try typeChromeAddress(text, scope: scope, client: client) { return finish(result) }
 			if !text.isEmpty { cueField(element) }
-			try postUnicodeText(text, pid: pid, delivery: delivery, windowId: keyWindow)
+			let literal = wireProtocol == .literalWindowText && keyWindow != nil && delivery == "pid"
+			try postUnicodeText(text, pid: pid, delivery: delivery, windowId: keyWindow, literal: literal)
 			performed["grounding"] = "coordinates"
 			if let element, !text.isEmpty {
 				usleep(30_000)
@@ -5233,25 +5234,38 @@ final class Bridge {
 		usleep(8_000)
 	}
 
-	private func postUnicodeText(_ text: String, pid: Int32, delivery: String = "hid", windowId: UInt32? = nil) throws {
+	private func postUnicodeText(_ text: String, pid: Int32, delivery: String = "hid", windowId: UInt32? = nil, literal: Bool = false) throws {
 		if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
 		if delivery == "hid" { physicalInputLock.lock(); ForegroundActivity.shared.enter() }
 		defer { if delivery == "hid" { ForegroundActivity.shared.leave(); physicalInputLock.unlock() } }
-		for scalar in text.unicodeScalars {
+		// Some chat controls interpret control characters as commands, even in a Unicode event.
+		// Reject the entire draft before dispatch. The remaining scalars fit in individual CGEvents
+		// regardless of the total UTF-16 length and keep the per-key window ownership check.
+		if literal && text.unicodeScalars.contains(where: {
+			$0.value < 0x20 || (0x7F...0x9F).contains($0.value) || $0.value == 0x2028 ||
+				$0.value == 0x2029 || (0xF700...0xF8FF).contains($0.value)
+		}) {
+			throw BridgeFailure(message: "No text sent. This window may interpret control characters as commands. Use a writable text field or enter a single-line draft.", code: "unsafe_text_control")
+		}
+		for (index, scalar) in text.unicodeScalars.enumerated() {
 			let char = String(scalar)
-			if let stroke = physicalKeyStroke(for: char) {
+			if !literal, let stroke = physicalKeyStroke(for: char) {
 				try postKey(stroke.key, flags: stroke.flags, pid: pid, delivery: delivery, windowId: windowId)
 				continue
 			}
-			guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-				let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
-			else {
-				throw BridgeFailure(message: "Failed to create unicode key event", code: "input_failed")
+			do {
+				guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+					let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
+				else {
+					throw BridgeFailure(message: "Failed to create unicode key event", code: "input_failed")
+				}
+				setUnicodeString(event: down, text: char)
+				setUnicodeString(event: up, text: char)
+				if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
+				try postWindowKeyPair(down, up, pid: pid, delivery: delivery, windowId: windowId)
+			} catch where literal && index > 0 {
+				throw BridgeFailure(message: "Background typing stopped after part of the text was sent. Inspect the draft before editing further. Do not resend the whole text.", code: "partial_text_input")
 			}
-			setUnicodeString(event: down, text: char)
-			setUnicodeString(event: up, text: char)
-			if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
-			try postWindowKeyPair(down, up, pid: pid, delivery: delivery, windowId: windowId)
 			usleep(8_000)
 		}
 	}

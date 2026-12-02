@@ -17,6 +17,7 @@
  */
 
 interface ExecStep {
+  frameChange?: "changed" | "similar";
   recoveryHint?: string;
   outcome?: string;
   error?: { code?: string; message?: string };
@@ -51,7 +52,7 @@ export function executionSummary(details: unknown) {
     verification: s.performed?.verification,
     error: s.error ? { code: s.error.code, message: s.error.message?.slice(0, 384) } : undefined,
   }));
-  return { outcome: exec.outcome ?? 'unknown', strictBackground: d?.config?.headless ?? null, steps,
+  return { outcome: exec.outcome ?? 'unknown', frameChange: exec.frameChange, strictBackground: d?.config?.headless ?? null, steps,
     earlierPressTookEffect: exec.earlierPressTookEffect || undefined,
     error: exec.error ? { code: exec.error.code, message: exec.error.message?.slice(0, 384) } : undefined };
 }
@@ -94,6 +95,11 @@ export function executionNote(details: unknown): string {
   }
   const navigation = navigationNotes[summary.steps.at(-1)?.verification ?? ''];
   if (navigation) return `[execution] ${JSON.stringify(summary)}\n${navigation}\n` + strict;
+  if ((details as { pixelsOnly?: boolean })?.pixelsOnly && summary.outcome === 'unknown' && !summary.error) {
+    const frame = summary.frameChange === 'changed' ? 'The window image changed. ' : summary.frameChange === 'similar' ? 'The window images look similar. ' : '';
+    const hint = summary.steps.at(-1)?.recoveryHint;
+    return `[execution] ${JSON.stringify(summary)}\n${frame}Check the attached screenshot for the intended result. Continue from what is visible. After an uncertain submission, check once for confirmation. If it remains unclear, stop and report that.\n` + (hint ? hint + '\n' : '') + strict;
+  }
   const meaning = summary.error || summary.outcome === 'didnt'
     ? 'The executor reported a failure. Check any new window and the current screenshot before another action. Keep input in Computer Use so its native helper can manage foreground fallback. Do not use shell commands to activate the application.'
     : summary.outcome === 'unknown'

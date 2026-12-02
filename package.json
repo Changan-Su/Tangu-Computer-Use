@@ -50,6 +50,7 @@
     "check:chrome-address": "node scripts/chrome-address.check.mjs",
     "check:mac-spaces": "node scripts/mac-spaces.check.mjs",
     "check:mac-app": "node scripts/mac-app-observation.check.mjs",
+    "check:background-text": "node scripts/background-text.check.mjs",
     "check:desktop-delivery": "node scripts/desktop-delivery.check.mjs",
     "check:helper-protocol": "node scripts/helper-protocol.check.mjs",
     "check:foreground-policy": "node scripts/foreground-policy.check.mjs",

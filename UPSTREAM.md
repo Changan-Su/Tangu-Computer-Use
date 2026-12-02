@@ -362,22 +362,20 @@ Accessibility/Screen-Recording (TCC) grants to them.
 > stays put, everything else goes to `~/Applications` (no admin needed). Users whose `/Applications`
 > is not writable will be asked to re-grant TCC once, because the path moved.
 
-**Helper protocol version — bumped by us.** Upstream v0.5.1 is still at 6; we run **20** (19 → 20: on-screen overlay turn — `act` / `actBatch` take optional `overlayStyle`,
-`reduceMotion`, `runId`, `clickAfterArrival`, the new `overlayTurn` command ends a turn, and the cursor / rings /
-edge glow fade instead of hard-cutting; 18 → 19 in 0.7.2: `look` and `axWaitFor` ask a web page before reading it), in two places that must
-always match: `native/macos/bridge.swift` (`private let protocolVersion`) and
-`src/vendor/platform/macos/helper.ts` (`HELPER_PROTOCOL_VERSION`) — `npm run check:platform` fails when they
-differ. Checks never hard-code the number: they read it from those two files through
-`scripts/helper-protocol.mjs` (hard-coded 11 / 13 asserts kept `check:live` and `check:recorder` red from
-the next bump on, unnoticed). Bump it whenever the helper gains a
-command **or changes native behaviour** — `src/onboarding.ts` now notices a stale binary *on disk*, but a
-**already-running** daemon is only re-validated through the protocol number, so without a bump the old
-process keeps serving after the update lands. 0.4.0 is the cautionary case: it changed only overlay window
-levels and one CGWindowList call, no new commands — a same-protocol daemon would have gone on drawing
-invisible overlays and the user would have reported the bug a fourth time. Without a bump, an old installed helper keeps serving observe/act while
-every new native feature silently does nothing (that is exactly how the first live-view build shipped
-"working"). With a bump, `ensureProtocol()` restarts the daemon and then throws a clear
-"reinstall or rebuild the helper app" error. On resync, if upstream has moved past 6, go one above theirs.
+**macOS helper protocol.** The current client requests protocol 25. The daemon selects
+`MacosWireProtocol` for each request, including diagnostics. Protocol 23 clients send no
+version, and protocol 24 introduced exact window-bound keys. For protocol 25, background
+`typeText` bound to a screenshot window sends Unicode text at the existing caret. It
+checks the target window before each scalar, rejects control characters before typing,
+and reports partial delivery if the window changes mid-draft. Key combinations remain
+separate actions. Run `npm run check:helper-protocol` for negotiation and
+`node scripts/background-text.check.mjs` on macOS for the covered chat and native field.
+
+Keep `native/macos/wire_protocol.swift` and `HELPER_PROTOCOL_VERSION` in
+`src/vendor/platform/macos/helper.ts` in sync when native behavior changes.
+`ensureProtocol()` checks the running daemon, repairs the installed bundle when the
+negotiated version differs, then restarts and verifies it before granting readiness.
+Clients using an external test socket report a mismatch without touching the installed bundle.
 
 **Tangu-only native additions (not upstream, replay them after every sync):**
 - `native/macos/agent_highlight.swift` + `agent_highlight_tests.swift` — the glowing edge around the

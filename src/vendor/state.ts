@@ -31,7 +31,10 @@ export interface CurrentCapture {
 	overlays?: number;
 }
 
+type BackgroundTextPoint = { x: number; y: number; run: string };
+
 export interface OperationState {
+	backgroundTextPoint?: BackgroundTextPoint;
 	compactBrowserControls?: boolean;
 	browserPanelZoom?: boolean;
 	pixelsOnly?: boolean;
@@ -50,6 +53,7 @@ export interface OperationState {
 }
 
 interface DesktopObservation {
+	backgroundTextPoint?: BackgroundTextPoint;
 	pixelsOnly?: boolean;
 	kind: "desktop";
 	target: CurrentTarget;
@@ -115,6 +119,7 @@ export class SavedStates {
 		const outline = restoreOutline(record.value.outline);
 		return {
 			pixelsOnly: record.value.pixelsOnly,
+			backgroundTextPoint: record.value.backgroundTextPoint,
 			currentTarget: { ...record.value.target },
 			currentCapture: { ...record.value.capture },
 			currentStateTarget: { pid: record.value.target.pid, windowId: record.value.target.windowId, windowRef: record.value.target.windowRef },
@@ -135,6 +140,7 @@ export class SavedStates {
 			epoch,
 			value: {
 				kind: "desktop",
+				backgroundTextPoint: state.backgroundTextPoint,
 				target: { ...state.currentTarget },
 				capture: { ...state.currentCapture },
 				look: {

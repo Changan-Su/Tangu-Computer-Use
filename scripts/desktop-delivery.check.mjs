@@ -32,7 +32,7 @@ try {
             const target = { appName: 'Fixture', bundleId: 'test.local', pid: 23, windowId: 44,
               kind: 'window', rootRef: 'cgwindow:23:44', title: 'Document', framePoints, isOnscreen: true, scaleFactor: 1 };
             export const fixture = { target, front: { pid: 99, windowId: 98 }, requests: [], activations: [],
-              clickOutcome: 'unknown' };
+              clickOutcome: 'unknown', frame: 0, repaint: false };
             let look = 0;
             export const currentPlatformBackend = {
               name: 'macos',
@@ -50,11 +50,12 @@ try {
               observe: async () => parseLookResponse({
                 lookId: 'look-' + ++look, window: target,
                 outline: { role: 'AXWindow', title: 'Document', children: [{ role: 'AXTextArea', title: 'Body' }] },
-                image: { width: 100, height: 100, jpegBase64: 'Zg==' }
+                image: { width: 100, height: 100, jpegBase64: 'Zg==', grid: { cols: 2, rows: 2, cell: 50, data: Buffer.alloc(4,fixture.frame).toString('base64') } }
               }),
               act: async (request) => {
                 fixture.requests.push(request);
-                return { outcome: request.action === 'click' ? fixture.clickOutcome : 'worked', performed: { delivery: request.params.delivery } };
+                if (fixture.repaint) fixture.frame = 255 - fixture.frame;
+                return { outcome: request.action === 'click' ? fixture.clickOutcome : 'worked', performed: { delivery: request.params.delivery, verification: 'pixels' } };
               },
             };
           `,
@@ -73,13 +74,13 @@ try {
     try { await withOverlayRun(name, test); console.log('PASS ' + name); }
     catch (error) { failures.push(error); console.error('FAIL ' + name, error); }
   }
-  async function observe(bundleId) {
+  async function observe(bundleId, mode = 'visual') {
     fixture.target.bundleId = bundleId;
     fixture.requests.length = 0;
     fixture.activations.length = 0;
     const roots = await executeFind('', { bundleId }, undefined, undefined, pctx);
     const root = roots.details.windows[0].windowRef;
-    const frame = await executeObserve('', { root, mode: 'visual' }, undefined, undefined, pctx);
+    const frame = await executeObserve('', { root, mode }, undefined, undefined, pctx);
     return { root, stateId: frame.details.capture.stateId };
   }
   const act = (stateId, actions) => executeAct('', { stateId, actions }, undefined, undefined, pctx);
@@ -133,7 +134,46 @@ try {
     assert.deepEqual(fixture.activations, []);
   });
 
-  console.log(`${2 - failures.length} passed, ${failures.length} failed`);
+  await check('screenshot click then literal draft stays in the exact background window', async () => {
+    fixture.front = { pid: 99, windowId: 98 };
+    fixture.clickOutcome = 'worked';
+    fixture.repaint = true;
+    const { stateId } = await observe('test.local', 'pixels');
+    const clicked = await act(stateId, [click]);
+    assert.equal(clicked.details.execution.outcome, 'unknown');
+    assert.equal(clicked.details.execution.frameChange, 'changed');
+    assert.equal(clicked.details.execution.steps[0].recoveryHint, undefined);
+    assert.match(clicked.content[0].text, /intended caret/);
+    const successor = clicked.details.capture.stateId;
+    await assert.rejects(act(successor, [{ ...type, text: 'line 1\nline 2' }]), /No input sent/);
+    const draft = await act(successor, [{ ...type, text: '草稿🌸 Sakura' }]);
+    assert.deepEqual(fixture.requests.map(r => [r.action, r.target, r.params.delivery]), [
+      ['click', { x: click.x, y: click.y }, 'pid'], ['typeText', { x: click.x, y: click.y }, 'pid'],
+    ]);
+    assert.deepEqual(fixture.activations, []);
+    assert.doesNotMatch(draft.content[0].text, /intended caret/);
+    await assert.rejects(act(successor, [{ ...type, x: 12, y: 20 }]), /stale/);
+  });
+
+  await check('rejected focus check preserves the screenshot for a corrected targeted call', async () => {
+    fixture.front = { pid: 99, windowId: 98 };
+    fixture.clickOutcome = 'unknown';
+    fixture.repaint = false;
+    const frame = await observe('test.local', 'pixels');
+    await assert.rejects(act(frame.stateId, [type]), /no focus to follow/);
+    assert.deepEqual(fixture.requests, []);
+    const clicked = await act(frame.stateId, [click]);
+    assert.equal(clicked.details.execution.frameChange, 'similar');
+    assert.doesNotMatch(clicked.details.execution.steps[0].recoveryHint, /ensure_app/);
+    const successor = clicked.details.capture.stateId;
+    await withOverlayRun('another-run', () => assert.rejects(act(successor, [type]), /no focus to follow/));
+    await assert.rejects(act(successor, [{ action: 'keypress', keys: ['return'] }]), /no focus to follow/);
+    await act(successor, [{ ...type, x: 12, y: 20 }]);
+    assert.deepEqual(fixture.requests.map(r => r.action), ['click', 'typeText']);
+    assert.deepEqual(fixture.activations, []);
+  });
+
+  console.log(`${4 - failures.length} passed, ${failures.length} failed`);
   if (failures.length) process.exitCode = 1;
 } finally {
   rmSync(dir, { recursive: true, force: true });
