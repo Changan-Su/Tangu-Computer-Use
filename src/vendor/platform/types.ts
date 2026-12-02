@@ -140,6 +140,10 @@ export interface PlatformTarget {
 
 export interface PlatformObserveRequest {
 	target: PlatformTarget;
+	/** Transient screenshot for visual polling. Never retain its lookId or change the displayed control target. */
+	sampleOnly?: boolean;
+	/** Keep Agent Desk on its current window when materializing a visual wait's final actionable frame. */
+	preserveLiveTarget?: boolean;
 	/** Existing immutable look whose untouched refs/coordinate geometry survive a scoped refresh. */
 	baseLookId?: string;
 	readText: "auto" | "always" | "never";

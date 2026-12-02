@@ -161,13 +161,14 @@ export const linuxBackend: ComputerUsePlatformBackend = {
 		return await linuxHelper.command("focusWindow", { ...target }, { signal });
 	},
 	async observe(request: PlatformObserveRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<LookResponse> {
-		return parseLookResponse(await linuxHelper.command("look", {
+		return parseLookResponse(await linuxHelper.command(request.sampleOnly ? "sampleWindow" : "look", {
 			...request.target,
 			baseLookId: request.baseLookId,
 			maxDimension: request.maxDimension,
 			readText: request.readText,
 			scopeRef: request.scopeRef,
 			includeImage: request.includeImage,
+			...(request.preserveLiveTarget ? { expectedPid: request.target.pid } : {}),
 		}, options));
 	},
 	async act(request: PlatformActRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<HelperActResult> {

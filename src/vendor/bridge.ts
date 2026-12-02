@@ -1,8 +1,9 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
-import { clickReceipt, guardDraftSubmission, hasUnconfirmedSubmitAt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
+import { clickReceipt, frameFingerprint, guardDraftSubmission, hasLiveDraft, hasUnconfirmedSubmitAt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
 import { randomUUID } from "node:crypto";
+import { inspectMissedLink } from "../clickInspection.ts";
 import { decodeScreenshot } from "../pixelInspection.ts";
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
@@ -339,6 +340,8 @@ export function pixelBinding(id: string, owner: string, byView: boolean) {
 	return { stateId: record.stateId, root: storeBrowserRootRef(record.value.snapshot.contextId), detail: !!record.value.snapshot.viewport?.origin };
 }
 let resourceScheduler = new ResourceScheduler();
+let sessionLifetime = new AbortController();
+let shuttingDown: Promise<void> | undefined;
 
 function operationState(): OperationState {
 	return savedStates.current();
@@ -356,24 +359,36 @@ function persistOperation(state: OperationState): void {
 }
 
 /** Release handles and state owned by the current Pi session. */
-export async function shutdownComputerUseSession(): Promise<void> {
-	await resourceScheduler.close();
-	resourceScheduler = new ResourceScheduler();
-	disconnectCdp();
+export function shutdownComputerUseSession(): Promise<void> {
+	if (!shuttingDown) {
+		sessionLifetime.abort();
+		shuttingDown = resetComputerUseSession().finally(() => {
+			resourceScheduler = new ResourceScheduler();
+			sessionLifetime = new AbortController();
+			shuttingDown = undefined;
+		});
+	}
+	return shuttingDown;
+}
 
-	await closeManagedBrowsers();
-
-	savedStates.clear();
-	clearStoredOutputs();
-	runtimeState.windowRefs.clear();
-	runtimeState.windowRefByIdentity.clear();
-	runtimeState.browserRootByContext.clear();
-	runtimeState.browserContextByRoot.clear();
-	runtimeState.nextRootRefIndex = 1;
-	runtimeState.permissionStatus = undefined;
-	runtimeState.helperDiagnostics = undefined;
-	runtimeState.lastPermissionCheckAt = 0;
-	await currentPlatformBackend.shutdown?.();
+async function resetComputerUseSession(): Promise<void> {
+	try {
+		await resourceScheduler.close();
+		disconnectCdp();
+		await closeManagedBrowsers();
+	} finally {
+		savedStates.clear();
+		clearStoredOutputs();
+		runtimeState.windowRefs.clear();
+		runtimeState.windowRefByIdentity.clear();
+		runtimeState.browserRootByContext.clear();
+		runtimeState.browserContextByRoot.clear();
+		runtimeState.nextRootRefIndex = 1;
+		runtimeState.permissionStatus = undefined;
+		runtimeState.helperDiagnostics = undefined;
+		runtimeState.lastPermissionCheckAt = 0;
+		await currentPlatformBackend.shutdown?.();
+	}
 }
 
 function currentRuntimeMode(): ExecutionVariant {
@@ -1061,20 +1076,19 @@ function adoptWindowCapture(target: ResolvedTarget, look: LookResponse, baseTarg
 	};
 }
 
-/** Carry the last background click onto a fresh screenshot of the same window.
- * On a text link the drawn glyphs can be far from the center of its enclosing row. */
-function screenshotClickHint(result: CaptureResult): string {
+/** Offer visual evidence only for an unresolved single click on the identical, verified window frame. */
+function screenshotClickInspection(result: CaptureResult): { text: string; crop?: string } | undefined {
 	const image = result.look.image;
 	const receipt = clickReceipt(result.target);
-	if (!image || receipt?.phase !== "background" || !receipt.verifiedWindow || !exactObservedWindow(result.look, result.target)) return "";
+	if (!image || receipt?.phase !== "background" || !receipt.verifiedWindow || !exactObservedWindow(result.look, result.target)) return;
 	if (hasUnconfirmedSubmitAt(result.target, receipt.point)) {
-		return " If that click was Send or Submit, use this image to check for acceptance. A pending indicator or unchanged draft leaves the result unknown. Report the attempted submission and missing confirmation, then finish without another input.";
+		return {text:" If that click was Send or Submit, use this image to check for acceptance. A pending indicator or unchanged draft leaves the result unknown. Report the attempted submission and missing confirmation, then finish without another input."};
 	}
-	const changed = pictureChangedNear(receipt.picture, image.grid, { x: 0, y: 0, w: image.width, h: image.height }, 0);
-	if (changed !== false) return "";
-	const x = Math.round(receipt.point.x * image.width);
-	const y = Math.round(receipt.point.y * image.height);
-	return ` The screen looks unchanged after the last click at (${x}, ${y}). For reversible navigation, try a visibly distinct part of the target once: aim inside a word or icon, away from the gap between lines. If a corrected click also missed, inspect the area with observe_ui in pixels mode and magnify before acting again. If loading is visible, use wait_for with visualChange:true.`;
+	if (hasLiveDraft(result.target) || !receipt.frameHash || frameFingerprint(image) !== receipt.frameHash) return;
+	if (pictureChangedNear(receipt.picture, image.grid, {x:0,y:0,w:image.width,h:image.height}, 0) === true) return;
+	const point = {x:Math.round(receipt.point.x * image.width), y:Math.round(receipt.point.y * image.height)};
+	try { return inspectMissedLink(image, point); }
+	catch { return; } // Optional inspection must not turn a dispatched action into a tool error.
 }
 
 async function buildToolResult(
@@ -1093,8 +1107,10 @@ async function buildToolResult(
 		const opened = (execution.rootDelta ?? []).filter(delta => delta.change === "appeared" && delta.pid === result.target.pid && delta.ref);
 		const nextWindows = opened.map(delta => `New root: ${delta.kind} (${delta.ref}). Use observe_ui with this root and mode "pixels" to inspect its screenshot before another click.`);
 		const typing = state.backgroundTextPoint ? " If the intended caret is visible, send typeText alone with this stateId. The helper will type into this window in the background." : "";
-		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.` + typing + screenshotClickHint(result) + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
-		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64}],
+		const inspection = screenshotClickInspection(result);
+		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.` + typing + (inspection?.text ?? "") + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
+		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64},
+			...(inspection?.crop ? [{type:"image" as const, mimeType:"image/png", data:inspection.crop}] : [])],
 			details:{tool, pixelsOnly:true, root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
 				capture:{...result.capture, coordinateSpace:"window-relative-screenshot-pixels"}, view:"full", activation:result.activation,
 				execution, config:getComputerUseConfig()} };
@@ -1450,10 +1466,12 @@ async function helperAct(
 			&& (trace.delivery === "pid" || trace.delivery === "ax")
 			&& !trace.rootDelta?.some(delta => delta.change === "appeared" || delta.change === "closed")) {
 			const exact = exactObservedWindow(look, target);
-			rememberClick(target, point, look.image?.grid, exact);
+			const plainClick = action.action === "click" && (action.params.button ?? "left") === "left" && (action.params.clickCount ?? 1) === 1;
+			const inspectable = operationState().pixelsOnly && trace.outcome === "unknown" && plainClick && !keysFollow && look.image;
+			rememberClick(target, point, look.image?.grid, exact, inspectable ? frameFingerprint(inspectable) : undefined);
 			// An unrelated repaint cannot clear the repeat guard or justify raising the window.
 			if (operationState().pixelsOnly && target.isOnscreen && result.outcome === "worked" && !keysFollow) return trace;
-			trace.recoveryHint = !exact ? "The original window identity could not be verified. If the requested result is missing, stop the blocked step." : strict
+			trace.recoveryHint = hasLiveDraft(target) ? "Check the current screenshot in place. If this may have submitted a draft, report any missing confirmation and finish." : !exact ? "The original window identity could not be verified. If the requested result is missing, stop the blocked step." : strict
 				? "If the requested change is absent after observing, stop and report the blocked step. Foreground input is unavailable for this operation."
 				: target.isOnscreen && !same
 				? "Check this window in place. If needed, use observe_ui on its root in pixels mode. A visible caret allows background typing. After Send or Submit, check once and report any remaining uncertainty."
@@ -1886,6 +1904,18 @@ function browserConditionPresent(snapshot: CdpPageSnapshot, condition: ReturnTyp
 	return Boolean(scopeRef && outlineConditionPresent(outline, { ...condition, scopeRef }));
 }
 
+// Some helpers can only retire an in-flight transport read after it replies. Its late result cannot be published.
+async function abortableVisualRead<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
+	throwIfAborted(signal);
+	let interrupt!: () => void;
+	const interrupted = new Promise<never>((_, reject) => {
+		interrupt = () => reject(new Error("Operation aborted."));
+		signal.addEventListener("abort", interrupt, { once: true });
+	});
+	try { return await Promise.race([read(), interrupted]); }
+	finally { signal.removeEventListener("abort", interrupt); }
+}
+
 // A queued resource read may outlive the requested timeout. Late reads may observe, but cannot publish a successor.
 async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) {
 	const state = operationState();
@@ -1903,59 +1933,74 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 		throw new Error("Use visualChange with stateId and optional timeoutMs only; element conditions require a separate wait.");
 	}
 	const timeoutMs = Math.min(25_000, normalizeWaitTimeoutMs(params.timeoutMs ?? 15_000));
+	const frameRecord = target.windowRef && runtimeState.windowRefs.get(target.windowRef);
+	if (!frameRecord) throw new Error("The observed root is unavailable. Observe the exact window again.");
+	const exactTarget: ResolvedTarget = { ...frameRecord, ...target, nativeWindowRef: target.nativeWindowRef ?? base.window.rootRef };
+	const request = { target: nativeWindowRequest(exactTarget), readText: "never" as const, includeImage: true, maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION, flushWeb: false as const };
+	const scheduler = resourceScheduler;
+	const session = sessionLifetime.signal;
+	const active = signal ? AbortSignal.any([session, signal]) : session;
 	const deadline = AbortSignal.timeout(timeoutMs);
-	const budget = signal ? AbortSignal.any([signal, deadline]) : deadline;
-	let latest: { target: ResolvedTarget; look: LookResponse } | undefined;
+	const sampling = new AbortController();
+	const budget = AbortSignal.any([active, deadline, sampling.signal]);
 	let baselinePixels: ReturnType<typeof decodeScreenshot> | undefined;
+	const changed = (look: LookResponse) => {
+		if (look.window.windowId !== base.window.windowId || (base.window.rootRef && look.window.rootRef !== base.window.rootRef)) {
+			throw new Error("The screenshot came from a different window. Observe the desired root again.");
+		}
+		const next = look.image;
+		if (!next?.jpegBase64) throw new Error("No screenshot returned while waiting. Observe the target window again.");
+		if (next.width !== image.width || next.height !== image.height) return true;
+		if (next.jpegBase64 === image.jpegBase64 && next.mimeType === image.mimeType) return false;
+		baselinePixels ??= decodeScreenshot({ mimeType: image.mimeType ?? "image/jpeg", data: image.jpegBase64 });
+		return !baselinePixels.data.equals(decodeScreenshot({ mimeType: next.mimeType ?? "image/jpeg", data: next.jpegBase64 }).data);
+	};
+	let sampled = false;
 	const poll = async () => {
 		while (true) {
-			const sample = (await resourceScheduler.readAt(key, epoch, async () => {
+			const sample = await scheduler.readAt(key, epoch, async () => {
 				throwIfAborted(budget);
-				const current = await resolveCurrentTarget(budget);
-				throwIfAborted(budget);
-				if (current.pid !== target.pid || (target.windowId > 0 ? current.windowId !== target.windowId : current.nativeWindowRef !== target.nativeWindowRef)) {
-					throw new Error("The observed window changed. Observe the desired root again.");
-				}
-				const look = await performLook(current, { readText: "never", includeImage: true, maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION }, budget);
-				throwIfAborted(budget);
-				if (base.window.windowId !== look.window.windowId || (base.window.rootRef && look.window.rootRef !== base.window.rootRef)) {
-					throw new Error("The screenshot came from a different window. Observe the desired root again.");
-				}
-				return { target: current, look };
-			})).value;
+				return await currentPlatformBackend.observe({ ...request, sampleOnly: true }, { signal: budget, timeoutMs });
+			});
 			throwIfAborted(budget);
-			const next = sample.look.image;
-			if (!next?.jpegBase64) throw new Error("No screenshot returned while waiting. Observe the target window again.");
-			latest = sample;
-			if (next.width !== image.width || next.height !== image.height || sample.look.window.scaleFactor !== base.window.scaleFactor) return;
-			if (next.jpegBase64 !== image.jpegBase64 || next.mimeType !== image.mimeType) {
-				baselinePixels ??= decodeScreenshot({ mimeType: image.mimeType ?? "image/jpeg", data: image.jpegBase64 });
-				const pixels = decodeScreenshot({ mimeType: next.mimeType ?? "image/jpeg", data: next.jpegBase64 });
-				if (!baselinePixels.data.equals(pixels.data)) return;
-			}
+			const visibleChange = changed(sample.value);
+			sampled = true;
+			if (visibleChange) return;
 			await sleep(400, budget);
 		}
 	};
-	let abortWait!: () => void;
-	const interruption = new Promise<never>((_, reject) => {
-		abortWait = () => reject(new Error("Visual wait interrupted."));
-		budget.addEventListener("abort", abortWait, { once: true });
-	});
 	try {
-		await Promise.race([poll(), interruption]);
+		await abortableVisualRead(budget, poll);
 	} catch (error) {
-		throwIfAborted(signal);
+		throwIfAborted(active);
 		if (!deadline.aborted) throw error;
-		if (!latest) throw new Error("Timed out before a fresh screenshot was available. Observe the target window again.");
+		if (!sampled) throw new Error("Timed out before a fresh screenshot was available. Observe the target window again.");
 	} finally {
-		budget.removeEventListener("abort", abortWait);
+		sampling.abort();
 	}
-	if (!latest || resourceScheduler.epoch(key) !== epoch) throw new Error("The observation is stale. Observe the target window again.");
-	const result = await buildToolResult("wait_for", "", adoptWindowCapture(latest.target, latest.look, target), executionTrace("wait", "stealth"), signal, "always");
-	const timedOut = deadline.aborted;
-	const text = timedOut ? `No visible change observed within ${timeoutMs}ms.` : "The window image changed.";
-	result.content.unshift({ type: "text", text: text + " Inspect the returned screenshot to verify the task result. No input was sent." });
-	return { ...result, details: { ...result.details, baseStateId: capture.stateId, stateId: result.details.capture.stateId, visualChange: true, found: !timedOut, timedOut } };
+
+	// Start the final read at a valid epoch. A slow capture must not hold up a user action or session shutdown.
+	// Only an unchanged epoch may publish it. Intermediate polling frames never enter the action cache.
+	const captureMs = Math.min(2_500, timeoutMs);
+	const finalBudget = AbortSignal.any([active, AbortSignal.timeout(captureMs)]);
+	const look = await abortableVisualRead(finalBudget, async () => {
+		const started = await scheduler.readAt(key, epoch, async () => {
+			throwIfAborted(finalBudget);
+			const read = currentPlatformBackend.observe({ ...request, preserveLiveTarget: true }, { signal: finalBudget, timeoutMs: captureMs });
+			return { read };
+		});
+		return await started.value.read;
+	});
+	const materialized = await scheduler.readAt(key, epoch, async () => {
+		throwIfAborted(active);
+		const found = changed(look) || look.window.scaleFactor !== base.window.scaleFactor;
+		const result = await buildToolResult("wait_for", "", adoptWindowCapture(exactTarget, look, target), executionTrace("wait", "stealth"), active, "always");
+		const timedOut = !found && deadline.aborted;
+		const text = found ? "The window image changed." : timedOut ? `No visible change observed within ${timeoutMs}ms.` : "A transient change disappeared before the final screenshot.";
+		result.content.unshift({ type: "text", text: text + " Inspect the returned screenshot to verify the task result. No input was sent." });
+		return { ...result, details: { ...result.details, baseStateId: capture.stateId, stateId: result.details.capture.stateId, visualChange: true, found, timedOut } };
+	});
+	return materialized.value;
 }
 
 async function performWaitFor(params: WaitForParams, signal?: AbortSignal): Promise<AgentToolResult<WaitForDetails | ComputerUseDetails>> {
@@ -3056,6 +3101,7 @@ export function toolSurface(tool: string, params: { stateId?: unknown; root?: un
 }
 
 async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P, signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+	const session = sessionLifetime.signal;
 	const outputRef = tool === "read_text" && trimOrUndefined((params as { ref?: string } | undefined)?.ref)?.startsWith("@o") === true;
 	const requestedStateId = outputRef ? undefined : trimOrUndefined((params as { stateId?: string } | undefined)?.stateId);
 	const stateRecord = requestedStateId ? savedStates.get(requestedStateId) : undefined;
@@ -3086,7 +3132,9 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 			await resourceScheduler.read("session-lifecycle", async () => await ensureReady(ctx, signal));
 		}
 		throwIfAborted(signal);
+		throwIfAborted(session);
 		const result = await run();
+		throwIfAborted(session);
 		persistOperation(operation);
 		return result;
 	});

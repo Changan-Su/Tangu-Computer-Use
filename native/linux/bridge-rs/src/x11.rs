@@ -231,8 +231,23 @@ pub fn focus_window(window: Window, policy: PhysicalPolicy) -> Result<Value, Pro
 pub fn capture_window(
     window: Window,
     max_dimension: Option<u32>,
+    expected_pid: Option<u64>,
 ) -> Result<Capture, ProtocolError> {
     let (conn, _) = connect()?;
+    if let Some(pid) = expected_pid {
+        let pid_atom = intern(&conn, "_NET_WM_PID")?;
+        if property32(&conn, window, pid_atom, AtomEnum::CARDINAL.into())
+            .first()
+            .copied()
+            .map(u64::from)
+            != Some(pid)
+        {
+            return Err(err(
+                "The sampled window changed owner",
+                ErrorCode::TargetNotFound,
+            ));
+        }
+    }
     let g = conn
         .get_geometry(window)
         .map_err(xerr)?

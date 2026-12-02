@@ -44,6 +44,8 @@ debugging port from that profile and cleans it up on close. The managed browser 
 clicks and editing. The first observation includes control refs and successful conditions return
 the snapshot used for verification. Keep these adaptations when resyncing upstream.
 
+Native visual waits sample the original window without consuming actionable snapshots or changing the Agent Desk view. The single successor observation belongs to the same session and resource epoch. Windows uses a cancellable reader with its own helper-local references. For an unresolved click on an unchanged frame, `src/clickInspection.ts` can attach a magnified detail of nearby underlined text and mark original-image coordinates. The model checks the target label before issuing a correction. Draft and submission receipts suppress these suggestions.
+
 On macOS, preserve exact WindowServer IDs across Spaces. Keep geometry-derived AX pairings tied to the original AX window ref. Coordinate clicks try the app’s hit-tested accessibility action or window-addressed PID input. A per-run receipt limits unconfirmed repeats. When the host allows foreground recovery, `ensure_app` can raise the exact window after an unconfirmed click. The next physical click requires a fresh capture and rechecks window ownership, focus, coverage, frame and cancellation before each mouse-down. `scripts/mac-spaces.check.mjs` exercises background and foreground delivery across two real desktops, including the `--recover` path with a legacy saved setting.
 
 Native screenshot-only states support a read-only visual wait bound to the observed window.

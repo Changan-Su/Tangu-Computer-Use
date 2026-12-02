@@ -275,12 +275,16 @@ export function explainGone(e: unknown, args?: Record<string, any>): void {
 export function render(result: AgentToolResult, tcx: ToolContext, args?: Record<string, any>): string {
   const parts: string[] = [];
   let attached = false;
+  let imageCount = 0;
   for (const block of result.content) {
     if (block.type === 'text') parts.push(block.text);
     else if (block.type === 'image' && tcx.collectImage) {
-      const queued = tcx.collectImage({ url: `data:${block.mimeType || 'image/jpeg'};base64,${block.data}`, name: block.mimeType === 'image/png' ? 'screen.png' : 'screen.jpg' });
-      if (queued === false) parts.push('Screenshot omitted because the image queue is full. Observe this target again in a new model round before using coordinates.');
-      else attached = true;
+      const primary = imageCount++ === 0;
+      if (!primary && !attached) continue;
+      const name = primary ? (block.mimeType === 'image/png' ? 'screen.png' : 'screen.jpg') : 'inspection-detail.png';
+      const queued = tcx.collectImage({ url: `data:${block.mimeType || 'image/jpeg'};base64,${block.data}`, name });
+      if (queued === false) parts.push(primary ? 'Screenshot omitted because the image queue is full. Observe this target again in a new model round before using coordinates.' : 'The inspection detail was omitted. Use the full screenshot to verify the label.');
+      else if (primary) attached = true;
     }
   }
   const details = (result as { details?: { pixelsOnly?: boolean; tool?: string; root?: { ref?: string }; execution?: unknown; target?: { app?: string; bundleId?: string; pid?: number }; capture?: { stateId?: string } } }).details;

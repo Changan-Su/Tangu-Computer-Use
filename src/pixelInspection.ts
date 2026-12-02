@@ -16,6 +16,18 @@ export function decodeScreenshot(image: Pick<AgentToolResultImageContent, 'data'
   return lossless ? PNG.sync.read(bytes) : decode(bytes, { maxResolutionInMP: 16, maxMemoryUsageInMB: 128 });
 }
 
+/** Preserve the original pixels in a 2x nearest-neighbor inspection view. */
+export function magnifyRegion(shot: ReturnType<typeof decodeScreenshot>, x: number, y: number, width: number, height: number) {
+  const detail = new PNG({width: 2 * width, height: 2 * height});
+  for (let row = 0; row < detail.height; row++) {
+    for (let col = 0; col < detail.width; col++) {
+      const from = 4 * ((y + Math.floor(row / 2)) * shot.width + x + Math.floor(col / 2));
+      detail.data.set(shot.data.subarray(from, from + 4), 4 * (row * detail.width + col));
+    }
+  }
+  return detail;
+}
+
 /** Read the image returned by the provider, in its original coordinate system. */
 export function inspectScreenshot(image: AgentToolResultImageContent, { samplePixels, magnify }: PixelInspection) {
   if (samplePixels !== undefined && (!Array.isArray(samplePixels) || samplePixels.length < 1 || samplePixels.length > 8)) {
@@ -52,14 +64,7 @@ export function inspectScreenshot(image: AgentToolResultImageContent, { samplePi
     if (x + width > shot.width || y + height > shot.height) {
       throw new Error('Choose a region inside the screenshot with each side between 1 and 320 pixels.');
     }
-    const detail = new PNG({width: 2 * width, height: 2 * height});
-    for (let row = 0; row < detail.height; row++) {
-      for (let col = 0; col < detail.width; col++) {
-        const from = 4 * ((y + Math.floor(row / 2)) * shot.width + x + Math.floor(col / 2));
-        detail.data.set(shot.data.subarray(from, from + 4), 4 * (row * detail.width + col));
-      }
-    }
-    crop = PNG.sync.write(detail).toString('base64');
+    crop = PNG.sync.write(magnifyRegion(shot, x, y, width, height)).toString('base64');
     detailDescription = `If the second image is visible, it is a 2× detail of the full screenshot at (${x},${y}), size ${width} × ${height}. For an action at (u,v) in this detail, use x=${x}+floor(u/2), y=${y}+floor(v/2) on the full screenshot.`;
   }
   return { text: notes.join('\n'), crop, detailDescription };

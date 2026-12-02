@@ -1,7 +1,7 @@
 import { parseLookResponse, type LookResponse } from "../../outline.ts";
 import { toBoolean, toFiniteNumber, toOptionalString } from "../coerce.ts";
 import type { ComputerUsePlatformBackend, FramePoints, HelperActResult, PlatformActRequest, PlatformApp, PlatformFocusWindowResult, PlatformFrontmostResult, PlatformObserveRequest, PlatformReadTextRequest, PlatformReadTextResponse, PlatformReadyState, PlatformRoot, PlatformRootKind, PlatformRootQuery, PlatformTarget, PlatformWaitForRequest, PlatformWaitForResponse } from "../types.ts";
-import { WINDOWS_HELPER_PROTOCOL_VERSION, windowsHelper } from "./helper.ts";
+import { WINDOWS_HELPER_PROTOCOL_VERSION, windowsHelper, type WindowsHelperClient } from "./helper.ts";
 import { assertPlatformArchitecture } from "../architecture.ts";
 
 function normalizedProcessName(appName: string): string {
@@ -87,6 +87,41 @@ function helperAction(request: PlatformActRequest): Record<string, unknown> {
 	return { ...request, target: request.target.focus, params: { ...request.params, preserveFocus: true } };
 }
 
+const sampleClients = new WeakMap<AbortSignal, { client: WindowsHelperClient; closing?: Promise<void> }>();
+
+async function sampleWindow(request: PlatformObserveRequest, signal: AbortSignal | undefined, timeoutMs?: number): Promise<LookResponse> {
+	const { pid, windowId, windowRef } = request.target;
+	if (!signal || !pid || !windowId) throw new Error("Window sampling requires a PID, window handle and wait lifetime.");
+	signal.throwIfAborted();
+	let session = sampleClients.get(signal);
+	if (!session) {
+		const entry = { client: windowsHelper.createSampleClient(), closing: undefined as Promise<void> | undefined };
+		signal.addEventListener("abort", () => {
+			entry.closing = entry.client.retireSampleClient();
+			sampleClients.delete(signal);
+		}, { once: true });
+		session = entry;
+		sampleClients.set(signal, entry);
+	}
+	try {
+		const options = { signal, timeoutMs };
+		const roots = parseRoots(await session.client.command("listRoots", { pid }, options));
+		const exact = roots.find(root => root.pid === pid && root.windowId === windowId);
+		if (!exact?.rootRef) throw new Error("The sampled window is no longer available.");
+		const look = parseLookResponse(await session.client.command("look", {
+			windowRef: exact.rootRef, includeImage: true, readText: "never", maxDimension: request.maxDimension,
+		}, options));
+		if (look.window.windowId !== windowId || look.window.rootRef !== exact.rootRef) {
+			throw new Error("The sample came from a different window.");
+		}
+		// Only the image and its geometry are used. Keep process-local refs out of the caller's state.
+		look.window.rootRef = windowRef;
+		return look;
+	} finally {
+		if (session.closing) await session.closing;
+	}
+}
+
 async function ensureReady(_ctx: unknown, state: PlatformReadyState, signal?: AbortSignal): Promise<PlatformReadyState> {
 	await windowsHelper.ensureInstalled(signal);
 	const diagnostics = await windowsHelper.command<any>("diagnostics", {}, { signal, timeoutMs: 5_000 });
@@ -119,6 +154,7 @@ export const windowsBackend: ComputerUsePlatformBackend = {
 		return await windowsHelper.command<PlatformFocusWindowResult>("focusWindow", { ...target }, { signal });
 	},
 	async observe(request: PlatformObserveRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<LookResponse> {
+		if (request.sampleOnly) return sampleWindow(request, options?.signal, options?.timeoutMs);
 		return parseLookResponse(await windowsHelper.command("look", { ...request.target, baseLookId: request.baseLookId, maxDimension: request.maxDimension, readText: request.readText, scopeRef: request.scopeRef, includeImage: request.includeImage }, options));
 	},
 	async act(request: PlatformActRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<HelperActResult> {

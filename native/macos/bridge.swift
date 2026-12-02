@@ -1906,6 +1906,10 @@ final class Bridge {
 		}
 		let maxDimension = max(64, optionalIntArg(request, "maxDimension") ?? 1600)
 		let capture = try captureWindow(windowId: UInt32(windowId))
+		if let expectedPid = optionalIntArg(request, "expectedPid"),
+			(capture.ownerPID ?? pidForWindowId(UInt32(windowId))).map(Int.init) != expectedPid {
+			throw BridgeFailure(message: "The sampled window changed owner", code: "root_not_found")
+		}
 		let image = downscaledImage(capture.image, maxDimension: maxDimension) ?? capture.image
 		guard let jpeg = jpegData(image: image, quality: 0.8) else {
 			throw BridgeFailure(message: "Failed to encode the window image as JPEG", code: "encoding_failed")
@@ -1920,6 +1924,7 @@ final class Bridge {
 		let readText = optionalStringArg(request, "readText") ?? "auto"
 		let baseLookId = optionalStringArg(request, "baseLookId")
 		let includeImage = boolArg(request, "includeImage") ?? true
+		let publishTarget = !(boolArg(request, "preserveLiveTarget") ?? false)
 		guard readText == "auto" || readText == "always" || readText == "never" else {
 			throw BridgeFailure(message: "readText must be auto, always, or never", code: "invalid_args")
 		}
@@ -1939,6 +1944,9 @@ final class Bridge {
 			pid = owner
 		} else {
 			throw BridgeFailure(message: "Root is not owned by a running app", code: "root_not_found")
+		}
+		if let expectedPid = optionalIntArg(request, "expectedPid"), Int(pid) != expectedPid {
+			throw BridgeFailure(message: "The observed window changed owner", code: "root_not_found")
 		}
 		// The selection belongs to this observation, including a semantic ref-only observation.
 		// Keep its range inside the helper. An unresponsive focus provider must not stall capture.
@@ -1960,7 +1968,7 @@ final class Bridge {
 		if let windowRef, windowRef.hasPrefix("cgmenu:"), refStore.window(for: windowRef) == nil {
 			let frame = windowId.flatMap { windowInfo(windowId: $0)?.bounds } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
 			let lookId = freshLookId()
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId ?? 0, windowFrame: frame, imageWidth: max(1, Int(frame.width)), imageHeight: max(1, Int(frame.height)), hasImage: false))
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId ?? 0, windowFrame: frame, imageWidth: max(1, Int(frame.width)), imageHeight: max(1, Int(frame.height)), hasImage: false), publishTarget: publishTarget)
 			let outline = LookNode(element: nil, ref: windowRef, role: "AXMenu", subrole: "", identifier: "", title: "Menu", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: max(1, frame.width), height: max(1, frame.height)), pictureOnly: true)
 			return [
 				"lookId": lookId,
@@ -1981,7 +1989,7 @@ final class Bridge {
 			guard let jpeg = jpegData(image: image, quality: 0.8) else { throw BridgeFailure(message: "Window image unavailable", code: "encoding_failed") }
 			let width = image.width, height = image.height, lookId = freshLookId()
 			let grid = pictureGrid(image)
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection))
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection), publishTarget: publishTarget)
 			let outline = LookNode(element: nil, ref: ref, role: "AXWindow", subrole: "", identifier: "", title: "", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: width, height: height), pictureOnly: true)
 			var picture: [String: Any] = ["jpegBase64": jpeg.base64EncodedString(), "width": width, "height": height]
 			if let grid { picture["grid"] = grid.payload }
@@ -2072,7 +2080,7 @@ final class Bridge {
 			grid: grid ?? baseRecord?.grid, maxDimension: grid == nil ? baseRecord?.maxDimension : maxDimension,
 			focusedElement: grid == nil && baseRecord != nil ? baseRecord?.focusedElement : capturedFocus,
 			textSelection: grid == nil && baseRecord != nil ? baseRecord?.textSelection : capturedSelection
-		))
+		), publishTarget: publishTarget)
 		let scale = (capture?.frame.width ?? rootFrame.width) > 0 ? Double(imageWidth) / (capture?.frame.width ?? rootFrame.width) : displayScaleFactor(for: rootFrame)
 		let pairing = pairingForWindow(window, pid: pid)
 		let role = stringAttribute(window, attribute: kAXRoleAttribute as CFString) ?? ""
@@ -2121,7 +2129,7 @@ final class Bridge {
 		max(0, Int(Date().timeIntervalSince(start) * 1000.0))
 	}
 
-	private func storeLookRecord(_ record: LookRecord) {
+	private func storeLookRecord(_ record: LookRecord, publishTarget: Bool) {
 		lookRecordLock.lock()
 		lookRecords[record.lookId] = record
 		lookRecordOrder.append(record.lookId)
@@ -2132,7 +2140,7 @@ final class Bridge {
 		lookRecordLock.unlock()
 		// Tangu:每次观察也算"agent 正在看这个窗口",liveView 据此选画面(唯一的 look 收口点,
 		// 比在 look() 的各个分支里各挂一次可靠)。**不点光效** —— 光效只表示"正在动手"。
-		if record.windowId != 0 {
+		if publishTarget && record.windowId != 0 {
 			controlledLock.lock()
 			controlledWindowId = record.windowId
 			controlledPid = pidForWindowId(record.windowId) ?? controlledPid
