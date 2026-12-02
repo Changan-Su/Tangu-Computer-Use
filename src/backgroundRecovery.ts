@@ -69,6 +69,12 @@ function nearButton(a: Point, b: Point): boolean { return Math.abs(a.x - b.x) <=
 function replayedClick(draft: Draft, click: Point): boolean {
   return draft.attempt?.button ? nearButton(draft.attempt.button, click) : besideCaret(draft.caret, click);
 }
+/** Model-visible context for a click already covered by the draft replay guard. */
+export function hasUnconfirmedSubmitAt(window: WindowIdentity, point: Point): boolean {
+  const id = receiptKey(window);
+  return !!id && activeDrafts(id).some(draft => draft.attempt?.button && nearButton(draft.attempt.button, point));
+}
+
 function duplicateDraftAttempt(draft: Draft): Error {
   const receipt = draft.attempt?.acknowledged
     ? 'The previous possible submission was dispatched and remains unconfirmed.'

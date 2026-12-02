@@ -6,18 +6,23 @@ type Point = { x: number; y: number };
 type Region = Point & { width?: number; height?: number };
 export interface PixelInspection { samplePixels?: Point[]; magnify?: Region }
 
-/** Read the image returned by the provider, in its original coordinate system. */
-export function inspectScreenshot(image: AgentToolResultImageContent, { samplePixels, magnify }: PixelInspection) {
-  if (samplePixels !== undefined && (!Array.isArray(samplePixels) || samplePixels.length < 1 || samplePixels.length > 8)) {
-    throw new Error('Choose between one and eight screenshot pixels.');
-  }
+export function decodeScreenshot(image: Pick<AgentToolResultImageContent, 'data' | 'mimeType'>) {
   const bytes = Buffer.from(image.data, 'base64');
   const lossless = image.mimeType === 'image/png';
   if (!lossless && image.mimeType !== 'image/jpeg') throw new Error('Pixel inspection needs a PNG or JPEG screenshot.');
   if (lossless && (bytes.length < 24 || bytes.readUInt32BE(16) * bytes.readUInt32BE(20) > 16_000_000)) {
     throw new Error('Screenshot too large for pixel inspection.');
   }
-  const shot = lossless ? PNG.sync.read(bytes) : decode(bytes, { maxResolutionInMP: 16, maxMemoryUsageInMB: 128 });
+  return lossless ? PNG.sync.read(bytes) : decode(bytes, { maxResolutionInMP: 16, maxMemoryUsageInMB: 128 });
+}
+
+/** Read the image returned by the provider, in its original coordinate system. */
+export function inspectScreenshot(image: AgentToolResultImageContent, { samplePixels, magnify }: PixelInspection) {
+  if (samplePixels !== undefined && (!Array.isArray(samplePixels) || samplePixels.length < 1 || samplePixels.length > 8)) {
+    throw new Error('Choose between one and eight screenshot pixels.');
+  }
+  const lossless = image.mimeType === 'image/png';
+  const shot = decodeScreenshot(image);
   function checkPoint(p: Point) {
     if (!p || !Number.isInteger(p.x) || !Number.isInteger(p.y) || p.x < 0 || p.x >= shot.width || p.y < 0 || p.y >= shot.height) {
       throw new Error('Coordinates must be whole pixels within the full screenshot.');

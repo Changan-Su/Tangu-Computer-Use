@@ -1,8 +1,9 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
-import { clickReceipt, guardDraftSubmission, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
+import { clickReceipt, guardDraftSubmission, hasUnconfirmedSubmitAt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
 import { randomUUID } from "node:crypto";
+import { decodeScreenshot } from "../pixelInspection.ts";
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import os from "node:os";
@@ -1026,11 +1027,16 @@ function noteWindowForTarget(target: ResolvedTarget | CurrentTarget, look?: Look
 
 async function captureCurrentTarget(signal?: AbortSignal, readText: "auto" | "always" | "never" = "auto", maxDimension = AUTO_IMAGE_MAX_DIMENSION, targetOverride?: ResolvedTarget, includeImage = true): Promise<CaptureResult> {
 	const state = operationState();
-	const baseOutline = state.currentOutline;
-	const baseTarget = state.currentTarget;
 	let target = targetOverride ?? await resolveCurrentTarget(signal);
 	target = await ensureTargetWindowId(target, signal);
 	const look = await performLook(target, state.pixelsOnly ? { maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION, readText: "never", includeImage: true } : { maxDimension, readText, includeImage }, signal);
+	return adoptWindowCapture(target, look);
+}
+
+function adoptWindowCapture(target: ResolvedTarget, look: LookResponse): CaptureResult {
+	const state = operationState();
+	const baseOutline = state.currentOutline;
+	const baseTarget = state.currentTarget;
 	const outline = stabilizeRefs(baseTarget && sameRootIdentity(baseTarget, target) ? baseOutline : undefined, look.parsedOutline!);
 	look.parsedOutline = outline;
 	look.outline = outline.root;
@@ -1055,6 +1061,22 @@ async function captureCurrentTarget(signal?: AbortSignal, readText: "auto" | "al
 	};
 }
 
+/** Carry the last background click onto a fresh screenshot of the same window.
+ * On a text link the drawn glyphs can be far from the center of its enclosing row. */
+function screenshotClickHint(result: CaptureResult): string {
+	const image = result.look.image;
+	const receipt = clickReceipt(result.target);
+	if (!image || receipt?.phase !== "background" || !receipt.verifiedWindow || !exactObservedWindow(result.look, result.target)) return "";
+	if (hasUnconfirmedSubmitAt(result.target, receipt.point)) {
+		return " If that click was Send or Submit, use this image to check for acceptance. A pending indicator or unchanged draft leaves the result unknown. Report the attempted submission and missing confirmation, then finish without another input.";
+	}
+	const changed = pictureChangedNear(receipt.picture, image.grid, { x: 0, y: 0, w: image.width, h: image.height }, 0);
+	if (changed !== false) return "";
+	const x = Math.round(receipt.point.x * image.width);
+	const y = Math.round(receipt.point.y * image.height);
+	return ` The last click at (${x}, ${y}) has no visible result. For reversible navigation, retry once on a visibly distinct part of the target, such as the text on its other line or its icon. Avoid nudging the same spot. If loading is visible, wait for the screen to change.`;
+}
+
 async function buildToolResult(
 	tool: string,
 	summary: string,
@@ -1071,7 +1093,7 @@ async function buildToolResult(
 		const opened = (execution.rootDelta ?? []).filter(delta => delta.change === "appeared" && delta.pid === result.target.pid && delta.ref);
 		const nextWindows = opened.map(delta => `New root: ${delta.kind} (${delta.ref}). Use observe_ui with this root and mode "pixels" to inspect its screenshot before another click.`);
 		const typing = state.backgroundTextPoint ? " If the intended caret is visible, send typeText alone with this stateId. The helper will type into this window in the background." : "";
-		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.` + typing + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
+		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.` + typing + screenshotClickHint(result) + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
 		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64}],
 			details:{tool, pixelsOnly:true, root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
 				capture:{...result.capture, coordinateSpace:"window-relative-screenshot-pixels"}, view:"full", activation:result.activation,
@@ -1864,7 +1886,79 @@ function browserConditionPresent(snapshot: CdpPageSnapshot, condition: ReturnTyp
 	return Boolean(scopeRef && outlineConditionPresent(outline, { ...condition, scopeRef }));
 }
 
-async function performWaitFor(params: WaitForParams, signal?: AbortSignal): Promise<AgentToolResult<WaitForDetails>> {
+// A queued resource read may outlive the requested timeout. Late reads may observe, but cannot publish a successor.
+async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) {
+	const state = operationState();
+	const capture = validateStateId(params.stateId);
+	const base = state.currentLook;
+	const image = base?.image;
+	const target = state.currentTarget;
+	const key = state.resourceKey;
+	const epoch = state.epoch;
+	if (!params.stateId || !state.pixelsOnly || !target || !base || !image?.jpegBase64 || !key || epoch === undefined) {
+		throw new Error("visualChange requires a native screenshot-only stateId. Observe the exact root in pixels mode first.");
+	}
+	if (target.windowId <= 0 && !target.nativeWindowRef) throw new Error("This screenshot has no stable window identity. Observe the exact root again.");
+	if (["ref", "scopeRef", "role", "value", "text", "until"].some(field => Object.hasOwn(params, field))) {
+		throw new Error("Use visualChange with stateId and optional timeoutMs only; element conditions require a separate wait.");
+	}
+	const timeoutMs = Math.min(25_000, normalizeWaitTimeoutMs(params.timeoutMs ?? 15_000));
+	const deadline = AbortSignal.timeout(timeoutMs);
+	const budget = signal ? AbortSignal.any([signal, deadline]) : deadline;
+	let latest: { target: ResolvedTarget; look: LookResponse } | undefined;
+	let baselinePixels: ReturnType<typeof decodeScreenshot> | undefined;
+	const poll = async () => {
+		while (true) {
+			const sample = (await resourceScheduler.readAt(key, epoch, async () => {
+				throwIfAborted(budget);
+				const current = await resolveCurrentTarget(budget);
+				if (current.pid !== target.pid || (target.windowId > 0 ? current.windowId !== target.windowId : current.nativeWindowRef !== target.nativeWindowRef)) {
+					throw new Error("The observed window changed. Observe the desired root again.");
+				}
+				const look = await performLook(current, { readText: "never", includeImage: true, maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION }, budget);
+				throwIfAborted(budget);
+				if (base.window.windowId !== look.window.windowId || (base.window.rootRef && look.window.rootRef !== base.window.rootRef)) {
+					throw new Error("The screenshot came from a different window. Observe the desired root again.");
+				}
+				return { target: current, look };
+			})).value;
+			throwIfAborted(budget);
+			const next = sample.look.image;
+			if (!next?.jpegBase64) throw new Error("No screenshot returned while waiting. Observe the target window again.");
+			latest = sample;
+			if (next.width !== image.width || next.height !== image.height || sample.look.window.scaleFactor !== base.window.scaleFactor) return;
+			if (next.jpegBase64 !== image.jpegBase64 || next.mimeType !== image.mimeType) {
+				baselinePixels ??= decodeScreenshot({ mimeType: image.mimeType ?? "image/jpeg", data: image.jpegBase64 });
+				const pixels = decodeScreenshot({ mimeType: next.mimeType ?? "image/jpeg", data: next.jpegBase64 });
+				if (!baselinePixels.data.equals(pixels.data)) return;
+			}
+			await sleep(400, budget);
+		}
+	};
+	let abortWait!: () => void;
+	const interruption = new Promise<never>((_, reject) => {
+		abortWait = () => reject(new Error("Visual wait interrupted."));
+		budget.addEventListener("abort", abortWait, { once: true });
+	});
+	try {
+		await Promise.race([poll(), interruption]);
+	} catch (error) {
+		throwIfAborted(signal);
+		if (!deadline.aborted) throw error;
+		if (!latest) throw new Error("Timed out before a fresh screenshot was available. Observe the target window again.");
+	} finally {
+		budget.removeEventListener("abort", abortWait);
+	}
+	if (!latest || resourceScheduler.epoch(key) !== epoch) throw new Error("The observation is stale. Observe the target window again.");
+	const result = await buildToolResult("wait_for", "", adoptWindowCapture(latest.target, latest.look), executionTrace("wait", "stealth"), signal, "always");
+	const timedOut = deadline.aborted;
+	const text = timedOut ? `No visible change observed within ${timeoutMs}ms.` : "The window image changed.";
+	result.content.unshift({ type: "text", text: text + " Inspect the returned screenshot to verify the task result. No input was sent." });
+	return { ...result, details: { ...result.details, baseStateId: capture.stateId, stateId: result.details.capture.stateId, visualChange: true, found: !timedOut, timedOut } };
+}
+
+async function performWaitFor(params: WaitForParams, signal?: AbortSignal): Promise<AgentToolResult<WaitForDetails | ComputerUseDetails>> {
+	if (params.visualChange === true) return await waitForWindowChange(params, signal);
 	const contextId = operationState().contextId;
 	const condition = validateCondition(params);
 	const { text, role, value, scopeRef, scopeExact, gone, timeoutMs } = condition;
@@ -2973,7 +3067,9 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 	operation.browserPanelZoom = ctx.browserPanelZoom;
 	return await savedStates.operations.run(operation, async () => {
 		const surface = toolSurface(tool, params as Record<string, unknown>);
-		if (operation.pixelsOnly && tool !== "act_ui") throw new Error("Screenshot-only state. Use observe_ui in pixels mode for another image.");
+		if (operation.pixelsOnly && tool !== "act_ui" && !(tool === "wait_for" && (params as WaitForParams).visualChange === true)) {
+			throw new Error("Screenshot-only state. Use wait_for with visualChange:true to wait for a new picture or observe_ui in pixels mode for another image.");
+		}
 		if (stateRecord?.value.kind === "browser" && stateRecord.value.snapshot.owner !== browserOwner()) throw new Error("Browser state belongs to another conversation. Observe your browser again.");
 		if (surface === "browser") {
 			if (stateRecord?.value.kind === "browser" && stateRecord.value.snapshot.pixelsOnly && tool !== "act_ui" && tool !== "navigate_browser"

@@ -1,6 +1,7 @@
 // Run the real observe/act and Mini recovery code against a local in-memory native backend.
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
+import { PNG } from 'pngjs';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,7 +12,7 @@ try {
   const out = path.join(dir, 'delivery.mjs');
   await build({
     stdin: { contents: `
-      export { executeFind, executeObserve, executeAct } from './src/vendor/bridge.ts';
+      export { executeFind, executeObserve, executeAct, executeWaitFor } from './src/vendor/bridge.ts';
       export { buildToolProvider, runEnsureApp, syncSettings } from './src/tools.ts';
       export { clickReceipt } from './src/backgroundRecovery.ts';
       export { withOverlayRun } from './src/overlayState.ts';
@@ -60,9 +61,9 @@ try {
                 return true;
               },
               observe: async () => parseLookResponse({
-                lookId: 'look-' + ++look, window: target,
+                lookId: 'look-' + ++look, window: fixture.capturedWindow ?? target,
                 outline: fixture.outline ?? { role: 'AXWindow', title: 'Document', children: [{ role: 'AXTextArea', title: 'Body' }] },
-                image: { width: framePoints.w, height: framePoints.h, jpegBase64: 'Zg==', grid: { cols: 2, rows: 2, cell: 50, data: Buffer.alloc(4,fixture.frame).toString('base64') } }
+                image: fixture.hideImage ? undefined : fixture.waitImage ?? { width: framePoints.w, height: framePoints.h, jpegBase64: 'Zg==', grid: { cols: 2, rows: 2, cell: 50, data: Buffer.alloc(4,fixture.frame).toString('base64') } }
               }),
               actBatch: async (requests) => {
                 fixture.requests.push(...requests);
@@ -84,7 +85,7 @@ try {
       },
     }],
   });
-  const { executeFind, executeObserve, executeAct, buildToolProvider, runEnsureApp, syncSettings, withOverlayRun, clickReceipt, jevRuntime, withActOutcome, fixture } =
+  const { executeFind, executeObserve, executeAct, executeWaitFor, buildToolProvider, runEnsureApp, syncSettings, withOverlayRun, clickReceipt, jevRuntime, withActOutcome, fixture } =
     await import(pathToFileURL(out).href);
   const pctx = { cwd: dir, foregroundAllowed: true };
   const tcx = (runId, collectImage = () => true) => ({ runId, collectImage });
@@ -105,6 +106,49 @@ try {
     return { root, stateId: frame.details.capture.stateId, frame };
   }
   const act = (stateId, actions) => executeAct('', { stateId, actions }, undefined, undefined, pctx);
+
+  await check('visual wait reads only the bound native screenshot, returns a fresh state and can be interrupted', async () => {
+    const frame = red => {
+      const png = new PNG({ width: 2, height: 2 });
+      png.data.fill(255);
+      png.data[0] = red;
+      return { width: 2, height: 2, mimeType: 'image/png', jpegBase64: PNG.sync.write(png).toString('base64') };
+    };
+    const wait = (stateId, timeoutMs, signal) => executeWaitFor('', {stateId, visualChange:true, timeoutMs}, signal, undefined, pctx);
+    const original = frame(60);
+    const changed = frame(80);
+    try {
+      fixture.waitImage = original;
+      const { stateId } = await observe('test.local', 'pixels');
+      const changeTimer = setTimeout(() => { fixture.waitImage = changed; }, 30);
+      let updated;
+      try { updated = await wait(stateId, 2000); } finally { clearTimeout(changeTimer); }
+      assert.equal(updated.details.found, true);
+      assert.notEqual(updated.details.stateId, stateId);
+      assert.equal(updated.content.find(b => b.type === 'image')?.data, changed.jpegBase64);
+      const unchanged = await wait(updated.details.stateId, 110);
+      assert.equal(unchanged.details.timedOut, true);
+      assert.notEqual(unchanged.details.stateId, updated.details.stateId);
+      assert.equal(unchanged.content.find(b => b.type === 'image')?.data, changed.jpegBase64);
+      const id = unchanged.details.stateId;
+      const abort = new AbortController();
+      const cancelTimer = setTimeout(() => abort.abort(), 30);
+      try { await assert.rejects(wait(id, 2000, abort.signal), /aborted/i); } finally { clearTimeout(cancelTimer); }
+      fixture.hideImage = true;
+      await assert.rejects(wait(id, 200), /no screenshot/i);
+      fixture.hideImage = false;
+      fixture.capturedWindow = { ...fixture.target, windowId: 999 };
+      await assert.rejects(wait(id, 200), /different window/i);
+      delete fixture.capturedWindow;
+      await assert.rejects(executeWaitFor('', {stateId:id, text:'x', visualChange:true}, undefined, undefined, pctx), /separate wait/i);
+      assert.deepEqual(fixture.requests, []);
+      assert.deepEqual(fixture.activations, []);
+    } finally {
+      delete fixture.waitImage;
+      delete fixture.capturedWindow;
+      delete fixture.hideImage;
+    }
+  });
 
   await check('legacy settings keep same-desktop input in the background until exact recovery', async () => {
     mkdirSync(path.join(dir, '.pi'));
@@ -244,6 +288,21 @@ try {
     } finally { delete fixture.outline; }
   });
 
+  await check('a fresh unchanged screenshot carries the missed click point, without issuing another click', async () => {
+    fixture.clickOutcome = 'unknown';
+    fixture.repaint = false;
+    const {root,stateId,frame} = await observe('test.local','pixels');
+    const message = result => result.content.find(block => block.type === 'text').text;
+    assert.doesNotMatch(message(frame), /last click at/);
+    const result = await act(stateId, [click]);
+    assert.match(message(result), /last click at \(12, 20\).*distinct part/);
+    const fresh = () => executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx);
+    assert.match(message(await fresh()), /last click at \(12, 20\)/);
+    fixture.frame = 131;
+    assert.doesNotMatch(message(await fresh()), /last click at/);
+    assert.equal(fixture.requests.length, 1);
+  });
+
   await check('an unverified submit after background typing is dispatched once across observations, nearby clicks and Return', async () => {
     const run = 'an unverified submit after background typing is dispatched once across observations, nearby clicks and Return';
     const size = fixture.target.framePoints;
@@ -265,6 +324,10 @@ try {
       assert.equal(draft.details.execution.steps[0].delivery, 'ax');
       const pending = await act(draft.details.capture.stateId, [submit]);
       assert.equal(pending.details.execution.outcome, 'unknown');
+      const pendingNote = pending.content.find(b => b.type === 'text').text;
+      assert.match(pendingNote, /If that click was Send or Submit.*missing confirmation/);
+      assert.doesNotMatch(pendingNote, /retry once on a visibly distinct/);
+
       assert.deepEqual(fixture.requests.map(r => r.action), ['click','typeText','click']);
       fixture.frame = 73; // The old button repaints while waiting; image changes cannot reopen the submit.
       for (const input of [retry, enter]) {

@@ -165,6 +165,7 @@ an actual tool result. On Windows, honor the shell tool's stated shell and quoti
   on macOS the distance is in the screenshot's pixels, the same scale as `x`/`y`: to bring something
   600 px further down the screenshot into view, scroll 600. Check the resulting screenshot before
   scrolling again. Physical input requires a window on the current Space and a policy that allows it.
+- For a native screenshot showing a load in progress, call `wait_for({stateId,visualChange:true})` to receive the next changed image. Read the result on that image. If a navigation click left the same screen, use a visibly different part of the link for a single correction. If a submission remains pending, tell the user you attempted it and could not confirm acceptance.
 - Use the normal host permission tier. On macOS leave off-Space windows where they are. Observe the window by ID, use directed input, and verify the result on its next screenshot. If the app rejects background input, report that limitation.
 - Clicking by coordinates no longer implies the foreground: the helper hit-tests that point inside the
   target app first and presses via accessibility when it lands on a real control. Web content, text

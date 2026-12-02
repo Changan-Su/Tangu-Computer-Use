@@ -46,6 +46,11 @@ the snapshot used for verification. Keep these adaptations when resyncing upstre
 
 On macOS, preserve exact WindowServer IDs across Spaces. Keep geometry-derived AX pairings tied to the original AX window ref. Coordinate clicks try the app’s hit-tested accessibility action or window-addressed PID input. A per-run receipt limits unconfirmed repeats. When the host allows foreground recovery, `ensure_app` can raise the exact window after an unconfirmed click. The next physical click requires a fresh capture and rechecks window ownership, focus, coverage, frame and cancellation before each mouse-down. `scripts/mac-spaces.check.mjs` exercises background and foreground delivery across two real desktops, including the `--recover` path with a legacy saved setting.
 
+Native screenshot-only states support a read-only visual wait bound to the observed window.
+The successor screenshot carries the location of an unconfirmed click when the frame still looks the
+same. An existing draft replay receipt takes precedence over navigation recovery guidance.
+`scripts/desktop-delivery.check.mjs` exercises both paths with a simulated backend.
+
 ### Tangu adaptation layer (NOT vendored — hand-written)
 - `src/pi-compat.ts` — the pi shim (only the shapes vendor actually uses).
 - `src/tools.ts` — upstream's 11 `defineTool` → Tangu `ToolDef[]`; typebox schema hand-translated
