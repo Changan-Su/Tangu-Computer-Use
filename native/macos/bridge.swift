@@ -117,6 +117,7 @@ private struct LookRecord {
 	var grid: WindowGrid? = nil
 	var maxDimension: Int? = nil
 	var focusedElement: AXUIElement? = nil
+	var textSelection: CFRange? = nil
 }
 
 private struct WindowGrid {
@@ -1024,7 +1025,7 @@ final class Bridge {
 		case "setWindowFrame":
 			return try setWindowFrame(request)
 		case "look":
-			return try look(request, captureTextFocus: wireProtocol == .literalWindowText)
+			return try look(request, captureTextFocus: wireProtocol.literalWindowKeys, captureSelection: wireProtocol == .committedWindowText)
 		case "act":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
 			return try act(request, client: client, wireProtocol: wireProtocol)
@@ -1912,7 +1913,7 @@ final class Bridge {
 		return ["jpegBase64": jpeg.base64EncodedString(), "width": image.width, "height": image.height]
 	}
 
-	private func look(_ request: [String: Any], captureTextFocus: Bool = false) throws -> [String: Any] {
+	private func look(_ request: [String: Any], captureTextFocus: Bool = false, captureSelection: Bool = false) throws -> [String: Any] {
 		let windowId = optionalIntArg(request, "windowId").map { UInt32($0) }
 		let windowRef = optionalStringArg(request, "windowRef")
 		let maxDimension = optionalIntArg(request, "maxDimension").map { max(1, $0) }
@@ -1939,15 +1940,21 @@ final class Bridge {
 		} else {
 			throw BridgeFailure(message: "Root is not owned by a running app", code: "root_not_found")
 		}
-		// Keep an available field identity with an actionable screenshot. Outline-only reads and
-		// legacy calls need no extra AX query. An unresponsive app must not delay normal capture.
+		// The selection belongs to this observation, including a semantic ref-only observation.
+		// Keep its range inside the helper. An unresponsive focus provider must not stall capture.
 		let capturedFocus: AXUIElement?
-		if captureTextFocus && includeImage && capture != nil {
+		if captureSelection || (captureTextFocus && includeImage && capture != nil) {
 			let app = AXUIElementCreateApplication(pid)
 			AXUIElementSetMessagingTimeout(app, 0.08)
 			capturedFocus = focusedInputElement(app)
 		} else {
 			capturedFocus = nil
+		}
+		let capturedSelection: CFRange? = capturedFocus.flatMap { field in
+			guard captureSelection else { return nil }
+			AXUIElementSetMessagingTimeout(field, 0.08)
+			defer { AXUIElementSetMessagingTimeout(field, 0) }
+			return isProtectedTextElement(field) ? nil : selectedTextRange(field)
 		}
 		ensureEnhancedAccessibility(pid: pid)
 		if let windowRef, windowRef.hasPrefix("cgmenu:"), refStore.window(for: windowRef) == nil {
@@ -1974,7 +1981,7 @@ final class Bridge {
 			guard let jpeg = jpegData(image: image, quality: 0.8) else { throw BridgeFailure(message: "Window image unavailable", code: "encoding_failed") }
 			let width = image.width, height = image.height, lookId = freshLookId()
 			let grid = pictureGrid(image)
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus))
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection))
 			let outline = LookNode(element: nil, ref: ref, role: "AXWindow", subrole: "", identifier: "", title: "", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: width, height: height), pictureOnly: true)
 			var picture: [String: Any] = ["jpegBase64": jpeg.base64EncodedString(), "width": width, "height": height]
 			if let grid { picture["grid"] = grid.payload }
@@ -2063,7 +2070,8 @@ final class Bridge {
 			imageHeight: baseRecord?.imageHeight ?? imageHeight,
 			hasImage: baseRecord?.hasImage ?? (capture != nil), parentWindowId: parentWindowId,
 			grid: grid ?? baseRecord?.grid, maxDimension: grid == nil ? baseRecord?.maxDimension : maxDimension,
-			focusedElement: grid == nil ? baseRecord?.focusedElement : capturedFocus
+			focusedElement: grid == nil && baseRecord != nil ? baseRecord?.focusedElement : capturedFocus,
+			textSelection: grid == nil && baseRecord != nil ? baseRecord?.textSelection : capturedSelection
 		))
 		let scale = (capture?.frame.width ?? rootFrame.width) > 0 ? Double(imageWidth) / (capture?.frame.width ?? rootFrame.width) : displayScaleFactor(for: rootFrame)
 		let pairing = pairingForWindow(window, pid: pid)
@@ -2560,7 +2568,7 @@ final class Bridge {
 			throw BridgeFailure(message: "Look id '\(lookId)' is no longer available", code: "stale_look")
 		}
 		let pid = Int32(try intArg(request, "pid"))
-		if wireProtocol == .literalWindowText {
+		if wireProtocol.literalWindowKeys {
 			let expected = optionalIntArg(request, "expectedWindowId")
 			guard record.pid == pid, expected == nil || expected == Int(record.windowId) else {
 				throw BridgeFailure(message: "No input sent. This observation belongs to a different window. Observe the intended window again.", code: "stale_look")
@@ -2672,6 +2680,9 @@ final class Bridge {
 			if cachedIsLive {
 				resolved = cached
 			} else {
+				if wireProtocol == .committedWindowText && action == "typeText" {
+					throw BridgeFailure(message: "No text sent. The referenced control is stale. Observe the field again.", code: "stale_ref")
+				}
 				refound = true
 				resolved = refindElement(ref: ref, pid: pid, windowId: record.windowId)
 			}
@@ -2769,8 +2780,9 @@ final class Bridge {
 		let beforeFrontmostPid = deferRootDelta ? nil : NSWorkspace.shared.frontmostApplication?.processIdentifier
 		let beforeSheetCount = windowElement(pid: pid, windowId: record.windowId).map { sheetElements(of: $0).count } ?? 0
 		let beforeFocusedWindow = focusedWindowSummary(pid: pid)
-		let beforeValue = element.flatMap { stringAttribute($0, attribute: kAXValueAttribute as CFString) }
-		let beforeSelected = element.flatMap { stringAttribute($0, attribute: kAXSelectedTextAttribute as CFString) }
+		let committedText = action == "typeText" && wireProtocol == .committedWindowText
+		let beforeValue = committedText ? nil : element.flatMap { stringAttribute($0, attribute: kAXValueAttribute as CFString) }
+		let beforeSelected = committedText ? nil : element.flatMap { stringAttribute($0, attribute: kAXSelectedTextAttribute as CFString) }
 		func finish(_ response: [String: Any]) -> [String: Any] {
 			if deferRootDelta { return response }
 			return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature)
@@ -3049,6 +3061,54 @@ final class Bridge {
 			}
 			try executeCoordinates(coordinatePoint())
 		} else if action == "typeText" {
+			let text = params["text"] as? String ?? ""
+			if committedText {
+				if text.isEmpty { return finish(["outcome": "unknown", "performed": ["delivery": "none", "inputDispatch": "none"]]) }
+				try validateLiteralText(text, allowTextLayout: true)
+				if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
+				if let scope = addressScope, element == nil {
+					acquirePhysicalInputIfNeeded()
+					if let result = try typeChromeAddress(text, scope: scope, client: client) { return finish(result) }
+				}
+				let app = AXUIElementCreateApplication(pid)
+				let focus = try focusedElementForText(app)
+				let changed = BridgeFailure(message: "No text sent. The requested control no longer has focus in this window. Observe the intended field and its caret before typing.", code: "keyboard_field_changed")
+				if let element, focus.map({ sameElement($0, element) }) != true { throw changed }
+				if boolArg(request, "verifyTextScreenshot") == true {
+					if let previous = record.focusedElement, focus.map({ sameElement($0, previous) }) != true { throw changed }
+					try verifyTextScreenshot(record)
+				}
+				func verifyFocus() throws {
+					guard self.clientConnected(client) else { throw BridgeFailure(message: "Caller disconnected before text delivery.", code: "cancelled") }
+					try self.verifyKeyboardWindow(pid: pid, windowId: inputWindowId)
+					if delivery == "hid" { try self.requireFrontmostForKeys(pid: pid) }
+					switch (focus, try self.focusedElementForText(app)) {
+					case (nil, nil): break
+					case let (before?, now?) where self.sameElement(before, now): break
+					default: throw changed
+					}
+				}
+				try verifyFocus()
+				let observedSelection = focus.flatMap { current in
+					record.focusedElement.map { sameElement($0, current) } == true ? record.textSelection : nil
+				}
+				if let focus, let verified = try insertSelectedText(text, in: focus, pid: pid, windowId: inputWindowId, namedField: element != nil, observedSelection: observedSelection, verifyFocus: verifyFocus) {
+					cueField(focus, viaAx: true)
+					performed["grounding"] = "description"
+					performed["delivery"] = "ax"
+					performed["textMethod"] = "ax-selected-text"
+					if verified { performed["verification"] = "selected-text" }
+					return finish(["outcome": verified ? "worked" : "unknown", "performed": performed])
+				}
+				// An opaque canvas can accept a literal Unicode event via its own key window.
+				// The receiver decides how to interpret it; delivery alone cannot confirm the edit.
+				try validateLiteralText(text)
+				acquirePhysicalInputIfNeeded()
+				try postCommittedWindowText(text, pid: pid, windowId: inputWindowId, delivery: delivery, verifyFocus: verifyFocus)
+				performed["grounding"] = element == nil ? "coordinates" : "description"
+				performed["textMethod"] = "window-unicode"
+				return finish(["outcome": "unknown", "performed": performed])
+			}
 			let preserveFocus = params["preserveFocus"] as? Bool ?? false
 			if let element {
 				let focused = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -3056,10 +3116,9 @@ final class Bridge {
 			}
 			acquirePhysicalInputIfNeeded()
 			if delivery == "hid" && !preserveFocus { try focusTargetForPhysicalInput() }
-			let text = params["text"] as? String ?? ""
 			if let scope = addressScope, let result = try typeChromeAddress(text, scope: scope, client: client) { return finish(result) }
 			if !text.isEmpty { cueField(element) }
-			let literal = wireProtocol == .literalWindowText && keyWindow != nil && delivery == "pid"
+			let literal = wireProtocol.literalWindowKeys && keyWindow != nil && delivery == "pid"
 			let app = AXUIElementCreateApplication(pid)
 			let focus = literal ? focusedInputElement(app) : nil
 			if literal && boolArg(request, "verifyTextScreenshot") == true {
@@ -3190,6 +3249,11 @@ final class Bridge {
 				let step = try act(deferred, client: client, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol)
 				steps.append(step)
 				if (step["outcome"] as? String) == "didnt" { stoppedAt = index; break }
+				if index + 1 < actions.count, step["outcome"] as? String == "unknown",
+					let performed = step["performed"] as? [String: Any], performed["textMethod"] != nil {
+					stoppedAt = index
+					break
+				}
 			} catch let failure as BridgeFailure {
 				steps.append(["outcome": "didnt", "error": ["code": failure.code, "message": failure.message]])
 				stoppedAt = index
@@ -3862,7 +3926,7 @@ final class Bridge {
 
 		let role = stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
 		let subrole = stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? ""
-		let secure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
+		let secure = isProtectedTextElement(element, role: role, subrole: subrole)
 
 		var settable = DarwinBoolean(false)
 		let settableStatus = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable)
@@ -3901,10 +3965,10 @@ final class Bridge {
 		}
 		let role = stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
 		let subrole = stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? ""
-		guard !isSecureTextElement(role: role, subrole: subrole) else {
+		guard !isProtectedTextElement(element, role: role, subrole: subrole) else {
 			throw BridgeFailure(message: "Refers to a secure text field; refusing to read its value", code: "secure_text_unreadable")
 		}
-		guard let value = stringAttribute(element, attribute: kAXValueAttribute as CFString) else {
+		guard let value = copyAttribute(element, attribute: kAXValueAttribute as CFString) as? String else {
 			throw BridgeFailure(message: "Element has no readable AXValue. Call snapshot/screenshot and choose a text-bearing ref.", code: "text_unavailable")
 		}
 		let characters = Array(value)
@@ -4042,7 +4106,7 @@ final class Bridge {
 		}
 		let role = stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
 		let subrole = stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? ""
-		if isSecureTextElement(role: role, subrole: subrole) {
+		if isProtectedTextElement(element, role: role, subrole: subrole) {
 			result["element"] = ["role": role, "secure": true]
 			return result
 		}
@@ -4069,8 +4133,8 @@ final class Bridge {
 	private func selectedText(around start: AXUIElement) -> String? {
 		var current: AXUIElement? = start
 		for _ in 0..<8 {
-			guard let element = current else { return nil }
-			if let text = stringAttribute(element, attribute: kAXSelectedTextAttribute as CFString), !text.isEmpty { return text }
+			guard let element = current, !isProtectedTextElement(element) else { return nil }
+			if let text = copyAttribute(element, attribute: kAXSelectedTextAttribute as CFString) as? String, !text.isEmpty { return text }
 			if let range = copyAttribute(element, attribute: "AXSelectedTextMarkerRange" as CFString) {
 				var value: AnyObject?
 				if AXUIElementCopyParameterizedAttributeValue(element, "AXStringForTextMarkerRange" as CFString, range, &value) == .success,
@@ -4087,18 +4151,15 @@ final class Bridge {
 	/// 选中行 → 一行人话:自己的标题/值/描述,没有就拼前几个子孙里的文字(表格行的文字在单元格里)。
 	/// 密码框一律跳过(行本身、以及行里的每个子孙):第三方 App 可能把明文挂在 AX value 上。
 	private func describeSelected(_ element: AXUIElement) -> String {
-		let isSecure = { (el: AXUIElement) in
-			self.isSecureTextElement(role: self.stringAttribute(el, attribute: kAXRoleAttribute as CFString) ?? "",
-				subrole: self.stringAttribute(el, attribute: kAXSubroleAttribute as CFString) ?? "")
-		}
-		if isSecure(element) { return "" }
+		if isProtectedTextElement(element) { return "" }
 		for attribute in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
-			if let text = stringAttribute(element, attribute: attribute as CFString), !text.isEmpty { return String(text.prefix(200)) }
+			if let text = copyAttribute(element, attribute: attribute as CFString) as? String, !text.isEmpty { return String(text.prefix(200)) }
 		}
 		let texts = collectDescendants(startingAt: element, maxDepth: 3).compactMap { child -> String? in
 			let role = stringAttribute(child, attribute: kAXRoleAttribute as CFString) ?? ""
-			guard role == "AXStaticText" || role == "AXTextField", !isSecure(child) else { return nil }
-			return stringAttribute(child, attribute: kAXValueAttribute as CFString).flatMap { $0.isEmpty ? nil : $0 }
+			guard role == "AXStaticText" || role == "AXTextField" else { return nil }
+			let value = displayValue(child, role: role, subrole: stringAttribute(child, attribute: kAXSubroleAttribute as CFString) ?? "")
+			return value.isEmpty ? nil : value
 		}
 		return String(texts.prefix(4).joined(separator: " · ").prefix(200))
 	}
@@ -4122,7 +4183,10 @@ final class Bridge {
 	}
 
 	private func stringAttribute(_ element: AXUIElement, attribute: CFString) -> String? {
-		copyAttribute(element, attribute: attribute) as? String
+		if attribute as String == kAXValueAttribute || attribute as String == kAXSelectedTextAttribute {
+			guard !isProtectedTextElement(element) else { return nil }
+		}
+		return copyAttribute(element, attribute: attribute) as? String
 	}
 
 	// Secure fields can expose plaintext through AX value in non-native apps,
@@ -4131,9 +4195,15 @@ final class Bridge {
 		role == "AXSecureTextField" || subrole == "AXSecureTextField"
 	}
 
+	private func isProtectedTextElement(_ element: AXUIElement, role: String? = nil, subrole: String? = nil) -> Bool {
+		let role = role ?? stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
+		let subrole = subrole ?? stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? ""
+		return isSecureTextElement(role: role, subrole: subrole) || boolAttribute(element, attribute: "AXProtectedContent" as CFString) == true
+	}
+
 	private func displayValue(_ element: AXUIElement, role: String, subrole: String) -> String {
-		if isSecureTextElement(role: role, subrole: subrole) { return "" }
-		return stringAttribute(element, attribute: kAXValueAttribute as CFString) ?? ""
+		guard !isProtectedTextElement(element, role: role, subrole: subrole) else { return "" }
+		return copyAttribute(element, attribute: kAXValueAttribute as CFString) as? String ?? ""
 	}
 
 	// kAXSheetsAttribute is unsupported (-25205) on recent macOS; sheets are
@@ -5238,6 +5308,96 @@ final class Bridge {
 		copyAttribute(app, attribute: kAXFocusedUIElementAttribute as CFString).flatMap(asAXElement)
 	}
 
+	// A canvas can legitimately expose no focused AX element. A timed-out AX server
+	// cannot tell us whether its field or window has changed.
+	private func focusedElementForText(_ app: AXUIElement) throws -> AXUIElement? {
+		var raw: CFTypeRef?
+		let status = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &raw)
+		if status == .noValue || status == .attributeUnsupported || status == .notImplemented { return nil }
+		guard status == .success, let raw, let field = asAXElement(raw) else {
+			throw BridgeFailure(message: "No more text sent. The application could not report its focused control.", code: "keyboard_field_changed")
+		}
+		return field
+	}
+
+	// nil means the control does not support direct insertion and no write was attempted.
+	// A successful AX write replaces only the selection (or inserts at the caret).
+	private func insertSelectedText(_ text: String, in field: AXUIElement, pid: Int32, windowId: UInt32, namedField: Bool, observedSelection: CFRange?, verifyFocus: () throws -> Void) throws -> Bool? {
+		guard let role = stringAttribute(field, attribute: kAXRoleAttribute as CFString) else {
+			throw BridgeFailure(message: "No text sent. The focused control could not be identified.", code: "keyboard_field_changed")
+		}
+		let subrole = stringAttribute(field, attribute: kAXSubroleAttribute as CFString) ?? ""
+		guard pidForElement(field) == pid else {
+			throw BridgeFailure(message: "No text sent. The focused control belongs to a different application.", code: "keyboard_field_changed")
+		}
+		let secure = isProtectedTextElement(field, role: role, subrole: subrole)
+		let editable = boolAttribute(field, attribute: "AXEditable" as CFString)
+		let textRoles = ["AXTextField", "AXTextArea", "AXTextView", "AXSearchField", "AXComboBox", "AXEditableText"]
+		let window = role == "AXWindow" ? field : copyAttribute(field, attribute: kAXWindowAttribute as CFString).flatMap(asAXElement)
+		let ownerWindow = window.flatMap(exactWindowID)
+		if let ownerWindow, ownerWindow != windowId {
+			throw BridgeFailure(message: "No text sent. The focused control belongs to another window.", code: "keyboard_window_changed")
+		}
+		guard secure || textRoles.contains(role) || editable == true else {
+			// An accessible container may wrap the whole custom canvas. A focused button
+			// or selectable label, on the other hand, is not an opaque text surface.
+			let containers = ["AXApplication", "AXWindow", "AXGroup", "AXUnknown", "AXWebArea", "AXLayoutArea", "AXScrollArea", "AXImage"]
+			if !namedField && containers.contains(role) { return nil }
+			throw BridgeFailure(message: "No text sent. The focused control is not editable.", code: "unwritable_text_field")
+		}
+		guard editable != false, boolAttribute(field, attribute: kAXEnabledAttribute as CFString) != false else {
+			throw BridgeFailure(message: "No text sent. The focused control is read-only.", code: "unwritable_text_field")
+		}
+		guard ownerWindow == windowId else {
+			throw BridgeFailure(message: "No text sent. The focused control could not be matched to the observed window.", code: "keyboard_window_changed")
+		}
+		if secure {
+			guard namedField else {
+				throw BridgeFailure(message: "No text sent. Target the protected field explicitly to enter text.", code: "protected_text_field")
+			}
+			return nil // Keep explicit entry available without inspecting its value or selection.
+		}
+		var writable = DarwinBoolean(false)
+		let capability = AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &writable)
+		guard capability == .success || capability == .attributeUnsupported || capability == .notImplemented else {
+			throw BridgeFailure(message: "No text sent. The focused control could not report its editing capabilities.", code: "unwritable_text_field")
+		}
+		if !writable.boolValue {
+			var valueWritable = DarwinBoolean(false)
+			if editable == true || (AXUIElementIsAttributeSettable(field, kAXValueAttribute as CFString, &valueWritable) == .success && valueWritable.boolValue) { return nil }
+			throw BridgeFailure(message: "No text sent. The focused control does not report an editable value.", code: "unwritable_text_field")
+		}
+		try verifyFocus()
+		guard let selection = observedSelection, let current = selectedTextRange(field),
+			selection.location == current.location, selection.length == current.length else {
+			throw BridgeFailure(message: "No text sent. The caret or selection could not be matched to the observation. Observe the intended selection again.", code: "keyboard_selection_changed")
+		}
+		guard AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success else {
+			// AX messaging can time out after the application has already edited its text.
+			throw BridgeFailure(message: "The application did not acknowledge the text edit. Inspect the draft before editing further. Do not repeat this insertion.", code: "text_delivery_uncertain")
+		}
+		// Verify only the newly inserted UTF-16 range. Field contents stay inside the helper.
+		let length = text.utf16.count
+		guard selection.location <= Int.max - length, let caret = selectedTextRange(field),
+			caret.location == selection.location + length, caret.length == 0 else { return false }
+		var inserted = CFRange(location: selection.location, length: length)
+		var readback: CFTypeRef?
+		guard let range = AXValueCreate(.cfRange, &inserted),
+			AXUIElementCopyParameterizedAttributeValue(field, kAXStringForRangeParameterizedAttribute as CFString, range, &readback) == .success,
+			let value = readback as? String else { return false }
+		return value.utf16.elementsEqual(text.utf16)
+	}
+
+	private func selectedTextRange(_ field: AXUIElement) -> CFRange? {
+		guard let raw = copyAttribute(field, attribute: kAXSelectedTextRangeAttribute as CFString),
+			CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+		let value = unsafeBitCast(raw, to: AXValue.self)
+		var range = CFRange()
+		guard AXValueGetType(value) == .cfRange, AXValueGetValue(value, .cfRange, &range),
+			range.location >= 0, range.length >= 0 else { return nil }
+		return range
+	}
+
 	private func verifyKeyboardWindow(pid: Int32, windowId: UInt32?) throws {
 		guard let windowId else { return }
 		let app = AXUIElementCreateApplication(pid)
@@ -5309,19 +5469,68 @@ final class Bridge {
 		usleep(8_000)
 	}
 
-	private func postUnicodeText(_ text: String, pid: Int32, delivery: String = "hid", windowId: UInt32? = nil, literal: Bool = false, verifyLiteral: (() throws -> Void)? = nil) throws {
-		if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
-		if delivery == "hid" { physicalInputLock.lock(); ForegroundActivity.shared.enter() }
-		defer { if delivery == "hid" { ForegroundActivity.shared.leave(); physicalInputLock.unlock() } }
-		// Some chat controls interpret control characters as commands, even in a Unicode event.
-		// Reject the entire draft before dispatch. The remaining scalars fit in individual CGEvents
-		// regardless of the total UTF-16 length and keep the per-key window ownership check.
-		if literal && text.unicodeScalars.contains(where: {
-			$0.value < 0x20 || (0x7F...0x9F).contains($0.value) || $0.value == 0x2028 ||
+	private func validateLiteralText(_ text: String, allowTextLayout: Bool = false) throws {
+		if text.unicodeScalars.contains(where: {
+			if allowTextLayout && [9, 10, 13, 0x2028, 0x2029].contains($0.value) { return false }
+			return $0.value < 0x20 || (0x7F...0x9F).contains($0.value) || $0.value == 0x2028 ||
 				$0.value == 0x2029 || (0xF700...0xF8FF).contains($0.value)
 		}) {
 			throw BridgeFailure(message: "No text sent. This window may interpret control characters as commands. Use a writable text field or enter a single-line draft.", code: "unsafe_text_control")
 		}
+	}
+
+	// Keep short drafts together and let long drafts stop between bounded payloads.
+	// A single oversized grapheme (e.g. many combining marks) still fits by splitting
+	// only that cluster at Unicode scalar boundaries. Never split a surrogate pair.
+	private func windowTextChunks(_ text: String) -> [String] {
+		let limit = 32
+		var chunks: [String] = []
+		var chunk = ""
+		var units = 0
+		func append(_ fragment: String, units count: Int) {
+			if units + count > limit {
+				chunks.append(chunk)
+				chunk = ""
+				units = 0
+			}
+			chunk.append(fragment)
+			units += count
+		}
+		for character in text {
+			let fragment = String(character)
+			let count = fragment.utf16.count
+			if count <= limit { append(fragment, units: count) }
+			else {
+				for scalar in fragment.unicodeScalars { append(String(scalar), units: scalar.value > 0xFFFF ? 2 : 1) }
+			}
+		}
+		if !chunk.isEmpty { chunks.append(chunk) }
+		return chunks
+	}
+
+	private func postCommittedWindowText(_ text: String, pid: Int32, windowId: UInt32, delivery: String, verifyFocus: () throws -> Void) throws {
+		for (index, chunk) in windowTextChunks(text).enumerated() {
+			do {
+				guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+					let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+					throw BridgeFailure(message: "Unable to create a Unicode text event.", code: "input_failed")
+				}
+				setUnicodeString(event: down, text: chunk)
+				setUnicodeString(event: up, text: chunk)
+				try verifyFocus()
+				try postWindowKeyPair(down, up, pid: pid, delivery: delivery, windowId: windowId)
+			} catch where index > 0 {
+				throw BridgeFailure(message: "Background text delivery stopped after part of the draft was sent. Inspect the draft before editing further. Do not resend it.", code: "partial_text_input")
+			}
+			usleep(8_000)
+		}
+	}
+
+	private func postUnicodeText(_ text: String, pid: Int32, delivery: String = "hid", windowId: UInt32? = nil, literal: Bool = false, verifyLiteral: (() throws -> Void)? = nil) throws {
+		if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
+		if delivery == "hid" { physicalInputLock.lock(); ForegroundActivity.shared.enter() }
+		defer { if delivery == "hid" { ForegroundActivity.shared.leave(); physicalInputLock.unlock() } }
+		if literal { try validateLiteralText(text) }
 		for (index, scalar) in text.unicodeScalars.enumerated() {
 			let char = String(scalar)
 			if !literal, let stroke = physicalKeyStroke(for: char) {

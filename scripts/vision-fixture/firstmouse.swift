@@ -17,6 +17,7 @@ let siblingTest = argv.contains("--keyboard-sibling")
 var sibling: NSWindow?
 var siblingField: NSTextField?
 var secondField: NSTextField?
+var multilineField: NSTextView?
 var events: [[String: Any]] = []
 var clicks = 0
 func log(_ kind: String) {
@@ -44,11 +45,29 @@ final class Pad: NSView {
 
 let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
 
+func targetCenter(_ view: NSView) -> [String: CGFloat]? {
+	guard let window = view.window else { return nil }
+	let center = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+	return ["x": center.x / window.frame.width, "y": 1 - center.y / window.frame.height]
+}
+
 func save() {
 	var state: [String: Any] = ["pid": Int(getpid()), "windowNumber": window.windowNumber, "ready": window.isVisible, "active": NSApp.isActive, "clicks": clicks, "events": events]
 	if let sibling { state["siblingId"] = sibling.windowNumber }
-	if let siblingField { state["fieldValue"] = siblingField.stringValue }
+	if let siblingField {
+		state["fieldValue"] = siblingField.stringValue
+		state["fieldTarget"] = targetCenter(siblingField)
+		if let editor = siblingField.currentEditor() {
+			let range = editor.selectedRange
+			state["selection"] = [range.location, range.length]
+		}
+	}
 	if let secondField { state["secondValue"] = secondField.stringValue }
+	if let multilineField {
+		state["multiValue"] = multilineField.string
+		state["multiTarget"] = targetCenter(multilineField)
+		state["multiFocused"] = sibling?.firstResponder === multilineField
+	}
 	try? JSONSerialization.data(withJSONObject: state).write(to: URL(fileURLWithPath: statePath), options: .atomic)
 }
 
@@ -76,15 +95,46 @@ final class Delegate: NSObject, NSApplicationDelegate {
 				secondField = second
 				other.contentView?.addSubview(second)
 				NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: field, queue: .main) { _ in
-					if field.stringValue.hasSuffix("§") { other.makeFirstResponder(second) }
+					if field.stringValue.contains("§") { other.makeFirstResponder(second) }
 				}
 				NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: second, queue: .main) { _ in save() }
 			}
 			NSApp.activate()
 			other.makeKeyAndOrderFront(nil)
 			other.makeFirstResponder(field)
-			monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-				log("keyDown-\(event.windowNumber)")
+			if argv.contains("--selected-draft") {
+				field.setAccessibilityIdentifier("fixture-primary")
+				let multi = NSTextView(frame: NSRect(x: 225, y: 20, width: 90, height: 110))
+				multi.isRichText = false
+				multi.setAccessibilityIdentifier("fixture-multiline")
+				multilineField = multi
+				other.contentView?.addSubview(multi)
+				let seed = "A🌸前替换🧪尾Z"
+				let selection = (seed as NSString).range(of: "替换🧪")
+				let commandURL = URL(fileURLWithPath: statePath + ".focus")
+				var seeded = false
+				Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
+					if !seeded, let editor = field.currentEditor() {
+						field.stringValue = seed
+						editor.string = seed
+						editor.selectedRange = selection
+						seeded = true
+					}
+					if let command = try? String(contentsOf: commandURL, encoding: .utf8) {
+						try? FileManager.default.removeItem(at: commandURL)
+						if command == "multiline" { other.makeFirstResponder(multi) }
+						if command == "move-caret" { field.currentEditor()?.selectedRange = NSRange(location: 0, length: 0) }
+						if command == "primary" {
+							other.makeFirstResponder(field)
+							field.currentEditor()?.selectedRange = selection
+						}
+					}
+					save()
+				}
+			}
+			monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
+				let kind = event.type == .keyDown ? "keyDown" : "keyUp"
+				log("\(kind)-\(event.windowNumber)")
 				return event
 			}
 		}

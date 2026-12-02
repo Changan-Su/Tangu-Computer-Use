@@ -3,6 +3,7 @@
 import type { PictureGrid, LookImage } from './vendor/outline.ts';
 import type { HelperActResult, PlatformActRequest } from './vendor/platform/types.ts';
 import { currentOverlayRunId } from './overlayState.ts';
+import { textFieldRefusedInput } from './actOutcome.ts';
 
 interface WindowIdentity { pid: number; windowId: number }
 interface Point { x: number; y: number }
@@ -126,7 +127,7 @@ export async function guardDraftSubmission(window: WindowIdentity, image: LookIm
     drafts.set(id, [...others.slice(-7), {caret, expires: Date.now() + draftLifetime}]);
     if (drafts.size > 128) drafts.delete(drafts.keys().next().value!);
   }
-  const rejectedBeforeInput = (code: unknown) => ['stale_look','stale_ref','keyboard_window_changed','keyboard_window_unavailable',
+  const rejectedBeforeInput = (code: unknown) => textFieldRefusedInput(code) || ['stale_look','stale_ref','keyboard_window_changed','keyboard_window_unavailable',
     ...(typedAt ? ['unsafe_text_control','keyboard_field_changed','text_screenshot_changed','cancelled'] : [])].includes(String(code));
   const restore = () => {
     if (typedAt) { if (records.length) drafts.set(id, records); else drafts.delete(id); }

@@ -349,7 +349,7 @@ When a caller forbids foreground input, Windows refuses known activating WinForm
 
 macOS 上构建原生 helper 和插件后可运行 `npm run check:chrome-address`。脚本用独立 Chrome 配置、helper 和本机 HTTP 服务核对地址栏导航，慢响应与 HTTP 204 是否只提交一次，以及切换标签后的输入保护。
 
-在 macOS 上可用 `npm run check:background-text` 验证后台输入。测试用模拟聊天窗口和独立前台窗口检查实际草稿、焦点和误收键盘事件，需使用已获授权且协议匹配的 helper。
+在 macOS 上可用 `npm run check:background-text` 验证后台输入。测试使用已获授权且协议匹配的 helper，在原生输入框和自绘模拟聊天窗口检查中文、emoji、选区和实际按键数。独立前台窗口保留一段正在组字的拼音和模拟候选菜单，测试结束时检查候选能否继续提交、输入源是否一致，以及系统剪贴板的更改计数。
 
 已有两个桌面时可运行 `npm run check:mac-spaces`。Melody 把自己的测试窗口放到另一个桌面，脚本通过正式插件截图和双击，比对播放状态、桌面变化与目标进程激活通知。
 

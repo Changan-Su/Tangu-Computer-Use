@@ -6,10 +6,12 @@ enum MacosWireProtocol: Int {
 	case legacy = 23
 	case windowBoundInput = 24
 	case literalWindowText = 25
+	case committedWindowText = 26
 
 	init(request: [String: Any]) {
 		self = (request["protocolVersion"] as? Int).flatMap(Self.init(rawValue:)) ?? .legacy
 	}
 
 	var windowBoundKeys: Bool { self != .legacy }
+	var literalWindowKeys: Bool { rawValue >= Self.literalWindowText.rawValue }
 }

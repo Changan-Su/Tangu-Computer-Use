@@ -5,6 +5,10 @@ import { StaleResourceStateError } from './vendor/runtime.ts';
 
 type Outcome = ComputerUseOutcome['outcome'];
 type Reason = NonNullable<ComputerUseOutcome['reason']>;
+// The v26 helper emits these only while checking the field, before a text write or key event.
+export function textFieldRefusedInput(code: unknown): boolean {
+  return code === 'protected_text_field' || code === 'unwritable_text_field' || code === 'keyboard_selection_changed';
+}
 interface Call {
   count: number;
   steps: Outcome[];
@@ -15,7 +19,7 @@ const active = new AsyncLocalStorage<Call>();
 
 function reasonFor(code: unknown): Reason | undefined {
   switch (code) {
-    case 'keyboard_window_changed': case 'keyboard_field_changed': case 'foreground_required': return 'focus_changed';
+    case 'keyboard_window_changed': case 'keyboard_field_changed': case 'keyboard_selection_changed': case 'foreground_required': return 'focus_changed';
     case 'stale_look': case 'stale_ref': case 'text_screenshot_changed': return 'stale_state';
     case 'unsafe_text_control': return 'unsafe_text';
     case 'cancelled': return 'cancelled';
@@ -57,9 +61,10 @@ export function finishNativeStep(step: NativeStep, macBatch = false): void {
   const performed = step.performed;
   if (performed?.inputDispatch === 'none') return finishActStep('not_sent');
   if (performed?.inputDispatch === 'unknown') return finishActStep('unknown');
+  if (!performed && textFieldRefusedInput(code)) return finishActStep('not_sent');
   // The Mac batch helper stops at this item if its cached look or element is missing before input.
   if (macBatch && !performed && step.outcome === 'didnt' && (code === 'stale_look' || code === 'stale_ref')) return finishActStep('not_sent');
-  // A coordinate-bound literal insert emits one key pair per scalar and makes no focus change.
+  // Empty coordinate-bound text does not dispatch input.
   if (call.pending === 'empty_window_text' && !step.error && performed?.delivery === 'pid' && performed.grounding === 'coordinates') return finishActStep('not_sent');
   if (code === 'partial_text_input') return finishActStep('partial');
   if (step.strategy === 'wait' || performed?.delivery === 'none') return finishActStep('not_sent');
@@ -108,8 +113,9 @@ export async function withActOutcome<T>(name: string, context: ToolContext, exec
     if (reason) call.reason = reason;
     if (error instanceof StaleResourceStateError) call.reason = 'stale_state';
     if (code === 'partial_text_input') call.steps.push('partial');
-    // The v25 exact-window literal path reports partial_text_input after the first scalar.
-    // These guards can therefore prove zero characters only on that particular request.
+    if (textFieldRefusedInput(code)) call.pending = undefined;
+    // Exact-window text reports partial_text_input if it already posted any text.
+    // These pre-dispatch guards prove zero characters only on that particular request.
     if ((call.pending === 'window_text' || call.pending === 'empty_window_text') && ['unsafe_text_control', 'text_screenshot_changed', 'keyboard_field_changed',
       'keyboard_window_changed', 'stale_look', 'cancelled'].includes(code as string)) call.pending = undefined;
     throw error;

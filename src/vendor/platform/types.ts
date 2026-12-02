@@ -103,6 +103,7 @@ export interface HelperActPerformed {
 	/** Free-form diagnostic naming the platform's delta mechanism. */
 	deltaSource?: string;
 	selectionGrounding?: "ax" | "keyboard";
+	textMethod?: "ax-selected-text" | "window-unicode";
 	transaction?: boolean;
 	actionCount?: number;
 	activated?: boolean;

@@ -168,7 +168,7 @@ try {
     assert.equal(clickReceipt(fixture.target)?.phase, 'background', 'repaint keeps the repeat guard');
     assert.match(clicked.content[0].text, /intended caret/);
     const successor = clicked.details.capture.stateId;
-    await assert.rejects(act(successor, [{ ...type, text: 'line 1\nline 2' }]), /No input sent/);
+    await assert.rejects(act(successor, [{ ...type, text: 'draft\u001b' }]), /No input sent/);
     const draft = await act(successor, [{ ...type, text: '草稿🌸 Sakura' }]);
     assert.deepEqual(fixture.requests.map(r => [r.action, r.target, r.params.delivery]), [
       ['click', { x: click.x, y: click.y }, 'pid'], ['typeText', { x: click.x, y: click.y }, 'pid'],
@@ -260,7 +260,9 @@ try {
       const {root,stateId} = await observe('test.local','pixels');
       const fresh = async () => (await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx)).details.capture.stateId;
       const select = await act(stateId, [edit]);
+      fixture.replies = [{outcome:'worked',performed:{delivery:'ax',grounding:'description',textMethod:'ax-selected-text'}}];
       const draft = await act(select.details.capture.stateId, [type]);
+      assert.equal(draft.details.execution.steps[0].delivery, 'ax');
       const pending = await act(draft.details.capture.stateId, [submit]);
       assert.equal(pending.details.execution.outcome, 'unknown');
       assert.deepEqual(fixture.requests.map(r => r.action), ['click','typeText','click']);
@@ -402,8 +404,17 @@ try {
     assert.doesNotMatch(resultWithNote, new RegExp(observedFacts));
     assert.doesNotMatch(JSON.stringify(fixture.requests.at(-1)), new RegExp(observedFacts));
     checkReceipt('confirmed');
+    for (const [delivery,textMethod] of [['ax','ax-selected-text'],['pid','window-unicode']]) {
+      fixture.replies = [reply('unknown', {performed:{delivery,grounding:'coordinates',textMethod}})];
+      const response = await invoke(await observed(), [key, {action:'keypress',keys:['Return'],x:14,y:22}]);
+      assert.deepEqual(fixture.requests.map(r => r.action), ['typeText']);
+      assert.match(response, /inspect the draft/i);
+      checkReceipt('partial');
+    }
     for (const [result, expected] of [
       [reply('worked'), 'confirmed'], [reply('unknown'), 'sent_unverified'],
+      [reply('worked', {performed:{delivery:'ax',grounding:'description',textMethod:'ax-selected-text'}}), 'confirmed'],
+      [reply('unknown', {performed:{delivery:'ax',grounding:'description',textMethod:'ax-selected-text'}}), 'sent_unverified'],
       [reply('didnt'), 'sent_unverified'], [{outcome:'unknown'}, 'unknown'],
       [reply('worked', {performed:{delivery:'none',verification:'document_already_open'}}), 'not_sent'],
     ]) {
@@ -422,10 +433,19 @@ try {
     }
     await assert.rejects(invoke(await observed(), [type]), /focus/);
     checkReceipt('not_sent', 'focus_changed');
-    await assert.rejects(invoke(await observed(), [{...key,text:'private\nmessage'}]), /control characters/);
+    const multiline = {...key,text:'第一行\n第二行'};
+    fixture.replies = [reply('worked', {performed:{delivery:'ax',grounding:'description',textMethod:'ax-selected-text'}})];
+    await invoke(await observed(), [multiline]);
+    assert.equal(fixture.requests.at(-1).params.text, multiline.text);
+    checkReceipt('confirmed');
+    fixture.replies = [Object.assign(new Error('opaque field rejects control characters'), {code:'unsafe_text_control'})];
+    await assert.rejects(invoke(await observed(), [multiline]), /control characters/);
     checkReceipt('not_sent', 'unsafe_text');
     for (const [code,outcome,reason] of [
       ['partial_text_input','partial',undefined], ['keyboard_field_changed','not_sent','focus_changed'],
+      ['protected_text_field','not_sent',undefined], ['unwritable_text_field','not_sent',undefined],
+      ['keyboard_selection_changed','not_sent','focus_changed'],
+      ['text_delivery_uncertain','unknown',undefined],
       ['transport_lost','unknown',undefined],
     ]) {
       fixture.replies = [nativeError(code)];

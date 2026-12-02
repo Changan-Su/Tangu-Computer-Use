@@ -2259,7 +2259,9 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 			const outcome = backgroundPointerOutcome({ ...step, rootDelta: result.rootDelta, performed: { ...step.performed, deltaSource: result.performed?.deltaSource } }, target.pid);
 			if (step.outcome !== outcome) step.outcome = result.outcome = outcome;
 		}
-		const execution = aggregateExecutions(result.steps.map((step) => executionTraceFromAct(step, "ax_only")));
+		const traces = result.steps.map((step) => executionTraceFromAct(step, "ax_only"));
+		if (traces.length < requests.length) pauseAfterUnverifiedText(traces[traces.length - 1]);
+		const execution = aggregateExecutions(traces);
 		for (const [index, step] of result.steps.entries()) {
 			if (requests[index]) beginActDispatch(nativeDispatchKind(requests[index]));
 			finishNativeStep(step, currentPlatformBackend.name === "macos");
@@ -2283,11 +2285,22 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 		const step = await dispatchUiAction(action, target, look, headless, actionState, signal, pressedInCall);
 		steps.push(step);
 		finishNativeStep(step);
+		if (index + 1 < actions.length && pauseAfterUnverifiedText(step)) {
+			const execution = aggregateExecutions(steps);
+			execution.stoppedAt = index;
+			return execution;
+		}
 		// A partially delivered gesture can remain unknown while its release
 		// failed. Its error must halt the sequence before any later input.
 		if (step.outcome === "didnt" || step.error) break;
 	}
 	return aggregateExecutions(steps);
+}
+
+function pauseAfterUnverifiedText(step: ExecutionTrace): boolean {
+	if (!step.performed?.textMethod || step.outcome !== "unknown") return false;
+	step.recoveryHint = "Inspect the draft in the returned window before submitting or editing again. The remaining actions were skipped.";
+	return true;
 }
 
 function aggregateExecutions(steps: ExecutionTrace[]): ExecutionTrace {
@@ -2530,9 +2543,9 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			input = { ...action, x: point.x, y: point.y };
 		}
 		if (currentPlatformBackend.name === "macos" && !nativeChrome && input.action === "typeText" && input.x !== undefined
-			&& /[\x00-\x1f\x7f-\x9f\u2028\u2029\uf700-\uf8ff]/u.test(input.text ?? "")) {
+			&& /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\uf700-\uf8ff]/u.test(input.text ?? "")) {
 			actReason("unsafe_text");
-			throw new Error("No input sent. This window can interpret control characters as commands. Enter a single-line draft or use setText on a writable text control.");
+			throw new Error("No input sent. This window can interpret control characters as commands.");
 		}
 		if ((action.action === "typeText" || action.action === "keypress") && action.x !== undefined && action.y !== undefined) {
 			ensurePointIsInLookImage(action.x, action.y, look);

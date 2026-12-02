@@ -362,14 +362,20 @@ Accessibility/Screen-Recording (TCC) grants to them.
 > stays put, everything else goes to `~/Applications` (no admin needed). Users whose `/Applications`
 > is not writable will be asked to re-grant TCC once, because the path moved.
 
-**macOS helper protocol.** The current client requests protocol 25. The daemon selects
+**macOS helper protocol.** The current client requests protocol 26. The daemon selects
 `MacosWireProtocol` for each request, including diagnostics. Protocol 23 clients send no
 version, and protocol 24 introduced exact window-bound keys. For protocol 25, background
 `typeText` bound to a screenshot window sends Unicode text at the existing caret. It
 checks the target window before each scalar, rejects control characters before typing,
-and reports partial delivery if the window changes mid-draft. Key combinations remain
+and reports partial delivery if the window changes mid-draft.
+
+Protocol 26 inserts a complete draft at the focused control's caret or over its selection
+using writable `AXSelectedText`. It verifies the inserted UTF-16 range when the control
+exposes it. A custom editor without that attribute can receive window-bound Unicode
+events in bounded chunks. The target application determines whether those
+events insert text. Neither path uses the system clipboard. Key combinations remain
 separate actions. Run `npm run check:helper-protocol` for negotiation and
-`node scripts/background-text.check.mjs` on macOS for the covered chat and native field.
+`npm run check:background-text` on macOS for the covered chat and native field.
 
 Keep `native/macos/wire_protocol.swift` and `HELPER_PROTOCOL_VERSION` in
 `src/vendor/platform/macos/helper.ts` in sync when native behavior changes.

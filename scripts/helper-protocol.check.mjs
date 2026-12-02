@@ -24,6 +24,7 @@ try {
         ["cmd": "diagnostics", "protocolVersion": ${runtimeProtocolVersion()}],
         ["cmd": "act", "protocolVersion": ${runtimeProtocolVersion()}],
         ["cmd": "actBatch", "protocolVersion": ${runtimeProtocolVersion()}],
+        ["cmd": "act", "protocolVersion": 25],
         ["cmd": "act", "protocolVersion": 24], ["cmd": "diagnostics", "protocolVersion": 24],
         ["cmd": "act", "protocolVersion": 23]
     ]
@@ -35,8 +36,8 @@ try {
   execFileSync('xcrun', ['swiftc', '-module-cache-path', path.join(dir, 'cache'),
     'native/macos/wire_protocol.swift', probe, '-o', binary], { stdio: 'inherit' });
   const result = execFileSync(binary, { encoding: 'utf8' }).trim().split('\n');
-  assert.deepEqual(result, ['23:false', '23:false', '23:false', '25:true', '25:true', '25:true', '24:true', '24:true', '23:false']);
-  console.log('PASS protocols 23, 24 and 25 negotiate per request');
+  assert.deepEqual(result, ['23:false', '23:false', '23:false', '26:true', '26:true', '26:true', '25:true', '24:true', '24:true', '23:false']);
+  console.log('PASS protocols 23 through 26 negotiate per request');
 
   // Run the real client packet and version check against an in-memory transport.
   const clientModule = path.join(dir, 'client.mjs');
@@ -70,7 +71,7 @@ try {
     }],
   });
   const { MacosHelperClient, fixture } = await import(pathToFileURL(clientModule).href);
-  for (const version of [23, 24]) {
+  for (const version of [23, 24, 25]) {
     fixture.version = version;
     const client = new MacosHelperClient();
     const repair = [];
@@ -82,7 +83,7 @@ try {
     assert.equal((await client.ensureProtocol()).protocolVersion, runtimeProtocolVersion());
     assert.deepEqual(repair, ['install', 'restart'], 'a negotiated daemon stays running');
   }
-  console.log('PASS protocol 25 client repairs v23/v24 installs and keeps a compatible daemon running');
+  console.log('PASS protocol 26 client repairs older installs and keeps a compatible daemon running');
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
