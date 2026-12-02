@@ -53,7 +53,8 @@ try {
               isBrowserApp: (_app, id) => id === 'com.google.Chrome',
               isChromeFamilyApp: () => false,
               listApps: async () => [{ ...target, isFrontmost: fixture.front.pid === target.pid }],
-              listRoots: async () => [target],
+              listRoots: async () => fixture.sheet ? [target, fixture.sheet] : [target],
+              waitFor: async request => fixture.semanticWait(request),
               getFrontmost: async () => fixture.front,
               activateWindow: async (request) => {
                 fixture.activations.push(request);
@@ -92,7 +93,9 @@ try {
   const click = { action: 'click', x: 12, y: 20 };
   const type = { action: 'typeText', text: 'Example' };
   const failures = [];
+  let casesRun = 0;
   async function check(name, test) {
+    casesRun++;
     try { await withOverlayRun(name, test); console.log('PASS ' + name); }
     catch (error) { failures.push(error); console.error('FAIL ' + name, error); }
   }
@@ -143,10 +146,37 @@ try {
       await assert.rejects(executeWaitFor('', {stateId:id, text:'x', visualChange:true}, undefined, undefined, pctx), /separate wait/i);
       assert.deepEqual(fixture.requests, []);
       assert.deepEqual(fixture.activations, []);
+      const staleWait = assert.rejects(wait(id, 2500), /stale/i);
+      await new Promise(resolve => setTimeout(resolve, 30));
+      await act(id, [{action:'click', x:1, y:1}]);
+      await staleWait;
     } finally {
       delete fixture.waitImage;
       delete fixture.capturedWindow;
       delete fixture.hideImage;
+    }
+  });
+
+  await check('semantic wait assigns fresh refs when a different modal window appears during the wait', async () => {
+    const { stateId } = await observe('test.local', 'semantic');
+    try {
+      fixture.semanticWait = async request => {
+        assert.equal(request.windowId, fixture.target.windowId);
+        fixture.sheet = { ...fixture.target, windowId: 99, rootRef: 'cgwindow:23:99', title: 'Choose file',
+          kind: 'sheet', isModal: true, isFocused: true, isMinimized: false, zOrder: 0 };
+        fixture.capturedWindow = fixture.sheet;
+        fixture.outline = { role: 'AXWindow', title: 'Choose file', children: [{ role:'AXButton', title:'Open' }] };
+        return { found: true };
+      };
+      const result = await executeWaitFor('', {stateId, text:'Choose file', timeoutMs:250}, undefined, undefined, pctx);
+      assert.equal(result.details.outline.root.title, 'Choose file');
+      assert.equal(result.details.outline.root.ref, '@e1');
+      assert.equal(result.details.outline.root.children[0].ref, '@e2');
+    } finally {
+      delete fixture.sheet;
+      delete fixture.capturedWindow;
+      delete fixture.semanticWait;
+      delete fixture.outline;
     }
   });
 
@@ -556,7 +586,7 @@ try {
     assert.deepEqual(receipts, []);
   });
 
-  console.log(`${9 - failures.length} passed, ${failures.length} failed`);
+  console.log(`${casesRun - failures.length} passed, ${failures.length} failed`);
   if (failures.length) process.exitCode = 1;
 } finally {
   rmSync(dir, { recursive: true, force: true });

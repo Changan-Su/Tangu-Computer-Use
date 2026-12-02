@@ -1027,16 +1027,16 @@ function noteWindowForTarget(target: ResolvedTarget | CurrentTarget, look?: Look
 
 async function captureCurrentTarget(signal?: AbortSignal, readText: "auto" | "always" | "never" = "auto", maxDimension = AUTO_IMAGE_MAX_DIMENSION, targetOverride?: ResolvedTarget, includeImage = true): Promise<CaptureResult> {
 	const state = operationState();
+	const previousTarget = state.currentTarget;
 	let target = targetOverride ?? await resolveCurrentTarget(signal);
 	target = await ensureTargetWindowId(target, signal);
 	const look = await performLook(target, state.pixelsOnly ? { maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION, readText: "never", includeImage: true } : { maxDimension, readText, includeImage }, signal);
-	return adoptWindowCapture(target, look);
+	return adoptWindowCapture(target, look, previousTarget);
 }
 
-function adoptWindowCapture(target: ResolvedTarget, look: LookResponse): CaptureResult {
+function adoptWindowCapture(target: ResolvedTarget, look: LookResponse, baseTarget: CurrentTarget | undefined): CaptureResult {
 	const state = operationState();
 	const baseOutline = state.currentOutline;
-	const baseTarget = state.currentTarget;
 	const outline = stabilizeRefs(baseTarget && sameRootIdentity(baseTarget, target) ? baseOutline : undefined, look.parsedOutline!);
 	look.parsedOutline = outline;
 	look.outline = outline.root;
@@ -1074,7 +1074,7 @@ function screenshotClickHint(result: CaptureResult): string {
 	if (changed !== false) return "";
 	const x = Math.round(receipt.point.x * image.width);
 	const y = Math.round(receipt.point.y * image.height);
-	return ` The last click at (${x}, ${y}) has no visible result. For reversible navigation, retry once on a visibly distinct part of the target, such as the text on its other line or its icon. Avoid nudging the same spot. If loading is visible, wait for the screen to change.`;
+	return ` The screen looks unchanged after the last click at (${x}, ${y}). For reversible navigation, try a visibly distinct part of the target once: aim inside a word or icon, away from the gap between lines. If a corrected click also missed, inspect the area with observe_ui in pixels mode and magnify before acting again. If loading is visible, use wait_for with visualChange:true.`;
 }
 
 async function buildToolResult(
@@ -1912,6 +1912,7 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 			const sample = (await resourceScheduler.readAt(key, epoch, async () => {
 				throwIfAborted(budget);
 				const current = await resolveCurrentTarget(budget);
+				throwIfAborted(budget);
 				if (current.pid !== target.pid || (target.windowId > 0 ? current.windowId !== target.windowId : current.nativeWindowRef !== target.nativeWindowRef)) {
 					throw new Error("The observed window changed. Observe the desired root again.");
 				}
@@ -1950,7 +1951,7 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 		budget.removeEventListener("abort", abortWait);
 	}
 	if (!latest || resourceScheduler.epoch(key) !== epoch) throw new Error("The observation is stale. Observe the target window again.");
-	const result = await buildToolResult("wait_for", "", adoptWindowCapture(latest.target, latest.look), executionTrace("wait", "stealth"), signal, "always");
+	const result = await buildToolResult("wait_for", "", adoptWindowCapture(latest.target, latest.look, target), executionTrace("wait", "stealth"), signal, "always");
 	const timedOut = deadline.aborted;
 	const text = timedOut ? `No visible change observed within ${timeoutMs}ms.` : "The window image changed.";
 	result.content.unshift({ type: "text", text: text + " Inspect the returned screenshot to verify the task result. No input was sent." });
