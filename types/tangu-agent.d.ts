@@ -32,7 +32,14 @@ export interface DeskPresentSpec {
   note?: string;
 }
 
+export interface ComputerUseOutcome {
+  version: 1;
+  outcome: 'not_sent' | 'sent_unverified' | 'confirmed' | 'partial' | 'unknown';
+  reason?: 'focus_changed' | 'stale_state' | 'policy' | 'helper_unavailable' | 'unsafe_text' | 'cancelled';
+}
+
 export interface ToolContext {
+  reportComputerUseOutcome?: (receipt: ComputerUseOutcome) => void;
   userId: string;
   sessionId: string;
   appId: string;

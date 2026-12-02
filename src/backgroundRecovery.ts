@@ -1,7 +1,9 @@
 // Track the last unresolved pointer action for each run and exact window. A fresh observation can change resolution, so compare
 // window-relative coordinates. A different window has its own independent history.
-import type { PictureGrid } from './vendor/outline.ts';
+import type { PictureGrid, LookImage } from './vendor/outline.ts';
+import type { HelperActResult, PlatformActRequest } from './vendor/platform/types.ts';
 import { currentOverlayRunId } from './overlayState.ts';
+import { textFieldRefusedInput } from './actOutcome.ts';
 
 interface WindowIdentity { pid: number; windowId: number }
 interface Point { x: number; y: number }
@@ -41,4 +43,120 @@ export function rememberClick(window: WindowIdentity, point: Point, picture: Pic
   receipts.delete(id);
   receipts.set(id, { pid: window.pid, windowId: window.windowId, point, picture, verifiedWindow, retries, phase: 'background', expires: Date.now() + 120_000 });
   if (receipts.size > 128) receipts.delete(receipts.keys().next().value!);
+}
+
+
+interface Draft {
+  caret: Point;
+  attempt?: { button?: Point; acknowledged: boolean; otherField?: Point };
+  expires: number;
+}
+const drafts = new Map<string, Draft[]>();
+const draftLifetime = 30 * 60_000;
+
+function activeDrafts(id: string): Draft[] {
+  const live = drafts.get(id)?.filter(draft => draft.expires > Date.now()) ?? [];
+  if (!live.length) drafts.delete(id);
+  return live;
+}
+
+// Fractions of the window keep the same regions after a capture-scale change. On an opaque canvas,
+// a separate control along the editing row is a possible submit. The first attempt is always allowed.
+function sameRow(a: Point, b: Point): boolean { return Math.abs(a.y - b.y) <= 0.08; }
+function besideCaret(caret: Point, click: Point): boolean { return sameRow(caret, click) && Math.abs(click.x - caret.x) >= 0.12; }
+function nearButton(a: Point, b: Point): boolean { return Math.abs(a.x - b.x) <= 0.02 && Math.abs(a.y - b.y) <= 0.025; }
+
+function replayedClick(draft: Draft, click: Point): boolean {
+  return draft.attempt?.button ? nearButton(draft.attempt.button, click) : besideCaret(draft.caret, click);
+}
+function duplicateDraftAttempt(draft: Draft): Error {
+  const receipt = draft.attempt?.acknowledged
+    ? 'The previous possible submission was dispatched and remains unconfirmed.'
+    : 'The previous possible submission reached the helper and its delivery is uncertain.';
+  return recoveryExhausted(receipt + ' No repeat input was sent. Observe this window once in place and report the visible result or uncertainty.');
+}
+
+export function checkDraftRecovery(window: WindowIdentity, pointer?: Point): void {
+  const id = receiptKey(window);
+  const pending = id && activeDrafts(id).find(d => d.attempt && (!pointer || replayedClick(d, pointer) || nearButton(d.caret, pointer)));
+  if (pending) throw duplicateDraftAttempt(pending);
+}
+
+/** Immediately before native dispatch, under the window write lock. Retain only points and receipt flags. */
+export async function guardDraftSubmission(window: WindowIdentity, image: LookImage, screenshotOnly: boolean,
+  requests: PlatformActRequest[], dispatch: () => Promise<HelperActResult>): Promise<HelperActResult> {
+  const id = receiptKey(window);
+  if (!id) return dispatch();
+  const records = activeDrafts(id);
+  const latest = records.at(-1);
+  let candidate: Draft['attempt'];
+  let typedAt: Point | undefined;
+  let clickedAt: Point | undefined;
+  for (const input of requests) {
+    const point = 'x' in input.target ? {x: input.target.x / image.width, y: input.target.y / image.height} : undefined;
+    const click = input.action === 'click' && (!input.params.button || input.params.button === 'left');
+    const enter = input.action === 'keypress' && input.params.keys.length === 1 && /^(return|enter)$/i.test(input.params.keys[0].trim());
+    for (const draft of records) {
+      if (!draft.attempt) continue;
+      if (click && point && replayedClick(draft, point)) throw duplicateDraftAttempt(draft);
+      if (enter) {
+        // Coordinates bind keys to a window, not a field. Require a focus receipt or a newer
+        // literal edit in the other input area; neither a click nor a repaint proves a focus change.
+        const focused = draft.attempt.otherField;
+        const otherEdit = latest && latest !== draft && !latest.attempt;
+        const newEditPoint = otherEdit && (!point || (sameRow(latest.caret, draft.caret)
+          ? nearButton(latest.caret, point) : sameRow(latest.caret, point)));
+        if (!(focused && (!point || nearButton(focused, point))) && !newEditPoint) throw duplicateDraftAttempt(draft);
+      }
+    }
+    if (click && requests.length === 1) clickedAt = point;
+    if (!screenshotOnly || requests.length !== 1) continue;
+    if (input.action === 'typeText' && input.params.delivery === 'pid' && input.params.text.length && point) typedAt = point;
+    if (latest && !latest.attempt && (enter || (click && point && (input.params.clickCount ?? 1) === 1 && besideCaret(latest.caret, point)))) {
+      candidate = {button: click ? point : undefined, acknowledged: false};
+      latest.attempt = candidate; // Keep the attempt if the reply is lost after dispatch, including focused HID Return.
+      latest.expires = Date.now() + draftLifetime;
+    }
+  }
+  if (clickedAt) for (const draft of records) { if (draft.attempt) delete draft.attempt.otherField; }
+  // Input can already be visible when the transport loses the reply. Roll back only after a proven refusal.
+  if (typedAt) {
+    const caret = typedAt;
+    const others = records.filter(d => d.attempt && (!sameRow(d.caret, caret) || Math.abs(d.caret.x - caret.x) >= 0.12));
+    drafts.delete(id);
+    drafts.set(id, [...others.slice(-7), {caret, expires: Date.now() + draftLifetime}]);
+    if (drafts.size > 128) drafts.delete(drafts.keys().next().value!);
+  }
+  const rejectedBeforeInput = (code: unknown) => textFieldRefusedInput(code) || ['stale_look','stale_ref','keyboard_window_changed','keyboard_window_unavailable',
+    ...(typedAt ? ['unsafe_text_control','keyboard_field_changed','text_screenshot_changed','cancelled'] : [])].includes(String(code));
+  const restore = () => {
+    if (typedAt) { if (records.length) drafts.set(id, records); else drafts.delete(id); }
+    if (candidate && latest) delete latest.attempt;
+  };
+  let result: HelperActResult;
+  try { result = await dispatch(); }
+  catch (error) {
+    if (rejectedBeforeInput((error as {code?: unknown} | null)?.code)) restore();
+    throw error;
+  }
+  const step = result?.steps ? result.steps[0] : result;
+  const performed = step?.performed;
+  const delivery: string | undefined = performed?.delivery;
+  if (delivery === 'none' || (!performed && rejectedBeforeInput(step?.error?.code))) restore();
+  else if (candidate) candidate.acknowledged = (delivery === 'pid' || delivery === 'hid') && !!(performed?.grounding || performed?.verification);
+  // Selecting a search result can open another page in the same window. A confirmed click
+  // outside the editing row ends the unsubmitted edit; an existing possible send survives.
+  if (latest && !latest.attempt && clickedAt && !sameRow(latest.caret, clickedAt) && step?.outcome === 'worked' &&
+    !step.error && performed?.grounding === 'coordinates' && (delivery === 'pid' || delivery === 'hid') &&
+    !performed.focused && performed.verification !== 'pixels') {
+    const pending = records.filter(draft => draft.attempt);
+    if (pending.length) drafts.set(id, pending); else drafts.delete(id);
+  }
+  if (clickedAt && performed?.focused && !step?.error) {
+    for (const draft of records) {
+      if (draft.attempt && !sameRow(draft.caret, clickedAt)) draft.attempt.otherField = clickedAt;
+    }
+  }
+  if (result?.rootDelta?.some(delta => delta.change === 'closed' && delta.pid === window.pid && delta.ref === 'cgwindow:' + window.pid + ':' + window.windowId)) drafts.delete(id);
+  return result;
 }

@@ -27,7 +27,7 @@ struct Options {
 	var frame: NSRect?
 	var page: String?
 	var sent: String?
-	var behind = false, selftest = false, hold = false, popup = false
+	var behind = false, selftest = false, hold = false, popup = false, composeLetterS = false
 }
 
 let options: Options = {
@@ -47,6 +47,7 @@ let options: Options = {
 		case "--selftest": o.selftest = true
 		case "--hold": o.hold = true
 		case "--popup": o.popup = true
+		case "--compose-letter-s": o.composeLetterS = true
 		default: if i == 0 && !arg.hasPrefix("--") { o.statePath = arg }
 		}
 		i += 1
@@ -256,6 +257,7 @@ final class Canvas: NSView {
 	var contact: String?
 	var focus: Field?
 	var search = "", input = "", selectAll = false
+	var maxKeyPayloadUTF16 = 0
 	var drafts: [String: String] = [:]
 	var sent: [[String: Any]] = []
 	var listOffset: CGFloat = 0, msgOffset: CGFloat = 0
@@ -695,6 +697,14 @@ final class Canvas: NSView {
 		handleScroll(convert(event.locationInWindow, from: nil), dx: event.scrollingDeltaX * k, dy: event.scrollingDeltaY * k)
 	}
 	override func keyDown(with event: NSEvent) {
+		maxKeyPayloadUTF16 = max(maxKeyPayloadUTF16, event.characters?.utf16.count ?? 0)
+		// Stand-in for a composing input source that consumes a physical S keystroke.
+		// A literal text event carries its string independently of the S key on a US layout.
+		if options.composeLetterS && event.keyCode == 1 && event.charactersIgnoringModifiers?.lowercased() == "s" {
+			log("composition", "physical S")
+			changed()
+			return
+		}
 		handleKey(event.characters ?? "", ignoring: event.charactersIgnoringModifiers ?? "", code: event.keyCode, flags: event.modifierFlags)
 	}
 
@@ -926,7 +936,7 @@ final class Canvas: NSView {
 			"listed": listed,
 			"contacts": allNames + (options.popup ? popupGroups.map(\.name) : []),
 			"offsets": ["list": Double(listOffset), "messages": Double(msgOffset)],
-			"clicks": clicks, "doubleClicks": doubleClicks, "scrolls": scrolls, "keys": keys,
+			"clicks": clicks, "doubleClicks": doubleClicks, "scrolls": scrolls, "keys": keys, "maxKeyPayloadUTF16": maxKeyPayloadUTF16,
 			"window": ["x": Double(f.minX), "y": Double(ph - f.maxY), "w": Double(f.width), "h": Double(f.height)],
 			"content": ["w": Double(bounds.width), "h": Double(bounds.height)],
 			// layout:当前画面上看得见的条目(窗口坐标、左上角原点、点)。fullSizeContentView 下画布 = 整个窗口,

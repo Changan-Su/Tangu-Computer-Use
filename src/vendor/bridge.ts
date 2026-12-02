@@ -1,5 +1,6 @@
-import { clickReceipt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
-import { reportLaunchForeground } from "../overlayState.ts";
+import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
+import { clickReceipt, guardDraftSubmission, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
+import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
@@ -7,7 +8,7 @@ import { access } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AgentToolResult, AgentToolUpdateCallback, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { canRetryInForeground, isBackgroundPointer, keysFollow, needsFrontmostProbe, backgroundPointerOutcome, outcomeAfterCheck, outcomeAfterObservedValues, prepareAction, validateKeyboardTarget, targetIsFrontmost, type ActionState, type PreparedAction } from "./actions.ts";
+import { canRetryInForeground, followsFocus, isBackgroundPointer, keysFollow, needsFrontmostProbe, backgroundPointerOutcome, outcomeAfterCheck, outcomeAfterObservedValues, prepareAction, validateKeyboardTarget, targetIsFrontmost, type ActionState, type PreparedAction } from "./actions.ts";
 import { cdpClickForContext, cdpDragForContext, cdpEvaluateForContext, cdpKeypressForContext, cdpMouseForContext, cdpNavigateContext, cdpScrollForContext, cdpSnapshotForContext, cdpViewportForContext, cdpViewportStamp, cdpTabForWindow, cdpTypeFocusedForContext, cdpTypeForContext, disconnectCdp, listCdpPageContexts, type CdpConsoleEntry, type CdpPageSnapshot } from "./cdp.ts";
 import { getComputerUseConfig, isBrowserUseEnabled, isHeadlessMode, loadComputerUseConfig, operationConfig } from "./config.ts";
 import { applyWheelFix, wheelFix } from "../wheel.ts"; // Forsion patch, see UPSTREAM.md
@@ -58,6 +59,7 @@ interface ExecutionTrace {
 	actionCount?: number;
 	stoppedAt?: number;
 	recoveryHint?: string;
+	frameChange?: "changed" | "similar";
 	backgroundFirst?: boolean;
 	accessibilityPress?: boolean;
 	/** Forsion patch. This press showed no change in the page: "current_screenshot" after its window was brought forward, "no_screenshot" when it could not be. */
@@ -404,7 +406,7 @@ function executionTrace(
 function settleMsForExecution(execution: ExecutionTrace): number {
 	// Any deltaSource means the helper already awaited UI quiescence; the
 	// bridge must not double-pay with its own settle sleep.
-	if (execution.performed?.deltaSource) return 0;
+	if (execution.performed?.deltaSource || execution.steps?.at(-1)?.performed?.deltaSource) return 0;
 	if (execution.variant === "stealth") {
 		switch (execution.strategy) {
 			case "browser_open_location":
@@ -1036,6 +1038,7 @@ async function captureCurrentTarget(signal?: AbortSignal, readText: "auto" | "al
 
 	setCurrentTarget(target);
 	state.currentCapture = capture;
+	state.backgroundTextPoint = undefined;
 	state.currentStateTarget = { pid: target.pid, windowId: target.windowId, windowRef: target.windowRef };
 	state.currentLook = look;
 	state.currentOutline = outline;
@@ -1067,7 +1070,8 @@ async function buildToolResult(
 		if (!image?.jpegBase64) throw new Error("The target window did not supply a screenshot. Observe it again before acting.");
 		const opened = (execution.rootDelta ?? []).filter(delta => delta.change === "appeared" && delta.pid === result.target.pid && delta.ref);
 		const nextWindows = opened.map(delta => `New root: ${delta.kind} (${delta.ref}). Use observe_ui with this root and mode "pixels" to inspect its screenshot before another click.`);
-		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Use one action with the image coordinates. Check the next image for the outcome.` + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
+		const typing = state.backgroundTextPoint ? " If the intended caret is visible, send typeText alone with this stateId. The helper will type into this window in the background." : "";
+		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.` + typing + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
 		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64}],
 			details:{tool, pixelsOnly:true, root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
 				capture:{...result.capture, coordinateSpace:"window-relative-screenshot-pixels"}, view:"full", activation:result.activation,
@@ -1212,6 +1216,30 @@ function executionTraceFromAct(result: HelperActResult, policy = currentDelivery
 	});
 }
 
+function nativeDispatchKind(request: PlatformActRequest) {
+	if (currentPlatformBackend.name === "macos" && request.action === "typeText" && "x" in request.target &&
+		request.params.delivery === "pid" && request.expectedWindowId !== undefined) {
+		return request.params.text.length === 0 ? "empty_window_text" : "window_text";
+	}
+	return "dispatch";
+}
+
+function guardNativeDraft(requests: PlatformActRequest[], send: () => Promise<HelperActResult>): Promise<HelperActResult> {
+	const state = operationState();
+	const target = state.currentTarget;
+	const look = state.currentLook;
+	if (currentPlatformBackend.name !== "macos" || !target || target.bundleId === "com.google.Chrome" ||
+		!look?.image || !exactObservedWindow(look, target) || requests.some(r => r.pid !== target.pid || r.expectedWindowId !== target.windowId)) return send();
+	return guardDraftSubmission(target, look.image, !!state.pixelsOnly, requests, send);
+}
+
+function sendNativeAction(request: PlatformActRequest, options: { signal?: AbortSignal; timeoutMs?: number }): Promise<HelperActResult> {
+	return guardNativeDraft([request], () => {
+		beginActDispatch(nativeDispatchKind(request));
+		return currentPlatformBackend.act(request, options);
+	});
+}
+
 /**
  * A coordinate scroll about to go out as real wheel input (macOS). Two things first:
  * 1. Send a zero-distance wheel event to the same point. Measured with a smooth-scrolling mouse utility
@@ -1225,7 +1253,7 @@ function executionTraceFromAct(result: HelperActResult, policy = currentDelivery
 async function wheelAction(target: ResolvedTarget, action: NativePreparedAction, signal?: AbortSignal, policy: DeliveryPolicy = "foreground"): Promise<NativePreparedAction> {
 	if (currentPlatformBackend.name !== "macos" || action.action !== "scroll" || !("x" in action.target)) return action;
 	const primer: NativePreparedAction = { ...action, params: { scrollX: 0, scrollY: 0 } };
-	await currentPlatformBackend.act(helperActRequest(target, primer, policy), { signal, timeoutMs: COMMAND_TIMEOUT_MS }).catch(() => undefined);
+	await sendNativeAction(helperActRequest(target, primer, policy), { signal, timeoutMs: COMMAND_TIMEOUT_MS }).catch(() => undefined);
 	const fix = await wheelFix(target.pid);
 	const params = action.params as { scrollX: number; scrollY: number };
 	return { ...action, params: { scrollX: applyWheelFix(params.scrollX, fix), scrollY: applyWheelFix(params.scrollY, fix) } };
@@ -1335,12 +1363,12 @@ async function helperAct(
 	if (same && receipt?.phase === "background" && receipt.retries >= 2) {
 		if (strict || !receipt.verifiedWindow || receipt.repeatRefused) throw recoveryExhausted("No input sent. Repeated background click could not be verified. Stop and report the blocked step.");
 		receipt.repeatRefused = true;
-		throw new Error(`No input sent. This control has already been clicked twice without confirmation. If the requested change is absent, use ${recoveryCall} once, then inspect the new screenshot. Do not try more nearby coordinates.`);
+		throw new Error(`No input sent. This control has already been clicked twice without confirmation. For an attempted submission or a background-only task, stop and report the unresolved result. For reversible navigation, if switching windows is acceptable, use ${recoveryCall} once and inspect the new screenshot.`);
 	}
 	if (point && receipt?.phase === "foreground") {
 		receipt.phase = "blocked";
 		if (headless || !await targetHoldsFocus(target, signal)) throw new Error("No input sent. The recovered window lost focus. Stop and report the blocked step.");
-		const sent = checked(await currentPlatformBackend.act({ ...helperActRequest(target, action, "foreground"), recoveredWindow: target.windowId }, { signal, timeoutMs }));
+		const sent = checked(await sendNativeAction({ ...helperActRequest(target, action, "foreground"), recoveredWindow: target.windowId }, { signal, timeoutMs }));
 		const trace = executionTraceFromAct(sent, "foreground");
 		if (!trace.error) { receipt.phase = "sent"; receipt.point = point; receipt.picture = look.image?.grid; }
 		trace.backgroundFirst = true;
@@ -1366,7 +1394,7 @@ async function helperAct(
 	}
 	if ((action.usesCurrentFocus || (!macos && (action.needsForeground || repeatedPress))) && !headless) {
 		const sent = await wheelAction(target, action, signal);
-		const foreground = checked(await currentPlatformBackend.act(helperActRequest(target, sent, "foreground"), { signal, timeoutMs }));
+		const foreground = checked(await sendNativeAction(helperActRequest(target, sent, "foreground"), { signal, timeoutMs }));
 		if (repeatedPress && !inCall) pressedInCall?.set(pressKey!, "real");
 		const trace = executionTraceFromAct(foreground, "foreground");
 		trace.backgroundFirst = false;
@@ -1375,7 +1403,7 @@ async function helperAct(
 	try {
 		const initialPolicy = headless || accessibilityPress ? "ax_only" : "background";
 		const sent = pointer ? await wheelAction(target, action, signal, initialPolicy) : action;
-		const result = checked(await currentPlatformBackend.act(helperActRequest(target, sent, initialPolicy), { signal, timeoutMs }));
+		const result = checked(await sendNativeAction(helperActRequest(target, sent, initialPolicy), { signal, timeoutMs }));
 		if (accessibilityPress) { // only once the helper answered: a stale ref sent nothing
 			lastAccessibilityPress = pressKey;
 			if (!inCall) pressedInCall?.set(pressKey!, "accessibility");
@@ -1383,7 +1411,7 @@ async function helperAct(
 		if (pointer) result.outcome = backgroundPointerOutcome(result, target.pid);
 		if (!macos && !point && canRetryInForeground(action, result.outcome, headless)) {
 			const retry = pointer ? await wheelAction(target, action, signal) : action;
-			const foreground = checked(await currentPlatformBackend.act(helperActRequest(target, retry, "foreground"), { signal, timeoutMs }));
+			const foreground = checked(await sendNativeAction(helperActRequest(target, retry, "foreground"), { signal, timeoutMs }));
 			const trace = executionTraceFromAct(foreground, "foreground");
 			trace.backgroundFirst = true;
 			trace.escalatedToForeground = true;
@@ -1399,18 +1427,21 @@ async function helperAct(
 		if (point && !trace.error && (trace.outcome !== "worked" || (keysFollow && !await targetHoldsFocus(target, signal)))
 			&& (trace.delivery === "pid" || trace.delivery === "ax")
 			&& !trace.rootDelta?.some(delta => delta.change === "appeared" || delta.change === "closed")) {
-			const exact = look.window.windowId === target.windowId && (look.window.rootRef === `cgwindow:${target.pid}:${target.windowId}`
-				|| (look.window.metadata?.pairing as {confidence?: string} | undefined)?.confidence === "exact");
+			const exact = exactObservedWindow(look, target);
 			rememberClick(target, point, look.image?.grid, exact);
+			// An unrelated repaint cannot clear the repeat guard or justify raising the window.
+			if (operationState().pixelsOnly && target.isOnscreen && result.outcome === "worked" && !keysFollow) return trace;
 			trace.recoveryHint = !exact ? "The original window identity could not be verified. If the requested result is missing, stop the blocked step." : strict
 				? "If the requested change is absent after observing, stop and report the blocked step. Foreground input is unavailable for this operation."
-				: `If the requested change is absent on the successor screenshot, use ${recoveryCall} once. It can switch Spaces and shows Mini. Inspect the fresh image before clicking. If recovery fails, stop and report the blocked step.`;
+				: target.isOnscreen && !same
+				? "Check this window in place. If needed, use observe_ui on its root in pixels mode. A visible caret allows background typing. After Send or Submit, check once and report any remaining uncertainty."
+				: `After Send or Submit, or when the task must stay in the background, observe this root once in place and report any remaining uncertainty. For reversible navigation only, if the change is absent and switching windows is acceptable, use ${recoveryCall} once and inspect the fresh image. It can switch Spaces.`;
 		} else if (point) forgetClick(target);
 		return trace;
 	} catch (error) {
 		const code = (error as Error & { code?: string })?.code;
 		if (code !== "foreground_required" || headless || macos) throw error;
-		const foreground = checked(await currentPlatformBackend.act(helperActRequest(target, action, "foreground"), { signal, timeoutMs }));
+		const foreground = checked(await sendNativeAction(helperActRequest(target, action, "foreground"), { signal, timeoutMs }));
 		const trace = executionTraceFromAct(foreground, "foreground");
 		trace.backgroundFirst = true;
 		trace.escalatedToForeground = true;
@@ -1420,16 +1451,25 @@ async function helperAct(
 	}
 }
 
+function exactObservedWindow(look: LookResponse, target: CurrentTarget): boolean {
+	return target.windowId > 0 && look.window.windowId === target.windowId && (look.window.rootRef === `cgwindow:${target.pid}:${target.windowId}`
+		|| (look.window.metadata?.pairing as { confidence?: string } | undefined)?.confidence === "exact");
+}
+
 function helperActRequest(target: ResolvedTarget, action: NativePreparedAction, policy = currentDeliveryPolicy()): PlatformActRequest {
 	const look = currentLookOrThrow();
 	const delivery = nativeInputDelivery(policy);
-	const base = { lookId: look.lookId, pid: target.pid, target: action.target, policy };
+	const base = { lookId: look.lookId, pid: target.pid, target: action.target, policy,
+		...(currentPlatformBackend.name === "macos" && look.window.windowId > 0 ? { expectedWindowId: look.window.windowId } : {}),
+	};
 	return (() => {
 		switch (action.action) {
 			case "press":
 			case "click": return { ...base, action: action.action, params: { ...action.params, delivery } };
 			case "setText": return { ...base, action: action.action, params: { text: action.params.text, delivery } };
-			case "typeText": return { ...base, action: action.action, params: { text: action.params.text, delivery } };
+			case "typeText": return { ...base, action: action.action,
+				...(operationState().verifyTextScreenshot && "x" in action.target && delivery === "pid" ? { verifyTextScreenshot: true } : {}),
+				params: { text: action.params.text, delivery } };
 			case "keypress": return { ...base, action: action.action, params: { keys: action.params.keys, delivery } };
 			case "scroll": return { ...base, action: action.action, params: { scrollX: action.params.scrollX, scrollY: action.params.scrollY, delivery } };
 			case "drag": return { ...base, action: action.action, params: { path: action.params.path, delivery } };
@@ -1914,8 +1954,20 @@ function sameRootIdentity(a: CurrentTarget, b: CurrentTarget): boolean {
 	return normalizeText(a.windowTitle) === normalizeText(b.windowTitle);
 }
 
+const standardWindowButtons = new Set(["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]);
+
+// Some custom-drawn windows expose only their outer frame, OCR boxes and the standard window buttons.
+// Keep every other native role (including static text, editable fields and lazy web areas) in visual mode.
+function windowOnlyOutline(outline: Outline): boolean {
+	if (outline.root.role !== "AXWindow" || outline.root.truncated) return false;
+	return outline.nodes.every(node => node === outline.root || node.pictureOnly || standardWindowButtons.has(node.subrole)
+		|| (node.role === "AXGroup" && !node.truncated && !node.title && !node.description && !node.value &&
+			!node.actions.length && !node.canPress && !node.canFocus && !node.canSetValue &&
+			!node.canScroll && !node.canIncrement && !node.canDecrement && !node.isTextInput));
+}
+
 /** Side effects: captures/updates current target, capture state, look, and parsed outline. */
-async function performObserve(params: ObserveParams, signal?: AbortSignal): Promise<AgentToolResult<ComputerUseDetails | BrowserObservationDetails>> {
+async function performObserve(params: ObserveParams, signal?: AbortSignal, preserveNativeOutline = false): Promise<AgentToolResult<ComputerUseDetails | BrowserObservationDetails>> {
 	const requestedRoot = typeof params.root === "string" ? params.root : undefined;
 	if (requestedRoot && !/^@r\d+$/.test(requestedRoot)) throw new Error("observe_ui.root must be an exact @r ref issued by find_roots.");
 	const browserContextId = requestedRoot ? runtimeState.browserContextByRoot.get(requestedRoot) : undefined;
@@ -1983,6 +2035,10 @@ async function performObserve(params: ObserveParams, signal?: AbortSignal): Prom
 		throw new Error(
 			`Observation target drifted from the requested selection. Requested ${requestedTarget.appName} — ${requestedTarget.windowTitle}, captured ${captureResult.target.appName} — ${captureResult.target.windowTitle}. Call observe_ui again or specify a more exact window title.`,
 		);
+	}
+	if (!preserveNativeOutline && mode === "visual" && currentPlatformBackend.name === "macos" && captureResult.look.image?.jpegBase64 &&
+		!currentPlatformBackend.isBrowserApp(captureResult.target.appName, captureResult.target.bundleId) && windowOnlyOutline(captureResult.outline)) {
+		state.pixelsOnly = true;
 	}
 	const summary = `Observed ${mode} ${captureResult.target.windowRef ? `${captureResult.target.windowRef} ` : ""}${captureResult.target.appName} — ${captureResult.target.windowTitle}. Returned the latest outline state.`;
 	return await buildToolResult("observe_ui", summary, captureResult, executionTrace("look", "stealth"), signal, imageMode);
@@ -2155,11 +2211,14 @@ async function dispatchUiAction(action: UiAction, target: ResolvedTarget, look: 
 	const trace = await helperAct(target, prepared, headless, signal, pressedInCall, state.keysFollow);
 	const clickFocus = prepared.establishesFocus || (prepared.action === "click" && "x" in prepared.target);
 	if (!headless && currentPlatformBackend.name === "macos" && (action.action === "click" || action.action === "press")) {
-		state.currentFocus = clickFocus && !trace.error && trace.outcome !== "didnt" && target.isOnscreen
+		state.currentFocus = !!state.keysFollow && clickFocus && !trace.error && trace.outcome !== "didnt" && target.isOnscreen
 			&& (trace.delivery === "pid" || trace.delivery === "hid" || trace.delivery === "ax")
 			&& await targetHoldsFocus(target, signal);
 		if (state.keysFollow && !state.currentFocus && !trace.error) {
-			trace.error = { code: "foreground_required", message: "The click did not establish focus in the exact target window. No follow-up keyboard input was sent." };
+			trace.error = { code: "foreground_required", message: "The click did not establish foreground keyboard focus. No follow-up keyboard input was sent." };
+			if (target.isOnscreen && target.bundleId !== "com.google.Chrome" && exactObservedWindow(look, target)) {
+				trace.recoveryHint = "Inspect the successor screenshot. If the intended caret is visible, use its stateId and both x and y to direct text or keys to that window in the background. If you need an image, observe this root in pixels mode.";
+			}
 		}
 	} else if (!headless && clickFocus) {
 		state.currentFocus = true;
@@ -2178,16 +2237,20 @@ async function targetHoldsFocus(target: ResolvedTarget, signal?: AbortSignal): P
 	return await currentPlatformBackend.getFrontmost(signal, true).then((front) => targetIsFrontmost(front, target), () => false);
 }
 
-async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget, look: LookResponse, headless: boolean, signal?: AbortSignal): Promise<ExecutionTrace> {
+async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget, look: LookResponse, headless: boolean, signal?: AbortSignal, checkedFrontmost?: boolean): Promise<ExecutionTrace> {
 	// Strict-headless batches have one immutable delivery class. When foreground
 	// fallback is permitted, decide independently per action so a completed
 	// background prefix is never replayed as part of a foreground batch.
 	const singleMacClick = currentPlatformBackend.name === "macos" && actions.length === 1 && actions[0].action === "click" && actions[0].x !== undefined;
-	if (headless && currentPlatformBackend.actBatch && !singleMacClick) {
+	const batch = currentPlatformBackend.actBatch?.bind(currentPlatformBackend);
+	if (headless && batch && !singleMacClick) {
 		const actionState: ActionState = { currentFocus: false };
 		const requests = actions.map((action) => helperActRequest(target, scrollInPoints(prepareUiAction(action, actionState, look, true) as NativePreparedAction, target, look), "ax_only"));
 		const textLength = actions.reduce((sum, action) => sum + (action.text?.length ?? 0), 0);
-		const result = await currentPlatformBackend.actBatch(requests, { signal, timeoutMs: Math.max(COMMAND_TIMEOUT_MS, textLength * 25 + 6_000) });
+		const result = await guardNativeDraft(requests, () => {
+			beginActDispatch();
+			return batch(requests, { signal, timeoutMs: Math.max(COMMAND_TIMEOUT_MS, textLength * 25 + 6_000) });
+		});
 		if (!result.steps || result.steps.length === 0) throw new Error("Native action transaction returned no checked steps.");
 		// The helper collects window changes once per transaction. Only a single dispatched
 		// step can inherit that evidence without attributing another action's effect to it.
@@ -2196,7 +2259,13 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 			const outcome = backgroundPointerOutcome({ ...step, rootDelta: result.rootDelta, performed: { ...step.performed, deltaSource: result.performed?.deltaSource } }, target.pid);
 			if (step.outcome !== outcome) step.outcome = result.outcome = outcome;
 		}
-		const execution = aggregateExecutions(result.steps.map((step) => executionTraceFromAct(step, "ax_only")));
+		const traces = result.steps.map((step) => executionTraceFromAct(step, "ax_only"));
+		if (traces.length < requests.length) pauseAfterUnverifiedText(traces[traces.length - 1]);
+		const execution = aggregateExecutions(traces);
+		for (const [index, step] of result.steps.entries()) {
+			if (requests[index]) beginActDispatch(nativeDispatchKind(requests[index]));
+			finishNativeStep(step, currentPlatformBackend.name === "macos");
+		}
 		const batchTrace = executionTraceFromAct(result, "ax_only");
 		if (result.outcome !== "worked") execution.outcome = result.outcome;
 		execution.performed = result.performed;
@@ -2208,18 +2277,30 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 	// A keypress/typeText that names no target follows the focus. A click in this batch establishes it;
 	// a batch that starts with none (the click was in the previous act_ui call) may still follow it while
 	// the target window is frontmost. Probed live, never remembered: the user can switch apps between calls.
-	const frontmost = !headless && needsFrontmostProbe(actions) && await targetHoldsFocus(target, signal);
+	const frontmost = checkedFrontmost ?? (!headless && needsFrontmostProbe(actions) && await targetHoldsFocus(target, signal));
 	const actionState: ActionState = { currentFocus: false, frontmost };
 	const pressedInCall = new Map<string, "accessibility" | "real">(); // Forsion patch, see helperAct
 	for (const [index, action] of actions.entries()) {
 		actionState.keysFollow = keysFollow(actions, index);
 		const step = await dispatchUiAction(action, target, look, headless, actionState, signal, pressedInCall);
 		steps.push(step);
+		finishNativeStep(step);
+		if (index + 1 < actions.length && pauseAfterUnverifiedText(step)) {
+			const execution = aggregateExecutions(steps);
+			execution.stoppedAt = index;
+			return execution;
+		}
 		// A partially delivered gesture can remain unknown while its release
 		// failed. Its error must halt the sequence before any later input.
 		if (step.outcome === "didnt" || step.error) break;
 	}
 	return aggregateExecutions(steps);
+}
+
+function pauseAfterUnverifiedText(step: ExecutionTrace): boolean {
+	if (!step.performed?.textMethod || step.outcome !== "unknown") return false;
+	step.recoveryHint = "Inspect the draft in the returned window before submitting or editing again. The remaining actions were skipped.";
+	return true;
 }
 
 function aggregateExecutions(steps: ExecutionTrace[]): ExecutionTrace {
@@ -2416,6 +2497,27 @@ function solePressKey(actions: UiAction[], execution: ExecutionTrace, target: Re
 	return keys.size === 1 ? key : undefined;
 }
 
+// Pixel changes describe the window image. They cannot confirm a send or identify a focused field.
+function recordScreenshotFeedback(state: OperationState, before: LookResponse, after: CaptureResult, action: UiAction | undefined, execution: ExecutionTrace): void {
+	const image = before.image;
+	const next = after.look.image;
+	if (!image || !next || image.width !== next.width || image.height !== next.height || before.window.windowId !== after.look.window.windowId) return;
+	if (execution.outcome === "unknown") {
+		const changed = pictureChangedNear(image.grid, next.grid, { x: 0, y: 0, w: image.width, h: image.height }, 0);
+		if (changed !== undefined) execution.frameChange = changed ? "changed" : "similar";
+	}
+	// Only the successor of a plain click may reuse its point to route text.
+	// Native window binding verifies keyboard focus again at delivery.
+	const target = after.target;
+	if (currentPlatformBackend.name !== "macos" || target.bundleId === "com.google.Chrome" || !target.isOnscreen) return;
+	if (action?.action !== "click" || (action.button ?? "left") !== "left" || (action.clickCount ?? 1) !== 1 || action.x === undefined || action.y === undefined) return;
+	if (execution.error || execution.outcome === "didnt" || execution.rootDelta?.some(delta => delta.change === "appeared" || delta.change === "closed")) return;
+	const run = currentOverlayRunId();
+	if (run && exactObservedWindow(before, target) && exactObservedWindow(after.look, target)) {
+		state.backgroundTextPoint = { x: action.x, y: action.y, run };
+	}
+}
+
 async function performDesktopTransaction(params: ActParams, actions: UiAction[], signal?: AbortSignal): Promise<AgentToolResult<ComputerUseDetails | TerminalDesktopActionDetails>> {
 	const state = operationState();
 	state.currentImageMode = state.pixelsOnly ? "always" : "auto";
@@ -2434,6 +2536,17 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 	let precedingClick = false;
 	const dispatchedActions = actions.map((action) => {
 		validateKeyboardTarget(action);
+		const point = state.backgroundTextPoint;
+		let input = action;
+		if (action.action === "typeText" && followsFocus(action) && point && point.run === currentOverlayRunId()
+			&& target.isOnscreen && exactObservedWindow(look, target)) {
+			input = { ...action, x: point.x, y: point.y };
+		}
+		if (currentPlatformBackend.name === "macos" && !nativeChrome && input.action === "typeText" && input.x !== undefined
+			&& /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\uf700-\uf8ff]/u.test(input.text ?? "")) {
+			actReason("unsafe_text");
+			throw new Error("No input sent. This window can interpret control characters as commands.");
+		}
 		if ((action.action === "typeText" || action.action === "keypress") && action.x !== undefined && action.y !== undefined) {
 			ensurePointIsInLookImage(action.x, action.y, look);
 			if (nativeChrome) {
@@ -2446,24 +2559,33 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			}
 		}
 		if (action.action === "click" || action.action === "press") precedingClick = action.action === "click" && (action.button === undefined || action.button === "left");
-		return action;
+		return input;
 	});
+	state.verifyTextScreenshot = dispatchedActions.length === 1 && dispatchedActions[0].action === "typeText"
+		&& currentPlatformBackend.name === "macos" && !nativeChrome && !!look.image && exactObservedWindow(look, target);
 	const receipt = clickReceipt(target);
 	const snapshot = state.currentCapture!;
 	if (receipt?.phase === "foreground" && (!receipt.freshCapture ||
 		(snapshot.stateId !== receipt.freshCapture.stateId && snapshot.timestamp <= receipt.freshCapture.timestamp))) {
 		throw new Error("No input sent. Use the new screenshot stateId returned by foreground recovery, or observe the window again.");
 	}
+	// A targetless key rejected before any dispatch must leave the screenshot usable for
+	// the corrected call. The native guard still rechecks actual focus at delivery.
+	const headless = getComputerUseConfig().headless;
+	let checkedFrontmost: boolean | undefined;
+	if (currentPlatformBackend.name === "macos" && dispatchedActions.length === 1 && followsFocus(dispatchedActions[0])) {
+		checkedFrontmost = !headless && await targetHoldsFocus(target, signal);
+		prepareUiAction(dispatchedActions[0], { currentFocus: false, frontmost: checkedFrontmost }, look, headless);
+	}
 	const noteBefore = state.currentNote;
 	return await withWindowWriteLock(target, async () => {
-		const headless = getComputerUseConfig().headless;
 		const alreadyApplied = await earlierPressTookEffect(actions, target, look, baseView, signal);
 		if (alreadyApplied) return alreadyApplied;
 		// Kept for the next action only, and that is this one: forget it before anything is sent, so a failure further
 		// down cannot leave it standing while this action changes the page.
 		unconfirmedPress = undefined;
 		pressActedSince(actions, target, look, baseView);
-		const execution = await dispatchUiTransaction(dispatchedActions, target, look, headless, signal);
+		const execution = await dispatchUiTransaction(dispatchedActions, target, look, headless, signal, checkedFrontmost);
 		const executedActions = actions.slice(0, execution.actionCount ?? actions.length);
 		// Forsion patch, see UPSTREAM.md (pressBaseline). Before anything below can throw: the page as it was before the
 		// press this call just sent. A call that pressed something else among other actions leaves no baseline behind.
@@ -2516,6 +2638,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 					capture = next;
 					if (settled) break;
 				} while (Date.now() < deadline);
+				recordScreenshotFeedback(state, look, capture, executedActions[0], execution);
 			}
 			// Forsion patch, see UPSTREAM.md. A covered page takes an AXPress but stops reporting and repainting. The helper asks
 			// the page before each read (webFlush), which gets the tree back without touching the window, so this read normally
@@ -2619,7 +2742,9 @@ async function performBrowserTransaction(params: ActParams, actions: UiAction[],
 					throw new Error("The page or viewport moved since the screenshot. Observe again in visual mode before coordinate input.");
 				}
 				throwIfAborted(signal);
+				beginActDispatch();
 				let worked = false;
+				let dispatched = true;
 				if (action.action === "press" || (action.action === "click" && action.ref)) {
 					worked = await cdpClickForContext(contextId, target!.backendNodeId!, action.clickCount ?? 1);
 				} else if (action.action === "click") {
@@ -2629,12 +2754,16 @@ async function performBrowserTransaction(params: ActParams, actions: UiAction[],
 				else if (action.action === "typeText") worked = target?.backendNodeId
 					? await cdpTypeForContext(contextId, target.backendNodeId, action.text ?? "", false)
 					: await cdpTypeFocusedForContext(contextId, action.text ?? "");
-				else if (action.action === "keypress") worked = await cdpKeypressForContext(contextId, action.keys ?? [], target?.backendNodeId);
-				else if (action.action === "scroll") worked = await cdpScrollForContext(contextId, toFiniteNumber(action.scrollX, 0), toFiniteNumber(action.scrollY, 0), target?.backendNodeId, action.x !== undefined && action.y !== undefined ? {x:action.x, y:action.y} : undefined);
+				else if (action.action === "keypress") {
+					const keysDispatched = await cdpKeypressForContext(contextId, action.keys ?? [], target?.backendNodeId);
+					worked = keysDispatched !== undefined;
+					dispatched = keysDispatched === true;
+				} else if (action.action === "scroll") worked = await cdpScrollForContext(contextId, toFiniteNumber(action.scrollX, 0), toFiniteNumber(action.scrollY, 0), target?.backendNodeId, action.x !== undefined && action.y !== undefined ? {x:action.x, y:action.y} : undefined);
 				else if (action.action === "drag") worked = await cdpDragForContext(contextId, normalizeActionPath(action.path));
 				else if (action.action === "moveMouse") worked = await cdpMouseForContext(contextId, action.x!, action.y!, "mouseMoved");
 				if (!worked) throw new Error("The browser root became unavailable during the action transaction. Observe it again.");
-				completed++;
+				finishActStep(dispatched ? "sent_unverified" : "not_sent");
+				if (dispatched) completed++;
 			}
 		} catch (error) {
 			if (!completed) throw error;
@@ -2653,7 +2782,9 @@ async function performBrowserTransaction(params: ActParams, actions: UiAction[],
 				}
 				await sleep(100, signal);
 			} while (Date.now() < deadline);
-			throw new Error(`The browser action was delivered but its postcondition was not satisfied within ${condition.timeoutMs}ms.`);
+			throw new Error(completed
+				? `The browser action was delivered but its postcondition was not satisfied within ${condition.timeoutMs}ms.`
+				: `No browser input was sent and the postcondition was not satisfied within ${condition.timeoutMs}ms.`);
 		}
 		try {
 			const single = baseSnapshot.pixelsOnly && prepared.length === 1 ? prepared[0].action : undefined;
@@ -2685,6 +2816,7 @@ function validateActionTarget(action: UiAction): void {
 
 async function performAct(params: ActParams, signal?: AbortSignal): Promise<AgentToolResult<ComputerUseDetails | TerminalDesktopActionDetails | BrowserObservationDetails>> {
 	const actions = Array.isArray(params.actions) ? params.actions : [];
+	expectActSteps(actions.length);
 	if (actions.length === 0) throw new Error("act_ui.actions must contain at least one action.");
 	if (actions.length > 20) throw new Error("act_ui supports at most 20 actions per transaction.");
 	for (const action of actions) validateActionTarget(action);
@@ -2833,6 +2965,7 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 	const requestedStateId = outputRef ? undefined : trimOrUndefined((params as { stateId?: string } | undefined)?.stateId);
 	const stateRecord = requestedStateId ? savedStates.get(requestedStateId) : undefined;
 	if (requestedStateId && !stateRecord) {
+		actReason("stale_state");
 		throw new Error(`State '${requestedStateId}' is unavailable or was evicted. Observe the root again.`);
 	}
 	const operation = savedStates.hydrate(stateRecord);
@@ -2848,7 +2981,10 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 					&& runtimeState.browserContextByRoot.get((params as ObserveParams).root ?? "") === stateRecord.value.snapshot.contextId)) {
 				throw new Error("Screenshot-only browser state. Inspect the image or request another with observe_ui.");
 			}
-			if (!isBrowserUseEnabled()) throw new Error("Browser use is disabled in Computer Use settings.");
+			if (!isBrowserUseEnabled()) {
+				actReason("policy");
+				throw new Error("Browser use is disabled in Computer Use settings.");
+			}
 		} else if (surface === "desktop") {
 			await resourceScheduler.read("session-lifecycle", async () => await ensureReady(ctx, signal));
 		}
@@ -2884,6 +3020,8 @@ export const executeFind = makeToolExecutor("find_roots", performListWindows);
 export const executeReadText = makeToolExecutor("read_text", performReadText);
 export const executeWaitFor = makeToolExecutor("wait_for", performWaitFor);
 export const executeObserve = makeToolExecutor("observe_ui", performObserve);
+// Jev consumes native identity and outline metadata even for its own vision-grounded actions.
+export const executeObserveWithOutline = makeToolExecutor("observe_ui", (params: ObserveParams, signal?: AbortSignal) => performObserve(params, signal, true));
 export const executeSearchUi = makeToolExecutor("search_ui", performSearchUi);
 export const executeExpandUi = makeToolExecutor("expand_ui", performExpandUi);
 export const executeInspectUi = makeToolExecutor("inspect_ui", performInspectUi);

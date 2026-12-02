@@ -108,6 +108,15 @@ function helperAction(request: PlatformActRequest): Record<string, unknown> {
 	return { ...request, target: request.target.focus, params: { ...request.params, preserveFocus: true } };
 }
 
+// Older helpers used the same refused reply for zero AT-SPI actions and a false DoAction result.
+function normalizePressDispatch(request: PlatformActRequest, result: HelperActResult): HelperActResult {
+	if ((request.action === "press" || request.action === "click") &&
+		result.outcome === "didnt" && result.performed?.delivery === "ax" && !result.performed.inputDispatch) {
+		return { ...result, performed: { ...result.performed, inputDispatch: "unknown" } };
+	}
+	return result;
+}
+
 async function ensureReady(_ctx: unknown, state: PlatformReadyState, signal?: AbortSignal): Promise<PlatformReadyState> {
 	await linuxHelper.ensureInstalled(signal);
 	const diagnostics = await linuxHelper.command<any>("diagnostics", {}, { signal, timeoutMs: 5_000 });
@@ -162,10 +171,13 @@ export const linuxBackend: ComputerUsePlatformBackend = {
 		}, options));
 	},
 	async act(request: PlatformActRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<HelperActResult> {
-		return await linuxHelper.command("act", helperAction(request), options);
+		return normalizePressDispatch(request, await linuxHelper.command("act", helperAction(request), options));
 	},
 	async actBatch(requests: PlatformActRequest[], options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<HelperActResult> {
-		return await linuxHelper.command("actBatch", { actions: requests.map(helperAction) }, options);
+		const result = await linuxHelper.command<HelperActResult>("actBatch", { actions: requests.map(helperAction) }, options);
+		return result.steps
+			? { ...result, steps: result.steps.map((step, index) => requests[index] ? normalizePressDispatch(requests[index], step) : step) }
+			: result;
 	},
 	async readText(args: PlatformReadTextRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<PlatformReadTextResponse> {
 		return await linuxHelper.command("atspiReadText", { ...args }, options);

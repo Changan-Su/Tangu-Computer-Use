@@ -7,7 +7,7 @@
  *   layout [{kind, label, rect, partial?}] —— 当前画面上看得见的条目,窗口坐标(左上角原点、点),直接对应整窗截图
  *   events [{t, kind, detail}] —— 过程记录;catalog(Melody)/ contacts(Chatter)—— 答案表
  *
- * ⚠️安全:只用 `open -g -n` 后台启动(不抢前台),只按状态文件里的 pid 结束自己起的进程,绝不 pkill。
+ * 缺省用 `open -g -n` 后台启动。模拟前台用户的测试可显式传 foreground；结束进程只认夹具状态文件里的 pid。
  */
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -26,6 +26,7 @@ export const FIXTURES = {
   chatter: { source: 'scripts/vision-fixture/chatter.swift', name: 'ChatterFixture', bundleId: 'com.forsion.cu-fixture.chatter', size: { w: 900, h: 640 } },
   // pid-window 探针的盖窗(scripts/pid-window.probe.mjs):不是被测对象,盖在被测窗口上面、记下误落到自己身上的事件
   cover: { source: 'scripts/vision-fixture/cover.swift', name: 'CoverFixture', bundleId: 'com.forsion.cu-fixture.cover', size: { w: 600, h: 400 } },
+  composition: { source: 'scripts/vision-fixture/composition.swift', name: 'CompositionFixture', bundleId: 'com.forsion.cu-fixture.composition', size: { w: 480, h: 160 } },
   // first-click 检查的替身:视图不接受首击(AppKit 缺省),Chatter / Melody 都接受,测不到「点击被激活吞掉」
   firstmouse: { source: 'scripts/vision-fixture/firstmouse.swift', name: 'FirstClickFixture', bundleId: 'com.forsion.cu-fixture.firstclick', size: { w: 600, h: 400 } },
 }
@@ -110,11 +111,11 @@ export async function waitForState(statePath, predicate = () => true, { timeoutM
 }
 
 /**
- * 后台启动(`open -g -n`,不抢前台),等到第一帧画完(state.ready)再返回那时的状态。
+ * 缺省后台启动，foreground=true 时令新实例成为前台应用。等到第一帧画完(state.ready)再返回状态。
  * frame: {x,y,w,h} 或 [x,y,w,h],全局屏幕点、左上角原点(与 CGWindowList bounds 同一约定),指整个窗口。
  * page / play(Melody)/ sent(Chatter)只给截图校准用;behind = 窗口放到所有窗口后面(截图不受遮挡,不挡用户的屏幕)。
  */
-export async function launchFixture(app, statePath, { frame, page, play, sent, behind = false, args = [], timeoutMs = 10_000 } = {}) {
+export async function launchFixture(app, statePath, { frame, page, play, sent, behind = false, foreground = false, args = [], timeoutMs = 10_000 } = {}) {
   // 先删旧状态:否则上一个(可能已经死了的)实例留下的文件会被当成这次的,windowNumber 指向不存在的窗口
   fs.rmSync(statePath, { force: true })
   fs.mkdirSync(path.dirname(statePath), { recursive: true })
@@ -128,7 +129,8 @@ export async function launchFixture(app, statePath, { frame, page, play, sent, b
   if (otherSpace && !args.includes('--inactive-space')) argv.push('--inactive-space')
   if (otherSpace && process.env.TANGU_CU_FIXTURE_OTHER_SPACE === 'foreground-only') argv.push('--foreground-navigation')
   argv.push(...args)
-  await execFileP('open', ['-g', '-n', app, '--args', ...argv])
+  // A simulated foreground user must be activated in the exact new instance, not an earlier instance of the same bundle.
+  await execFileP('open', [...(foreground ? [] : ['-g']), '-n', app, '--args', ...argv])
   try {
     return await waitForState(statePath, (s) => s.ready && s.windowNumber > 0 && alive(s.pid), { timeoutMs })
   } catch (e) {

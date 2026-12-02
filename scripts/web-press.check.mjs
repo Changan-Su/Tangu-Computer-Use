@@ -235,7 +235,7 @@ try {
     assert.equal(clicks('save')[0].trusted, true)
     assert.equal(pressed.details.execution.steps?.[0]?.delivery ?? pressed.details.execution.delivery, 'ax')
     assert.equal(pressed.details.execution.steps?.[0]?.accessibilityPress ?? pressed.details.execution.accessibilityPress, true)
-    assert.match(bridge.executionNote(pressed.details), /press the same element again/, 'the model is not told what to do next')
+    assert.match(bridge.executionNote(pressed.details), /For reversible navigation only/, 'the recovery hint distinguishes navigation from submission')
     assert.ok(!(pressed.details.execution.steps?.[0]?.pressConfirmed ?? pressed.details.execution.pressConfirmed), 'only focus moved onto the button: that is not the press acting')
     assert.deepEqual(activations, [], 'the tree changed, so nothing should have come forward')
   })

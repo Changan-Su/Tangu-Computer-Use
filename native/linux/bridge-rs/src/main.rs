@@ -423,9 +423,7 @@ async fn act(state: &Arc<Mutex<HelperState>>, args: &Value) -> Result<Value, Pro
         match action {
             "press" | "click" => {
                 if let Ok(worked) = client.press(&node).await {
-                    return Ok(
-                        json!({"outcome":if worked{"worked"}else{"didnt"},"performed":semantic_performed()}),
-                    );
+                    return Ok(semantic_press_result(worked));
                 }
             }
             "setText" | "typeText" => {
@@ -798,6 +796,16 @@ async fn wait_for(state: &Arc<Mutex<HelperState>>, args: &Value) -> Result<Value
     Ok(json!({"found":false,"timedOut":true,"nodeCount":node_count}))
 }
 
+fn semantic_press_result(worked: Option<bool>) -> Value {
+    let mut performed = semantic_performed();
+    match worked {
+        None => performed["inputDispatch"] = json!("none"),
+        Some(false) => performed["inputDispatch"] = json!("unknown"),
+        Some(true) => {}
+    }
+    json!({ "outcome": if worked == Some(true) { "worked" } else { "didnt" }, "performed": performed })
+}
+
 fn semantic_performed() -> Value {
     json!({"grounding":"description","delivery":"ax","deltaSource":"snapshot"})
 }
@@ -905,6 +913,19 @@ mod tests {
             &None,
             &None
         ));
+    }
+
+    #[test]
+    fn semantic_press_reports_no_dispatch_only_when_no_action_was_selected() {
+        let absent = semantic_press_result(None);
+        assert_eq!(absent["outcome"], "didnt");
+        assert_eq!(absent["performed"]["inputDispatch"], "none");
+        let refused = semantic_press_result(Some(false));
+        assert_eq!(refused["outcome"], "didnt");
+        assert_eq!(refused["performed"]["inputDispatch"], "unknown");
+        let accepted = semantic_press_result(Some(true));
+        assert_eq!(accepted["outcome"], "worked");
+        assert!(accepted["performed"].get("inputDispatch").is_none());
     }
 
     #[test]

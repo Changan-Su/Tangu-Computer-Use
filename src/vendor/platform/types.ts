@@ -94,6 +94,7 @@ export interface PlatformFocusWindowResult {
 }
 
 export interface HelperActPerformed {
+	inputDispatch?: "none" | "unknown";
 	verification?: string;
 	grounding?: "description" | "coordinates" | "keyboard-events";
 	/** `ax` means the platform accessibility API (AX on macOS, UIA on Windows). */
@@ -102,6 +103,7 @@ export interface HelperActPerformed {
 	/** Free-form diagnostic naming the platform's delta mechanism. */
 	deltaSource?: string;
 	selectionGrounding?: "ax" | "keyboard";
+	textMethod?: "ax-selected-text" | "window-unicode";
 	transaction?: boolean;
 	actionCount?: number;
 	activated?: boolean;
@@ -155,6 +157,10 @@ type PlatformActDeliveryParam = { delivery?: NativeInputDelivery };
 export type PlatformPoint = { x: number; y: number };
 
 export interface PlatformActRequestBase {
+	/** macOS compares the cached look with the window the client observed. */
+	expectedWindowId?: number;
+	/** A standalone text insertion may compare its observed window before using its caret. */
+	verifyTextScreenshot?: boolean;
 	/** Only send the recovered physical click if this exact window still holds the focus and point. */
 	recoveredWindow?: number;
 	lookId: string;

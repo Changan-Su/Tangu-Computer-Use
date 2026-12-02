@@ -1,6 +1,6 @@
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import type { SerializedOutline, SerializedOutlineNode } from './vendor/outline.ts';
-import { executeObserve, executeAct, type UiAction } from './vendor/bridge.ts';
+import { executeObserveWithOutline, executeAct, type UiAction } from './vendor/bridge.ts';
 import { executionSummary, foregroundNote } from './foregroundNote.ts';
 import { elementRequest, elementSelection, visionRequest, visionSelection, verifyRequest, verifyAnswer, untilRequest, untilAnswer, prepareJevImage, readJevConnection, requestJev, jevMode, jevThreshold, JEV_MODEL, type JevMode, type JevStep, type JevSelection, type PreparedImage, VERIFY_FLOOR, BOX_FLOOR, SCROLL_BOX_FLOOR } from './jev.ts';
 
@@ -92,7 +92,7 @@ export function scrollAction(selection: JevSelection, captureHeight: number, dir
 
 /** Injected seams are also used by the native fixture and the offline fault checks. */
 export const jevRuntime = {
-  observe: (root: string, visual: boolean, ctx: ExtensionContext, signal: AbortSignal) => executeObserve('', { root, mode: visual ? 'visual' : 'semantic', readText: 'never' }, signal, undefined, ctx),
+  observe: (root: string, visual: boolean, ctx: ExtensionContext, signal: AbortSignal) => executeObserveWithOutline('', { root, mode: visual ? 'visual' : 'semantic', readText: 'never' }, signal, undefined, ctx),
   act: (stateId: string, actions: UiAction[], ctx: ExtensionContext, signal: AbortSignal) => executeAct('', { stateId, actions }, signal, undefined, ctx),
   request: requestJev,
   prepare: prepareJevImage,
