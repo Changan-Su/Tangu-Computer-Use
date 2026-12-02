@@ -115,7 +115,9 @@ try {
 
   const fresh = await observe(moved.details.root.ref);
   const freshId = fresh.details.capture.stateId;
+  const afterFreshObservation = sharedLooks();
   const unchanged = await wait(freshId, 130);
+  assert.equal(sharedLooks(), afterFreshObservation);
   assert.equal(unchanged.details.timedOut, true);
   assert.equal(unchanged.details.stateId, undefined);
   const beforeCancel = sharedLooks();
@@ -132,8 +134,10 @@ try {
   stall = false;
   await windowsHelper.command('diagnostics');
   assert.equal(main.requests.at(-1).cmd, 'diagnostics');
+  await executeAct('', { stateId: freshId, actions: [{action:'click',x:5,y:5}] }, undefined, undefined, ctx);
+  assert.equal(main.requests.filter(req => req.cmd === 'act').length, 1);
   windowsHelper.dispose();
-  console.log('PASS Windows sampling reuses a private reader, validates the PID and window handle, and retires a cancelled read.');
+  console.log('PASS Windows wait previews, moved-window geometry, fresh-state actions and eight cancelled private readers.');
 } finally {
   delete globalThis.spawnSampleTestHelper;
   await rm(dir, { recursive: true, force: true });

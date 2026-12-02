@@ -1931,7 +1931,22 @@ async function abortableVisualRead<T>(signal: AbortSignal, read: () => Promise<T
 	finally { signal.removeEventListener("abort", interrupt); }
 }
 
-// A queued resource read may outlive the requested timeout. Late reads may observe, but cannot publish a successor.
+function appendChangeDetail(content: AgentToolResult["content"], before?: ReturnType<typeof decodeScreenshot>, after?: ReturnType<typeof decodeScreenshot>): boolean {
+	if (!before || !after || content.filter(block => block.type === "image").length !== 1) return false;
+	const detail = compactChangeDetail(before, after);
+	if (!detail) return false;
+	content.push({ type: "text", text: `2× read-only detail of the changed area at (${detail.x}, ${detail.y}), size ${detail.w} × ${detail.h} on the original screen. Check each character of a requested number or reference against the pixels before reporting it.` });
+	content.push({ type: "image", mimeType: "image/png", data: detail.data });
+	return true;
+}
+
+function appendWaitDetail(content: AgentToolResult["content"], before?: ReturnType<typeof decodeScreenshot>, after?: ReturnType<typeof decodeScreenshot>) {
+	if (!appendChangeDetail(content, before, after)) {
+		content.push({ type: "text", text: "For a small number or reference, inspect the text with observe_ui in pixels mode and magnify before reporting an uncertain character." });
+	}
+}
+
+// A queued resource read may outlive the requested timeout. Late reads cannot publish a successor.
 async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) {
 	const state = operationState();
 	const capture = validateStateId(params.stateId);
@@ -1975,16 +1990,6 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 	};
 	let latest: { frame: LookResponse; changed: boolean } | undefined;
 	const readOnlyPreview = currentPlatformBackend.name === "windows";
-	const appendChangeDetail = (content: AgentToolResult["content"]) => {
-		const detail = baselinePixels && finalPixels && content.filter(b => b.type === "image").length === 1
-			? compactChangeDetail(baselinePixels, finalPixels) : undefined;
-		if (detail) {
-			content.push({ type: "text", text: `2× read-only detail of the changed area at (${detail.x}, ${detail.y}), size ${detail.w} × ${detail.h} on the original screen. Check each character of a requested number or reference against the pixels before reporting it.` });
-			content.push({ type: "image", mimeType: "image/png", data: detail.data });
-		} else {
-			content.push({ type: "text", text: "For a small number or reference, inspect the text with observe_ui in pixels mode and magnify before reporting an uncertain character." });
-		}
-	};
 	const poll = async () => {
 		while (true) {
 			const sample = await scheduler.readAt(key, epoch, async () => {
@@ -2026,7 +2031,7 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 				],
 				details: { tool: "wait_for", pixelsOnly: true, readOnly: true, visualChange: true, root: { ref: root }, found, timedOut: !found },
 			};
-			if (found) appendChangeDetail(result.content);
+			if (found) appendWaitDetail(result.content, baselinePixels, finalPixels);
 			return result;
 		});
 		return value;
@@ -2051,7 +2056,7 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 		const timedOut = !found && deadline.aborted;
 		const text = found ? "The window image changed." : timedOut ? `No visible change observed within ${timeoutMs}ms.` : "A transient change disappeared before the final screenshot.";
 		result.content.unshift({ type: "text", text: text + " Inspect the returned screenshot to verify the task result. No input was sent." });
-		if (found) appendChangeDetail(result.content);
+		if (found) appendWaitDetail(result.content, baselinePixels, finalPixels);
 		return { ...result, details: { ...result.details, baseStateId: capture.stateId, stateId: result.details.capture.stateId, visualChange: true, found, timedOut } };
 	});
 	return materialized.value;
@@ -2896,7 +2901,19 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			const summary = failure
 				? `Stopped UI action sequence${execution.stoppedAt !== undefined ? ` at action ${execution.stoppedAt + 1}` : ""}: ${failure.code}: ${failure.message}. Earlier actions may have completed.`
 				: `Attempted ${executedActions.length} UI action${executedActions.length === 1 ? "" : "s"} in ${target.appName} — ${target.windowTitle}.`;
-			return await buildToolResult("act_ui", `${summary} Returned state ${capture.capture.stateId}.`, capture, execution, signal, state.currentImageMode, baseView);
+			const result = await buildToolResult("act_ui", `${summary} Returned state ${capture.capture.stateId}.`, capture, execution, signal, state.currentImageMode, baseView);
+			const before = look.image, after = capture.look.image;
+			if (executedActions.length === 1 && executedActions[0].action === "click" && !execution.error &&
+				!hasLiveDraft(target) && sameRootIdentity(target, capture.target) && exactObservedWindow(look, target) && exactObservedWindow(capture.look, capture.target) &&
+				before?.jpegBase64 && after?.jpegBase64 && before.width === after.width && before.height === after.height &&
+				before.jpegBase64 !== after.jpegBase64 && result.content.filter(block => block.type === "image").length === 1) {
+				try {
+					appendChangeDetail(result.content,
+						decodeScreenshot({ mimeType: before.mimeType ?? "image/jpeg", data: before.jpegBase64 }),
+						decodeScreenshot({ mimeType: after.mimeType ?? "image/jpeg", data: after.jpegBase64 }));
+				} catch { /* Keep the full screenshot available if its optional detail cannot be decoded. */ }
+			}
+			return result;
 		} catch (error) {
 			if (signal?.aborted) {
 				clearDesktopOperationState(state);

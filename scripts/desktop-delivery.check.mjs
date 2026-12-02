@@ -121,6 +121,7 @@ try {
     const wait = stateId => executeWaitFor('', {stateId, visualChange:true, timeoutMs:1000}, undefined, undefined, pctx);
     try {
       fixture.waitImage = frame();
+      const initialFrame = fixture.waitImage;
       const original = await observe('test.local', 'pixels');
       for (let y = 53; y < 63; y++) {
         for (let x = 90; x < 113; x++) {
@@ -128,6 +129,7 @@ try {
         }
       }
       fixture.waitImage = frame();
+      const changedFrame = fixture.waitImage;
       const reading = await wait(original.stateId);
       const images = reading.content.filter(block => block.type === 'image');
       assert.equal(images.length, 2);
@@ -140,7 +142,14 @@ try {
       const fullRepaint = await wait(reading.details.stateId);
       assert.equal(fullRepaint.content.filter(block => block.type === 'image').length, 1);
       assert.deepEqual(fixture.requests, []);
-    } finally { delete fixture.waitImage; }
+      fixture.waitImage = initialFrame;
+      const fused = await observe('test.local', 'fused');
+      fixture.trackObservation = () => { if (fixture.requests.length) fixture.waitImage = changedFrame; };
+      const clicked = await act(fused.stateId, [{action:'click', x:35, y:41}]);
+      assert.deepEqual(clicked.content.filter(block => block.type === 'image').map(block => block.data),
+        [changedFrame.jpegBase64, images[1].data]);
+      assert.equal(fixture.requests.length, 1);
+    } finally { delete fixture.waitImage; delete fixture.trackObservation; }
   });
 
   await check('visual wait reads only the bound native screenshot, returns a fresh state and can be interrupted', async () => {
