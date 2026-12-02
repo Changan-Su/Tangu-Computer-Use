@@ -132,7 +132,8 @@ export function foregroundNote(execution: unknown, targetPid?: number): string {
   }
   if (!steps.some(tookForeground)) return '';
   const why = steps.map((s) => s?.escalationReason).find(Boolean);
-  return `\n[foreground] This action took the foreground (focus/pointer was moved to the target)${why ? ` — ${why}` : ''}.`;
+  return why ? `\n[foreground] The helper switched to foreground input (${why}).`
+    : '\n[foreground] This action used foreground input.';
 }
 
 /**

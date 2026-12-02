@@ -107,12 +107,39 @@ private struct CapturedWindowImage {
 
 private struct LookRecord {
 	let lookId: String
+	let pid: Int32
 	let windowId: UInt32
 	let windowFrame: CGRect
 	let imageWidth: Int
 	let imageHeight: Int
 	let hasImage: Bool
 	var parentWindowId: UInt32? = nil
+	var grid: WindowGrid? = nil
+	var maxDimension: Int? = nil
+	var focusedElement: AXUIElement? = nil
+}
+
+private struct WindowGrid {
+	let cols: Int
+	let rows: Int
+	let cell: Int
+	let bytes: Data
+
+	var payload: [String: Any] {
+		["cols": cols, "rows": rows, "cell": cell, "data": bytes.base64EncodedString()]
+	}
+
+	func resembles(_ other: WindowGrid) -> Bool {
+		guard cols == other.cols, rows == other.rows, cell == other.cell else { return false }
+		// A blinking insertion caret can cross several 8px cells. Changes over a larger area
+		// require a fresh observation, even when they come from an animation.
+		var changed = 0
+		for (a, b) in zip(bytes, other.bytes) where abs(Int(a) - Int(b)) > 12 {
+			changed += 1
+			if changed > 6 { return false }
+		}
+		return true
+	}
 }
 
 private struct RootAXEvent {
@@ -468,7 +495,6 @@ final class Bridge {
 	private let webAreasLock = NSLock()
 	private var stdinBuffer = Data()
 	private var output = FileHandle.standardOutput
-	private var nextLookId: UInt64 = 0
 	private var lookRecords: [String: LookRecord] = [:]
 	private var lookRecordOrder: [String] = []
 	private let lookRecordLock = NSLock()
@@ -998,13 +1024,13 @@ final class Bridge {
 		case "setWindowFrame":
 			return try setWindowFrame(request)
 		case "look":
-			return try look(request)
+			return try look(request, captureTextFocus: wireProtocol == .literalWindowText)
 		case "act":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
 			return try act(request, client: client, wireProtocol: wireProtocol)
 		case "actBatch":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
-			return try actBatch(request, wireProtocol: wireProtocol)
+			return try actBatch(request, client: client, wireProtocol: wireProtocol)
 		case "liveView":
 			return try liveView(request)
 		case "overlayTurn":
@@ -1886,7 +1912,7 @@ final class Bridge {
 		return ["jpegBase64": jpeg.base64EncodedString(), "width": image.width, "height": image.height]
 	}
 
-	private func look(_ request: [String: Any]) throws -> [String: Any] {
+	private func look(_ request: [String: Any], captureTextFocus: Bool = false) throws -> [String: Any] {
 		let windowId = optionalIntArg(request, "windowId").map { UInt32($0) }
 		let windowRef = optionalStringArg(request, "windowRef")
 		let maxDimension = optionalIntArg(request, "maxDimension").map { max(1, $0) }
@@ -1913,11 +1939,21 @@ final class Bridge {
 		} else {
 			throw BridgeFailure(message: "Root is not owned by a running app", code: "root_not_found")
 		}
+		// Keep an available field identity with an actionable screenshot. Outline-only reads and
+		// legacy calls need no extra AX query. An unresponsive app must not delay normal capture.
+		let capturedFocus: AXUIElement?
+		if captureTextFocus && includeImage && capture != nil {
+			let app = AXUIElementCreateApplication(pid)
+			AXUIElementSetMessagingTimeout(app, 0.08)
+			capturedFocus = focusedInputElement(app)
+		} else {
+			capturedFocus = nil
+		}
 		ensureEnhancedAccessibility(pid: pid)
 		if let windowRef, windowRef.hasPrefix("cgmenu:"), refStore.window(for: windowRef) == nil {
 			let frame = windowId.flatMap { windowInfo(windowId: $0)?.bounds } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
 			let lookId = freshLookId()
-			storeLookRecord(LookRecord(lookId: lookId, windowId: windowId ?? 0, windowFrame: frame, imageWidth: max(1, Int(frame.width)), imageHeight: max(1, Int(frame.height)), hasImage: false))
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId ?? 0, windowFrame: frame, imageWidth: max(1, Int(frame.width)), imageHeight: max(1, Int(frame.height)), hasImage: false))
 			let outline = LookNode(element: nil, ref: windowRef, role: "AXMenu", subrole: "", identifier: "", title: "Menu", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: max(1, frame.width), height: max(1, frame.height)), pictureOnly: true)
 			return [
 				"lookId": lookId,
@@ -1937,10 +1973,11 @@ final class Bridge {
 			let image = downscaledImage(capture.image, maxDimension: maxDimension) ?? capture.image
 			guard let jpeg = jpegData(image: image, quality: 0.8) else { throw BridgeFailure(message: "Window image unavailable", code: "encoding_failed") }
 			let width = image.width, height = image.height, lookId = freshLookId()
-			storeLookRecord(LookRecord(lookId: lookId, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true))
+			let grid = pictureGrid(image)
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus))
 			let outline = LookNode(element: nil, ref: ref, role: "AXWindow", subrole: "", identifier: "", title: "", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: width, height: height), pictureOnly: true)
 			var picture: [String: Any] = ["jpegBase64": jpeg.base64EncodedString(), "width": width, "height": height]
-			if let grid = pictureGrid(image) { picture["grid"] = grid }
+			if let grid { picture["grid"] = grid.payload }
 			return ["lookId": lookId, "capturedAt": captureStart.timeIntervalSince1970, "outline": outline.payload(), "image": picture,
 				"window": ["windowId": Int(windowId), "rootRef": ref, "kind": "window", "role": "AXWindow", "isModal": false,
 					"framePoints": ["x": frame.minX, "y": frame.minY, "w": frame.width, "h": frame.height], "scaleFactor": Double(width) / max(1, frame.width)],
@@ -1963,6 +2000,7 @@ final class Bridge {
 		let imageWidth: Int
 		let imageHeight: Int
 		let imagePayload: [String: Any]?
+		var grid: WindowGrid?
 		let transform: (CGRect) -> CGRect
 		if let capture {
 			let outputImage = downscaledImage(capture.image, maxDimension: maxDimension) ?? capture.image
@@ -1975,7 +2013,8 @@ final class Bridge {
 				}
 				var payload: [String: Any] = ["jpegBase64": jpeg.base64EncodedString(), "width": outputImage.width, "height": outputImage.height]
 				if !capture.overlays.isEmpty { payload["overlays"] = capture.overlays.count }
-				if let grid = pictureGrid(outputImage) { payload["grid"] = grid }
+				grid = pictureGrid(outputImage)
+				if let grid { payload["grid"] = grid.payload }
 				imagePayload = payload
 			} else {
 				imagePayload = nil
@@ -2007,6 +2046,9 @@ final class Bridge {
 
 		let lookId = freshLookId()
 		let baseRecord = baseLookId.flatMap { lookRecord(for: $0) }
+		if let baseRecord, baseRecord.pid != pid || (windowId != nil && baseRecord.windowId != windowId) {
+			throw BridgeFailure(message: "The base observation belongs to a different window.", code: "stale_look")
+		}
 		var parentWindowId = baseRecord?.parentWindowId
 		if windowId == nil && parentWindowId == nil, let parent = parentElement(window),
 			stringAttribute(parent, attribute: kAXRoleAttribute as CFString) == "AXWindow" {
@@ -2014,12 +2056,14 @@ final class Bridge {
 			if pairing.confidence != "low" { parentWindowId = pairing.candidate?.windowId }
 		}
 		storeLookRecord(LookRecord(
-			lookId: lookId,
+			lookId: lookId, pid: pid,
 			windowId: windowId ?? baseRecord?.windowId ?? 0,
 			windowFrame: baseRecord?.windowFrame ?? capture?.frame ?? rootFrame,
 			imageWidth: baseRecord?.imageWidth ?? imageWidth,
 			imageHeight: baseRecord?.imageHeight ?? imageHeight,
-			hasImage: baseRecord?.hasImage ?? (capture != nil), parentWindowId: parentWindowId
+			hasImage: baseRecord?.hasImage ?? (capture != nil), parentWindowId: parentWindowId,
+			grid: grid ?? baseRecord?.grid, maxDimension: grid == nil ? baseRecord?.maxDimension : maxDimension,
+			focusedElement: grid == nil ? baseRecord?.focusedElement : capturedFocus
 		))
 		let scale = (capture?.frame.width ?? rootFrame.width) > 0 ? Double(imageWidth) / (capture?.frame.width ?? rootFrame.width) : displayScaleFactor(for: rootFrame)
 		let pairing = pairingForWindow(window, pid: pid)
@@ -2051,7 +2095,7 @@ final class Bridge {
 
 	/// Forsion patch, see UPSTREAM.md. 截图的灰度缩略网格(每格 8 像素),给适配层比两张截图的某一块变没变:
 	/// 不用解码 JPEG,同一份画面算出来逐字节相同。第 0 行是画面最上面一行。
-	private func pictureGrid(_ image: CGImage, cell: Int = 8) -> [String: Any]? {
+	private func pictureGrid(_ image: CGImage, cell: Int = 8) -> WindowGrid? {
 		let cols = max(1, (image.width + cell - 1) / cell)
 		let rows = max(1, (image.height + cell - 1) / cell)
 		var bytes = [UInt8](repeating: 0, count: cols * rows)
@@ -2062,7 +2106,7 @@ final class Bridge {
 			return true
 		}
 		guard drawn else { return nil }
-		return ["cols": cols, "rows": rows, "cell": cell, "data": Data(bytes).base64EncodedString()]
+		return WindowGrid(cols: cols, rows: rows, cell: cell, bytes: Data(bytes))
 	}
 
 	private func elapsedMs(_ start: Date) -> Int {
@@ -2090,10 +2134,16 @@ final class Bridge {
 	}
 
 	private func freshLookId() -> String {
-		lookRecordLock.lock()
-		defer { lookRecordLock.unlock() }
-		nextLookId += 1
-		return "look_\(nextLookId)"
+		"look_\(UUID().uuidString)"
+	}
+
+	private func verifyTextScreenshot(_ record: LookRecord) throws {
+		let failure = BridgeFailure(message: "No text sent. The window no longer matches the screenshot. Observe the intended recipient or field and its caret before typing. If the view keeps changing, stop and report the blocked draft.", code: "text_screenshot_changed")
+		guard let before = record.grid, let shot = try? captureWindow(windowId: record.windowId),
+			shot.ownerPID == record.pid, shot.frame.size == record.windowFrame.size else { throw failure }
+		let image = downscaledImage(shot.image, maxDimension: record.maxDimension) ?? shot.image
+		guard image.width == record.imageWidth, image.height == record.imageHeight,
+			let after = pictureGrid(image), before.resembles(after) else { throw failure }
 	}
 
 	private func lookRecord(for lookId: String) -> LookRecord? {
@@ -2510,6 +2560,12 @@ final class Bridge {
 			throw BridgeFailure(message: "Look id '\(lookId)' is no longer available", code: "stale_look")
 		}
 		let pid = Int32(try intArg(request, "pid"))
+		if wireProtocol == .literalWindowText {
+			let expected = optionalIntArg(request, "expectedWindowId")
+			guard record.pid == pid, expected == nil || expected == Int(record.windowId) else {
+				throw BridgeFailure(message: "No input sent. This observation belongs to a different window. Observe the intended window again.", code: "stale_look")
+			}
+		}
 		let action = try stringArg(request, "action")
 		let target = request["target"] as? [String: Any] ?? [:]
 		let params = request["params"] as? [String: Any] ?? [:]
@@ -3004,7 +3060,22 @@ final class Bridge {
 			if let scope = addressScope, let result = try typeChromeAddress(text, scope: scope, client: client) { return finish(result) }
 			if !text.isEmpty { cueField(element) }
 			let literal = wireProtocol == .literalWindowText && keyWindow != nil && delivery == "pid"
-			try postUnicodeText(text, pid: pid, delivery: delivery, windowId: keyWindow, literal: literal)
+			let app = AXUIElementCreateApplication(pid)
+			let focus = literal ? focusedInputElement(app) : nil
+			if literal && boolArg(request, "verifyTextScreenshot") == true {
+				if let previous = record.focusedElement, focus.map({ sameElement(previous, $0) }) != true {
+					throw BridgeFailure(message: "No text sent. The focused field changed since the screenshot. Observe the intended recipient or field and its caret before typing.", code: "keyboard_field_changed")
+				}
+				try verifyTextScreenshot(record)
+			}
+			try postUnicodeText(text, pid: pid, delivery: delivery, windowId: keyWindow, literal: literal) {
+				guard self.clientConnected(client) else {
+					throw BridgeFailure(message: "Caller disconnected before text delivery.", code: "cancelled")
+				}
+				if let focus, self.focusedInputElement(app).map({ self.sameElement(focus, $0) }) != true {
+					throw BridgeFailure(message: "The active field changed before text delivery. Observe the intended field again.", code: "keyboard_field_changed")
+				}
+			}
 			performed["grounding"] = "coordinates"
 			if let element, !text.isEmpty {
 				usleep(30_000)
@@ -3081,7 +3152,7 @@ final class Bridge {
 		return finish(response)
 	}
 
-	private func actBatch(_ request: [String: Any], wireProtocol: MacosWireProtocol) throws -> [String: Any] {
+	private func actBatch(_ request: [String: Any], client: Int32?, wireProtocol: MacosWireProtocol) throws -> [String: Any] {
 		guard let actions = request["actions"] as? [[String: Any]], !actions.isEmpty, actions.count <= 20 else {
 			throw BridgeFailure(message: "actBatch requires 1...20 actions", code: "invalid_args")
 		}
@@ -3116,7 +3187,7 @@ final class Bridge {
 				if let value = request[key] { deferred[key] = value }
 			}
 			do {
-				let step = try act(deferred, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol)
+				let step = try act(deferred, client: client, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol)
 				steps.append(step)
 				if (step["outcome"] as? String) == "didnt" { stoppedAt = index; break }
 			} catch let failure as BridgeFailure {
@@ -5163,6 +5234,10 @@ final class Bridge {
 		return addressReceipt("unknown", "address_pending", "pid")
 	}
 
+	private func focusedInputElement(_ app: AXUIElement) -> AXUIElement? {
+		copyAttribute(app, attribute: kAXFocusedUIElementAttribute as CFString).flatMap(asAXElement)
+	}
+
 	private func verifyKeyboardWindow(pid: Int32, windowId: UInt32?) throws {
 		guard let windowId else { return }
 		let app = AXUIElementCreateApplication(pid)
@@ -5234,7 +5309,7 @@ final class Bridge {
 		usleep(8_000)
 	}
 
-	private func postUnicodeText(_ text: String, pid: Int32, delivery: String = "hid", windowId: UInt32? = nil, literal: Bool = false) throws {
+	private func postUnicodeText(_ text: String, pid: Int32, delivery: String = "hid", windowId: UInt32? = nil, literal: Bool = false, verifyLiteral: (() throws -> Void)? = nil) throws {
 		if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
 		if delivery == "hid" { physicalInputLock.lock(); ForegroundActivity.shared.enter() }
 		defer { if delivery == "hid" { ForegroundActivity.shared.leave(); physicalInputLock.unlock() } }
@@ -5262,6 +5337,7 @@ final class Bridge {
 				setUnicodeString(event: down, text: char)
 				setUnicodeString(event: up, text: char)
 				if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
+				if literal { try verifyLiteral?() }
 				try postWindowKeyPair(down, up, pid: pid, delivery: delivery, windowId: windowId)
 			} catch where literal && index > 0 {
 				throw BridgeFailure(message: "Background typing stopped after part of the text was sent. Inspect the draft before editing further. Do not resend the whole text.", code: "partial_text_input")

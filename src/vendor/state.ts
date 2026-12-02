@@ -34,6 +34,8 @@ export interface CurrentCapture {
 type BackgroundTextPoint = { x: number; y: number; run: string };
 
 export interface OperationState {
+	/** Per transaction only. A multi-action batch can intentionally change the captured image. */
+	verifyTextScreenshot?: boolean;
 	backgroundTextPoint?: BackgroundTextPoint;
 	compactBrowserControls?: boolean;
 	browserPanelZoom?: boolean;

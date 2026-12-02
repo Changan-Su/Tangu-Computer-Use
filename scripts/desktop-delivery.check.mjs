@@ -94,7 +94,8 @@ try {
     assert.deepEqual(fixture.requests.map(r => [r.action, r.policy]), [['click', 'background']]);
     assert.deepEqual(fixture.activations, []);
     assert.equal(result.details.execution.error?.code, 'foreground_required');
-    assert.match(result.details.execution.steps[0].recoveryHint, /ensure_app/);
+    assert.match(result.details.execution.steps[0].recoveryHint, /caret.*in the background/);
+    assert.doesNotMatch(result.details.execution.steps[0].recoveryHint, /ensure_app/);
     assert.equal(clickReceipt(fixture.target)?.phase, 'background');
 
     const ensure = { bundleId: fixture.target.bundleId, foregroundRoot: root };
@@ -143,6 +144,7 @@ try {
     assert.equal(clicked.details.execution.outcome, 'unknown');
     assert.equal(clicked.details.execution.frameChange, 'changed');
     assert.equal(clicked.details.execution.steps[0].recoveryHint, undefined);
+    assert.equal(clickReceipt(fixture.target)?.phase, 'background', 'repaint keeps the repeat guard');
     assert.match(clicked.content[0].text, /intended caret/);
     const successor = clicked.details.capture.stateId;
     await assert.rejects(act(successor, [{ ...type, text: 'line 1\nline 2' }]), /No input sent/);
@@ -152,6 +154,8 @@ try {
     ]);
     assert.deepEqual(fixture.activations, []);
     assert.doesNotMatch(draft.content[0].text, /intended caret/);
+    assert.equal(fixture.requests[1].expectedWindowId, fixture.target.windowId);
+    assert.equal(fixture.requests[1].verifyTextScreenshot, true);
     await assert.rejects(act(successor, [{ ...type, x: 12, y: 20 }]), /stale/);
   });
 

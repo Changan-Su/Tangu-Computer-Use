@@ -16,6 +16,7 @@ if let i = argv.firstIndex(of: "--frame"), i + 1 < argv.count {
 let siblingTest = argv.contains("--keyboard-sibling")
 var sibling: NSWindow?
 var siblingField: NSTextField?
+var secondField: NSTextField?
 var events: [[String: Any]] = []
 var clicks = 0
 func log(_ kind: String) {
@@ -47,6 +48,7 @@ func save() {
 	var state: [String: Any] = ["pid": Int(getpid()), "windowNumber": window.windowNumber, "ready": window.isVisible, "active": NSApp.isActive, "clicks": clicks, "events": events]
 	if let sibling { state["siblingId"] = sibling.windowNumber }
 	if let siblingField { state["fieldValue"] = siblingField.stringValue }
+	if let secondField { state["secondValue"] = secondField.stringValue }
 	try? JSONSerialization.data(withJSONObject: state).write(to: URL(fileURLWithPath: statePath), options: .atomic)
 }
 
@@ -69,6 +71,15 @@ final class Delegate: NSObject, NSApplicationDelegate {
 			siblingField = field
 			NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: field, queue: .main) { _ in save() }
 			other.contentView?.addSubview(field)
+			if argv.contains("--switch-field") {
+				let second = NSTextField(frame: NSRect(x: 20, y: 90, width: 200, height: 36))
+				secondField = second
+				other.contentView?.addSubview(second)
+				NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: field, queue: .main) { _ in
+					if field.stringValue.hasSuffix("§") { other.makeFirstResponder(second) }
+				}
+				NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: second, queue: .main) { _ in save() }
+			}
 			NSApp.activate()
 			other.makeKeyAndOrderFront(nil)
 			other.makeFirstResponder(field)

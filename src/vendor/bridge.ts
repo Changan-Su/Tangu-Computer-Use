@@ -1399,13 +1399,13 @@ async function helperAct(
 		const trace = executionTraceFromAct(result, "background");
 		trace.backgroundFirst = true;
 		trace.accessibilityPress = accessibilityPress;
-		// A native repaint is useful evidence for a screenshot user, even though the requested effect still needs visual verification.
-		const clickOutcome = operationState().pixelsOnly && target.isOnscreen ? result.outcome : trace.outcome;
-		if (point && !trace.error && (clickOutcome !== "worked" || (keysFollow && !await targetHoldsFocus(target, signal)))
+		if (point && !trace.error && (trace.outcome !== "worked" || (keysFollow && !await targetHoldsFocus(target, signal)))
 			&& (trace.delivery === "pid" || trace.delivery === "ax")
 			&& !trace.rootDelta?.some(delta => delta.change === "appeared" || delta.change === "closed")) {
 			const exact = exactObservedWindow(look, target);
 			rememberClick(target, point, look.image?.grid, exact);
+			// An unrelated repaint cannot clear the repeat guard or justify raising the window.
+			if (operationState().pixelsOnly && target.isOnscreen && result.outcome === "worked" && !keysFollow) return trace;
 			trace.recoveryHint = !exact ? "The original window identity could not be verified. If the requested result is missing, stop the blocked step." : strict
 				? "If the requested change is absent after observing, stop and report the blocked step. Foreground input is unavailable for this operation."
 				: operationState().pixelsOnly && target.isOnscreen && !same
@@ -1434,13 +1434,17 @@ function exactObservedWindow(look: LookResponse, target: ResolvedTarget): boolea
 function helperActRequest(target: ResolvedTarget, action: NativePreparedAction, policy = currentDeliveryPolicy()): PlatformActRequest {
 	const look = currentLookOrThrow();
 	const delivery = nativeInputDelivery(policy);
-	const base = { lookId: look.lookId, pid: target.pid, target: action.target, policy };
+	const base = { lookId: look.lookId, pid: target.pid, target: action.target, policy,
+		...(currentPlatformBackend.name === "macos" && look.window.windowId > 0 ? { expectedWindowId: look.window.windowId } : {}),
+	};
 	return (() => {
 		switch (action.action) {
 			case "press":
 			case "click": return { ...base, action: action.action, params: { ...action.params, delivery } };
 			case "setText": return { ...base, action: action.action, params: { text: action.params.text, delivery } };
-			case "typeText": return { ...base, action: action.action, params: { text: action.params.text, delivery } };
+			case "typeText": return { ...base, action: action.action,
+				...(operationState().verifyTextScreenshot && "x" in action.target && delivery === "pid" ? { verifyTextScreenshot: true } : {}),
+				params: { text: action.params.text, delivery } };
 			case "keypress": return { ...base, action: action.action, params: { keys: action.params.keys, delivery } };
 			case "scroll": return { ...base, action: action.action, params: { scrollX: action.params.scrollX, scrollY: action.params.scrollY, delivery } };
 			case "drag": return { ...base, action: action.action, params: { path: action.params.path, delivery } };
@@ -2170,7 +2174,10 @@ async function dispatchUiAction(action: UiAction, target: ResolvedTarget, look: 
 			&& (trace.delivery === "pid" || trace.delivery === "hid" || trace.delivery === "ax")
 			&& await targetHoldsFocus(target, signal);
 		if (state.keysFollow && !state.currentFocus && !trace.error) {
-			trace.error = { code: "foreground_required", message: "The click did not establish focus in the exact target window. No follow-up keyboard input was sent." };
+			trace.error = { code: "foreground_required", message: "The click did not establish foreground keyboard focus. No follow-up keyboard input was sent." };
+			if (target.isOnscreen && target.bundleId !== "com.google.Chrome" && exactObservedWindow(look, target)) {
+				trace.recoveryHint = "Inspect the successor screenshot. If the intended caret is visible, use its stateId and both x and y to direct text or keys to that window in the background. If you need an image, observe this root in pixels mode.";
+			}
 		}
 	} else if (!headless && clickFocus) {
 		state.currentFocus = true;
@@ -2490,6 +2497,8 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 		if (action.action === "click" || action.action === "press") precedingClick = action.action === "click" && (action.button === undefined || action.button === "left");
 		return input;
 	});
+	state.verifyTextScreenshot = dispatchedActions.length === 1 && dispatchedActions[0].action === "typeText"
+		&& currentPlatformBackend.name === "macos" && !nativeChrome && !!look.image && exactObservedWindow(look, target);
 	const receipt = clickReceipt(target);
 	const snapshot = state.currentCapture!;
 	if (receipt?.phase === "foreground" && (!receipt.freshCapture ||

@@ -155,6 +155,10 @@ type PlatformActDeliveryParam = { delivery?: NativeInputDelivery };
 export type PlatformPoint = { x: number; y: number };
 
 export interface PlatformActRequestBase {
+	/** macOS compares the cached look with the window the client observed. */
+	expectedWindowId?: number;
+	/** A standalone text insertion may compare its observed window before using its caret. */
+	verifyTextScreenshot?: boolean;
 	/** Only send the recovered physical click if this exact window still holds the focus and point. */
 	recoveredWindow?: number;
 	lookId: string;
