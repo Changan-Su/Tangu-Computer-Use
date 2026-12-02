@@ -44,6 +44,7 @@ const dir = await mkdtemp(path.join(tmpdir(), 'cu-sample-'));
 try {
   globalThis.spawnSampleTestHelper = spawnHelper;
   const out = path.join(dir, 'sample.mjs');
+  let intercepted = false;
   await build({
     stdin: { resolveDir: process.cwd(), contents: `
       export { windowsBackend } from './src/vendor/platform/windows/backend.ts';
@@ -58,10 +59,15 @@ try {
       b.onResolve({ filter: /platform\/index\.ts$/ }, () => ({ path: 'platform', namespace: 'windows-platform' }));
       b.onLoad({ filter: /.*/, namespace: 'windows-platform' }, () => ({ resolveDir: process.cwd(),
         contents: "import {windowsBackend} from './src/vendor/platform/windows/backend.ts'; export const currentPlatformBackend = {...windowsBackend, ensureReady:async(_,state)=>state};" }));
-      b.onResolve({ filter: /^node:child_process$/ }, args => args.importer.endsWith('/windows/helper.ts') ? { path: 'helper', namespace: 'fixture' } : undefined);
+      b.onResolve({ filter: /^node:child_process$/ }, args => {
+        if (!/[/\\]windows[/\\]helper\.ts$/.test(args.importer)) return;
+        intercepted = true;
+        return { path: 'helper', namespace: 'fixture' };
+      });
       b.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'export const spawn = (...args) => globalThis.spawnSampleTestHelper(...args)' }));
     } }],
   });
+  assert.ok(intercepted, 'the mock transport must replace the native helper before executing the test');
   const { windowsBackend, WindowsHelperClient, windowsHelper, executeFind, executeObserve, executeWaitFor, executeAct, render } = await import(pathToFileURL(out).href);
   WindowsHelperClient.prototype.ensureInstalled = async () => {};
   const controller = new AbortController();
