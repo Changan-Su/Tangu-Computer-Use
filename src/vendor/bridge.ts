@@ -1,8 +1,10 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
-import { clickReceipt, guardDraftSubmission, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
+import { clickReceipt, frameFingerprint, guardDraftSubmission, hasLiveDraft, hasUnconfirmedSubmitAt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
 import { randomUUID } from "node:crypto";
+import { inspectMissedLink } from "../clickInspection.ts";
+import { compactChangeDetail, decodeScreenshot } from "../pixelInspection.ts";
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import os from "node:os";
@@ -227,6 +229,16 @@ interface ReadTextDetails {
 	text: string;
 }
 
+interface VisualWaitPreviewDetails {
+	tool: "wait_for";
+	pixelsOnly: true;
+	readOnly: true;
+	visualChange: true;
+	root: { ref: string };
+	found: boolean;
+	timedOut: boolean;
+}
+
 interface WaitForDetails {
 	tool: "wait_for";
 	stateId: string;
@@ -338,6 +350,8 @@ export function pixelBinding(id: string, owner: string, byView: boolean) {
 	return { stateId: record.stateId, root: storeBrowserRootRef(record.value.snapshot.contextId), detail: !!record.value.snapshot.viewport?.origin };
 }
 let resourceScheduler = new ResourceScheduler();
+let sessionLifetime = new AbortController();
+let shuttingDown: Promise<void> | undefined;
 
 function operationState(): OperationState {
 	return savedStates.current();
@@ -355,24 +369,36 @@ function persistOperation(state: OperationState): void {
 }
 
 /** Release handles and state owned by the current Pi session. */
-export async function shutdownComputerUseSession(): Promise<void> {
-	await resourceScheduler.close();
-	resourceScheduler = new ResourceScheduler();
-	disconnectCdp();
+export function shutdownComputerUseSession(): Promise<void> {
+	if (!shuttingDown) {
+		sessionLifetime.abort();
+		shuttingDown = resetComputerUseSession().finally(() => {
+			resourceScheduler = new ResourceScheduler();
+			sessionLifetime = new AbortController();
+			shuttingDown = undefined;
+		});
+	}
+	return shuttingDown;
+}
 
-	await closeManagedBrowsers();
-
-	savedStates.clear();
-	clearStoredOutputs();
-	runtimeState.windowRefs.clear();
-	runtimeState.windowRefByIdentity.clear();
-	runtimeState.browserRootByContext.clear();
-	runtimeState.browserContextByRoot.clear();
-	runtimeState.nextRootRefIndex = 1;
-	runtimeState.permissionStatus = undefined;
-	runtimeState.helperDiagnostics = undefined;
-	runtimeState.lastPermissionCheckAt = 0;
-	await currentPlatformBackend.shutdown?.();
+async function resetComputerUseSession(): Promise<void> {
+	try {
+		await resourceScheduler.close();
+		disconnectCdp();
+		await closeManagedBrowsers();
+	} finally {
+		savedStates.clear();
+		clearStoredOutputs();
+		runtimeState.windowRefs.clear();
+		runtimeState.windowRefByIdentity.clear();
+		runtimeState.browserRootByContext.clear();
+		runtimeState.browserContextByRoot.clear();
+		runtimeState.nextRootRefIndex = 1;
+		runtimeState.permissionStatus = undefined;
+		runtimeState.helperDiagnostics = undefined;
+		runtimeState.lastPermissionCheckAt = 0;
+		await currentPlatformBackend.shutdown?.();
+	}
 }
 
 function currentRuntimeMode(): ExecutionVariant {
@@ -1026,11 +1052,16 @@ function noteWindowForTarget(target: ResolvedTarget | CurrentTarget, look?: Look
 
 async function captureCurrentTarget(signal?: AbortSignal, readText: "auto" | "always" | "never" = "auto", maxDimension = AUTO_IMAGE_MAX_DIMENSION, targetOverride?: ResolvedTarget, includeImage = true): Promise<CaptureResult> {
 	const state = operationState();
-	const baseOutline = state.currentOutline;
-	const baseTarget = state.currentTarget;
+	const previousTarget = state.currentTarget;
 	let target = targetOverride ?? await resolveCurrentTarget(signal);
 	target = await ensureTargetWindowId(target, signal);
 	const look = await performLook(target, state.pixelsOnly ? { maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION, readText: "never", includeImage: true } : { maxDimension, readText, includeImage }, signal);
+	return adoptWindowCapture(target, look, previousTarget);
+}
+
+function adoptWindowCapture(target: ResolvedTarget, look: LookResponse, baseTarget: CurrentTarget | undefined): CaptureResult {
+	const state = operationState();
+	const baseOutline = state.currentOutline;
 	const outline = stabilizeRefs(baseTarget && sameRootIdentity(baseTarget, target) ? baseOutline : undefined, look.parsedOutline!);
 	look.parsedOutline = outline;
 	look.outline = outline.root;
@@ -1055,6 +1086,21 @@ async function captureCurrentTarget(signal?: AbortSignal, readText: "auto" | "al
 	};
 }
 
+/** Offer visual evidence only for an unresolved single click on the identical, verified window frame. */
+function screenshotClickInspection(result: CaptureResult): { text: string; crop?: string } | undefined {
+	const image = result.look.image;
+	const receipt = clickReceipt(result.target);
+	if (!image || receipt?.phase !== "background" || !receipt.verifiedWindow || !exactObservedWindow(result.look, result.target)) return;
+	if (hasUnconfirmedSubmitAt(result.target, receipt.point)) {
+		return {text:" If that click was Send or Submit, use this image to check for acceptance. A pending indicator or unchanged draft leaves the result unknown. Report the attempted submission and missing confirmation, then finish without another input."};
+	}
+	if (hasLiveDraft(result.target) || !receipt.frameHash || frameFingerprint(image) !== receipt.frameHash) return;
+	if (pictureChangedNear(receipt.picture, image.grid, {x:0,y:0,w:image.width,h:image.height}, 0) === true) return;
+	const point = {x:Math.round(receipt.point.x * image.width), y:Math.round(receipt.point.y * image.height)};
+	try { return inspectMissedLink(image, point); }
+	catch { return; } // Optional inspection must not turn a dispatched action into a tool error.
+}
+
 async function buildToolResult(
 	tool: string,
 	summary: string,
@@ -1071,8 +1117,10 @@ async function buildToolResult(
 		const opened = (execution.rootDelta ?? []).filter(delta => delta.change === "appeared" && delta.pid === result.target.pid && delta.ref);
 		const nextWindows = opened.map(delta => `New root: ${delta.kind} (${delta.ref}). Use observe_ui with this root and mode "pixels" to inspect its screenshot before another click.`);
 		const typing = state.backgroundTextPoint ? " If the intended caret is visible, send typeText alone with this stateId. The helper will type into this window in the background." : "";
-		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.` + typing + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
-		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64}],
+		const inspection = screenshotClickInspection(result);
+		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.` + typing + (inspection?.text ?? "") + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
+		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64},
+			...(inspection?.crop ? [{type:"image" as const, mimeType:"image/png", data:inspection.crop}] : [])],
 			details:{tool, pixelsOnly:true, root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
 				capture:{...result.capture, coordinateSpace:"window-relative-screenshot-pixels"}, view:"full", activation:result.activation,
 				execution, config:getComputerUseConfig()} };
@@ -1147,6 +1195,11 @@ async function buildToolResult(
 	const content: AgentToolResult<ComputerUseDetails>["content"] = [{ type: "text", text: `${summary}${deltaText ? `\n${deltaText}` : ""}${consoleText}${noteText}${outlineText}${fallbackText}` }];
 	if (fallbackReason && result.look.image?.jpegBase64) {
 		content.push({ type: "image", data: result.look.image.jpegBase64, mimeType: result.look.image.mimeType ?? "image/jpeg" });
+		const inspection = screenshotClickInspection(result);
+		if (inspection) {
+			content.push({ type: "text", text: inspection.text });
+			if (inspection.crop) content.push({ type: "image", mimeType: "image/png", data: inspection.crop });
+		}
 	}
 
 	return { content, details };
@@ -1229,8 +1282,8 @@ function guardNativeDraft(requests: PlatformActRequest[], send: () => Promise<He
 	const target = state.currentTarget;
 	const look = state.currentLook;
 	if (currentPlatformBackend.name !== "macos" || !target || target.bundleId === "com.google.Chrome" ||
-		!look?.image || !exactObservedWindow(look, target) || requests.some(r => r.pid !== target.pid || r.expectedWindowId !== target.windowId)) return send();
-	return guardDraftSubmission(target, look.image, !!state.pixelsOnly, requests, send);
+		!look || !exactObservedWindow(look, target) || requests.some(r => r.pid !== target.pid || r.expectedWindowId !== target.windowId)) return send();
+	return guardDraftSubmission(target, look, requests, send);
 }
 
 function sendNativeAction(request: PlatformActRequest, options: { signal?: AbortSignal; timeoutMs?: number }): Promise<HelperActResult> {
@@ -1428,10 +1481,12 @@ async function helperAct(
 			&& (trace.delivery === "pid" || trace.delivery === "ax")
 			&& !trace.rootDelta?.some(delta => delta.change === "appeared" || delta.change === "closed")) {
 			const exact = exactObservedWindow(look, target);
-			rememberClick(target, point, look.image?.grid, exact);
+			const plainClick = action.action === "click" && (action.params.button ?? "left") === "left" && (action.params.clickCount ?? 1) === 1;
+			const inspectable = plainClick && !keysFollow && trace.outcome !== "worked" && look.image;
+			rememberClick(target, point, look.image?.grid, exact, inspectable ? frameFingerprint(inspectable) : undefined);
 			// An unrelated repaint cannot clear the repeat guard or justify raising the window.
 			if (operationState().pixelsOnly && target.isOnscreen && result.outcome === "worked" && !keysFollow) return trace;
-			trace.recoveryHint = !exact ? "The original window identity could not be verified. If the requested result is missing, stop the blocked step." : strict
+			trace.recoveryHint = hasLiveDraft(target) ? "Check the current screenshot in place. If this may have submitted a draft, report any missing confirmation and finish." : !exact ? "The original window identity could not be verified. If the requested result is missing, stop the blocked step." : strict
 				? "If the requested change is absent after observing, stop and report the blocked step. Foreground input is unavailable for this operation."
 				: target.isOnscreen && !same
 				? "Check this window in place. If needed, use observe_ui on its root in pixels mode. A visible caret allows background typing. After Send or Submit, check once and report any remaining uncertainty."
@@ -1864,7 +1919,151 @@ function browserConditionPresent(snapshot: CdpPageSnapshot, condition: ReturnTyp
 	return Boolean(scopeRef && outlineConditionPresent(outline, { ...condition, scopeRef }));
 }
 
-async function performWaitFor(params: WaitForParams, signal?: AbortSignal): Promise<AgentToolResult<WaitForDetails>> {
+// Some helpers can only retire an in-flight transport read after it replies. Its late result cannot be published.
+async function abortableVisualRead<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
+	throwIfAborted(signal);
+	let interrupt!: () => void;
+	const interrupted = new Promise<never>((_, reject) => {
+		interrupt = () => reject(new Error("Operation aborted."));
+		signal.addEventListener("abort", interrupt, { once: true });
+	});
+	try { return await Promise.race([read(), interrupted]); }
+	finally { signal.removeEventListener("abort", interrupt); }
+}
+
+function appendChangeDetail(content: AgentToolResult["content"], before?: ReturnType<typeof decodeScreenshot>, after?: ReturnType<typeof decodeScreenshot>): boolean {
+	if (!before || !after || content.filter(block => block.type === "image").length !== 1) return false;
+	const detail = compactChangeDetail(before, after);
+	if (!detail) return false;
+	content.push({ type: "text", text: `2× read-only detail of the changed area at (${detail.x}, ${detail.y}), size ${detail.w} × ${detail.h} on the original screen. Check each character of a requested number or reference against the pixels before reporting it.` });
+	content.push({ type: "image", mimeType: "image/png", data: detail.data });
+	return true;
+}
+
+function appendWaitDetail(content: AgentToolResult["content"], before?: ReturnType<typeof decodeScreenshot>, after?: ReturnType<typeof decodeScreenshot>) {
+	if (!appendChangeDetail(content, before, after)) {
+		content.push({ type: "text", text: "For a small number or reference, inspect the text with observe_ui in pixels mode and magnify before reporting an uncertain character." });
+	}
+}
+
+// A queued resource read may outlive the requested timeout. Late reads cannot publish a successor.
+async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) {
+	const state = operationState();
+	const capture = validateStateId(params.stateId);
+	const base = state.currentLook;
+	const image = base?.image;
+	const target = state.currentTarget;
+	const key = state.resourceKey;
+	const epoch = state.epoch;
+	if (!params.stateId || !state.pixelsOnly || !target || !base || !image?.jpegBase64 || !key || epoch === undefined) {
+		throw new Error("visualChange requires a native screenshot-only stateId. Observe the exact root in pixels mode first.");
+	}
+	if (target.windowId <= 0 && !target.nativeWindowRef) throw new Error("This screenshot has no stable window identity. Observe the exact root again.");
+	if (["ref", "scopeRef", "role", "value", "text", "until"].some(field => Object.hasOwn(params, field))) {
+		throw new Error("Use visualChange with stateId and optional timeoutMs only; element conditions require a separate wait.");
+	}
+	const timeoutMs = Math.min(25_000, normalizeWaitTimeoutMs(params.timeoutMs ?? 15_000));
+	const frameRecord = target.windowRef && runtimeState.windowRefs.get(target.windowRef);
+	if (!frameRecord) throw new Error("The observed root is unavailable. Observe the exact window again.");
+	const exactTarget: ResolvedTarget = { ...frameRecord, ...target, nativeWindowRef: target.nativeWindowRef ?? base.window.rootRef };
+	const request = { target: nativeWindowRequest(exactTarget), readText: "never" as const, includeImage: true, maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION, flushWeb: false as const };
+	const scheduler = resourceScheduler;
+	const session = sessionLifetime.signal;
+	const active = signal ? AbortSignal.any([session, signal]) : session;
+	const deadline = AbortSignal.timeout(timeoutMs);
+	const sampling = new AbortController();
+	const budget = AbortSignal.any([active, deadline, sampling.signal]);
+	let baselinePixels: ReturnType<typeof decodeScreenshot> | undefined;
+	let finalPixels: ReturnType<typeof decodeScreenshot> | undefined;
+	const changed = (look: LookResponse, keepPixels = false) => {
+		if (look.window.windowId !== base.window.windowId || (base.window.rootRef && look.window.rootRef !== base.window.rootRef)) {
+			throw new Error("The screenshot came from a different window. Observe the desired root again.");
+		}
+		const next = look.image;
+		if (!next?.jpegBase64) throw new Error("No screenshot returned while waiting. Observe the target window again.");
+		if (next.width !== image.width || next.height !== image.height) return true;
+		if (next.jpegBase64 === image.jpegBase64 && next.mimeType === image.mimeType) return false;
+		baselinePixels ??= decodeScreenshot({ mimeType: image.mimeType ?? "image/jpeg", data: image.jpegBase64 });
+		const pixels = decodeScreenshot({ mimeType: next.mimeType ?? "image/jpeg", data: next.jpegBase64 });
+		if (keepPixels) finalPixels = pixels;
+		return !baselinePixels.data.equals(pixels.data);
+	};
+	let latest: { frame: LookResponse; changed: boolean } | undefined;
+	const readOnlyPreview = currentPlatformBackend.name === "windows";
+	const poll = async () => {
+		while (true) {
+			const sample = await scheduler.readAt(key, epoch, async () => {
+				throwIfAborted(budget);
+				return await currentPlatformBackend.observe({ ...request, sampleOnly: true }, { signal: budget, timeoutMs });
+			});
+			throwIfAborted(budget);
+			const visibleChange = changed(sample.value, readOnlyPreview);
+			latest = { frame: sample.value, changed: visibleChange };
+			if (visibleChange) return;
+			await sleep(400, budget);
+		}
+	};
+	try {
+		await abortableVisualRead(budget, poll);
+	} catch (error) {
+		throwIfAborted(active);
+		if (!deadline.aborted) throw error;
+		if (!latest) throw new Error("Timed out before a fresh screenshot was available. Observe the target window again.");
+	} finally {
+		sampling.abort();
+	}
+
+	if (readOnlyPreview) {
+		// Windows look handles and geometry belong to a single helper process. Reading the isolated image
+		// completes a verification task; a later input gets a fresh actionable look in the main helper.
+		const preview = latest;
+		const frame = preview?.frame.image;
+		if (!preview || !frame) throw new Error("No Windows screenshot was available. Observe the exact window again.");
+		const { value } = await scheduler.readAt(key, epoch, async () => {
+			throwIfAborted(active);
+			const found = preview.changed;
+			const root = frameRecord.ref;
+			const outcome = found ? "The window image changed." : `No visible change observed within ${timeoutMs}ms.`;
+			const result: AgentToolResult<VisualWaitPreviewDetails> = {
+				content: [
+					{ type: "text", text: `${outcome} Read-only Windows screenshot of ${root}. Use it to verify the task. Before sending input, call observe_ui({root:"${root}",mode:"pixels"}) and use that observation's stateId and coordinates. No input was sent.` },
+					{ type: "image", mimeType: frame.mimeType ?? "image/jpeg", data: frame.jpegBase64 },
+				],
+				details: { tool: "wait_for", pixelsOnly: true, readOnly: true, visualChange: true, root: { ref: root }, found, timedOut: !found },
+			};
+			if (found) appendWaitDetail(result.content, baselinePixels, finalPixels);
+			return result;
+		});
+		return value;
+	}
+
+	// Start the final read at a valid epoch. A slow capture must not hold up a user action or session shutdown.
+	// Only an unchanged epoch may publish it. Intermediate polling frames never enter the action cache.
+	const captureMs = Math.min(2_500, timeoutMs);
+	const finalBudget = AbortSignal.any([active, AbortSignal.timeout(captureMs)]);
+	const look = await abortableVisualRead(finalBudget, async () => {
+		const started = await scheduler.readAt(key, epoch, async () => {
+			throwIfAborted(finalBudget);
+			const read = currentPlatformBackend.observe({ ...request, preserveLiveTarget: true }, { signal: finalBudget, timeoutMs: captureMs });
+			return { read };
+		});
+		return await started.value.read;
+	});
+	const materialized = await scheduler.readAt(key, epoch, async () => {
+		throwIfAborted(active);
+		const found = changed(look, true) || look.window.scaleFactor !== base.window.scaleFactor;
+		const result = await buildToolResult("wait_for", "", adoptWindowCapture(exactTarget, look, target), executionTrace("wait", "stealth"), active, "always");
+		const timedOut = !found && deadline.aborted;
+		const text = found ? "The window image changed." : timedOut ? `No visible change observed within ${timeoutMs}ms.` : "A transient change disappeared before the final screenshot.";
+		result.content.unshift({ type: "text", text: text + " Inspect the returned screenshot to verify the task result. No input was sent." });
+		if (found) appendWaitDetail(result.content, baselinePixels, finalPixels);
+		return { ...result, details: { ...result.details, baseStateId: capture.stateId, stateId: result.details.capture.stateId, visualChange: true, found, timedOut } };
+	});
+	return materialized.value;
+}
+
+async function performWaitFor(params: WaitForParams, signal?: AbortSignal): Promise<AgentToolResult<WaitForDetails | ComputerUseDetails | VisualWaitPreviewDetails>> {
+	if (params.visualChange === true) return await waitForWindowChange(params, signal);
 	const contextId = operationState().contextId;
 	const condition = validateCondition(params);
 	const { text, role, value, scopeRef, scopeExact, gone, timeoutMs } = condition;
@@ -2243,7 +2442,15 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 	// background prefix is never replayed as part of a foreground batch.
 	const singleMacClick = currentPlatformBackend.name === "macos" && actions.length === 1 && actions[0].action === "click" && actions[0].x !== undefined;
 	const batch = currentPlatformBackend.actBatch?.bind(currentPlatformBackend);
-	if (headless && batch && !singleMacClick) {
+	// Keep native batches for unrelated commands. Draft-related steps need individual delivery
+	// receipts, including a partially completed sequence or an ambiguous transport failure.
+	const first = actions[0];
+	const sameFieldEdits = first?.action === "typeText" && first.x !== undefined && first.y !== undefined &&
+		actions.every(a => a.action === "typeText" && a.x === first.x && a.y === first.y && !!a.text);
+	const draftSequence = currentPlatformBackend.name === "macos" && target.bundleId !== "com.google.Chrome" && !sameFieldEdits &&
+		actions.length > 1 && (actions.some(a => a.action === "typeText" || a.action === "setText") ||
+			(hasLiveDraft(target) && actions.some(a => a.action === "click" || a.action === "press" || a.action === "keypress")));
+	if (headless && batch && !singleMacClick && !draftSequence) {
 		const actionState: ActionState = { currentFocus: false };
 		const requests = actions.map((action) => helperActRequest(target, scrollInPoints(prepareUiAction(action, actionState, look, true) as NativePreparedAction, target, look), "ax_only"));
 		const textLength = actions.reduce((sum, action) => sum + (action.text?.length ?? 0), 0);
@@ -2532,6 +2739,15 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 	}
 	const scopeNode = condition ? conditionScopeNode(look.parsedOutline!, condition) : undefined;
 	const target = await ensureTargetWindowId(await resolveCurrentTarget(signal), signal);
+	if (state.pixelsOnly && currentPlatformBackend.name === "windows" && actions.some(action => action.x !== undefined || action.path?.length)) {
+		const frame = look.window.framePoints;
+		const current = target.framePoints;
+		if (look.window.windowId !== target.windowId || frame.x !== current.x || frame.y !== current.y ||
+			frame.w !== current.w || frame.h !== current.h || look.window.scaleFactor !== target.scaleFactor) {
+			actReason("stale_state");
+			throw new Error("The Windows screenshot geometry changed. No input was sent. Observe the exact root in pixels mode and use its new stateId.");
+		}
+	}
 	const nativeChrome = currentPlatformBackend.name === "macos" && target.bundleId === "com.google.Chrome";
 	let precedingClick = false;
 	const dispatchedActions = actions.map((action) => {
@@ -2685,7 +2901,19 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			const summary = failure
 				? `Stopped UI action sequence${execution.stoppedAt !== undefined ? ` at action ${execution.stoppedAt + 1}` : ""}: ${failure.code}: ${failure.message}. Earlier actions may have completed.`
 				: `Attempted ${executedActions.length} UI action${executedActions.length === 1 ? "" : "s"} in ${target.appName} — ${target.windowTitle}.`;
-			return await buildToolResult("act_ui", `${summary} Returned state ${capture.capture.stateId}.`, capture, execution, signal, state.currentImageMode, baseView);
+			const result = await buildToolResult("act_ui", `${summary} Returned state ${capture.capture.stateId}.`, capture, execution, signal, state.currentImageMode, baseView);
+			const before = look.image, after = capture.look.image;
+			if (executedActions.length === 1 && executedActions[0].action === "click" && !execution.error &&
+				!hasLiveDraft(target) && sameRootIdentity(target, capture.target) && exactObservedWindow(look, target) && exactObservedWindow(capture.look, capture.target) &&
+				before?.jpegBase64 && after?.jpegBase64 && before.width === after.width && before.height === after.height &&
+				before.jpegBase64 !== after.jpegBase64 && result.content.filter(block => block.type === "image").length === 1) {
+				try {
+					appendChangeDetail(result.content,
+						decodeScreenshot({ mimeType: before.mimeType ?? "image/jpeg", data: before.jpegBase64 }),
+						decodeScreenshot({ mimeType: after.mimeType ?? "image/jpeg", data: after.jpegBase64 }));
+				} catch { /* Keep the full screenshot available if its optional detail cannot be decoded. */ }
+			}
+			return result;
 		} catch (error) {
 			if (signal?.aborted) {
 				clearDesktopOperationState(state);
@@ -2961,6 +3189,7 @@ export function toolSurface(tool: string, params: { stateId?: unknown; root?: un
 }
 
 async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P, signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+	const session = sessionLifetime.signal;
 	const outputRef = tool === "read_text" && trimOrUndefined((params as { ref?: string } | undefined)?.ref)?.startsWith("@o") === true;
 	const requestedStateId = outputRef ? undefined : trimOrUndefined((params as { stateId?: string } | undefined)?.stateId);
 	const stateRecord = requestedStateId ? savedStates.get(requestedStateId) : undefined;
@@ -2973,7 +3202,9 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 	operation.browserPanelZoom = ctx.browserPanelZoom;
 	return await savedStates.operations.run(operation, async () => {
 		const surface = toolSurface(tool, params as Record<string, unknown>);
-		if (operation.pixelsOnly && tool !== "act_ui") throw new Error("Screenshot-only state. Use observe_ui in pixels mode for another image.");
+		if (operation.pixelsOnly && tool !== "act_ui" && !(tool === "wait_for" && (params as WaitForParams).visualChange === true)) {
+			throw new Error("Screenshot-only state. Use wait_for with visualChange:true to wait for a new picture or observe_ui in pixels mode for another image.");
+		}
 		if (stateRecord?.value.kind === "browser" && stateRecord.value.snapshot.owner !== browserOwner()) throw new Error("Browser state belongs to another conversation. Observe your browser again.");
 		if (surface === "browser") {
 			if (stateRecord?.value.kind === "browser" && stateRecord.value.snapshot.pixelsOnly && tool !== "act_ui" && tool !== "navigate_browser"
@@ -2989,7 +3220,9 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 			await resourceScheduler.read("session-lifecycle", async () => await ensureReady(ctx, signal));
 		}
 		throwIfAborted(signal);
+		throwIfAborted(session);
 		const result = await run();
+		throwIfAborted(session);
 		persistOperation(operation);
 		return result;
 	});

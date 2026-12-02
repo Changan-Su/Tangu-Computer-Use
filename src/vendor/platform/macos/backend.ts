@@ -111,6 +111,12 @@ export const macosBackend: Pick<ComputerUsePlatformBackend, "listApps" | "listRo
 	},
 
 	async observe(request: PlatformObserveRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<LookResponse> {
+		if (request.sampleOnly) {
+			// windowImage captures the exact CG window without touching AX, the action look cache, or Agent Desk.
+			const { windowId, windowRef } = request.target;
+			const image = await macosHelper.command("windowImage", { windowId, expectedPid: request.target.pid, maxDimension: request.maxDimension }, options);
+			return parseLookResponse({ lookId: "sample-only", window: { windowId, rootRef: windowRef }, image });
+		}
 		return parseLookResponse(await macosHelper.command("look", {
 			baseLookId: request.baseLookId,
 			windowId: request.target.windowId || undefined,
@@ -120,6 +126,7 @@ export const macosBackend: Pick<ComputerUsePlatformBackend, "listApps" | "listRo
 			scopeRef: request.scopeRef,
 			includeImage: request.includeImage,
 			flushWeb: request.flushWeb,
+			...(request.preserveLiveTarget ? { preserveLiveTarget: true, expectedPid: request.target.pid } : {}),
 		}, options));
 	},
 

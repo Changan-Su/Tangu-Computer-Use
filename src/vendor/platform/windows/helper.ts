@@ -27,7 +27,7 @@ async function isExecutable(filePath: string): Promise<boolean> {
 async function runProcess(command: string, args: string[], timeoutMs: number, signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<void> {
 	if (signal?.aborted) throw new Error("Operation aborted.");
 	await new Promise<void>((resolve, reject) => {
-		const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], env });
+		const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], env, windowsHide: true });
 		let stdout = "";
 		let stderr = "";
 		const cleanup = () => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); };
@@ -51,6 +51,21 @@ export class WindowsHelperClient {
 	private child?: ChildProcessWithoutNullStreams;
 	private buffer = "";
 	private pending = new Map<string, Pending<unknown>>();
+
+	// Window and element references belong to a single helper process. A visual
+	// wait gets its own process so polling and cancellation cannot touch action state.
+	createSampleClient(): WindowsHelperClient {
+		const client = new WindowsHelperClient();
+		client.installChecked = this.installChecked;
+		return client;
+	}
+
+	async retireSampleClient(): Promise<void> {
+		const child = this.child;
+		const closed = child && new Promise<void>((resolve) => child.once("close", () => resolve()));
+		this.dispose();
+		await closed;
+	}
 
 	dispose(): void {
 		const error = new Error("Windows helper closed because the Tangu session ended.");
@@ -81,8 +96,9 @@ export class WindowsHelperClient {
 
 	private async process(signal?: AbortSignal): Promise<ChildProcessWithoutNullStreams> {
 		await this.ensureInstalled(signal);
+		signal?.throwIfAborted();
 		if (this.child && this.child.exitCode === null && !this.child.killed) return this.child;
-		const child = spawn(WINDOWS_HELPER_PATH, [], { stdio: ["pipe", "pipe", "pipe"] });
+		const child = spawn(WINDOWS_HELPER_PATH, [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
 		child.stdout.setEncoding("utf8");
 		child.stderr.setEncoding("utf8");
 		child.stdin.setDefaultEncoding("utf8");

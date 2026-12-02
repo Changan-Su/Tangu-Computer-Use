@@ -95,6 +95,7 @@ async fn handle_request(state: &Arc<Mutex<HelperState>>, request: &Request) -> R
         "diagnostics" => Ok(diagnostics().await),
         "listRoots" | "listWindows" => list_roots(state, &request.args).await,
         "look" | "screenshot" => look(state, &request.args).await,
+        "sampleWindow" => sample_window(state, &request.args).await,
         "act" => {
             let _transaction = action_lock().lock().await;
             act(state, &request.args).await
@@ -261,6 +262,34 @@ fn initial_image_size(root: &RootSnapshot, base_size: Option<(u16, u16)>) -> (u1
     })
 }
 
+// A visual poll needs pixels only. Do not mint AX element refs or evict another window's action look.
+async fn sample_window(
+    state: &Arc<Mutex<HelperState>>,
+    args: &Value,
+) -> Result<Value, ProtocolError> {
+    let (reference, root) = resolve_root(state, args).await?;
+    let window = root
+        .x11_window
+        .ok_or_else(|| capability("No X11 window to sample"))?;
+    if args.get("pid").and_then(Value::as_u64) != Some(root.pid)
+        || args.get("windowId").and_then(Value::as_u64) != Some(u64::from(window))
+    {
+        return Err(ProtocolError::new(
+            "Window identity changed",
+            ErrorCode::TargetNotFound,
+        ));
+    }
+    let max_dimension = args
+        .get("maxDimension")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 16_384) as u32);
+    let image = x11::capture_window(window, max_dimension, Some(root.pid))?;
+    Ok(json!({
+        "lookId": "sample-only", "window": { "windowId": window, "rootRef": reference },
+        "image": { "jpegBase64": image.png_base64, "mimeType": "image/png", "width": image.width, "height": image.height }
+    }))
+}
+
 async fn look(state: &Arc<Mutex<HelperState>>, args: &Value) -> Result<Value, ProtocolError> {
     let started = Instant::now();
     let (root_ref, root) = resolve_root(state, args).await?;
@@ -325,7 +354,11 @@ async fn look(state: &Arc<Mutex<HelperState>>, args: &Value) -> Result<Value, Pr
     {
         match root.x11_window {
             Some(window) => {
-                let shot = x11::capture_window(window, max_dimension)?;
+                let shot = x11::capture_window(
+                    window,
+                    max_dimension,
+                    args.get("expectedPid").and_then(Value::as_u64),
+                )?;
                 image_size = (shot.width, shot.height);
                 Some(json!({
                     "jpegBase64": shot.png_base64, "mimeType":"image/png", "width":shot.width, "height":shot.height,

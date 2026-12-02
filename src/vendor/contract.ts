@@ -96,7 +96,9 @@ export interface ReadTextParams extends StateTargetParams {
 	offset?: number;
 }
 
-export interface WaitForParams extends StateTargetParams, UiCondition {}
+export interface WaitForParams extends StateTargetParams, UiCondition {
+	visualChange?: boolean;
+}
 
 export const AGENT_TOOL_NAMES = new Set([
 	"find_roots",
