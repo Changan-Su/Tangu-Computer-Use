@@ -216,6 +216,9 @@ try {
         const successor = await act(initial.details.capture.stateId, [click]);
         assert.equal(successor.details.pixelsOnly, true);
         assert.ok(successor.content.some(b => b.type === 'image'));
+        const guidance = successor.content.find(b => b.type === 'text')?.text ?? '';
+        assert.match(guidance, new RegExp(`State ${successor.details.capture.stateId}\\. Before leaving this screen, .*observedFacts on the next act_ui call`));
+        assert.match(guidance, /If submitting, submit only once/);
         const draft = await act(successor.details.capture.stateId, [type]);
         assert.ok(draft.content.some(b => b.type === 'image'));
         assert.equal(fixture.requests.at(-1).params.delivery, 'pid');
@@ -335,6 +338,29 @@ try {
     assert.deepEqual(fixture.activations, []);
   });
 
+  await check('a completed search-result navigation allows returning to another point in the search field', async () => {
+    const size = fixture.target.framePoints;
+    Object.assign(size, {w:760,h:440});
+    fixture.front = {pid:99,windowId:98};
+    const at = (x,y) => ({action:'click',x,y});
+    try {
+      let {stateId} = await observe('test.local', 'pixels');
+      const actions = [
+        at(235,36), {...type,text:'Sakura',x:235,y:36}, at(232,155), at(64,154), at(57,101),
+        at(350,36), {...type,text:'Sakura',x:350,y:36}, at(218,155), at(57,155), at(56,101),
+        at(350,35), {...type,text:'Sakura',x:350,y:35},
+      ];
+      for (const input of actions) {
+        // As in the real-model fixture, opening the result/other page has an affirmative executor
+        // receipt. A click whose only verification came from pixels would remain uncertain.
+        fixture.replies = [{outcome:'worked',performed:{delivery:'pid', grounding:'coordinates'}}];
+        stateId = (await act(stateId, [input])).details.capture.stateId;
+      }
+      assert.deepEqual(fixture.requests.map(r => r.action), actions.map(a => a.action));
+      assert.deepEqual(fixture.activations, []);
+    } finally { Object.assign(size, {w:100,h:100}); fixture.replies = []; }
+  });
+
   await check('registered act_ui reports one bounded outcome for each call', async () => {
     const store = { getScopeSettings: () => ({}), isPluginEnabledSync: () => true };
     const tools = buildToolProvider(store).tools();
@@ -447,7 +473,7 @@ try {
     assert.deepEqual(receipts, []);
   });
 
-  console.log(`${8 - failures.length} passed, ${failures.length} failed`);
+  console.log(`${9 - failures.length} passed, ${failures.length} failed`);
   if (failures.length) process.exitCode = 1;
 } finally {
   rmSync(dir, { recursive: true, force: true });

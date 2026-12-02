@@ -143,6 +143,14 @@ export async function guardDraftSubmission(window: WindowIdentity, image: LookIm
   const delivery: string | undefined = performed?.delivery;
   if (delivery === 'none' || (!performed && rejectedBeforeInput(step?.error?.code))) restore();
   else if (candidate) candidate.acknowledged = (delivery === 'pid' || delivery === 'hid') && !!(performed?.grounding || performed?.verification);
+  // Selecting a search result can open another page in the same window. A confirmed click
+  // outside the editing row ends the unsubmitted edit; an existing possible send survives.
+  if (latest && !latest.attempt && clickedAt && !sameRow(latest.caret, clickedAt) && step?.outcome === 'worked' &&
+    !step.error && performed?.grounding === 'coordinates' && (delivery === 'pid' || delivery === 'hid') &&
+    !performed.focused && performed.verification !== 'pixels') {
+    const pending = records.filter(draft => draft.attempt);
+    if (pending.length) drafts.set(id, pending); else drafts.delete(id);
+  }
   if (clickedAt && performed?.focused && !step?.error) {
     for (const draft of records) {
       if (draft.attempt && !sameRow(draft.caret, clickedAt)) draft.attempt.otherField = clickedAt;
