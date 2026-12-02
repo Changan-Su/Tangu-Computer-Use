@@ -1,5 +1,5 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
-import { clickReceipt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
+import { clickReceipt, guardDraftSubmission, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
 import { randomUUID } from "node:crypto";
@@ -1224,9 +1224,20 @@ function nativeDispatchKind(request: PlatformActRequest) {
 	return "dispatch";
 }
 
+function guardNativeDraft(requests: PlatformActRequest[], send: () => Promise<HelperActResult>): Promise<HelperActResult> {
+	const state = operationState();
+	const target = state.currentTarget;
+	const look = state.currentLook;
+	if (currentPlatformBackend.name !== "macos" || !target || target.bundleId === "com.google.Chrome" ||
+		!look?.image || !exactObservedWindow(look, target) || requests.some(r => r.pid !== target.pid || r.expectedWindowId !== target.windowId)) return send();
+	return guardDraftSubmission(target, look.image, !!state.pixelsOnly, requests, send);
+}
+
 function sendNativeAction(request: PlatformActRequest, options: { signal?: AbortSignal; timeoutMs?: number }): Promise<HelperActResult> {
-	beginActDispatch(nativeDispatchKind(request));
-	return currentPlatformBackend.act(request, options);
+	return guardNativeDraft([request], () => {
+		beginActDispatch(nativeDispatchKind(request));
+		return currentPlatformBackend.act(request, options);
+	});
 }
 
 /**
@@ -1440,7 +1451,7 @@ async function helperAct(
 	}
 }
 
-function exactObservedWindow(look: LookResponse, target: ResolvedTarget): boolean {
+function exactObservedWindow(look: LookResponse, target: CurrentTarget): boolean {
 	return target.windowId > 0 && look.window.windowId === target.windowId && (look.window.rootRef === `cgwindow:${target.pid}:${target.windowId}`
 		|| (look.window.metadata?.pairing as { confidence?: string } | undefined)?.confidence === "exact");
 }
@@ -2231,12 +2242,15 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 	// fallback is permitted, decide independently per action so a completed
 	// background prefix is never replayed as part of a foreground batch.
 	const singleMacClick = currentPlatformBackend.name === "macos" && actions.length === 1 && actions[0].action === "click" && actions[0].x !== undefined;
-	if (headless && currentPlatformBackend.actBatch && !singleMacClick) {
+	const batch = currentPlatformBackend.actBatch?.bind(currentPlatformBackend);
+	if (headless && batch && !singleMacClick) {
 		const actionState: ActionState = { currentFocus: false };
 		const requests = actions.map((action) => helperActRequest(target, scrollInPoints(prepareUiAction(action, actionState, look, true) as NativePreparedAction, target, look), "ax_only"));
 		const textLength = actions.reduce((sum, action) => sum + (action.text?.length ?? 0), 0);
-		beginActDispatch();
-		const result = await currentPlatformBackend.actBatch(requests, { signal, timeoutMs: Math.max(COMMAND_TIMEOUT_MS, textLength * 25 + 6_000) });
+		const result = await guardNativeDraft(requests, () => {
+			beginActDispatch();
+			return batch(requests, { signal, timeoutMs: Math.max(COMMAND_TIMEOUT_MS, textLength * 25 + 6_000) });
+		});
 		if (!result.steps || result.steps.length === 0) throw new Error("Native action transaction returned no checked steps.");
 		// The helper collects window changes once per transaction. Only a single dispatched
 		// step can inherit that evidence without attributing another action's effect to it.

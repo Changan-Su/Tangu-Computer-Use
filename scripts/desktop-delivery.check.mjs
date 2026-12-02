@@ -62,7 +62,7 @@ try {
               observe: async () => parseLookResponse({
                 lookId: 'look-' + ++look, window: target,
                 outline: fixture.outline ?? { role: 'AXWindow', title: 'Document', children: [{ role: 'AXTextArea', title: 'Body' }] },
-                image: { width: 100, height: 100, jpegBase64: 'Zg==', grid: { cols: 2, rows: 2, cell: 50, data: Buffer.alloc(4,fixture.frame).toString('base64') } }
+                image: { width: framePoints.w, height: framePoints.h, jpegBase64: 'Zg==', grid: { cols: 2, rows: 2, cell: 50, data: Buffer.alloc(4,fixture.frame).toString('base64') } }
               }),
               actBatch: async (requests) => {
                 fixture.requests.push(...requests);
@@ -70,9 +70,11 @@ try {
               },
               act: async (request) => {
                 fixture.requests.push(request);
-                const reply = fixture.replies?.shift();
-                if (reply instanceof Error) throw reply;
-                if (reply) return reply;
+                if (fixture.replies?.length) {
+                  const reply = fixture.replies.shift();
+                  if (reply instanceof Error) throw reply;
+                  return reply;
+                }
                 if (fixture.repaint) fixture.frame = 255 - fixture.frame;
                 return { outcome: request.action === 'click' ? fixture.clickOutcome : 'worked', performed: { delivery: request.params.delivery, verification: 'pixels' } };
               },
@@ -239,6 +241,98 @@ try {
     } finally { delete fixture.outline; }
   });
 
+  await check('an unverified submit after background typing is dispatched once across observations, nearby clicks and Return', async () => {
+    const run = 'an unverified submit after background typing is dispatched once across observations, nearby clicks and Return';
+    const size = fixture.target.framePoints;
+    Object.assign(size, {w:760,h:440});
+    fixture.front = {pid:99,windowId:98};
+    fixture.clickOutcome = 'unknown';
+    fixture.repaint = true;
+    const edit = {action:'click',x:357,y:378};
+    const submit = {action:'click',x:691,y:379};
+    const retry = {...submit,x:688,y:378};
+    const enter = {action:'keypress',keys:['Return'],x:686,y:378};
+    const inputCount = () => fixture.requests.length;
+    try {
+      const {root,stateId} = await observe('test.local','pixels');
+      const fresh = async () => (await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx)).details.capture.stateId;
+      const select = await act(stateId, [edit]);
+      const draft = await act(select.details.capture.stateId, [type]);
+      const pending = await act(draft.details.capture.stateId, [submit]);
+      assert.equal(pending.details.execution.outcome, 'unknown');
+      assert.deepEqual(fixture.requests.map(r => r.action), ['click','typeText','click']);
+      fixture.frame = 73; // The old button repaints while waiting; image changes cannot reopen the submit.
+      for (const input of [retry, enter]) {
+        const next = await fresh();
+        const receipts = [];
+        await assert.rejects(withActOutcome('act_ui', {reportComputerUseOutcome: r => receipts.push(r)},
+          () => act(next, [input])), /previous possible submission was dispatched and remains unconfirmed/);
+        assert.deepEqual(receipts, [{version:1,outcome:'not_sent'}]);
+        assert.equal(inputCount(), 3);
+      }
+      await assert.rejects(runEnsureApp({bundleId:'test.local',foregroundRoot:root}, tcx(run), pctx), /No repeat input was sent/);
+      assert.deepEqual(fixture.activations, []);
+      // Allow a different navigation, returning to edit, and a new nonempty draft in the exact same window.
+      await act(await fresh(), [{action:'click',x:32,y:38}]);
+      await assert.rejects(act(await fresh(), [{...enter,x:32,y:38}]), /No repeat input was sent/); // A static heading can't prove a change of field.
+      fixture.replies = [{outcome:'worked',performed:{delivery:'pid',grounding:'coordinates',focused:true}}];
+      await act(await fresh(), [{action:'click',x:56,y:45}]);
+      await act(await fresh(), [{...enter,x:56,y:45}]); // Enter inside the separately clicked field.
+      await assert.rejects(act(await fresh(), [enter]), /No repeat input was sent/);
+      const editor = await act(await fresh(), [edit]);
+      const second = await act(editor.details.capture.stateId, [{...type,text:'Another draft'}]);
+      await act(second.details.capture.stateId, [enter]);
+      assert.equal(inputCount(), 9);
+      await assert.rejects(act(await fresh(), [retry]), /previous possible submission was dispatched/);
+      await withOverlayRun('independent task', async () => { await act(await fresh(), [retry]); });
+      assert.equal(inputCount(), 10);
+      assert.ok(fixture.requests.every(r => r.params.delivery === 'pid'));
+      assert.deepEqual(fixture.activations, []);
+    } finally { Object.assign(size, {w:100,h:100}); }
+  });
+
+  await check('a hover and lost helper replies preserve the draft submission guard', async () => {
+    fixture.front = {pid:99,windowId:98};
+    fixture.clickOutcome = 'unknown';
+    const {root,stateId} = await observe('test.local','pixels');
+    const fresh = async () => (await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx)).details.capture.stateId;
+    const edit = {...type,x:40,y:78};
+    const send = {action:'click',x:87,y:78};
+    const enter = {action:'keypress',keys:['Return'],x:87,y:78};
+    const lost = () => Object.assign(new Error('connection interrupted'), {code:'transport_lost'});
+    fixture.replies = [lost()];
+    await assert.rejects(act(stateId, [edit]), /connection interrupted/);
+    await act(await fresh(), [{...send,action:'moveMouse'}]);
+    fixture.replies = [lost()];
+    await assert.rejects(act(await fresh(), [send]), /connection interrupted/);
+    await assert.rejects(act(await fresh(), [enter]), /delivery is uncertain/);
+    assert.deepEqual(fixture.requests.map(r => r.action), ['typeText','moveMouse','click']);
+    // A known pre-dispatch rejection of replacement text cannot clear the older pending submission.
+    fixture.replies = [Object.assign(new Error('field changed'), {code:'keyboard_field_changed'})];
+    await assert.rejects(act(await fresh(), [edit]), /field changed/);
+    await assert.rejects(act(await fresh(), [send]), /No repeat input was sent/);
+    // An edit in a separate search field leaves the original Send receipt in place.
+    await act(await fresh(), [{...edit,y:12}]);
+    await assert.rejects(act(await fresh(), [send]), /No repeat input was sent/);
+    // The first Return in the other field can follow native foreground focus. A missing reply preserves its guard.
+    fixture.front = {...fixture.target};
+    fixture.replies = [undefined];
+    await assert.rejects(act(await fresh(), [{action:'keypress',keys:['Return']}]), /invalid result/);
+    assert.equal(fixture.requests.at(-1).params.delivery,'hid');
+    const beforeRepeat = fixture.requests.length;
+    await assert.rejects(act(await fresh(), [{action:'keypress',keys:['Return']}]), /No repeat input was sent/);
+    assert.equal(fixture.requests.length,beforeRepeat);
+    fixture.front = {pid:99,windowId:98};
+    const original = { windowId:fixture.target.windowId, rootRef:fixture.target.rootRef };
+    try {
+      Object.assign(fixture.target, {windowId:45,rootRef:'cgwindow:23:45'});
+      const other = await observe('test.local','pixels');
+      await act(other.stateId, [send]);
+      assert.deepEqual(fixture.requests.map(r => r.action), ['click']);
+    } finally { Object.assign(fixture.target, original); }
+    assert.deepEqual(fixture.activations, []);
+  });
+
   await check('registered act_ui reports one bounded outcome for each call', async () => {
     const store = { getScopeSettings: () => ({}), isPluginEnabledSync: () => true };
     const tools = buildToolProvider(store).tools();
@@ -246,6 +340,10 @@ try {
     const receipts = [];
     const ctx = { appId: 'fixture', userId: 'local', sessionId: 'local', cwd: dir, runId: 'outcomes',
       reportComputerUseOutcome: r => receipts.push(r) };
+    const factSchema = action.definition.function.parameters.properties.observedFacts;
+    assert.equal(factSchema.type, 'string');
+    assert.equal(factSchema.maxLength, 768);
+    assert.ok(!action.definition.function.parameters.required.includes('observedFacts'));
     const checkReceipt = (outcome, reason) => assert.deepEqual(receipts.splice(0), [
       {version: 1, outcome, ...(reason && {reason})},
     ]);
@@ -268,6 +366,14 @@ try {
     const key = {...type, x: 14, y: 22};
     const reply = (outcome, extra = {}) => ({outcome, performed:{delivery:'pid', grounding:'coordinates'}, ...extra});
     const nativeError = code => Object.assign(new Error('private helper detail'), {code});
+    const observedFacts = 'OBSERVATION_ONLY_SENTINEL';
+    const noted = { stateId: await observed(), actions: [key], observedFacts };
+    fixture.replies = [reply('worked')];
+    const resultWithNote = await action.execute(noted, ctx);
+    assert.equal(noted.observedFacts, observedFacts); // The original call keeps its note.
+    assert.doesNotMatch(resultWithNote, new RegExp(observedFacts));
+    assert.doesNotMatch(JSON.stringify(fixture.requests.at(-1)), new RegExp(observedFacts));
+    checkReceipt('confirmed');
     for (const [result, expected] of [
       [reply('worked'), 'confirmed'], [reply('unknown'), 'sent_unverified'],
       [reply('didnt'), 'sent_unverified'], [{outcome:'unknown'}, 'unknown'],
@@ -339,7 +445,7 @@ try {
     assert.deepEqual(receipts, []);
   });
 
-  console.log(`${6 - failures.length} passed, ${failures.length} failed`);
+  console.log(`${8 - failures.length} passed, ${failures.length} failed`);
   if (failures.length) process.exitCode = 1;
 } finally {
   rmSync(dir, { recursive: true, force: true });

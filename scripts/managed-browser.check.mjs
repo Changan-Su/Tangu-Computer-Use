@@ -264,7 +264,8 @@ try {
   await assert.rejects(run('act_ui',bound,'C'),/disabled/);
   await assert.rejects(run('act_ui',{stateId:state(detailState),click:[320,192]},'C'),/disabled/);
   settings.compact_browser_controls = true;
-  const reset = await run('act_ui',{stateId:state(detailState),click:[320,192]},'C');
+  const reset = await run('act_ui',{stateId:state(detailState),click:[320,192],observedFacts:'Only visible test facts'},'C');
+  assert.doesNotMatch(reset,/Only visible test facts/);
   await assert.rejects(run('act_ui',bound,'C'),/stale|epoch/i);
   assert.doesNotMatch(reset,/Detail view/);
   await waitFor(()=>detailEvent);
