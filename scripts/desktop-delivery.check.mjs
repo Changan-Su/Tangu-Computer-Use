@@ -114,6 +114,35 @@ try {
   }
   const act = (stateId, actions) => executeAct('', { stateId, actions }, undefined, undefined, pctx);
 
+  await check('a compact repaint returns its exact pixels enlarged for reading small identifiers', async () => {
+    const png = new PNG({width:240, height:140});
+    png.data.fill(255);
+    const frame = () => ({width:png.width, height:png.height, mimeType:'image/png', jpegBase64:PNG.sync.write(png).toString('base64')});
+    const wait = stateId => executeWaitFor('', {stateId, visualChange:true, timeoutMs:1000}, undefined, undefined, pctx);
+    try {
+      fixture.waitImage = frame();
+      const original = await observe('test.local', 'pixels');
+      for (let y = 53; y < 63; y++) {
+        for (let x = 90; x < 113; x++) {
+          if (x % 3 === 0) png.data.set([35, 51, 72, 255], 4 * (y * png.width + x));
+        }
+      }
+      fixture.waitImage = frame();
+      const reading = await wait(original.stateId);
+      const images = reading.content.filter(block => block.type === 'image');
+      assert.equal(images.length, 2);
+      assert.equal(images[0].data, fixture.waitImage.jpegBase64);
+      const crop = PNG.sync.read(Buffer.from(images[1].data, 'base64'));
+      assert.deepEqual([...crop.data.subarray(4 * (24 * crop.width + 24), 4 * (24 * crop.width + 24) + 4)], [35, 51, 72, 255]);
+      assert.match(reading.content.map(block => block.text).join(' '), /at \(78, 41\)/);
+      png.data.fill(0);
+      fixture.waitImage = frame();
+      const fullRepaint = await wait(reading.details.stateId);
+      assert.equal(fullRepaint.content.filter(block => block.type === 'image').length, 1);
+      assert.deepEqual(fixture.requests, []);
+    } finally { delete fixture.waitImage; }
+  });
+
   await check('visual wait reads only the bound native screenshot, returns a fresh state and can be interrupted', async () => {
     const frame = red => {
       const png = new PNG({ width: 2, height: 2 });
@@ -393,6 +422,20 @@ try {
     return {width:100,height:100,mimeType:'image/png',jpegBase64:PNG.sync.write(png).toString('base64')};
   }
 
+  await check('a fused click with a native no-change receipt keeps its original ink evidence for pixels inspection', async () => {
+    fixture.waitImage = linkFrame();
+    fixture.replies = [{outcome:'didnt', performed:{delivery:'pid', grounding:'coordinates', verification:'pixels', deltaSource:'snapshot'}}];
+    try {
+      const {stateId,root} = await observe('test.local','fused');
+      const result = await act(stateId,[{...click,x:53,y:19}]);
+      assert.equal(result.details.execution.outcome,'didnt');
+      const frame = await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx);
+      assert.match(frame.content.find(b => b.type === 'text').text, /underlined text at full-image coordinates/);
+      assert.equal(frame.content.filter(b => b.type === 'image').length, 2);
+      assert.equal(fixture.requests.length, 1);
+    } finally { delete fixture.waitImage; delete fixture.replies; }
+  });
+
   await check('a missed link returns the full screenshot and an annotated detail of distinct actual ink', async () => {
     fixture.clickOutcome = 'unknown';
     fixture.repaint = false;
@@ -427,6 +470,94 @@ try {
       const double = await act((await fresh()).details.capture.stateId,[{...click,x:53,y:19,clickCount:2}]);
       assert.equal(images(double).length,1);
     } finally { delete fixture.waitImage; }
+  });
+
+  await check('a fused coordinate draft and submit survive a pixels observation and timed-out wait', async () => {
+    const size = fixture.target.framePoints;
+    Object.assign(size, {w:760,h:440});
+    const blank = new PNG({width:760,height:440});
+    blank.data.fill(255);
+    fixture.waitImage = {width:760,height:440,mimeType:'image/png',jpegBase64:PNG.sync.write(blank).toString('base64')};
+    fixture.outline = {role:'AXWindow',pictureOnly:true};
+    fixture.clickOutcome = 'unknown';
+    fixture.front = {pid:99,windowId:98};
+    try {
+      const {root,stateId,frame} = await observe('test.local','fused');
+      assert.notEqual(frame.details.pixelsOnly,true);
+      const caret = await act(stateId,[{...click,x:394,y:379}]);
+      const draft = await act(caret.details.capture.stateId,[{...type,x:340,y:374}]);
+      await act(draft.details.capture.stateId,[{...click,x:692,y:378}]);
+      const pixels = await executeObserve('',{root,mode:'pixels'},undefined,undefined,pctx);
+      const waited = await executeWaitFor('',{stateId:pixels.details.capture.stateId,visualChange:true,timeoutMs:40},undefined,undefined,pctx);
+      assert.equal(waited.details.timedOut,true);
+      const receipts = [];
+      await assert.rejects(withActOutcome('act_ui',{reportComputerUseOutcome:r=>receipts.push(r)},
+        () => act(waited.details.stateId,[{...click,x:694,y:378}])), /No repeat input was sent/);
+      assert.deepEqual(receipts,[{version:1,outcome:'not_sent'}]);
+      assert.deepEqual(fixture.requests.map(r => [r.action,r.target.x]),[['click',394],['typeText',340],['click',692]]);
+      assert.deepEqual(fixture.activations,[]);
+    } finally {Object.assign(size,{w:100,h:100}); delete fixture.waitImage; delete fixture.outline;}
+  });
+
+  await check('a unique AX submit identifier survives relocation and the change from coordinates to a ref', async () => {
+    fixture.clickOutcome = 'unknown';
+    const button = {role:'AXButton',canPress:true,ref:'sender-1',identifier:'send-current',rect:{x:72,y:70,w:19,h:10}};
+    fixture.outline = {role:'AXWindow',children:[button]};
+    try {
+      const {root,stateId} = await observe('test.local','fused');
+      const draft = await act(stateId,[{...type,x:32,y:75}]);
+      await act(draft.details.capture.stateId,[{...click,x:82,y:75}]);
+      button.ref = 'sender-2';
+      button.rect = {x:3,y:7,w:19,h:10};
+      const changed = await executeObserve('',{root,mode:'fused'},undefined,undefined,pctx);
+      const ref = changed.details.outline.root.children[0].ref;
+      await assert.rejects(act(changed.details.capture.stateId,[{action:'press',ref}]), /No repeat input was sent/);
+      assert.deepEqual(fixture.requests.map(r=>r.action),['typeText','click']);
+    } finally { delete fixture.outline; }
+  });
+
+  for (const source of ['ax','pixels','unresolved']) {
+    await check('a nearby submit and two points 31 pixels apart share one receipt with '+source+' evidence',async () => {
+      const size=fixture.target.framePoints;
+      Object.assign(size,{w:1000,h:300});
+      const box={x:400,y:220,w:100,h:40};
+      const other={x:515,y:220,w:100,h:40};
+      const makeButton = (rect,ref) => ({role:'AXButton',canPress:true,ref,rect}); // no AXIdentifier
+      fixture.outline=source==='ax' ? {role:'AXWindow',children:[makeButton(box,'send'),makeButton(other,'other')]} : {role:'AXWindow',pictureOnly:true};
+      if (source==='pixels') {
+        const png=new PNG({width:1000,height:300});
+        png.data.fill(255);
+        for (const rect of [box,other]) for (let y=rect.y;y<rect.y+rect.h;y++) for (let x=rect.x;x<rect.x+rect.w;x++) {
+          png.data.set([38,105,185,255],4*(y*1000+x));
+        }
+        fixture.waitImage={width:1000,height:300,mimeType:'image/png',jpegBase64:PNG.sync.write(png).toString('base64')};
+      }
+      fixture.clickOutcome='unknown';
+      try {
+        const {root,stateId}=await observe('test.local',source==='ax' ? 'fused':'pixels');
+        const fresh=async ()=>(await executeObserve('',{root,mode:source==='ax'?'fused':'pixels'},undefined,undefined,pctx)).details.capture.stateId;
+        const first={...click,x:429,y:240};
+        const draft=await act(stateId,[{...type,x:342,y:240}]);
+        await act(draft.details.capture.stateId,[first]);
+        for (const x of [429,460]) await assert.rejects(act(await fresh(),[{...first,x}]),/No repeat input was sent/);
+        await act(await fresh(),[{...first,x:source==='unresolved'?100:525}]);
+        assert.deepEqual(fixture.requests.map(r=>r.action),['typeText','click','click']);
+      } finally {Object.assign(size,{w:100,h:100}); delete fixture.outline; delete fixture.waitImage;}
+    });
+  }
+  await check('an exact ungrounded submit repeat close to the edited point stays blocked', async () => {
+    Object.assign(fixture.target.framePoints,{w:1000,h:300});
+    fixture.outline={role:'AXWindow',pictureOnly:true};
+    fixture.clickOutcome='unknown';
+    try {
+      const {root,stateId}=await observe('test.local','pixels');
+      const draft=await act(stateId,[{...type,x:380,y:240}]);
+      const send={...click,x:429,y:240};
+      await act(draft.details.capture.stateId,[send]);
+      const next=await executeObserve('',{root,mode:'pixels'},undefined,undefined,pctx);
+      await assert.rejects(act(next.details.capture.stateId,[send]),/No repeat input was sent/);
+      assert.deepEqual(fixture.requests.map(r=>r.action),['typeText','click']);
+    } finally {Object.assign(fixture.target.framePoints,{w:100,h:100}); delete fixture.outline;}
   });
 
   await check('an unknown out-of-row button after typing cannot invite or replay a possible submission', async () => {

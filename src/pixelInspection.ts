@@ -28,6 +28,32 @@ export function magnifyRegion(shot: ReturnType<typeof decodeScreenshot>, x: numb
   return detail;
 }
 
+/** Attach a readable copy of a compact repaint. The original screenshot stays the coordinate authority. */
+export function compactChangeDetail(before: ReturnType<typeof decodeScreenshot>, after: ReturnType<typeof decodeScreenshot>) {
+  const {width, height} = after;
+  if (width !== before.width || height !== before.height) return;
+  let left = width, right = -1, top = height, bottom = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = 4 * (y * width + x);
+      // Ignore small codec differences when choosing the crop. The primary image stays unmodified.
+      if (Math.abs(after.data[i] - before.data[i]) < 32 &&
+          Math.abs(after.data[i + 1] - before.data[i + 1]) < 32 &&
+          Math.abs(after.data[i + 2] - before.data[i + 2]) < 32) continue;
+      left = Math.min(left, x);
+      right = Math.max(right, x);
+      top = Math.min(top, y);
+      bottom = y;
+    }
+    if (right - left + 1 > 320 || bottom - top + 1 > 320) return;
+  }
+  if (right - left < 5 || bottom - top < 5) return;
+  const x = Math.max(0, left - 12), y = Math.max(0, top - 12);
+  const w = Math.min(width, right + 13) - x, h = Math.min(height, bottom + 13) - y;
+  if (w > 320 || h > 320 || w * h >= width * height * 0.6) return;
+  return {x, y, w, h, data: PNG.sync.write(magnifyRegion(after, x, y, w, h)).toString('base64')};
+}
+
 /** Read the image returned by the provider, in its original coordinate system. */
 export function inspectScreenshot(image: AgentToolResultImageContent, { samplePixels, magnify }: PixelInspection) {
   if (samplePixels !== undefined && (!Array.isArray(samplePixels) || samplePixels.length < 1 || samplePixels.length > 8)) {

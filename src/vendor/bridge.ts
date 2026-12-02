@@ -4,7 +4,7 @@ import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts"
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
 import { randomUUID } from "node:crypto";
 import { inspectMissedLink } from "../clickInspection.ts";
-import { decodeScreenshot } from "../pixelInspection.ts";
+import { compactChangeDetail, decodeScreenshot } from "../pixelInspection.ts";
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import os from "node:os";
@@ -227,6 +227,16 @@ interface ReadTextDetails {
 	hasMore: boolean;
 	complete?: boolean;
 	text: string;
+}
+
+interface VisualWaitPreviewDetails {
+	tool: "wait_for";
+	pixelsOnly: true;
+	readOnly: true;
+	visualChange: true;
+	root: { ref: string };
+	found: boolean;
+	timedOut: boolean;
 }
 
 interface WaitForDetails {
@@ -1185,6 +1195,11 @@ async function buildToolResult(
 	const content: AgentToolResult<ComputerUseDetails>["content"] = [{ type: "text", text: `${summary}${deltaText ? `\n${deltaText}` : ""}${consoleText}${noteText}${outlineText}${fallbackText}` }];
 	if (fallbackReason && result.look.image?.jpegBase64) {
 		content.push({ type: "image", data: result.look.image.jpegBase64, mimeType: result.look.image.mimeType ?? "image/jpeg" });
+		const inspection = screenshotClickInspection(result);
+		if (inspection) {
+			content.push({ type: "text", text: inspection.text });
+			if (inspection.crop) content.push({ type: "image", mimeType: "image/png", data: inspection.crop });
+		}
 	}
 
 	return { content, details };
@@ -1267,8 +1282,8 @@ function guardNativeDraft(requests: PlatformActRequest[], send: () => Promise<He
 	const target = state.currentTarget;
 	const look = state.currentLook;
 	if (currentPlatformBackend.name !== "macos" || !target || target.bundleId === "com.google.Chrome" ||
-		!look?.image || !exactObservedWindow(look, target) || requests.some(r => r.pid !== target.pid || r.expectedWindowId !== target.windowId)) return send();
-	return guardDraftSubmission(target, look.image, !!state.pixelsOnly, requests, send);
+		!look || !exactObservedWindow(look, target) || requests.some(r => r.pid !== target.pid || r.expectedWindowId !== target.windowId)) return send();
+	return guardDraftSubmission(target, look, requests, send);
 }
 
 function sendNativeAction(request: PlatformActRequest, options: { signal?: AbortSignal; timeoutMs?: number }): Promise<HelperActResult> {
@@ -1467,7 +1482,7 @@ async function helperAct(
 			&& !trace.rootDelta?.some(delta => delta.change === "appeared" || delta.change === "closed")) {
 			const exact = exactObservedWindow(look, target);
 			const plainClick = action.action === "click" && (action.params.button ?? "left") === "left" && (action.params.clickCount ?? 1) === 1;
-			const inspectable = operationState().pixelsOnly && trace.outcome === "unknown" && plainClick && !keysFollow && look.image;
+			const inspectable = plainClick && !keysFollow && trace.outcome !== "worked" && look.image;
 			rememberClick(target, point, look.image?.grid, exact, inspectable ? frameFingerprint(inspectable) : undefined);
 			// An unrelated repaint cannot clear the repeat guard or justify raising the window.
 			if (operationState().pixelsOnly && target.isOnscreen && result.outcome === "worked" && !keysFollow) return trace;
@@ -1944,7 +1959,8 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 	const sampling = new AbortController();
 	const budget = AbortSignal.any([active, deadline, sampling.signal]);
 	let baselinePixels: ReturnType<typeof decodeScreenshot> | undefined;
-	const changed = (look: LookResponse) => {
+	let finalPixels: ReturnType<typeof decodeScreenshot> | undefined;
+	const changed = (look: LookResponse, keepPixels = false) => {
 		if (look.window.windowId !== base.window.windowId || (base.window.rootRef && look.window.rootRef !== base.window.rootRef)) {
 			throw new Error("The screenshot came from a different window. Observe the desired root again.");
 		}
@@ -1953,9 +1969,22 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 		if (next.width !== image.width || next.height !== image.height) return true;
 		if (next.jpegBase64 === image.jpegBase64 && next.mimeType === image.mimeType) return false;
 		baselinePixels ??= decodeScreenshot({ mimeType: image.mimeType ?? "image/jpeg", data: image.jpegBase64 });
-		return !baselinePixels.data.equals(decodeScreenshot({ mimeType: next.mimeType ?? "image/jpeg", data: next.jpegBase64 }).data);
+		const pixels = decodeScreenshot({ mimeType: next.mimeType ?? "image/jpeg", data: next.jpegBase64 });
+		if (keepPixels) finalPixels = pixels;
+		return !baselinePixels.data.equals(pixels.data);
 	};
-	let sampled = false;
+	let latest: { frame: LookResponse; changed: boolean } | undefined;
+	const readOnlyPreview = currentPlatformBackend.name === "windows";
+	const appendChangeDetail = (content: AgentToolResult["content"]) => {
+		const detail = baselinePixels && finalPixels && content.filter(b => b.type === "image").length === 1
+			? compactChangeDetail(baselinePixels, finalPixels) : undefined;
+		if (detail) {
+			content.push({ type: "text", text: `2× read-only detail of the changed area at (${detail.x}, ${detail.y}), size ${detail.w} × ${detail.h} on the original screen. Check each character of a requested number or reference against the pixels before reporting it.` });
+			content.push({ type: "image", mimeType: "image/png", data: detail.data });
+		} else {
+			content.push({ type: "text", text: "For a small number or reference, inspect the text with observe_ui in pixels mode and magnify before reporting an uncertain character." });
+		}
+	};
 	const poll = async () => {
 		while (true) {
 			const sample = await scheduler.readAt(key, epoch, async () => {
@@ -1963,8 +1992,8 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 				return await currentPlatformBackend.observe({ ...request, sampleOnly: true }, { signal: budget, timeoutMs });
 			});
 			throwIfAborted(budget);
-			const visibleChange = changed(sample.value);
-			sampled = true;
+			const visibleChange = changed(sample.value, readOnlyPreview);
+			latest = { frame: sample.value, changed: visibleChange };
 			if (visibleChange) return;
 			await sleep(400, budget);
 		}
@@ -1974,9 +2003,33 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 	} catch (error) {
 		throwIfAborted(active);
 		if (!deadline.aborted) throw error;
-		if (!sampled) throw new Error("Timed out before a fresh screenshot was available. Observe the target window again.");
+		if (!latest) throw new Error("Timed out before a fresh screenshot was available. Observe the target window again.");
 	} finally {
 		sampling.abort();
+	}
+
+	if (readOnlyPreview) {
+		// Windows look handles and geometry belong to a single helper process. Reading the isolated image
+		// completes a verification task; a later input gets a fresh actionable look in the main helper.
+		const preview = latest;
+		const frame = preview?.frame.image;
+		if (!preview || !frame) throw new Error("No Windows screenshot was available. Observe the exact window again.");
+		const { value } = await scheduler.readAt(key, epoch, async () => {
+			throwIfAborted(active);
+			const found = preview.changed;
+			const root = frameRecord.ref;
+			const outcome = found ? "The window image changed." : `No visible change observed within ${timeoutMs}ms.`;
+			const result: AgentToolResult<VisualWaitPreviewDetails> = {
+				content: [
+					{ type: "text", text: `${outcome} Read-only Windows screenshot of ${root}. Use it to verify the task. Before sending input, call observe_ui({root:"${root}",mode:"pixels"}) and use that observation's stateId and coordinates. No input was sent.` },
+					{ type: "image", mimeType: frame.mimeType ?? "image/jpeg", data: frame.jpegBase64 },
+				],
+				details: { tool: "wait_for", pixelsOnly: true, readOnly: true, visualChange: true, root: { ref: root }, found, timedOut: !found },
+			};
+			if (found) appendChangeDetail(result.content);
+			return result;
+		});
+		return value;
 	}
 
 	// Start the final read at a valid epoch. A slow capture must not hold up a user action or session shutdown.
@@ -1993,17 +2046,18 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 	});
 	const materialized = await scheduler.readAt(key, epoch, async () => {
 		throwIfAborted(active);
-		const found = changed(look) || look.window.scaleFactor !== base.window.scaleFactor;
+		const found = changed(look, true) || look.window.scaleFactor !== base.window.scaleFactor;
 		const result = await buildToolResult("wait_for", "", adoptWindowCapture(exactTarget, look, target), executionTrace("wait", "stealth"), active, "always");
 		const timedOut = !found && deadline.aborted;
 		const text = found ? "The window image changed." : timedOut ? `No visible change observed within ${timeoutMs}ms.` : "A transient change disappeared before the final screenshot.";
 		result.content.unshift({ type: "text", text: text + " Inspect the returned screenshot to verify the task result. No input was sent." });
+		if (found) appendChangeDetail(result.content);
 		return { ...result, details: { ...result.details, baseStateId: capture.stateId, stateId: result.details.capture.stateId, visualChange: true, found, timedOut } };
 	});
 	return materialized.value;
 }
 
-async function performWaitFor(params: WaitForParams, signal?: AbortSignal): Promise<AgentToolResult<WaitForDetails | ComputerUseDetails>> {
+async function performWaitFor(params: WaitForParams, signal?: AbortSignal): Promise<AgentToolResult<WaitForDetails | ComputerUseDetails | VisualWaitPreviewDetails>> {
 	if (params.visualChange === true) return await waitForWindowChange(params, signal);
 	const contextId = operationState().contextId;
 	const condition = validateCondition(params);
@@ -2383,7 +2437,15 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 	// background prefix is never replayed as part of a foreground batch.
 	const singleMacClick = currentPlatformBackend.name === "macos" && actions.length === 1 && actions[0].action === "click" && actions[0].x !== undefined;
 	const batch = currentPlatformBackend.actBatch?.bind(currentPlatformBackend);
-	if (headless && batch && !singleMacClick) {
+	// Keep native batches for unrelated commands. Draft-related steps need individual delivery
+	// receipts, including a partially completed sequence or an ambiguous transport failure.
+	const first = actions[0];
+	const sameFieldEdits = first?.action === "typeText" && first.x !== undefined && first.y !== undefined &&
+		actions.every(a => a.action === "typeText" && a.x === first.x && a.y === first.y && !!a.text);
+	const draftSequence = currentPlatformBackend.name === "macos" && target.bundleId !== "com.google.Chrome" && !sameFieldEdits &&
+		actions.length > 1 && (actions.some(a => a.action === "typeText" || a.action === "setText") ||
+			(hasLiveDraft(target) && actions.some(a => a.action === "click" || a.action === "press" || a.action === "keypress")));
+	if (headless && batch && !singleMacClick && !draftSequence) {
 		const actionState: ActionState = { currentFocus: false };
 		const requests = actions.map((action) => helperActRequest(target, scrollInPoints(prepareUiAction(action, actionState, look, true) as NativePreparedAction, target, look), "ax_only"));
 		const textLength = actions.reduce((sum, action) => sum + (action.text?.length ?? 0), 0);
@@ -2672,6 +2734,15 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 	}
 	const scopeNode = condition ? conditionScopeNode(look.parsedOutline!, condition) : undefined;
 	const target = await ensureTargetWindowId(await resolveCurrentTarget(signal), signal);
+	if (state.pixelsOnly && currentPlatformBackend.name === "windows" && actions.some(action => action.x !== undefined || action.path?.length)) {
+		const frame = look.window.framePoints;
+		const current = target.framePoints;
+		if (look.window.windowId !== target.windowId || frame.x !== current.x || frame.y !== current.y ||
+			frame.w !== current.w || frame.h !== current.h || look.window.scaleFactor !== target.scaleFactor) {
+			actReason("stale_state");
+			throw new Error("The Windows screenshot geometry changed. No input was sent. Observe the exact root in pixels mode and use its new stateId.");
+		}
+	}
 	const nativeChrome = currentPlatformBackend.name === "macos" && target.bundleId === "com.google.Chrome";
 	let precedingClick = false;
 	const dispatchedActions = actions.map((action) => {

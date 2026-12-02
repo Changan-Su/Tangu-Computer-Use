@@ -212,7 +212,7 @@ const toolSpecs = (compact: boolean, panels = false): ToolSpec[] => [
   },
   {
     name: 'wait_for', exec: executeWaitFor as PiExecute, sideEffect: 'read', timeoutMs: 30_000,
-    description: 'Wait without repeating input. For a loading native screenshot, use its stateId and visualChange:true to wait for a different image, then read the returned screenshot to verify the task. For a semantic UI or browser, wait for one scoped element condition.',
+    description: 'Wait without repeating input. For a loading native screenshot, use its stateId and visualChange:true to wait for a different image, then read the returned screenshot to verify the task. Windows wait images are read-only; before a subsequent input, observe that root in pixels mode for fresh coordinates and a stateId. For a semantic UI or browser, wait for one scoped element condition.',
     parameters: obj({ ...conditionProps, stateId, visualChange: { type: 'boolean', description: 'Native screenshot-only state: compare with this exact frame and return the most recent screenshot on change or timeout. Use alone with stateId and optional timeoutMs (default 15000, maximum 25000).' } }, ['stateId']),
   },
   {
