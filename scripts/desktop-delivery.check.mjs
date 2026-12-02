@@ -311,7 +311,9 @@ try {
     fixture.replies = [Object.assign(new Error('field changed'), {code:'keyboard_field_changed'})];
     await assert.rejects(act(await fresh(), [edit]), /field changed/);
     await assert.rejects(act(await fresh(), [send]), /No repeat input was sent/);
-    // An edit in a separate search field leaves the original Send receipt in place.
+    // An edit in a separate field, even beside the composer, leaves the original Send/Return receipt in place.
+    await act(await fresh(), [{...edit,x:12}]);
+    await assert.rejects(act(await fresh(), [enter]), /No repeat input was sent/);
     await act(await fresh(), [{...edit,y:12}]);
     await assert.rejects(act(await fresh(), [send]), /No repeat input was sent/);
     // The first Return in the other field can follow native foreground focus. A missing reply preserves its guard.

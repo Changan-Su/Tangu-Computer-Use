@@ -103,7 +103,9 @@ export async function guardDraftSubmission(window: WindowIdentity, image: LookIm
         // literal edit in the other input area; neither a click nor a repaint proves a focus change.
         const focused = draft.attempt.otherField;
         const otherEdit = latest && latest !== draft && !latest.attempt;
-        if (!(focused && (!point || nearButton(focused, point))) && !(otherEdit && (!point || sameRow(latest.caret, point)))) throw duplicateDraftAttempt(draft);
+        const newEditPoint = otherEdit && (!point || (sameRow(latest.caret, draft.caret)
+          ? nearButton(latest.caret, point) : sameRow(latest.caret, point)));
+        if (!(focused && (!point || nearButton(focused, point))) && !newEditPoint) throw duplicateDraftAttempt(draft);
       }
     }
     if (click && requests.length === 1) clickedAt = point;
