@@ -11,6 +11,9 @@ use windows_bridge::{
     Request, Response,
 };
 
+#[cfg(windows)]
+mod windows_address;
+
 #[derive(Clone, Debug)]
 struct ElementRecord {
     hwnd: isize,
@@ -237,14 +240,25 @@ fn handle_request(request: &Request) -> Response {
     }
 
     // Tangu 新增:执行动作期间亮起跨进程标记,电脑历史据此给这段时间的事件打 origin:"agent"(见 agent_marker.rs)。
-    let _agent = matches!(request.cmd.as_str(), "act" | "actBatch" | "focusWindow" | "openBrowserLocation")
+    let _agent = matches!(request.cmd.as_str(), "act" | "actChromeAddress" | "actBatch" | "focusWindow" | "openBrowserLocation")
         .then(windows_bridge::agent_marker::enter);
     let result = match request.cmd.as_str() {
         "diagnostics" => Ok(diagnostics()),
         "listRoots" | "listWindows" => handle_list_roots(&request.args),
         "look" | "screenshot" => handle_look(&request.args),
+        "liveWindowFrame" => live_window_frame(&request.args),
         "focusWindow" => handle_focus_window(&request.args),
         "act" => handle_act(&request.args),
+        #[cfg(windows)]
+        "actChromeAddress" => {
+            let mut args = request.args.clone();
+            if let Some(values) = args.as_object_mut() {
+                values.insert("windowsAddress".to_owned(), json!(true));
+                handle_act(&args)
+            } else {
+                Err(invalid("actChromeAddress requires an argument object"))
+            }
+        }
         "actBatch" => handle_act_batch(&request.args),
         "uiaReadText" | "axReadText" => handle_read_text(&request.args),
         "uiaWaitFor" | "axWaitFor" => handle_wait_for(&request.args),
@@ -313,6 +327,39 @@ fn handle_focus_window(args: &Value) -> Result<Value, ProtocolError> {
         .lock()
         .map_err(|_| internal("helper state lock poisoned"))?;
     window::focus_window(&state.store, &wref)
+}
+
+// A viewer can sample only the exact window of an existing observation. Its
+// polls use a separate ref store and never evict an agent's actionable look.
+fn live_window_frame(args: &Value) -> Result<Value, ProtocolError> {
+    let look_id = args["lookId"].as_str().ok_or_else(|| invalid("Missing observed look"))?;
+    let (pid, hwnd, has_image) = {
+        let state = helper_state().lock().map_err(|_| internal("helper state lock poisoned"))?;
+        let look = state.looks.get(look_id).ok_or_else(|| {
+            ProtocolError::new("The observed look expired", ErrorCode::StaleLook)
+        })?;
+        (look.pid, look.hwnd as i64, look.has_image)
+    };
+    if pid == 0 || hwnd == 0 || !has_image || args["pid"].as_u64() != Some(pid)
+        || args["windowId"].as_i64() != Some(hwnd)
+    {
+        return Err(ProtocolError::new("No matching observed image", ErrorCode::StaleLook));
+    }
+    let mut store = RefStore::new();
+    let roots = window::list_windows(&mut store, Some(pid))?;
+    let root = roots_array(&roots).into_iter().find(|r| r["windowId"].as_i64() == Some(hwnd))
+        .ok_or_else(|| ProtocolError::new("Window closed", ErrorCode::TargetNotFound))?;
+    let mut frame = json!({ "app": root["appName"], "title": root["title"] });
+    if args["image"].as_bool() != Some(false) {
+        let wref = root["rootRef"].as_str().and_then(windows_bridge::refs::WindowRef::parse)
+            .ok_or_else(|| invalid("No current window ref"))?;
+        let dim = args["maxDimension"].as_u64().unwrap_or(800).clamp(64, 2560) as u32;
+        let shot = capture::screenshot(&mut store, &wref, false, Some(dim))?;
+        frame["pngBase64"] = shot["capture"]["imageBase64"].clone();
+        frame["width"] = shot["capture"]["width"].clone();
+        frame["height"] = shot["capture"]["height"].clone();
+    }
+    Ok(frame)
 }
 
 fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
@@ -782,6 +829,9 @@ fn handle_act(args: &Value) -> Result<Value, ProtocolError> {
             )
         })?
     };
+    if parsed.pid.is_some_and(|requested| requested != record.pid) {
+        return Err(ProtocolError::new("The look belongs to a different process", ErrorCode::StaleLook));
+    }
     let target_pid = parsed
         .pid
         .or((record.pid != 0).then_some(record.pid))
@@ -797,9 +847,18 @@ fn handle_act(args: &Value) -> Result<Value, ProtocolError> {
         Some(snapshot_roots(target_pid)?)
     };
 
-    let mut response = match &parsed.target {
-        input::ActTarget::Ref(reference) => act_on_ref(args, &parsed, &record, reference)?,
-        input::ActTarget::Point { x, y } => act_on_point(args, &parsed, &record, *x, *y)?,
+    #[cfg(windows)]
+    let address = if args.get("windowsAddress").and_then(Value::as_bool) == Some(true) {
+        with_physical_input(|| windows_address::handle(args, &parsed, &record))?
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let address: Option<Value> = None;
+    let mut response = match (address, &parsed.target) {
+        (Some(receipt), _) => receipt,
+        (None, input::ActTarget::Ref(reference)) => act_on_ref(args, &parsed, &record, reference)?,
+        (None, input::ActTarget::Point { x, y }) => act_on_point(args, &parsed, &record, *x, *y)?,
     };
 
     if let Some(before) = before {
@@ -1080,12 +1139,6 @@ fn act_on_ref(
                     )
                 }
                 windows_bridge::uia::SetTextResult::NoPattern => {
-                    input::policy_allows_raw_input(parsed)?;
-                    let _ = windows_bridge::uia::focus(
-                        element.hwnd,
-                        &element.runtime_id,
-                        &element.automation_id,
-                    );
                     coordinate_fallback(args, parsed, &element)
                 }
                 windows_bridge::uia::SetTextResult::Uncertain { reason } => Ok(json!({
@@ -1143,6 +1196,11 @@ fn coordinate_fallback(
     input::policy_allows_raw_input(parsed)?;
     with_physical_input(|| {
         window::ensure_foreground(element.hwnd)?;
+        if matches!(parsed.action.as_str(), "typeText" | "keypress") {
+            windows_bridge::uia::focus(element.hwnd, &element.runtime_id, &element.automation_id)
+                .map_err(|e| ProtocolError::new(e, ErrorCode::TargetNotFound))?;
+            return input::act(args, element.hwnd);
+        }
         let snapshot = windows_bridge::uia::snapshot(
             element.hwnd,
             &element.runtime_id,

@@ -1873,7 +1873,10 @@ ctx.registerView({
       if (stopped) return
       if (inFlight) return schedule(TICK_MS)
       if (btnPip && Date.now() - pipCheckedAt > 3000) refreshPip()
-      const api = globalThis.window && window.tangu && window.tangu.computerUseLiveView
+      const host = globalThis.window && window.tangu
+      const api = host && host.platform === 'win32' && typeof ctx.tangu?.request === 'function'
+        ? opts => ctx.tangu.request(ENGINE_ID, '/live-window', { method: 'POST', body: opts })
+        : host && host.computerUseLiveView
       if (!api) {
         showMessage(tr('msg.needDesktop'), tr('msg.needDesktopDetail'))
         dot.className = 'cu-live-dot idle'
@@ -1918,9 +1921,10 @@ ctx.registerView({
       // 换了个窗口就回到默认比例:上一个窗口的取景框套在新窗口上毫无意义(还可能停在一片空白上)
       const switchedWindow = Boolean(frame.windowId) && frame.windowId !== shownWindowId
       if (switchedWindow) { shownWindowId = frame.windowId; shownFrameSeq = null }
-      if (frame.jpegBase64) {
+      if (frame.jpegBase64 || frame.pngBase64) {
         shownFrameSeq = frame.frameSeq || null
-        showImage(`data:image/jpeg;base64,${frame.jpegBase64}`, frame.width, frame.height, switchedWindow)
+        const image = frame.pngBase64 ? `data:image/png;base64,${frame.pngBase64}` : `data:image/jpeg;base64,${frame.jpegBase64}`
+        showImage(image, frame.width, frame.height, switchedWindow)
       }
       // helper 说"和你上次看到的那一帧一样":静止的窗口本来就该长这样,保留现有画面,只刷标题与时间。
       else if (frame.unchanged) { /* 画面没变 */ }

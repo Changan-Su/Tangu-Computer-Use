@@ -800,8 +800,22 @@ mod native {
         runtime_id_target: &[i32],
         automation_id: &str,
     ) -> Result<(), String> {
-        let (_com, _uia, element) = resolve(hwnd, runtime_id_target, automation_id)?;
-        unsafe { element.SetFocus().map_err(|e| format!("SetFocus: {e}")) }
+        let (_com, uia, element) = resolve(hwnd, runtime_id_target, automation_id)?;
+        let has_focus = || unsafe {
+            let focused = uia.GetFocusedElement()?;
+            uia.CompareElements(&focused, &element).map(|result| result.as_bool())
+        };
+        if has_focus().unwrap_or(false) {
+            return Ok(());
+        }
+        unsafe { element.SetFocus().map_err(|e| format!("SetFocus: {e}"))? };
+        for _ in 0..5 {
+            if has_focus().unwrap_or(false) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        Err("The referenced control did not receive keyboard focus".to_owned())
     }
 
     pub fn scroll(

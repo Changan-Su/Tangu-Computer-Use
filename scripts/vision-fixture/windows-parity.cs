@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -15,6 +16,7 @@ public static class WindowsParityFixture {
     }
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder buffer, int capacity);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int command);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, IntPtr pid);
@@ -246,9 +248,13 @@ public static class WindowsParityFixture {
                         } catch (Exception ex) { currentError = ex.ToString(); }
                     }
                 }
+                var foreground = GetForegroundWindow();
+                var foregroundClass = new StringBuilder(260);
+                GetClassName(foreground, foregroundClass, foregroundClass.Capacity);
                 var snapshot = new {
                     pid = System.Diagnostics.Process.GetCurrentProcess().Id,
-                    serial = lastSerial, foreground = GetForegroundWindow().ToInt64(), shell = GetShellWindow().ToInt64(),
+                    serial = lastSerial, foreground = foreground.ToInt64(), foregroundClass = foregroundClass.ToString(),
+                    shell = GetShellWindow().ToInt64(),
                     a = a.Snapshot(desktop), b = b == null ? null : b.Snapshot(desktop), c = c == null ? null : c.Snapshot(desktop),
                     desktopError = desktopError, error = currentError, steals = steals, stolenTo = stolenTo,
                     leftDown = IsDown(0x01), controlDown = IsDown(0x11), shiftDown = IsDown(0x10),

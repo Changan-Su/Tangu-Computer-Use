@@ -63,10 +63,22 @@ jobs:
       - name: Exercise native Windows input and window identity
         continue-on-error: ${{ matrix.variant == 'baseline' }}
         run: node scripts/windows-parity.check.mjs parity-helper/windows-bridge.exe ${{ matrix.mode }}
+      - name: Exercise Chrome address entry on the isolated runner
+        if: ${{ !cancelled() && matrix.variant == 'candidate' && matrix.mode == 'input' }}
+        run: |
+          New-Item -ItemType Directory -Force prebuilt/windows | Out-Null
+          Copy-Item parity-helper/windows-bridge.exe prebuilt/windows/windows-bridge.exe
+          node scripts/windows-chrome-address.check.mjs "$PWD/parity-helper/windows-bridge.exe"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && matrix.variant == 'candidate' && matrix.mode == 'input' }}
+        with:
+          name: windows-chrome-address
+          path: outputs/windows-chrome-address/
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: windows-parity-${{ matrix.variant }}-${{ matrix.mode }}
           path: outputs/windows-parity/
           if-no-files-found: error
-

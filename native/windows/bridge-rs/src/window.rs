@@ -350,6 +350,11 @@ unsafe fn get_process_name_by_pid(pid: u32) -> String {
 }
 
 #[cfg(windows)]
+pub fn is_chrome_process(pid: u32) -> bool {
+    unsafe { get_process_name_by_pid(pid) }.eq_ignore_ascii_case("chrome.exe")
+}
+
+#[cfg(windows)]
 unsafe fn get_window_bounds_json(hwnd: HWND) -> Value {
     let mut rect = RECT::default();
     if GetWindowRect(hwnd, &mut rect).is_err() {
@@ -474,16 +479,21 @@ fn is_cloaked(hwnd: HWND) -> bool {
 /// cloaking flag can lag. Older editions can still report visibility and cloaking.
 #[cfg(windows)]
 fn can_raise_for_input(hwnd: HWND) -> bool {
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
-
     if hwnd.is_invalid() || is_cloaked(hwnd) || !unsafe { IsWindowVisible(hwnd).as_bool() }
         || unsafe { IsIconic(hwnd).as_bool() }
     {
         return false;
     }
+    on_current_virtual_desktop(hwnd).unwrap_or_else(|| !is_cloaked(hwnd))
+}
+
+#[cfg(windows)]
+pub(crate) fn on_current_virtual_desktop(hwnd: HWND) -> Option<bool> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
+
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let current = CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL)
@@ -491,7 +501,7 @@ fn can_raise_for_input(hwnd: HWND) -> bool {
         if initialized.is_ok() {
             CoUninitialize();
         }
-        current.map_or_else(|_| !is_cloaked(hwnd), |value| value.as_bool())
+        current.ok().map(|value| value.as_bool())
     }
 }
 

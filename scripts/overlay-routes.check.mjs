@@ -130,7 +130,8 @@ assert.equal(registerOverlayRoutes({}), false, '老引擎没有 registerScopedRo
 const routes = {};
 const router = { post: (p, h) => { routes[p] = h; }, get() {}, put() {}, patch() {}, delete() {} };
 assert.equal(registerOverlayRoutes({ registerScopedRoutes: (mount) => mount(router) }), true);
-assert.deepEqual(Object.keys(routes).sort(), ['/overlay-style', '/overlay-turn']);
+assert.deepEqual(Object.keys(routes).sort(), process.platform === 'win32'
+  ? ['/live-window', '/overlay-style', '/overlay-turn'] : ['/overlay-style', '/overlay-turn']);
 const call = async (route, body) => {
   let status = 200, json;
   await routes[route]({ body }, { status(s) { status = s; return this; }, json(b) { json = b; return this; } });
@@ -140,6 +141,9 @@ assert.deepEqual(await call('/overlay-style', fixture.overlayStyle.body), { stat
 assert.deepEqual(await call('/overlay-style', { fill: 'red' }), { status: 400, json: { ok: false, error: 'invalid_overlay_style' } });
 assert.equal((await call('/overlay-turn', { phase: 'nope' })).status, 400);
 const viaDeps = {};
+if (process.platform === 'win32') {
+  assert.deepEqual(await call('/live-window', { pid: 1, windowId: 1 }), { status: 200, json: { active: false } });
+}
 mountOverlayRoutes({ ...router, post: (p, h) => { viaDeps[p] = h; } }, { send: fakeSend });
 let turnJson;
 await viaDeps['/overlay-turn']({ body: { phase: 'end', runId: 'run_x' } }, { status() { return this; }, json(b) { turnJson = b; return this; } });

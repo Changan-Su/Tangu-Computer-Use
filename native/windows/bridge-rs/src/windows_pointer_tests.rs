@@ -212,11 +212,9 @@ fn covered_native_controls_receive_only_verified_target_messages() {
     assert_eq!(stale_geometry.code, ErrorCode::StaleLook);
     assert_eq!(PRESSES.load(Ordering::SeqCst), 0);
 
-    let click = send_action("click", 28, json!({"clickCount":1}), pid, frame).unwrap();
-    assert_eq!(click["performed"]["delivery"], "pid");
-    assert_eq!(click["outcome"], "unknown");
-    assert!(click.get("error").is_none(), "{click}");
-    assert_eq!(PRESSES.load(Ordering::SeqCst), 1);
+    let click = send_action("click", 28, json!({"clickCount":1}), pid, frame).unwrap_err();
+    assert_eq!(click.code, ErrorCode::ForegroundRequired);
+    assert_eq!(PRESSES.load(Ordering::SeqCst), 0);
     let scroll = send_action("scroll", 80, json!({"scrollY":3}), pid, frame).unwrap();
     assert_eq!(scroll["performed"]["delivery"], "pid");
     assert_eq!(scroll["outcome"], "worked", "{scroll}");

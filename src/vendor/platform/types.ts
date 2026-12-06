@@ -165,6 +165,7 @@ export interface PlatformActRequestBase {
 	expectedWindowId?: number;
 	/** A standalone text insertion may compare its observed window before using its caret. */
 	verifyTextScreenshot?: boolean;
+	windowsAddress?: boolean;
 	/** Only send the recovered physical click if this exact window still holds the focus and point. */
 	recoveredWindow?: number;
 	lookId: string;

@@ -133,9 +133,9 @@ pub fn act(
             "Background clicks require a single left click on a supported native push button",
         ));
     }
-    // A stock BM_CLICK was observed to activate an ordinary covered window.
-    // Limit it to roots that opt out of activation; do not synthesize the
-    // parent's command directly or change any styles on the application's HWND.
+    // A stock BM_CLICK can activate a covered window on the current desktop,
+    // even when its root opts out of activation. Only the off-desktop
+    // nonactivating route has been observed to preserve the foreground.
     if (unsafe { GetWindowLongW(target.root, GWL_EXSTYLE) } as u32) & WS_EX_NOACTIVATE.0 == 0 {
         return Err(needs_foreground(
             "This native button may activate its window",
@@ -144,8 +144,13 @@ pub fn act(
     if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
         return Err(blocked("The physical left button is already held"));
     }
+    if crate::window::on_current_virtual_desktop(target.root) != Some(false) {
+        return Err(needs_foreground("This native button is not on a verified inactive virtual desktop"));
+    }
     target.check(&control)?;
-    if (unsafe { GetWindowLongW(target.root, GWL_EXSTYLE) } as u32) & WS_EX_NOACTIVATE.0 == 0 {
+    if (unsafe { GetWindowLongW(target.root, GWL_EXSTYLE) } as u32) & WS_EX_NOACTIVATE.0 == 0
+        || crate::window::on_current_virtual_desktop(target.root) != Some(false)
+    {
         return Err(stale());
     }
     let sent = send(control.hwnd, BM_CLICK, 0, 0);
@@ -299,14 +304,19 @@ fn scroll(
         (LVM_SCROLL, 0, (direction * line) as isize)
     };
     target.check(&control)?;
-    let outcome = send(control.hwnd, message, wparam, lparam).and_then(|_| {
-        if target.check(&control).is_err() {
-            return Some(false);
-        }
-        read(top_message)
-            .ok()
-            .map(|after| (after - before).signum() == direction)
-    });
+    let acknowledged = send(control.hwnd, message, wparam, lparam).is_some();
+    // A timeout does not mean the control rejected the write. Read the exact
+    // control once, independently of the dispatch acknowledgement, and never
+    // send another mutation for this action.
+    let outcome = target
+        .check(&control)
+        .and_then(|_| read(top_message))
+        .and_then(|after| target.check(&control).map(|_| after))
+        .ok()
+        .and_then(|after| {
+            let moved = (after - before).signum() == direction;
+            (acknowledged || moved).then_some(moved)
+        });
     delivered(target, outcome)
 }
 

@@ -138,6 +138,18 @@ export class WindowsHelperClient {
 
 	async command<T>(cmd: string, args: Record<string, unknown> = {}, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
 		const child = await this.process(options?.signal);
+		return this.writeCommand(child, cmd, args, options);
+	}
+
+	/** A view opened while idle must never install or start a helper. */
+	async commandIfRunning<T>(cmd: string, args: Record<string, unknown>): Promise<T | undefined> {
+		const child = this.child;
+		if (!child || child.killed || child.exitCode !== null) return undefined;
+		return this.writeCommand(child, cmd, args);
+	}
+
+	private async writeCommand<T>(child: ChildProcessWithoutNullStreams, cmd: string, args: Record<string, unknown>,
+		options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
 		options?.signal?.throwIfAborted();
 		const id = randomUUID();
 		const timeoutMs = options?.timeoutMs ?? COMMAND_TIMEOUT_MS;

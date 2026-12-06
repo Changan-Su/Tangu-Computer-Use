@@ -1545,8 +1545,11 @@ function exactObservedWindow(look: LookResponse, target: CurrentTarget): boolean
 function helperActRequest(target: ResolvedTarget, action: NativePreparedAction, policy = currentDeliveryPolicy()): PlatformActRequest {
 	const look = currentLookOrThrow();
 	const delivery = nativeInputDelivery(policy);
+	const windowsAddress = currentPlatformBackend.name === "windows" && operationState().pixelsOnly &&
+		/^chrome(?:\.exe)?$/i.test(target.appName) && (action.action === "keypress" || action.action === "typeText");
 	const base = { lookId: look.lookId, pid: target.pid, target: action.target, policy,
 		...(currentPlatformBackend.name === "macos" && look.window.windowId > 0 ? { expectedWindowId: look.window.windowId } : {}),
+		...(windowsAddress ? { windowsAddress: true, runId: currentOverlayRunId() } : {}),
 	};
 	return (() => {
 		switch (action.action) {
