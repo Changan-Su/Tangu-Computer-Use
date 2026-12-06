@@ -1,11 +1,6 @@
-//! GDI screenshot capture for Windows.
-//!
-//! Captures window content via GDI (PrintWindow) on Windows.
-//! On non-Windows platforms all entry points return a deterministic
-//! `unsupported_platform` error.
-//!
-//! Selected-window capture only. Desktop capture is not implemented. DXGI and
-//! Windows Graphics Capture are not used.
+//! Capture the selected HWND without activating it or reading the desktop.
+#[cfg(windows)]
+mod wgc;
 
 use serde_json::Value;
 
@@ -85,14 +80,15 @@ pub fn screenshot(
 use windows::Win32::Foundation::{HWND, RECT};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
-    SRCCOPY,
 };
 #[cfg(windows)]
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 #[cfg(windows)]
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowDisplayAffinity, GetWindowRect, IsIconic, PW_RENDERFULLCONTENT, WDA_NONE,
+};
 
 #[cfg(windows)]
 fn screenshot_impl(
@@ -151,12 +147,36 @@ fn screenshot_impl(
         }));
     }
 
-    // 4. GDI capture (unsafe FFI block).
-    // SAFETY: All GDI objects are created and destroyed within this
-    // function.  Object lifetimes follow the Acquire → Use → Release
-    // pattern with proper cleanup on every error path.
+    let mut affinity = WDA_NONE.0;
+    if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok() && affinity != WDA_NONE.0 {
+        return Err(ProtocolError::new(
+            "The target window restricts screen capture",
+            ErrorCode::CaptureFailed,
+        ));
+    }
+
+    let bits = match unsafe { print_window(hwnd, width, height) } {
+        Some(bits) if !looks_like_empty_print(&bits, width as usize, height as usize) => bits,
+        // The compositor can distinguish a real solid window from a GDI paint
+        // that returned success without drawing the application's content.
+        _ => wgc::capture(hwnd, width, height)?,
+    };
+    let mut current = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut current) }.is_err()
+        || (
+            current.left,
+            current.top,
+            current.right - current.left,
+            current.bottom - current.top,
+        ) != (x, y, width, height)
+    {
+        return Err(ProtocolError::new(
+            "Window moved or resized during capture",
+            ErrorCode::CaptureFailed,
+        ));
+    }
     let (png_base64, output_width, output_height) =
-        unsafe { gdi_capture_to_base64(hwnd, x, y, width, height, max_dimension) }?;
+        encode_capture(bits, width as u32, height as u32, max_dimension)?;
 
     let state_id = StateId::fresh("s");
 
@@ -167,6 +187,7 @@ fn screenshot_impl(
             "stateId": state_id,
             "x": x,
             "y": y,
+            "framePoints": { "x": x, "y": y, "w": width, "h": height },
             "width": output_width,
             "height": output_height,
             "imageFormat": "png",
@@ -188,140 +209,101 @@ fn screenshot_impl(
     Ok(result)
 }
 
-/// Perform GDI capture of the given window and return a base64-encoded PNG.
-///
-/// # Safety
-///
-/// Caller must provide a valid HWND and positive dimensions.
+/// Print into an HWND-local bitmap. Only a complete, successful read is usable.
 #[cfg(windows)]
-unsafe fn gdi_capture_to_base64(
-    hwnd: HWND,
-    window_x: i32,
-    window_y: i32,
-    width: i32,
-    height: i32,
-    max_dimension: Option<u32>,
-) -> Result<(String, u32, u32), ProtocolError> {
-    // Acquire the window DC.
+unsafe fn print_window(hwnd: HWND, width: i32, height: i32) -> Option<Vec<u8>> {
+    let byte_count = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     let hdc_window = GetDC(hwnd);
     if hdc_window.is_invalid() {
-        return Err(ProtocolError::new("GetDC failed", ErrorCode::CaptureFailed));
+        return None;
     }
-
-    // Create a compatible memory DC.
     let hdc_mem = CreateCompatibleDC(hdc_window);
-    if hdc_mem.is_invalid() {
-        ReleaseDC(hwnd, hdc_window);
-        return Err(ProtocolError::new(
-            "CreateCompatibleDC failed",
-            ErrorCode::CaptureFailed,
-        ));
-    }
-
-    // Create a compatible bitmap.
     let hbitmap = CreateCompatibleBitmap(hdc_window, width, height);
-    if hbitmap.is_invalid() {
+    let mut pixels = None;
+    if !hdc_mem.is_invalid() && !hbitmap.is_invalid() {
+        let previous = SelectObject(hdc_mem, hbitmap);
+        if !previous.is_invalid() {
+            let printed = PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT));
+            // GetDIBits requires the bitmap to be deselected from its DC.
+            SelectObject(hdc_mem, previous);
+            if printed.as_bool() {
+                let mut bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: width,
+                        biHeight: -height,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = vec![0u8; byte_count];
+                let rows = GetDIBits(
+                    hdc_mem,
+                    hbitmap,
+                    0,
+                    height as u32,
+                    Some(bits.as_mut_ptr().cast()),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                if rows == height {
+                    pixels = Some(bits);
+                }
+            }
+        }
+    }
+    if !hbitmap.is_invalid() {
+        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+    }
+    if !hdc_mem.is_invalid() {
         let _ = DeleteDC(hdc_mem);
-        ReleaseDC(hwnd, hdc_window);
-        return Err(ProtocolError::new(
-            "CreateCompatibleBitmap failed",
-            ErrorCode::CaptureFailed,
-        ));
     }
-
-    // Select bitmap into memory DC (save old to restore later).
-    let old_bitmap = SelectObject(hdc_mem, hbitmap);
-
-    // Render the window content using PrintWindow (client area).
-    let pw_ok = PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(0));
-    if !pw_ok.as_bool() {
-        // PrintWindow can fail for various reasons.  We note it but
-        // continue — the DC might still have partial content.
-    }
-
-    // Prepare BITMAPINFO for GetDIBits (request 32-bit BGRA top-down).
-    let header = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width,
-        biHeight: -height, // negative = top-down
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: 0,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
-        biClrUsed: 0,
-        biClrImportant: 0,
-    };
-    let mut bmi = BITMAPINFO {
-        bmiHeader: header,
-        ..Default::default()
-    };
-
-    // Allocate the pixel buffer.
-    let buf_size = (width as usize) * (height as usize) * 4;
-    let mut bits: Vec<u8> = vec![0u8; buf_size];
-
-    let mut dib_ok = GetDIBits(
-        hdc_mem,
-        hbitmap,
-        0,
-        height as u32,
-        Some(bits.as_mut_ptr() as *mut std::ffi::c_void),
-        &mut bmi,
-        DIB_RGB_COLORS,
-    );
-
-    // PrintWindow frequently returns a successful but black bitmap for GPU
-    // surfaces (Chromium/Electron). Fall back to the compositor-visible screen
-    // pixels only when the semantic capture failed or is effectively blank.
-    let print_window_blank = bits
-        .chunks_exact(4)
-        .step_by(97)
-        .all(|pixel| pixel[0] < 8 && pixel[1] < 8 && pixel[2] < 8);
-    if !pw_ok.as_bool() || dib_ok == 0 || print_window_blank {
-        let screen_dc = GetDC(HWND(std::ptr::null_mut()));
-        if !screen_dc.is_invalid()
-            && BitBlt(
-                hdc_mem, 0, 0, width, height, screen_dc, window_x, window_y, SRCCOPY,
-            )
-            .is_ok()
-        {
-            dib_ok = GetDIBits(
-                hdc_mem,
-                hbitmap,
-                0,
-                height as u32,
-                Some(bits.as_mut_ptr() as *mut std::ffi::c_void),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            );
-        }
-        if !screen_dc.is_invalid() {
-            ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
-        }
-    }
-
-    // Restore old bitmap and destroy GDI objects.
-    SelectObject(hdc_mem, old_bitmap);
-    let _ = DeleteObject(HGDIOBJ(hbitmap.0));
-    let _ = DeleteDC(hdc_mem);
     ReleaseDC(hwnd, hdc_window);
+    pixels
+}
 
-    if dib_ok == 0 {
-        return Err(ProtocolError::new(
-            "GetDIBits failed to retrieve bitmap data",
-            ErrorCode::CaptureFailed,
-        ));
+#[cfg(any(windows, test))]
+fn looks_like_empty_print(bits: &[u8], width: usize, height: usize) -> bool {
+    // A caption or a few painted corners can surround an empty GPU surface.
+    // A genuinely sparse/solid application is verified through WGC.
+    let inset_x = width / 8;
+    let inset_y = height / 8;
+    let tolerance = (width - 2 * inset_x) * (height - 2 * inset_y) / 1000;
+    let mut non_dark = 0;
+    let mut non_light = 0;
+    for y in inset_y..height - inset_y {
+        let start = (y * width + inset_x) * 4;
+        let end = ((y + 1) * width - inset_x) * 4;
+        for pixel in bits[start..end].chunks_exact(4) {
+            non_dark += usize::from(pixel[..3].iter().any(|&v| v >= 8));
+            non_light += usize::from(pixel[..3].iter().any(|&v| v < 248));
+            if non_dark > tolerance && non_light > tolerance {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn encode_capture(
+    mut bits: Vec<u8>,
+    source_width: u32,
+    source_height: u32,
+    max_dimension: Option<u32>,
+) -> Result<(String, u32, u32), ProtocolError> {
+    // BI_RGB's fourth byte is reserved. Make the screenshot opaque before
+    // resizing so image consumers never composite a valid frame away.
+    for pixel in bits.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
     }
 
-    // Convert BGRA → RGBA (GDI returns B,G,R,A; PNG expects R,G,B,A).
-    for chunk in bits.chunks_exact_mut(4) {
-        chunk.swap(0, 2);
-    }
-
-    let source_width = width as u32;
-    let source_height = height as u32;
     let (output_width, output_height) = match max_dimension.filter(|limit| *limit > 0) {
         Some(limit) if source_width.max(source_height) > limit => {
             let scale = limit as f64 / source_width.max(source_height) as f64;
@@ -379,6 +361,32 @@ mod unit_tests {
     #[cfg(windows)]
     use crate::refs::NativeHandle;
     use crate::state::StateId;
+
+    #[test]
+    fn sparse_gdi_placeholders_need_a_compositor_frame() {
+        for background in [0, 255] {
+            let mut bits = vec![background; 100 * 80 * 4];
+            bits[..100 * 6 * 4].fill(180); // A successfully painted title bar.
+            let center = (40 * 100 + 50) * 4;
+            bits[center..center + 4].fill(255 - background);
+            assert!(looks_like_empty_print(&bits, 100, 80));
+            bits[center..center + 32 * 4].fill(255 - background);
+            assert!(!looks_like_empty_print(&bits, 100, 80));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gdi_reserved_bytes_cannot_make_an_invisible_png() {
+        for limit in [None, Some(1)] {
+            let bgrx = vec![9, 21, 70, 0, 9, 21, 70, 37];
+            let (encoded, width, _) = encode_capture(bgrx, 2, 1, limit).unwrap();
+            let png = BASE64.decode(encoded).unwrap();
+            let image = image::load_from_memory(&png).unwrap().to_rgba8();
+            assert_eq!(width, limit.unwrap_or(2));
+            assert!(image.pixels().all(|p| p.0 == [70, 21, 9, 255]));
+        }
+    }
 
     // -- Platform support check (non-Windows) -------------------------------
 

@@ -343,6 +343,8 @@ Offline platform regression: `npm run build && npm run check:platform` checks to
 
 `npm run check:vision:windows` runs a native WinForms fixture through the real bridge/helper on a dedicated GitHub Actions Windows desktop. It checks coordinate scroll/drag, decoded screenshot dimensions, expect, foreground-restricted calls, reference input and settings. It refuses to run on an occupied developer desktop. The `windows-checks` workflow retains logs, native control state and screenshots without publishing a package.
 
+`npm run check:vision:windows` also verifies that a covered window screenshot retains its opaque white canvas and blue ink while a desktop control screenshot shows the magenta cover.
+
 When a caller forbids foreground input, Windows refuses known activating WinForms Invoke and Framework WPF press providers before input, including mixed hosts. Supported WinForms EDIT writes and report-list scrolling use verified native control handles without global input. Read-only or effectively disabled controls remain protected; timed-out or normalized writes report uncertain delivery and do not trigger a foreground retry. These are provider-specific capabilities, not a promise that arbitrary accessibility actions cannot activate an app. See [Windows acceptance evidence](docs/windows-vision-2026-10-21.md).
 
 调用方禁止前台输入时，Windows 会在输入前拒绝已知会激活窗口的 WinForms Invoke / Framework WPF press 提供方，包含混合宿主。受支持的 WinForms EDIT 写入与报表列表滚动使用验证后的原生控件句柄，不发送全局输入；只读和祖先禁用保护保留。超时或被应用归一化的写入标记为不确定，不自动转前台重写。能力取决于控件提供方，不能把任意无障碍动作视为天然不抢焦点；详见上面的验收记录。

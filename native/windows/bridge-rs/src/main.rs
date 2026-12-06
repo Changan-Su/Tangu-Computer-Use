@@ -386,19 +386,13 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         .to_owned();
     let kind = root.get("kind").and_then(Value::as_str).unwrap_or("window");
     let is_outline_only = kind == "menu" || !include_image;
-    let frame = root
+    let mut frame = root
         .get("framePoints")
         .cloned()
         .unwrap_or_else(|| json!({"x":0,"y":0,"w":1,"h":1}));
-    let fx = number_at(&frame, "x", 0.0);
-    let fy = number_at(&frame, "y", 0.0);
-    let fw = number_at(&frame, "w", number_at(&frame, "width", 1.0)).max(1.0);
-    let fh = number_at(&frame, "h", number_at(&frame, "height", 1.0)).max(1.0);
-
     let mut image_payload = None;
     let mut elements = Vec::new();
-    let mut image_w = fw;
-    let mut image_h = fh;
+    let mut captured_size = None;
 
     let capture_started = Instant::now();
     if !is_outline_only {
@@ -406,8 +400,12 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
             .ok_or_else(|| invalid(format!("Invalid root ref '{root_ref}'")))?;
         let shot = capture::screenshot(&mut store, &wref, scope_ref.is_none(), max_dimension)?;
         if let Some(capture) = shot.get("capture") {
-            image_w = number_at(capture, "width", fw).max(1.0);
-            image_h = number_at(capture, "height", fh).max(1.0);
+            if let Some(captured_frame) = capture.get("framePoints") {
+                frame = captured_frame.clone();
+            }
+            let image_w = number_at(capture, "width", 1.0).max(1.0);
+            let image_h = number_at(capture, "height", 1.0).max(1.0);
+            captured_size = Some((image_w, image_h));
             if let Some(encoded) = capture.get("imageBase64").and_then(Value::as_str) {
                 image_payload = Some(
                     json!({ "jpegBase64": encoded, "mimeType": "image/png", "width": image_w, "height": image_h }),
@@ -432,6 +430,11 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         }
     }
 
+    let fx = number_at(&frame, "x", 0.0);
+    let fy = number_at(&frame, "y", 0.0);
+    let fw = number_at(&frame, "w", number_at(&frame, "width", 1.0)).max(1.0);
+    let fh = number_at(&frame, "h", number_at(&frame, "height", 1.0)).max(1.0);
+    let (image_w, image_h) = captured_size.unwrap_or((fw, fh));
     let capture_ms = capture_started.elapsed().as_millis() as u64;
     let root_hwnd = root.get("windowId").and_then(Value::as_i64).unwrap_or(0) as isize;
     let mut base_look = None;
