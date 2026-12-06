@@ -137,6 +137,22 @@ fn main() {
             return;
         }
         Some("serve") => std::process::exit(serve_recorder(&args)),
+        #[cfg(windows)]
+        Some("desktop-window-bridge") => {
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                let Ok(request) = serde_json::from_str::<Request>(&line) else { continue };
+                let result = if request.protocol_version == PROTOCOL_VERSION {
+                    windows_bridge::desktop_window::dispatch(&request.cmd, &request.args)
+                } else {
+                    Err(invalid("Unsupported Windows helper protocol"))
+                };
+                match result {
+                    Ok(value) => emit_response(&Response::ok(&request.id, value)),
+                    Err(error) => emit_response(&Response::err(&request.id, error)),
+                }
+            }
+            return;
+        }
         _ => {}
     }
     window::start_root_event_journal();
@@ -247,6 +263,16 @@ fn handle_request(request: &Request) -> Response {
     let result = match request.cmd.as_str() {
         "diagnostics" => Ok(diagnostics()),
         "getFrontmost" => Ok(json!({ "pid": window::foreground_pid() })),
+        #[cfg(windows)]
+        "reportLaunchForeground" => {
+            let run = request.args["runId"].as_str().filter(|s| !s.is_empty() && s.len() <= 256);
+            let pid = request.args["pid"].as_u64().filter(|pid| *pid != 0);
+            let active = pid.is_some() && run.is_some() && pid == window::foreground_pid();
+            if let (true, Some(pid)) = (active, pid) {
+                windows_bridge::foreground::with_target(run, pid, windows_bridge::foreground::took_foreground);
+            }
+            Ok(json!({ "active": active }))
+        }
         "listRoots" | "listWindows" => handle_list_roots(&request.args),
         "look" | "screenshot" => handle_look(&request.args),
         "liveWindowFrame" => live_window_frame(&request.args),
@@ -331,10 +357,20 @@ fn handle_focus_window(args: &Value) -> Result<Value, ProtocolError> {
         .ok_or_else(|| invalid("focusWindow requires rootRef"))?;
     let wref = windows_bridge::refs::WindowRef::parse(root_ref)
         .ok_or_else(|| invalid(format!("Invalid root ref '{root_ref}'")))?;
-    let state = helper_state()
-        .lock()
-        .map_err(|_| internal("helper state lock poisoned"))?;
-    window::focus_window(&state.store, &wref)
+    let (hwnd, pid) = {
+        let state = helper_state().lock().map_err(|_| internal("helper state lock poisoned"))?;
+        let handle = state.store.get_window(&wref)
+            .ok_or_else(|| ProtocolError::new("The window reference expired", ErrorCode::TargetNotFound))?;
+        let hwnd = handle.raw() as isize;
+        let pid = state.roots.get(&format!("window:{hwnd}")).and_then(|root| root["pid"].as_u64())
+            .ok_or_else(|| ProtocolError::new("The window is no longer in the observed roots", ErrorCode::StaleRef))?;
+        (hwnd, pid)
+    };
+    if args.get("windowId").is_some_and(|id| id.as_i64() != Some(hwnd as i64))
+        || args.get("pid").is_some_and(|requested| requested.as_u64() != Some(pid)) {
+        return Err(ProtocolError::new("The requested window and its observed owner do not match", ErrorCode::StaleRef));
+    }
+    windows_bridge::foreground::with_target(args["runId"].as_str(), pid, || window::focus_window(hwnd, pid))
 }
 
 // A viewer can sample only the exact window of an existing observation. Its

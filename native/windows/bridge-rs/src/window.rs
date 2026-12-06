@@ -606,14 +606,10 @@ pub fn foreground_pid() -> Option<u64> {
     }
 }
 
-pub fn focus_window(
-    store: &RefStore,
-    target_ref: &crate::refs::WindowRef,
-) -> Result<Value, ProtocolError> {
+pub fn focus_window(handle: isize, pid: u64) -> Result<Value, ProtocolError> {
     #[cfg(not(windows))]
     {
-        let _ = store;
-        let _ = target_ref;
+        let _ = (handle, pid);
         Err(ProtocolError::new(
             "Window focus is only supported on Windows",
             ErrorCode::UnsupportedPlatform,
@@ -622,15 +618,22 @@ pub fn focus_window(
 
     #[cfg(windows)]
     {
-        let native = store.get_window(target_ref).ok_or_else(|| {
-            ProtocolError::new(
-                format!("Window ref '{}' not found", target_ref),
-                ErrorCode::TargetNotFound,
-            )
-        })?;
-        let hwnd = HWND(native.raw() as *mut _);
-        let already_focused = unsafe { GetForegroundWindow() == hwnd };
-        let focused = already_focused || unsafe { SetForegroundWindow(hwnd).as_bool() };
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_RESTORE};
+        check_ref_target(handle, pid, false)?;
+        let hwnd = HWND(handle as *mut _);
+        let was_minimized = unsafe { IsIconic(hwnd).as_bool() };
+        let already_focused = !was_minimized && unsafe { GetForegroundWindow() == hwnd };
+        if was_minimized && on_current_virtual_desktop(hwnd) == Some(true) && unsafe { IsWindowVisible(hwnd).as_bool() } {
+            let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+            for _ in 0..20 {
+                if !unsafe { IsIconic(hwnd).as_bool() } { break; }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        check_ref_target(handle, pid, false)?;
+        let focused = can_raise_for_input(hwnd) && (already_focused || ensure_foreground(handle).is_ok())
+            && unsafe { GetForegroundWindow() == hwnd };
+        if focused && !already_focused { crate::foreground::took_foreground(); }
         Ok(json!({ "focused": focused, "alreadyFocused": already_focused }))
     }
 }

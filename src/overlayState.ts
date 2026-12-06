@@ -63,7 +63,12 @@ export function currentOverlayRunId(): string | undefined {
 /** The native side publishes a lease only if this newly launched process really has focus. */
 export async function reportLaunchForeground(pid: number): Promise<boolean> {
   const runId = currentOverlayRunId();
-  if (process.platform !== 'darwin' || !runId || !existsSync(HELPER_APP_EXECUTABLE_PATH)) return false;
+  if (!runId) return false;
+  if (process.platform === 'win32') {
+    const reply = await windowsHelper.commandIfRunning<{ active: boolean }>('reportLaunchForeground', { pid, runId }).catch(() => undefined);
+    return reply?.active === true;
+  }
+  if (process.platform !== 'darwin' || !existsSync(HELPER_APP_EXECUTABLE_PATH)) return false;
   const result = await macosHelper.command<{ active: boolean }>('reportLaunchForeground', { pid, runId }, { timeoutMs: 800 }).catch(() => undefined);
   return result?.active === true;
 }

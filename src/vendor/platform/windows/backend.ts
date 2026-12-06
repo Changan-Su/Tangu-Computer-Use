@@ -159,7 +159,7 @@ export const windowsBackend: ComputerUsePlatformBackend = {
 		return { appName: focused.appName ?? "Unknown", bundleId: focused.bundleId, pid: focused.pid, windowTitle: focused.title, windowId: focused.windowId, rootRef: focused.rootRef };
 	},
 	async focusWindow(target: PlatformTarget, signal?: AbortSignal): Promise<PlatformFocusWindowResult> {
-		return await windowsHelper.command<PlatformFocusWindowResult>("focusWindow", { ...target }, { signal });
+		return await windowsHelper.command<PlatformFocusWindowResult>("focusWindow", { ...target, runId: currentOverlayRunId() }, { signal });
 	},
 	async observe(request: PlatformObserveRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<LookResponse> {
 		if (request.sampleOnly) return sampleWindow(request, options?.signal, options?.timeoutMs);

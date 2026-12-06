@@ -374,6 +374,8 @@ export async function runWindowsEnsureApp(args: Record<string, any>, tcx: ToolCo
         await sleep(300);
       } while (Date.now() < deadline);
       if (!selected.length) return `Launched ${name}, but no window was verified yet. Retry ensure_app or use find_roots.`;
+      const front = selected.find(row => row.isFrontmost);
+      if (front) await reportLaunchForeground(front.pid);
     }
   }
 
