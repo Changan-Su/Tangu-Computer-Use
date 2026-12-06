@@ -1,4 +1,4 @@
-import { beginWindowsView, endWindowsView } from '../../../windowsLiveView.ts';
+import { beginWindowsView, endWindowsView, recordWindowsAction } from '../../../windowsLiveView.ts';
 import { currentOverlayRunId } from '../../../overlayState.ts';
 import { parseLookResponse, type LookResponse } from "../../outline.ts";
 import { toBoolean, toFiniteNumber, toOptionalString } from "../coerce.ts";
@@ -159,17 +159,23 @@ export const windowsBackend: ComputerUsePlatformBackend = {
 		if (request.sampleOnly) return sampleWindow(request, options?.signal, options?.timeoutMs);
 		const pendingView = !request.preserveLiveTarget && !request.scopeRef ? beginWindowsView(currentOverlayRunId()) : undefined;
 		const look = parseLookResponse(await windowsHelper.command("look", { ...request.target, baseLookId: request.baseLookId, maxDimension: request.maxDimension, readText: request.readText, scopeRef: request.scopeRef, includeImage: request.includeImage }, options));
-		pendingView?.(look.image ? look.lookId : undefined, request.target.pid, look.window.windowId);
+		pendingView?.(look.lookId, request.target.pid, look.window.windowId, look.image);
 		return look;
 	},
 	async act(request: PlatformActRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<HelperActResult> {
 		// An older helper must report unsupported, never interpret an address
 		// step as an ordinary unfenced keyboard event.
-		return await windowsHelper.command<HelperActResult>(request.windowsAddress ? "actChromeAddress" : "act", helperAction(request), options);
+		const result = await windowsHelper.command<HelperActResult>(request.windowsAddress ? "actChromeAddress" : "act", helperAction(request), options);
+		recordWindowsAction(currentOverlayRunId(), request, result);
+		return result;
 	},
 	async actBatch(requests: PlatformActRequest[], options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<HelperActResult> {
 		if (requests.some(request => request.windowsAddress)) throw new Error("Chrome address navigation needs one verified action per screenshot.");
-		return await windowsHelper.command<HelperActResult>("actBatch", { actions: requests.map(helperAction) }, options);
+		const result = await windowsHelper.command<HelperActResult>("actBatch", { actions: requests.map(helperAction) }, options);
+		result.steps?.forEach((step, i) => {
+			if (requests[i]) recordWindowsAction(currentOverlayRunId(), requests[i], step);
+		});
+		return result;
 	},
 	async readText(args: PlatformReadTextRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<PlatformReadTextResponse> {
 		return await windowsHelper.command("uiaReadText", { ...args }, options);
