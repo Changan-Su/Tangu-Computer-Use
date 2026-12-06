@@ -239,7 +239,7 @@ try {
     log('focusWindow explicitly restores the minimized target and verifies its foreground',
       {reply:restoredFocus.result??restoredFocus.error,foreground:firstState.foreground,wasMinimized:minimizedBeforeFocus.a.minimized},
       restoredFocus.ok&&restoredFocus.result?.focused===true&&firstState.foreground===root.windowId);
-    const justExited=spawn(globalThis.process.execPath,['-e',''],{windowsHide:true,stdio:'ignore'});
+    const justExited=spawn(globalThis.process.execPath,['-e','process.exit(0)'],{windowsHide:true,stdio:'ignore'});
     const exitedPid=justExited.pid;
     assert.ok(exitedPid);
     assert.equal((await once(justExited,'exit'))[0],0);
