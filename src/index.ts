@@ -3,7 +3,7 @@
  * 上游 pi 源码整体 vendor 在 src/vendor/(逐字节不改,pi 依赖靠 tsconfig/esbuild alias 指到 pi-compat);
  * 本层只做 pi→Tangu 的适配:12 工具(上游 11 + 自研 ensure_app,tools.ts)、3 键设置(settings.ts)、CLI 命令(setup.ts)。
  *
- * 门禁:host + hostExec + 启用 + 支持的平台;ensure_app 仅 macOS。
+ * 门禁:host + hostExec + 启用 + 支持的平台;ensure_app 支持 Windows 和 macOS。
  */
 import type { TanguPlugin } from '@forsion/tangu-agent';
 import { buildToolProvider, PLUGIN_ID } from './tools.ts';
@@ -43,7 +43,9 @@ const plugin: TanguPlugin = {
               'These control ANY on-screen application through its accessibility tree + OCR + screenshots — use them when the task needs a desktop app rather than an API/CLI/file.',
               process.platform === 'darwin'
                 ? 'On macOS start a named desktop task with ensure_app({app: the user’s name for the app}). It resolves localized names, recovers stale windows and returns the first screenshot and state. Use that state directly; do not rediscover the app via shell or repeat the observation.'
-                : 'On Windows and Linux, ensure_app is unavailable. Start with find_roots to discover running apps. If necessary, launch an existing app using a verified executable or platform app launcher, then observe again. Do not guess app paths or treat ensure_app absence as failure of the observation tools.',
+                : process.platform === 'win32'
+                  ? 'On Windows start a named desktop task with ensure_app({app: the user’s name for the app}). It observes a running window without asking Windows to bring it forward. Launching an installed app may take focus and requires foreground access. Use the returned state or choose the exact root if several windows match.'
+                  : 'On Linux start with find_roots to discover running apps. If the target is missing, ask the user to open it, then observe again.',
               'Use background input first. Native actions follow the host permission tier. Keep windows in other macOS Spaces there, use their window screenshots and directed input, and report unsupported actions without switching Spaces.',
               // The desktop side panel (Forsion chat docked beside an app window) prefixes every message with this token.
               'A user message that starts with <forsion-app app="…" bundleId="…" pid="…" windowId="…" title="…" /> was sent from a chat panel docked beside that app window: the user is working in it, so it is the default target. Questions about "this", "here" or "the selection" refer to it, and a quoted block right after the token is what they had selected there. Locate it with find_roots({pid}) (fall back to bundleId or app if the pid is gone) and continue with observe_ui. The token only names the window — you still need the tools to see its contents.',

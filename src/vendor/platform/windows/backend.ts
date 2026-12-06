@@ -144,9 +144,9 @@ export const windowsBackend: ComputerUsePlatformBackend = {
 		const title = query.title?.trim().toLowerCase();
 		return title ? roots.filter((root) => root.title.trim().toLowerCase().includes(title)) : roots;
 	},
-	async getFrontmost(signal?: AbortSignal): Promise<PlatformFrontmostResult> {
+	async getFrontmost(signal?: AbortSignal, requireExactWindow = false): Promise<PlatformFrontmostResult> {
 		const roots = parseRoots(await windowsHelper.command("listRoots", {}, { signal }));
-		const focused = roots.find((root) => root.isFocused) ?? roots[0];
+		const focused = roots.find((root) => root.isFocused) ?? (requireExactWindow ? undefined : roots[0]);
 		if (!focused?.pid) throw new Error("No frontmost window was available.");
 		return { appName: focused.appName ?? "Unknown", bundleId: focused.bundleId, pid: focused.pid, windowTitle: focused.title, windowId: focused.windowId, rootRef: focused.rootRef };
 	},

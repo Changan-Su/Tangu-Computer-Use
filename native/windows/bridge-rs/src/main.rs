@@ -14,10 +14,6 @@ use windows_bridge::{
 #[derive(Clone, Debug)]
 struct ElementRecord {
     hwnd: isize,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
     automation_id: String,
     class_name: String,
     is_secure: bool,
@@ -579,7 +575,7 @@ fn outline_from_elements(
         let can_press = caps.get("canPress").or_else(|| caps.get("canInvoke")).and_then(Value::as_bool).unwrap_or(false);
         let can_set_value = caps.get("canSetValue").or_else(|| caps.get("canEditText")).and_then(Value::as_bool).unwrap_or(false);
         let can_scroll = caps.get("canScroll").and_then(Value::as_bool).unwrap_or(false);
-        if !reference.is_empty() { records.insert(reference.clone(), ElementRecord { hwnd, x: screen_x, y: screen_y, w: screen_w, h: screen_h, automation_id: automation_id.clone(), class_name, is_secure, can_press, can_set_value, can_scroll, runtime_id: runtime_id.clone() }); }
+        if !reference.is_empty() { records.insert(reference.clone(), ElementRecord { hwnd, automation_id: automation_id.clone(), class_name, is_secure, can_press, can_set_value, can_scroll, runtime_id: runtime_id.clone() }); }
         let node = json!({
             "ref": reference,
             "role": role,
@@ -781,46 +777,7 @@ fn handle_act(args: &Value) -> Result<Value, ProtocolError> {
 
     let mut response = match &parsed.target {
         input::ActTarget::Ref(reference) => act_on_ref(args, &parsed, &record, reference)?,
-        input::ActTarget::Point { x, y } => {
-            if !record.has_image {
-                return Err(ProtocolError::new(
-                    "Coordinate targeting is unavailable for this outline-only root",
-                    ErrorCode::CoordinateUnavailableForRoot,
-                ));
-            }
-            // Reject forbidden raw input before activation or agent-input
-            // bookkeeping. Strict background must preserve the user's window
-            // even when the requested coordinate action cannot be delivered.
-            input::policy_allows_raw_input(&parsed)?;
-            let mut executable = args.clone();
-            executable["resolvedPoint"] = json!(screen_point(&record, *x, *y));
-            if parsed.action == "drag" {
-                if let Some(path) = parsed.params.get("path").and_then(Value::as_array) {
-                    executable["resolvedPath"] = Value::Array(
-                        path.iter()
-                            .filter_map(|point| {
-                                Some(json!(screen_point(
-                                    &record,
-                                    point.get("x")?.as_f64()?,
-                                    point.get("y")?.as_f64()?
-                                )))
-                            })
-                            .collect(),
-                    );
-                }
-            }
-            with_physical_input(|| {
-                let preserve_focus = parsed
-                    .params
-                    .get("preserveFocus")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if !preserve_focus {
-                    window::ensure_foreground(record.hwnd)?;
-                }
-                input::act(&executable)
-            })?
-        }
+        input::ActTarget::Point { x, y } => act_on_point(args, &parsed, &record, *x, *y)?,
     };
 
     if let Some(before) = before {
@@ -832,6 +789,68 @@ fn handle_act(args: &Value) -> Result<Value, ProtocolError> {
         );
     }
     Ok(response)
+}
+
+fn act_on_point(
+    args: &Value,
+    parsed: &input::ParsedActRequest,
+    record: &LookRecord,
+    x: f64,
+    y: f64,
+) -> Result<Value, ProtocolError> {
+    if !record.has_image {
+        return Err(ProtocolError::new(
+            "Coordinate targeting is unavailable for this outline-only root",
+            ErrorCode::CoordinateUnavailableForRoot,
+        ));
+    }
+    // Reject forbidden raw input before activation or agent-input
+    // bookkeeping. Strict background must preserve the user's window
+    // even when the requested coordinate action cannot be delivered.
+    #[cfg(windows)]
+    if windows_bridge::windows_pointer::can_attempt(parsed) {
+        return windows_bridge::windows_pointer::act(
+            parsed,
+            record.hwnd,
+            record.pid,
+            (record.frame_x, record.frame_y, record.frame_w, record.frame_h),
+            (record.image_w, record.image_h),
+        );
+    }
+    input::policy_allows_raw_input(parsed)?;
+    let mut executable = args.clone();
+    executable["resolvedPoint"] = json!(screen_point(record, x, y));
+    if parsed.action == "drag" {
+        if let Some(path) = parsed.params.get("path").and_then(Value::as_array) {
+            executable["resolvedPath"] = Value::Array(
+                path.iter()
+                    .filter_map(|point| {
+                        Some(json!(screen_point(
+                            record,
+                            point.get("x")?.as_f64()?,
+                            point.get("y")?.as_f64()?
+                        )))
+                    })
+                    .collect(),
+            );
+        }
+    }
+    with_physical_input(|| {
+        let preserve_focus = parsed
+            .params
+            .get("preserveFocus")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let frame = [record.frame_x, record.frame_y, record.frame_w, record.frame_h];
+        window::check_observed_frame(record.hwnd, record.pid, frame)?;
+        if preserve_focus {
+            window::require_foreground(record.hwnd)?;
+        } else {
+            window::ensure_foreground(record.hwnd)?;
+        }
+        window::check_observed_frame(record.hwnd, record.pid, frame)?;
+        input::act(&executable, record.hwnd)
+    })
 }
 
 fn handle_act_batch(args: &Value) -> Result<Value, ProtocolError> {
@@ -944,11 +963,17 @@ fn action_may_use_physical_input(action: &Value, record: &LookRecord) -> bool {
         return false;
     };
     match parsed.action.as_str() {
-        "press" | "click" => is_web_backed(element) || !element.can_press,
+        "press" | "click" => non_primary_click(&parsed) || is_web_backed(element) || !element.can_press,
         "setText" => is_web_backed(element) || !element.can_set_value,
         "scroll" => !element.can_scroll,
         _ => true,
     }
+}
+
+fn non_primary_click(action: &input::ParsedActRequest) -> bool {
+    matches!(action.action.as_str(), "click" | "press")
+        && (action.params.get("button").and_then(Value::as_str).unwrap_or("left") != "left"
+            || action.params.get("clickCount").and_then(Value::as_u64).unwrap_or(1) > 1)
 }
 
 fn act_on_ref(
@@ -962,6 +987,11 @@ fn act_on_ref(
         .get(reference)
         .cloned()
         .ok_or_else(|| ProtocolError::new("Element reference is stale", ErrorCode::StaleRef))?;
+    // UIA Invoke represents one primary activation. Context clicks and
+    // multi-clicks need the requested physical gesture, even on an invokable ref.
+    if non_primary_click(parsed) {
+        return coordinate_fallback(args, parsed, &element);
+    }
     enforce_background_web_policy(parsed, &element)?;
     if parsed.policy != "ax_only"
         && is_web_backed(&element)
@@ -1096,11 +1126,7 @@ fn coordinate_fallback(
             &element.runtime_id,
             &element.automation_id,
         )
-        .map_err(stale_ref_from_uia)
-        .unwrap_or(windows_bridge::uia::ElementSnapshot {
-            rect: (element.x, element.y, element.w, element.h),
-            runtime_id: element.runtime_id.clone(),
-        });
+        .map_err(stale_ref_from_uia)?;
         let x = snapshot.rect.0 + snapshot.rect.2 / 2.0;
         let y = snapshot.rect.1 + snapshot.rect.3 / 2.0;
         let mut occlusion_unknown = false;
@@ -1134,7 +1160,7 @@ fn coordinate_fallback(
         }
         let mut executable = args.clone();
         executable["resolvedPoint"] = json!({ "x": x, "y": y });
-        let mut response = input::act(&executable)?;
+        let mut response = input::act(&executable, element.hwnd)?;
         if occlusion_unknown {
             response["outcome"] = json!("unknown");
             response["evidence"]["preflight"] = json!("unknown");
@@ -1501,7 +1527,7 @@ fn handle_open_browser_location(args: &Value) -> Result<Value, ProtocolError> {
             .ok_or_else(|| invalid("openBrowserLocation requires url"))?;
         with_physical_input(|| {
             window::ensure_foreground(hwnd)?;
-            input::open_browser_location(url)
+            input::open_browser_location(hwnd, url)
         })?;
         Ok(json!({ "opened": true }))
     } else {
@@ -1647,7 +1673,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidRequest);
     }
 
-    fn look_with_element(x: f64) -> LookRecord {
+    fn look_with_element(id: i32) -> LookRecord {
         LookRecord {
             pid: 1,
             hwnd: 1,
@@ -1662,17 +1688,13 @@ mod tests {
                 "same-ref".to_owned(),
                 ElementRecord {
                     hwnd: 1,
-                    x,
-                    y: 0.0,
-                    w: 1.0,
-                    h: 1.0,
                     automation_id: String::new(),
                     class_name: String::new(),
                     is_secure: false,
                     can_press: true,
                     can_set_value: true,
                     can_scroll: true,
-                    runtime_id: vec![],
+                    runtime_id: vec![id],
                 },
             )]),
         }
@@ -1681,12 +1703,12 @@ mod tests {
     #[test]
     fn observation_ownership_is_explicit_and_bounded() {
         let mut state = HelperState::default();
-        state.insert_look("look-a".to_owned(), look_with_element(1.0));
-        state.insert_look("look-b".to_owned(), look_with_element(2.0));
-        assert_eq!(state.element_for_look("look-a", "same-ref").unwrap().x, 1.0);
-        assert_eq!(state.element_for_look("look-b", "same-ref").unwrap().x, 2.0);
+        state.insert_look("look-a".to_owned(), look_with_element(1));
+        state.insert_look("look-b".to_owned(), look_with_element(2));
+        assert_eq!(state.element_for_look("look-a", "same-ref").unwrap().runtime_id, vec![1]);
+        assert_eq!(state.element_for_look("look-b", "same-ref").unwrap().runtime_id, vec![2]);
         for index in 0..MAX_LOOK_RECORDS {
-            state.insert_look(format!("new-{index}"), look_with_element(index as f64));
+            state.insert_look(format!("new-{index}"), look_with_element(index as i32));
         }
         assert_eq!(state.looks.len(), MAX_LOOK_RECORDS);
         assert_eq!(
@@ -1730,7 +1752,7 @@ mod tests {
 
     #[test]
     fn batch_locking_is_capability_driven() {
-        let mut record = look_with_element(1.0);
+        let mut record = look_with_element(1);
         let native_press = json!({"lookId":"look","action":"press","policy":"default","target":{"ref":"same-ref"},"params":{}});
         assert!(!action_may_use_physical_input(&native_press, &record));
         record.elements.get_mut("same-ref").unwrap().class_name = "Chrome_WidgetWin_1".to_owned();
@@ -1746,11 +1768,12 @@ mod tests {
     #[test]
     fn rejected_coordinate_input_never_reaches_foreground_activation() {
         let look_id = "policy-before-foreground";
-        let mut record = look_with_element(1.0);
+        let mut record = look_with_element(1);
         record.has_image = true;
         record.hwnd = -1; // Invalid HWND, also distinct from a temporarily null foreground.
         helper_state().lock().unwrap().insert_look(look_id.to_owned(), record);
-        for (policy, code) in [("ax_only", ErrorCode::CoordinateBlocked), ("background", ErrorCode::ForegroundRequired)] {
+        let background_error = if cfg!(windows) { ErrorCode::StaleLook } else { ErrorCode::ForegroundRequired };
+        for (policy, code) in [("ax_only", ErrorCode::CoordinateBlocked), ("background", background_error)] {
             let error = handle_act(&json!({
                 "lookId": look_id, "action": "scroll", "policy": policy,
                 "target": { "x": 20, "y": 20 }, "params": { "scrollY": 3 },
@@ -1765,7 +1788,7 @@ mod tests {
 
     #[test]
     fn strict_background_blocks_web_activation_but_keeps_native_value_writes() {
-        let mut record = look_with_element(1.0);
+        let mut record = look_with_element(1);
         let mut request = input::parse_act_request(&json!({
             "lookId":"look", "action":"setText", "policy":"ax_only",
             "target":{"ref":"same-ref"}, "params":{"text":"fixture"}

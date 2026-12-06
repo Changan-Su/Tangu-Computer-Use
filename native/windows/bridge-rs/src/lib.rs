@@ -18,6 +18,8 @@ pub mod refs;
 pub mod state;
 pub mod uia;
 pub mod window;
+#[cfg(windows)]
+pub mod windows_pointer;
 
 pub use error::{ErrorCode, ProtocolError};
 pub use protocol::{Request, Response};

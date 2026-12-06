@@ -20,7 +20,7 @@ const stateFile = path.join(output, 'fixture.json');
 const commandFile = path.join(output, 'fixture-command.txt');
 const quote = value => "'" + value.replaceAll("'", "''") + "'";
 const script = [
-  '$ErrorActionPreference = "Stop"',
+  '$ErrorActionPreference = "Stop"; $ProgressPreference = "SilentlyContinue"',
   'Add-Type -AssemblyName System.Windows.Forms,System.Drawing,System.Web.Extensions',
   '$refs = @([System.Windows.Forms.Form].Assembly.Location,[System.Drawing.Bitmap].Assembly.Location,[System.Web.Script.Serialization.JavaScriptSerializer].Assembly.Location)',
   `Add-Type -TypeDefinition (Get-Content -LiteralPath ${quote(path.resolve('scripts/vision-fixture/windows-parity.cs'))} -Raw) -ReferencedAssemblies $refs`,
@@ -135,7 +135,7 @@ function xy(looked, rectangle, x = 0.5, y = 0.5) {
   };
 }
 function activity(row) {
-  return [row.clicks, row.input, row.shortcut, row.down, row.heldMoves, row.up, row.wheel, row.top, row.doubles, row.rights];
+  return [row.clicks, row.input, row.shortcut, row.down, row.heldMoves, row.up, row.wheel, row.top, row.doubles, row.rights, row.nativeClicks];
 }
 function unchanged(before, after) { return JSON.stringify(activity(before)) === JSON.stringify(activity(after)); }
 function action(looked, pid, name, target, params = {}, policy = 'foreground') {
@@ -150,7 +150,7 @@ function nodeByLabel(node, name) {
   }
 }
 async function input() {
-  const first = await until('Alpha starts and owns foreground', s => s.a.hwnd === s.foreground && s.a.inputFocused);
+  const first = await until('Alpha starts and owns foreground', s => s.a.hwnd === s.foreground && s.a.inputFocused, 45000);
   await command('show-b', s => s.b?.hwnd === s.foreground);
   const start = await command('focus-a', s => s.a.hwnd === s.foreground);
   let seen = await look(start.a);
@@ -205,6 +205,7 @@ async function input() {
   check('native drag follows held moves and releases the button and capture', accepted(drag)
     && endDrag.a.down === initialDrag.a.down + 1 && endDrag.a.heldMoves >= initialDrag.a.heldMoves + 3
     && endDrag.a.up === initialDrag.a.up + 1 && !endDrag.a.mouseCapture && !endDrag.leftDown
+    && endDrag.a.heldPath.some(([x, y]) => Math.abs(x - canvas[2] * 0.45) <= 7 && Math.abs(y - canvas[3] * 0.78) <= 7)
     && Math.abs(endDrag.a.last[0] - canvas[2] * 0.82) <= 4 && Math.abs(endDrag.a.last[1] - canvas[3] * 0.62) <= 4
     && unchanged(initialDrag.b, endDrag.b), { before: initialDrag.a, after: endDrag.a, reply: drag });
 
@@ -220,6 +221,32 @@ async function input() {
   check('strict background protects the foreground window from raw typing', rejected(blocked) &&
     current().foreground === covered.b.hwnd && unchanged(covered.a, current().a) && unchanged(covered.b, current().b), blocked);
 
+  const backgroundClick = await run('click', xy(seen, start.a.nativeButton), { button: 'left' }, 'background');
+  await delay(120);
+  const afterBackgroundClick = current();
+  check('background click on ordinary Win32 Button refuses before input',
+    rejected(backgroundClick) && unchanged(covered.a, afterBackgroundClick.a) &&
+    afterBackgroundClick.foreground === covered.b.hwnd && unchanged(covered.b, afterBackgroundClick.b),
+    { reply: backgroundClick, before: covered, after: afterBackgroundClick });
+  const backgroundWheel = await run('scroll', listAt, { scrollY: 2 }, 'background');
+  await delay(120);
+  const afterBackgroundWheel = current();
+  check('background list scroll reaches covered Alpha without activating it', accepted(backgroundWheel) &&
+    afterBackgroundWheel.a.top > afterBackgroundClick.a.top && afterBackgroundWheel.foreground === covered.b.hwnd &&
+    unchanged(covered.b, afterBackgroundWheel.b), { reply: backgroundWheel, before: afterBackgroundClick, after: afterBackgroundWheel });
+
+  const noActivate = await command('show-noactivate', s => s.c && s.foreground === s.b.hwnd);
+  const gamma = await look(noActivate.c);
+  checkImage('background screenshot of no-activate Win32 root', gamma, noActivate.c);
+  const noActivateClick = await request('act', action(gamma, start.pid, 'click',
+    xy(gamma, noActivate.c.nativeButton), { button: 'left' }, 'background'));
+  await delay(120);
+  const noActivateResult = current();
+  check('background click delivers to the no-activate Win32 Button only', accepted(noActivateClick) &&
+    noActivateResult.c.nativeClicks === noActivate.c.nativeClicks + 1 && unchanged(noActivate.a, noActivateResult.a) &&
+    unchanged(noActivate.b, noActivateResult.b) && noActivateResult.foreground === noActivate.b.hwnd,
+    { reply: noActivateClick, before: noActivate, after: noActivateResult });
+
   await command('focus-a', s => s.foreground === s.a.hwnd);
   seen = await look(start.a);
   const armed = await command('steal-on-held-move');
@@ -229,14 +256,16 @@ async function input() {
   ] });
   await delay(160);
   const after = current();
-  check('batch stops or keeps keyboard input out of Beta after Beta takes focus', after.b.input === armed.b.input &&
-    (after.foreground === armed.b.hwnd || after.a.heldMoves > armed.a.heldMoves), { batch, before: armed, after });
+  check('Beta took real foreground focus during the batch drag', after.steals === armed.steals + 1 && after.stolenTo === armed.b.hwnd,
+    { before: armed.steals, after: after.steals, stolenTo: after.stolenTo });
+  check('batch stops or keeps keyboard input out of Beta after Beta takes focus', after.steals > armed.steals &&
+    after.stolenTo === armed.b.hwnd && after.b.input === armed.b.input, { batch, before: armed, after });
   check('fixture identity remains stable', first.a.hwnd === start.a.hwnd, { alpha: first.a.hwnd, beta: start.b.hwnd });
 }
 
 let secondDesktopCreated = false;
 async function virtualDesktops() {
-  const initial = await until('Alpha starts and owns foreground', s => s.a.hwnd === s.foreground);
+  const initial = await until('Alpha starts and owns foreground', s => s.a.hwnd === s.foreground, 45000);
   assert.equal(initial.desktopError, null, 'Public IVirtualDesktopManager must be available on the Windows 11 runner');
   assert.ok(initial.a.current && initial.a.currentResult === 0 && initial.a.idResult === 0,
     `Cannot independently confirm the initial virtual desktop: ${JSON.stringify(initial.a)}`);
@@ -272,7 +301,9 @@ async function virtualDesktops() {
           unchanged(before.a, after.a) && unchanged(before.b, after.b) && !after.leftDown, { reply, before, after });
     }
   }
-  const back = await command('switch-left', s => s.a.current && !s.b.current);
+  const position = snapshot();
+  const back = position?.a.current && !position.b.current
+    ? position : await command('switch-left', s => s.a.current && !s.b.current);
   await command('focus-a', s => s.foreground === s.a.hwnd);
   const returned = (await list()).find(row => row.windowId === initial.a.hwnd);
   check('switching back restores visibility and focus to the same Alpha HWND',
@@ -302,7 +333,7 @@ try {
   try {
     if (secondDesktopCreated) {
       let active = snapshot();
-      if (active?.a.current) active = await command('switch-right', s => !s.a.current && s.b?.current);
+      if (active?.a.current) active = await command('switch-right', s => !s.a.current && (!s.b || s.b.current));
       if (active && !active.a.current) {
         await command('close-desktop', s => s.a.current);
         check('temporary virtual desktop closed and original restored', true);

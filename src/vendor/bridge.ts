@@ -1394,6 +1394,37 @@ async function helperAct(
 	};
 	const textTimeout = "text" in action.params ? action.params.text.length * 25 + 4_000 : COMMAND_TIMEOUT_MS;
 	const timeoutMs = Math.max(COMMAND_TIMEOUT_MS, textTimeout);
+	if (currentPlatformBackend.name === "windows" && !headless && isBackgroundPointer(action)) {
+		// A normal foreground gesture stays physical while this exact window
+		// owns focus. Every other window gets one target-scoped attempt.
+		// An unsupported control can use the ordinary, allowed foreground
+		// route on this desktop only when the helper sent no input.
+		if (target.isOnscreen && await targetHoldsFocus(target, signal)) {
+			const request = helperActRequest(target, action, "foreground");
+			Object.assign(request.params, { preserveFocus: true });
+			const result = checked(await sendNativeAction(request, { signal, timeoutMs }));
+			return executionTraceFromAct(result, "foreground");
+		}
+		let result: HelperActResult;
+		try {
+			result = checked(await sendNativeAction(helperActRequest(target, action, "background"), { signal, timeoutMs }));
+		} catch (error) {
+			if ((error as { code?: string })?.code !== "foreground_required" || !target.isOnscreen) throw error;
+			const foreground = checked(await sendNativeAction(helperActRequest(target, action, "foreground"), { signal, timeoutMs }));
+			const trace = executionTraceFromAct(foreground, "foreground");
+			trace.backgroundFirst = true;
+			trace.escalatedToForeground = true;
+			trace.escalationReason = "foreground_required";
+			trace.backgroundAttempt = { outcome: "foreground_required", reason: error instanceof Error ? error.message : String(error) };
+			return trace;
+		}
+		const trace = executionTraceFromAct(result, "background");
+		trace.backgroundFirst = true;
+		if (!trace.error && trace.outcome !== "worked") {
+			trace.recoveryHint = "Inspect the successor screenshot or a newly opened window to verify the result before sending another action.";
+		}
+		return trace;
+	}
 	if (currentPlatformBackend.name === "macos" && !target.isOnscreen) headless = true;
 	const macos = currentPlatformBackend.name === "macos";
 	const pointer = isBackgroundPointer(action) || (macos && "x" in action.target &&

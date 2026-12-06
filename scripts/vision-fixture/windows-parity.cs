@@ -20,6 +20,13 @@ public static class WindowsParityFixture {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct NativeRect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateWindowEx(int extendedStyle, string cls, string text, int style,
+        int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr module, IntPtr parameter);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+
     sealed class DoubleClickCanvas : Panel {
         public DoubleClickCanvas() { SetStyle(ControlStyles.StandardClick | ControlStyles.StandardDoubleClick, true); }
     }
@@ -29,14 +36,18 @@ public static class WindowsParityFixture {
         public readonly Button Action = new Button();
         public readonly Panel Canvas = new DoubleClickCanvas();
         public readonly ListBox List = new ListBox();
-        public int Clicks, Shortcuts, Down, HeldMoves, Up, Wheel, Doubles, Rights;
+        public int Clicks, Shortcuts, Down, HeldMoves, Up, Wheel, Doubles, Rights, NativeClicks;
+        IntPtr nativeButton;
         public Point Last;
+        readonly List<int[]> heldPath = new List<int[]>();
         public System.Action OnFirstHeldMove;
         bool held;
         readonly Color color;
+        readonly bool noActivate;
 
-        public Probe(string id, Color color) {
+        public Probe(string id, Color color, bool noActivate = false) {
             this.color = color;
+            this.noActivate = noActivate;
             Text = "Forsion CU Parity " + id;
             StartPosition = FormStartPosition.Manual;
             Location = new Point(58, 66);
@@ -56,12 +67,14 @@ public static class WindowsParityFixture {
             Canvas.MouseDown += (s, e) => {
                 if (e.Button != MouseButtons.Left) return;
                 Down++;
+                heldPath.Clear();
                 held = true;
                 Canvas.Capture = true;
             };
             Canvas.MouseMove += (s, e) => {
                 if (held && (e.Button & MouseButtons.Left) != 0) {
                     HeldMoves++;
+                    if (heldPath.Count < 160) heldPath.Add(new int[] { e.Location.X, e.Location.Y });
                     var callback = OnFirstHeldMove;
                     OnFirstHeldMove = null;
                     if (callback != null) callback();
@@ -84,6 +97,35 @@ public static class WindowsParityFixture {
             Controls.AddRange(new Control[] { Input, Action, Canvas, List });
         }
 
+        protected override bool ShowWithoutActivation { get { return noActivate; } }
+        protected override CreateParams CreateParams {
+            get {
+                var parameters = base.CreateParams;
+                if (noActivate) parameters.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE.
+                return parameters;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e) {
+            base.OnHandleCreated(e);
+            const int ChildVisibleTabstop = 0x50010000;
+            nativeButton = CreateWindowEx(0, "Button", "Fixed Win32 button", ChildVisibleTabstop,
+                25, 354, 169, 30, Handle, new IntPtr(9021), IntPtr.Zero, IntPtr.Zero);
+            if (nativeButton == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        protected override void WndProc(ref Message message) {
+            if (message.Msg == 0x0111 && message.LParam == nativeButton && nativeButton != IntPtr.Zero &&
+                message.WParam.ToInt64() == 9021) NativeClicks++; // WM_COMMAND with BN_CLICKED.
+            base.WndProc(ref message);
+        }
+
+        int[] NativeButtonRect() {
+            NativeRect rect;
+            if (!GetWindowRect(nativeButton, out rect)) throw new InvalidOperationException("Missing native Button bounds");
+            return new int[] { rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top };
+        }
+
         int[] Rect(Control control) {
             var origin = control.PointToScreen(Point.Empty);
             return new int[] { origin.X, origin.Y, control.Width, control.Height };
@@ -98,16 +140,21 @@ public static class WindowsParityFixture {
                 hwnd = Handle.ToInt64(), desktopId = id.ToString(), current = current,
                 currentResult = currentResult, idResult = idResult, input = Input.Text,
                 clicks = Clicks, shortcut = Shortcuts, down = Down, heldMoves = HeldMoves, up = Up,
-                doubles = Doubles, rights = Rights,
+                doubles = Doubles, rights = Rights, heldPath = heldPath.ToArray(),
                 mouseCapture = Canvas.Capture, last = new int[] { Last.X, Last.Y },
                 wheel = Wheel, top = List.TopIndex, inputFocused = Input.Focused,
+                nativeClicks = NativeClicks, nativeButton = NativeButtonRect(),
                 canvas = Rect(Canvas), button = Rect(Action), inputBox = Rect(Input), list = Rect(List),
                 marker = new int[] { color.R, color.G, color.B },
             };
         }
     }
 
-    static void Key(byte key, bool up) { keybd_event(key, 0, up ? 2u : 0u, UIntPtr.Zero); }
+    static void Key(byte key, bool up) {
+        uint flags = up ? 2u : 0u;
+        if (key == 0x5B || key == 0x25 || key == 0x27) flags |= 1u; // Extended Win and arrow keys.
+        keybd_event(key, 0, flags, UIntPtr.Zero);
+    }
     static void Shortcut(params byte[] keys) {
         foreach (byte key in keys) Key(key, false);
         for (int index = keys.Length - 1; index >= 0; index--) Key(keys[index], true);
@@ -135,8 +182,11 @@ public static class WindowsParityFixture {
         }
         var a = new Probe("Alpha", Color.FromArgb(19, 132, 214));
         Probe b = null;
+        Probe c = null;
         var lastSerial = 0;
         string currentError = null;
+        int steals = 0;
+        long stolenTo = 0;
         var json = new JavaScriptSerializer();
         using (var timer = new System.Windows.Forms.Timer { Interval = 35 }) {
             timer.Tick += (s, e) => {
@@ -155,7 +205,13 @@ public static class WindowsParityFixture {
                                 case "focus-b": Activate(b); break;
                                 case "move-a": a.Left += 180; a.Top += 90; break;
                                 case "restore-a": a.Location = new Point(58, 66); break;
-                                case "steal-on-held-move": a.OnFirstHeldMove = () => Activate(b); break;
+                                case "steal-on-held-move":
+                                    a.OnFirstHeldMove = () => {
+                                        Activate(b);
+                                        steals++;
+                                        stolenTo = GetForegroundWindow().ToInt64();
+                                    };
+                                    break;
                                 case "new-desktop": Shortcut(0x5B, 0x11, 0x44); break;
                                 case "switch-left": Shortcut(0x5B, 0x11, 0x25); break;
                                 case "switch-right": Shortcut(0x5B, 0x11, 0x27); break;
@@ -163,6 +219,11 @@ public static class WindowsParityFixture {
                                 case "show-b":
                                     b = new Probe("Beta", Color.FromArgb(218, 24, 124));
                                     b.Show();
+                                    Activate(b);
+                                    break;
+                                case "show-noactivate":
+                                    c = new Probe("Gamma", Color.FromArgb(24, 158, 70), true);
+                                    c.Show();
                                     Activate(b);
                                     break;
                                 case "quit": Application.ExitThread(); return;
@@ -174,8 +235,8 @@ public static class WindowsParityFixture {
                 var snapshot = new {
                     pid = System.Diagnostics.Process.GetCurrentProcess().Id,
                     serial = lastSerial, foreground = GetForegroundWindow().ToInt64(),
-                    a = a.Snapshot(desktop), b = b == null ? null : b.Snapshot(desktop),
-                    desktopError = desktopError, error = currentError,
+                    a = a.Snapshot(desktop), b = b == null ? null : b.Snapshot(desktop), c = c == null ? null : c.Snapshot(desktop),
+                    desktopError = desktopError, error = currentError, steals = steals, stolenTo = stolenTo,
                     leftDown = IsDown(0x01), controlDown = IsDown(0x11), shiftDown = IsDown(0x10),
                 };
                 try { File.WriteAllText(state, json.Serialize(snapshot)); }
@@ -184,8 +245,8 @@ public static class WindowsParityFixture {
             a.Shown += (s, e) => { Activate(a); timer.Start(); };
             Application.Run(a);
         }
+        if (c != null) c.Dispose();
         if (b != null) b.Dispose();
         if (desktop != null) Marshal.ReleaseComObject(desktop);
     }
 }
-

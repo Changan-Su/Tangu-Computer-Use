@@ -93,6 +93,8 @@ use windows::core::PWSTR;
 #[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, TRUE};
 #[cfg(windows)]
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -442,7 +444,7 @@ fn list_windows_impl(
             "isFocused": hwnd == foreground,
             "isMain": hwnd == foreground,
             "isMinimized": is_minimized,
-            "isOnscreen": !is_minimized,
+            "isOnscreen": !is_minimized && !is_cloaked(hwnd),
             "isModal": is_modal,
             "metadata": { "className": class_name, "exStyle": ex_style, "isBrowser": is_browser, "browserFamily": browser_family },
             "isBrowser": is_browser,
@@ -455,6 +457,85 @@ fn list_windows_impl(
         "windows": windows_info,
         "roots": windows_info,
     }))
+}
+
+#[cfg(windows)]
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut flags = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd, DWMWA_CLOAKED, (&mut flags as *mut u32).cast(),
+            std::mem::size_of_val(&flags) as u32,
+        ).is_ok() && flags != 0
+    }
+}
+
+/// The shell is authoritative during a desktop transition, when the DWM
+/// cloaking flag can lag. Older editions can still report visibility and cloaking.
+#[cfg(windows)]
+fn can_raise_for_input(hwnd: HWND) -> bool {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
+
+    if hwnd.is_invalid() || is_cloaked(hwnd) || !unsafe { IsWindowVisible(hwnd).as_bool() }
+        || unsafe { IsIconic(hwnd).as_bool() }
+    {
+        return false;
+    }
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let current = CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL)
+            .and_then(|manager| manager.IsWindowOnCurrentVirtualDesktop(hwnd));
+        if initialized.is_ok() {
+            CoUninitialize();
+        }
+        current.map_or_else(|_| !is_cloaked(hwnd), |value| value.as_bool())
+    }
+}
+
+/// Validate the exact image-bearing window before physical pointer delivery.
+/// A stale look must not bring a different window forward or use its coordinates.
+pub fn check_observed_frame(hwnd: isize, pid: u64, observed: [f64; 4]) -> Result<(), ProtocolError> {
+    #[cfg(windows)]
+    {
+        let target = HWND(hwnd as *mut _);
+        let mut owner = 0;
+        let mut rect = RECT::default();
+        unsafe { GetWindowThreadProcessId(target, Some(&mut owner)) };
+        if owner == 0 || u64::from(owner) != pid || unsafe { GetWindowRect(target, &mut rect) }.is_err() {
+            return Err(ProtocolError::new("The observed window is no longer available", ErrorCode::StaleLook));
+        }
+        if observed != [rect.left as f64, rect.top as f64, (rect.right - rect.left) as f64, (rect.bottom - rect.top) as f64] {
+            return Err(ProtocolError::new("The observed window moved or resized. Observe it again.", ErrorCode::StaleLook));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (hwnd, pid, observed);
+    Ok(())
+}
+
+pub fn require_foreground(hwnd: isize) -> Result<(), ProtocolError> {
+    #[cfg(windows)]
+    if hwnd != 0 && unsafe { GetForegroundWindow() } == HWND(hwnd as *mut _) {
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+    Err(ProtocolError::new("The exact target window lost focus; observe it again.", ErrorCode::ForegroundRequired))
+}
+
+#[cfg(windows)]
+pub fn require_pointer_target(hwnd: isize, x: i32, y: i32) -> Result<(), ProtocolError> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+    require_foreground(hwnd)?;
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    if !hit.is_invalid() && unsafe { GetAncestor(hit, GA_ROOT) } == HWND(hwnd as *mut _) {
+        return Ok(());
+    }
+    Err(ProtocolError::new("Another window covers the requested point", ErrorCode::OccludedTarget))
 }
 
 pub fn foreground_pid() -> Option<u64> {
@@ -524,6 +605,12 @@ pub fn ensure_foreground(hwnd: isize) -> Result<(), ProtocolError> {
             if unsafe { GetForegroundWindow() == target } {
                 return Ok(());
             }
+            if !can_raise_for_input(target) {
+                return Err(ProtocolError::new(
+                    "The target window is off screen. Observe it in place or bring it back before using foreground input.",
+                    ErrorCode::ForegroundRequired,
+                ));
+            }
             let _ = unsafe { SetForegroundWindow(target) };
             thread::sleep(Duration::from_millis(20));
         }
@@ -545,7 +632,6 @@ pub fn ensure_foreground(hwnd: isize) -> Result<(), ProtocolError> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use crate::error::ErrorCode;
 
     // -- Browser classification (cross-platform) ----------------------------
 

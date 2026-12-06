@@ -24,7 +24,7 @@ Chrome or Helium profile. The default opens in the background, without a Chrome 
 Accessibility and Screen Recording permissions. Use the returned state and control refs with
 `act_ui`; use `navigate_browser` to keep the same session. A fresh launch replaces this conversation's
 previous managed browser. For the user's existing signed-in tab, use `browser_tabs`. For a desktop
-application on macOS, start with `ensure_app({app})` using its localized name. It returns the first screenshot and state directly; if several windows match, choose the intended root. On other systems start with `find_roots`.
+application on macOS or Windows, start with `ensure_app({app})` using its localized name. It returns the first screenshot and state directly; if several windows match, choose the intended root. On Linux start with `find_roots`.
 
 ## The loop
 
@@ -91,9 +91,9 @@ ordinary loop below.
 find_roots  →  observe_ui  →  (search_ui / expand_ui / inspect_ui)  →  act_ui
 ```
 
-1. **`ensure_app` (macOS only)** — on macOS, call this first when the target app may not be running.
+1. **`ensure_app` (macOS and Windows)** — call this first for a named app.
    A cold native launch may activate the app. The normal host tool permission applies.
-   On Windows and Linux, start with `find_roots` and ask the user to open a missing app.
+   On Windows, running windows are discovered without activation. Launching requires foreground access and a registered installed app. Use `launch:false` when you only want to find a running window. On Linux, start with `find_roots` and ask the user to open a missing app.
 2. **`find_roots`** — pick the window/menu/sheet you want. Returns `@r` refs.
 3. **`observe_ui`** — capture that root. Returns a bounded outline of `@e` element refs plus a note.
 4. **`search_ui` / `expand_ui` / `inspect_ui`** — drill into what the compact outline folded away.
@@ -102,7 +102,7 @@ find_roots  →  observe_ui  →  (search_ui / expand_ui / inspect_ui)  →  act
 
 Tools already listed in your callable tool definitions do not need `load_tools`; call them directly.
 Only use `load_tools` for exact names from the Additional Tools catalog. The absence of `ensure_app`
-on Windows or Linux does not make the other Computer Use tools unavailable. A skill is documentation,
+on Linux does not make the other Computer Use tools unavailable. A skill is documentation,
 not an activation switch: if no observation tools are visible, report the missing capability and ask
 the user to check whether the Computer Use plugin is enabled; do not claim the helper failed without
 an actual tool result. On Windows, honor the shell tool's stated shell and quoting rules, not Unix rules.

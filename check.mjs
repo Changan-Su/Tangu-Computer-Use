@@ -792,7 +792,7 @@ for (const legacy of [false, true]) {
     ['tools.ts', toolsTs, '`Computer Use is not ready: ${e?.message || e}`'],
     ['tools.ts', toolsTs, "[installNote, guidance ?? fallback].filter(Boolean).join('\\n');"],
     ['tools.ts', toolsTs, 'const how = !front ? `Observed ${name} in the background; it did not take the foreground.`'],
-    ['tools.ts', toolsTs, "'ensure_app (background launch) is macOS-only."],
+    ['tools.ts', toolsTs, "'ensure_app is available on Windows and macOS."],
     ['onboarding.ts', onboarding, 'return `Computer Use still needs macOS ${names} for'],
     ['onboarding.ts', onboarding, "'Installed the Computer Use desktop helper automatically.'"],
     ['onboarding.ts', onboarding, "'Updated the Computer Use desktop helper to match this plugin version.'"],
