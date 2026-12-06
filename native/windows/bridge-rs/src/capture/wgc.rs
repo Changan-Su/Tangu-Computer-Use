@@ -11,7 +11,7 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{E_NOINTERFACE, HMODULE, HWND, RECT, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{E_NOINTERFACE, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
 };
@@ -26,9 +26,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{
-    RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
-};
+use crate::winrt::WinRt;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId, IsIconic};
 
 use crate::error::{ErrorCode, ProtocolError};
@@ -45,29 +43,6 @@ fn capture_failure(message: impl Into<String>) -> ProtocolError {
 
 fn winrt_error(error: windows::core::Error) -> ProtocolError {
     capture_failure(format!("Windows Graphics Capture: {error}"))
-}
-
-struct WinRt;
-
-impl WinRt {
-    fn initialize() -> windows::core::Result<Self> {
-        unsafe {
-            match RoInitialize(RO_INIT_MULTITHREADED) {
-                Err(error) if error.code() == RPC_E_CHANGED_MODE => {
-                    RoInitialize(RO_INIT_SINGLETHREADED)?
-                }
-                result => result?,
-            }
-        }
-        Ok(Self)
-    }
-}
-
-impl Drop for WinRt {
-    fn drop(&mut self) {
-        // Every successful RoInitialize must be paired on this thread.
-        unsafe { RoUninitialize() }
-    }
 }
 
 struct FramePool(Direct3D11CaptureFramePool);

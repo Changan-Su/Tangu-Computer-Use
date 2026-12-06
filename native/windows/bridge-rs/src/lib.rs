@@ -20,6 +20,10 @@ pub mod uia;
 pub mod window;
 #[cfg(windows)]
 pub mod windows_pointer;
+#[cfg(windows)]
+pub mod ocr;
+#[cfg(windows)]
+mod winrt;
 
 pub use error::{ErrorCode, ProtocolError};
 pub use protocol::{Request, Response};

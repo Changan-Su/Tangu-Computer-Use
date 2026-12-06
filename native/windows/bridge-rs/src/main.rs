@@ -381,7 +381,7 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         .unwrap_or(&identity)
         .to_owned();
     let kind = root.get("kind").and_then(Value::as_str).unwrap_or("window");
-    let is_outline_only = kind == "menu" || !include_image;
+    let is_outline_only = kind == "menu" || (!include_image && read_text != "always");
     let mut frame = root
         .get("framePoints")
         .cloned()
@@ -480,6 +480,27 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         element_records.extend(base.elements.clone());
     }
     let describe_ms = describe_started.elapsed().as_millis() as u64;
+    let ocr_started = Instant::now();
+    #[cfg(windows)]
+    let ocr = if read_text == "always" && scope_ref.is_none() {
+        image_payload.as_ref().and_then(|payload| payload["jpegBase64"].as_str()).map(|png| {
+            windows_bridge::ocr::picture_text(png)
+                .map(|nodes| windows_bridge::ocr::attach(&mut outline, nodes))
+                .map_err(|error| error.to_string())
+        })
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let ocr: Option<Result<(), String>> = None;
+    let read_text_ms = ocr_started.elapsed().as_millis() as u64;
+    let mut recognition = json!({ "requested": read_text, "executed": matches!(ocr, Some(Ok(()))) });
+    if let Some(Err(reason)) = ocr {
+        recognition["unavailableReason"] = json!(reason);
+    }
+    if !include_image {
+        image_payload = None;
+    }
     let record = LookRecord {
         pid: root.get("pid").and_then(Value::as_u64).unwrap_or(0),
         hwnd: root_hwnd,
@@ -517,8 +538,8 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
             "subrole": root.get("subrole").and_then(Value::as_str).unwrap_or("")
         },
         "outline": outline,
-        "timings": { "captureMs": capture_ms, "describeMs": describe_ms, "readTextMs": 0, "totalMs": started_at.elapsed().as_millis() as u64 },
-        "readText": { "requested": read_text, "executed": false }
+        "timings": { "captureMs": capture_ms, "describeMs": describe_ms, "readTextMs": read_text_ms, "totalMs": started_at.elapsed().as_millis() as u64 },
+        "readText": recognition
     });
     if let Some(metadata) = root.get("metadata") {
         response["window"]["metadata"] = metadata.clone();
@@ -592,6 +613,7 @@ fn outline_from_elements(
             "canIncrement": false,
             "canDecrement": false,
             "isTextInput": matches!(raw.get("role").and_then(Value::as_str), Some("edit" | "document")),
+            "isPassword": is_secure,
             "rect": rect,
             "focused": false,
             "offscreen": caps.get("isOffscreen").and_then(Value::as_bool).unwrap_or(false),
