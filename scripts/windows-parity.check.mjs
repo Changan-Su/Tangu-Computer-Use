@@ -7,24 +7,26 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PNG } from 'pngjs';
 
-if (process.platform !== 'win32' || process.env.GITHUB_ACTIONS !== 'true' ||
-    process.env.CU_PARITY_DEDICATED_DESKTOP !== 'true') {
+const [helper, mode = 'input', outputPath] = process.argv.slice(2);
+if (process.platform !== 'win32' || (mode !== 'lifecycle' &&
+    (process.env.GITHUB_ACTIONS !== 'true' || process.env.CU_PARITY_DEDICATED_DESKTOP !== 'true'))) {
   throw new Error('This check requires a dedicated GitHub Actions Windows desktop');
 }
 
-const [helper, mode = 'input'] = process.argv.slice(2);
-assert.ok(helper && ['input', 'virtual-desktops'].includes(mode), 'Pass the Windows helper path and a test mode');
-const output = path.resolve('outputs/windows-parity', mode);
+assert.ok(helper && ['input', 'virtual-desktops', 'lifecycle'].includes(mode), 'Pass the Windows helper path and a test mode');
+const output = outputPath ? path.resolve(outputPath) : path.resolve('outputs/windows-parity', mode);
 fs.mkdirSync(output, { recursive: true });
 const stateFile = path.join(output, 'fixture.json');
 const commandFile = path.join(output, 'fixture-command.txt');
+assert.ok(!fs.existsSync(stateFile) && !fs.existsSync(commandFile), 'Use a fresh evidence directory');
 const quote = value => "'" + value.replaceAll("'", "''") + "'";
 const script = [
   '$ErrorActionPreference = "Stop"; $ProgressPreference = "SilentlyContinue"',
   'Add-Type -AssemblyName System.Windows.Forms,System.Drawing,System.Web.Extensions',
   '$refs = @([System.Windows.Forms.Form].Assembly.Location,[System.Drawing.Bitmap].Assembly.Location,[System.Web.Script.Serialization.JavaScriptSerializer].Assembly.Location)',
   `Add-Type -TypeDefinition (Get-Content -LiteralPath ${quote(path.resolve('scripts/vision-fixture/windows-parity.cs'))} -Raw) -ReferencedAssemblies $refs`,
-  `[WindowsParityFixture]::Run(${quote(stateFile)}, ${quote(commandFile)}, $${mode === 'virtual-desktops'})`,
+  mode === 'lifecycle' ? `[WindowsParityFixture]::RunLifecycle(${quote(stateFile)}, ${quote(commandFile)})`
+    : `[WindowsParityFixture]::Run(${quote(stateFile)}, ${quote(commandFile)}, $${mode === 'virtual-desktops'})`,
 ].join('\r\n');
 const fixture = spawn('powershell.exe', [
   '-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64'),
@@ -302,6 +304,78 @@ async function input() {
 }
 
 let secondDesktopCreated = false;
+async function lifecycle() {
+  const splash = await until('temporary splash is visible', s => s.a.visible && s.foreground === s.originalForeground);
+  const splashLook = await look(splash.a);
+  checkImage('splash has its own image and identity', splashLook, splash.a);
+  const main = await command('show-main', s => s.a.visible && s.a.hwnd !== splash.a.hwnd);
+  const oldList = xy(splashLook, splash.a.list);
+  const stale = await request('act', action(splashLook, main.pid, 'scroll', oldList, { scrollY: 2 }, 'background'));
+  const retired = await request('look', { rootRef: splashLook.result.window.rootRef, includeImage: true, readText: 'never' });
+  const afterSplash = await until('new main window remains untouched', s => s.a.top === main.a.top);
+  check('same-position, same-title main window cannot inherit the splash look or root ref',
+    stale.error?.code === 'stale_look' && !retired.ok && afterSplash.foreground === splash.originalForeground,
+    { splash: splash.a.hwnd, main: main.a.hwnd, stale, retired: retired.error, top: afterSplash.a.top,
+      foreground: afterSplash.foreground });
+  let mainLook = await look(main.a);
+  checkImage('fresh main image binds to the replacement HWND', mainLook, main.a);
+  const opened = await command('show-same-title-popup', s => s.b?.visible);
+  const sameTitle = (await list()).filter(row => [opened.a.hwnd, opened.b.hwnd].includes(row.windowId));
+  const popupLook = await look(opened.b);
+  checkImage('owned same-title popup has an independent image', popupLook, opened.b);
+  const editDrag = (entry, observed, row) => {
+    const points = row.editPath.map(([x, y]) => xy(observed, [x, y, 1, 1], 0.25, 0.25));
+    return request('act', action(observed, entry.pid, 'drag', points[0], { path: points }, 'background'));
+  };
+  const popupDrag = await editDrag(opened, popupLook, opened.b);
+  await delay(100);
+  const afterPopup = snapshot();
+  check('background drag changes the exact same-title popup and leaves the main Edit untouched',
+    sameTitle.length === 2 && sameTitle[0].title === sameTitle[1].title &&
+      sameTitle[0].rootRef !== sameTitle[1].rootRef && popupDrag.result?.outcome === 'worked' &&
+      afterPopup.b.selection === (5 << 16 | 2) && afterPopup.a.selection === opened.a.selection &&
+      afterPopup.foreground === splash.originalForeground && !afterPopup.leftDown,
+    { main: opened.a.hwnd, popup: opened.b.hwnd, popupDrag, popupSelection: afterPopup.b.selection,
+      mainSelection: afterPopup.a.selection, foreground: afterPopup.foreground });
+  const closed = await command('close-popup');
+  const afterClose = await editDrag(opened, popupLook, opened.b);
+  check('closed owned popup look refuses the next drag', afterClose.error?.code === 'stale_look' &&
+    closed.a.selection === opened.a.selection, afterClose);
+  const moved = await command('move-main');
+  const rezoned = await editDrag(opened, mainLook, opened.a);
+  check('an old screenshot rejects a window moved to another zone',
+    rezoned.error?.code === 'stale_look' && moved.a.selection === opened.a.selection, rezoned);
+  mainLook = await look(moved.a);
+  checkImage('fresh observation rebinds the frame after rezoning', mainLook, moved.a);
+  if (!moved.other || moved.desktopError || moved.a.currentResult !== 0 || !moved.a.current) {
+    skip('moving only the fixture requires another existing virtual desktop', {
+      desktopError: moved.desktopError, other: moved.other, currentResult: moved.a.currentResult,
+    });
+    return;
+  }
+  const parked = await command('park-main', s => s.a.currentResult === 0 && !s.a.current);
+  // Deliberately do not refresh the helper's root cache between migration and action.
+  const raced = await editDrag(moved, mainLook, moved.a);
+  const afterRace = snapshot();
+  check('current-desktop state is rechecked after the observed HWND moves to another desktop',
+    raced.error?.code === 'foreground_required' && afterRace.a.desktopId === parked.a.desktopId &&
+      afterRace.a.desktopId !== moved.a.desktopId && !afterRace.a.current &&
+      afterRace.a.selection === moved.a.selection && afterRace.foreground === splash.originalForeground &&
+      !afterRace.leftDown, { raced, currentDesktop: afterRace.a.current, beforeId: moved.a.desktopId,
+        parkedId: parked.a.desktopId, selection: afterRace.a.selection, foreground: afterRace.foreground });
+  const listed = (await list()).find(row => row.windowId === moved.a.hwnd);
+  check('fresh enumeration marks the same migrated HWND off screen', listed?.isOnscreen === false, listed);
+  const returned = await command('return-main', s => s.a.current && s.a.desktopId === moved.a.desktopId);
+  mainLook = await look(returned.a);
+  const landed = await editDrag(returned, mainLook, returned.a);
+  await delay(100);
+  const afterReturn = snapshot();
+  check('only the fixture moves back and a fresh observation allows exact input',
+    landed.result?.outcome === 'worked' && afterReturn.a.hwnd === moved.a.hwnd &&
+      afterReturn.a.selection === (5 << 16 | 2) && afterReturn.foreground === splash.originalForeground &&
+      !afterReturn.leftDown, { landed, selection: afterReturn.a.selection, foreground: afterReturn.foreground });
+}
+
 async function virtualDesktops() {
   const fixtureState = await until('Alpha fixture is visible', s => s.a.visible, 45000);
   if (fixtureState.desktopError || !fixtureState.a.current || fixtureState.a.currentResult !== 0 || fixtureState.a.idResult !== 0) {
@@ -382,7 +456,7 @@ async function virtualDesktops() {
 }
 
 try {
-  await (mode === 'virtual-desktops' ? virtualDesktops() : input());
+  await (mode === 'virtual-desktops' ? virtualDesktops() : mode === 'lifecycle' ? lifecycle() : input());
 } catch (error) {
   check('suite completed', false, error.stack ?? String(error));
 } finally {

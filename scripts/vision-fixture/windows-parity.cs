@@ -7,12 +7,14 @@ using System.Threading;
 using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 public static class WindowsParityFixture {
     [ComImport, Guid("a5cd92ff-29be-454c-8d04-d82879fb3f1b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IVirtualDesktopManager {
         [PreserveSig] int IsWindowOnCurrentVirtualDesktop(IntPtr window, [MarshalAs(UnmanagedType.Bool)] out bool current);
         [PreserveSig] int GetWindowDesktopId(IntPtr window, out Guid id);
+        [PreserveSig] int MoveWindowToDesktop(IntPtr window, ref Guid id);
     }
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
@@ -34,6 +36,9 @@ public static class WindowsParityFixture {
     static extern IntPtr CreateWindowEx(int extendedStyle, string cls, string text, int style,
         int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr module, IntPtr parameter);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wparam, IntPtr lparam);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
 
     sealed class DoubleClickCanvas : Panel {
         public DoubleClickCanvas() { SetStyle(ControlStyles.StandardClick | ControlStyles.StandardDoubleClick, true); }
@@ -45,17 +50,19 @@ public static class WindowsParityFixture {
         public readonly Panel Canvas = new DoubleClickCanvas();
         public readonly ListBox List = new ListBox();
         public int Clicks, Shortcuts, Down, HeldMoves, Up, Wheel, Doubles, Rights, NativeClicks;
-        IntPtr nativeButton;
+        IntPtr nativeButton, lifecycleEdit;
         public Point Last;
         readonly List<int[]> heldPath = new List<int[]>();
         public System.Action OnFirstHeldMove;
         bool held;
         readonly Color color;
         readonly bool noActivate;
+        readonly bool lifecycle;
 
-        public Probe(string id, Color color, bool noActivate = false) {
+        public Probe(string id, Color color, bool noActivate = false, bool lifecycle = false) {
             this.color = color;
             this.noActivate = noActivate;
+            this.lifecycle = lifecycle;
             Text = "Forsion CU Parity " + id;
             StartPosition = FormStartPosition.Manual;
             Location = new Point(58, 66);
@@ -102,7 +109,8 @@ public static class WindowsParityFixture {
             for (int index = 0; index < 55; index++) List.Items.Add("Parity row " + index);
             List.MouseWheel += (s, e) => Wheel += e.Delta;
             KeyDown += (s, e) => { if (e.Control && e.Shift && e.KeyCode == Keys.K) Shortcuts++; };
-            Controls.AddRange(new Control[] { Input, Action, Canvas, List });
+            if (!lifecycle) Controls.Add(Input);
+            Controls.AddRange(new Control[] { Action, Canvas, List });
         }
 
         protected override bool ShowWithoutActivation { get { return noActivate; } }
@@ -120,6 +128,11 @@ public static class WindowsParityFixture {
             nativeButton = CreateWindowEx(0, "Button", "Fixed Win32 button", ChildVisibleTabstop,
                 25, 354, 169, 30, Handle, new IntPtr(9021), IntPtr.Zero, IntPtr.Zero);
             if (nativeButton == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            if (lifecycle) {
+                lifecycleEdit = CreateWindowEx(0x200, "Edit", "0123456789ABCDEFGHIJKLMNOPQRST", ChildVisibleTabstop,
+                    197, 20, 311, 31, Handle, new IntPtr(9022), IntPtr.Zero, IntPtr.Zero);
+                if (lifecycleEdit == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
         }
 
         protected override void WndProc(ref Message message) {
@@ -139,6 +152,14 @@ public static class WindowsParityFixture {
             return new int[] { origin.X, origin.Y, control.Width, control.Height };
         }
 
+        int[] EditPoint(int index) {
+            long value = SendMessage(lifecycleEdit, 0xd6, new IntPtr(index), IntPtr.Zero).ToInt64(); // EM_POSFROMCHAR.
+            var point = new Point((short)value, (short)(value >> 16) + 3);
+            if (value == -1 || !ClientToScreen(lifecycleEdit, ref point))
+                throw new InvalidOperationException("Missing lifecycle Edit position");
+            return new[] { point.X, point.Y };
+        }
+
         public object Snapshot(IVirtualDesktopManager desktop) {
             bool current = false;
             Guid id = Guid.Empty;
@@ -152,7 +173,9 @@ public static class WindowsParityFixture {
                 mouseCapture = Canvas.Capture, last = new int[] { Last.X, Last.Y },
                 wheel = Wheel, top = List.TopIndex, inputFocused = Input.Focused,
                 nativeClicks = NativeClicks, nativeButton = NativeButtonRect(),
-                canvas = Rect(Canvas), button = Rect(Action), inputBox = Rect(Input), list = Rect(List),
+                canvas = Rect(Canvas), button = Rect(Action), inputBox = lifecycle ? null : Rect(Input), list = Rect(List),
+                selection = lifecycle ? SendMessage(lifecycleEdit, 0xb0, IntPtr.Zero, IntPtr.Zero).ToInt64() : 0L,
+                editPath = lifecycle ? new[] { EditPoint(2), EditPoint(12), EditPoint(5) } : null,
                 marker = new int[] { color.R, color.G, color.B },
             };
         }
@@ -184,6 +207,88 @@ public static class WindowsParityFixture {
         AllowSetForegroundWindow(0xffffffff);
     }
     static bool IsDown(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
+
+    static Guid AdditionalDesktop(Guid current) {
+        using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops")) {
+            var bytes = key == null ? null : key.GetValue("VirtualDesktopIDs") as byte[];
+            if (bytes == null) return Guid.Empty;
+            for (int offset = 0; offset + 16 <= bytes.Length; offset += 16) {
+                var value = new byte[16];
+                Array.Copy(bytes, offset, value, 0, value.Length);
+                var guid = new Guid(value);
+                if (guid != current) return guid;
+            }
+            return Guid.Empty;
+        }
+    }
+
+    public static void RunLifecycle(string state, string command) {
+        SetProcessDPIAware();
+        Application.EnableVisualStyles();
+        const string title = "Same-title Windows lifecycle fixture";
+        var active = new Probe("Splash", Color.FromArgb(185, 68, 44), true, true) { Text = title };
+        Probe popup = null;
+        IVirtualDesktopManager desktop = null;
+        Guid original = Guid.Empty, other = Guid.Empty;
+        string desktopError = null, error = null;
+        int serial = 0;
+        var json = new JavaScriptSerializer();
+        var foreground = GetForegroundWindow().ToInt64();
+        try {
+            active.Show();
+            try {
+                desktop = (IVirtualDesktopManager)Activator.CreateInstance(Type.GetTypeFromCLSID(
+                    new Guid("aa509086-5ca9-4c25-8f95-589d3c07b48a"), true));
+                Marshal.ThrowExceptionForHR(desktop.GetWindowDesktopId(active.Handle, out original));
+                other = AdditionalDesktop(original);
+            } catch (Exception problem) { desktopError = problem.Message; }
+            using (var timer = new System.Windows.Forms.Timer { Interval = 45 }) {
+                timer.Tick += (sender, args) => {
+                    string update = null;
+                    try { if (File.Exists(command)) update = File.ReadAllText(command); } catch (IOException) {}
+                    if (update != null) {
+                        var fields = update.Split(new[] { ':' }, 2);
+                        int next;
+                        if (fields.Length == 2 && Int32.TryParse(fields[0], out next) && next > serial) {
+                            serial = next;
+                            error = null;
+                            try {
+                                switch (fields[1]) {
+                                    case "show-main":
+                                        var main = new Probe("Main", Color.FromArgb(19, 132, 214), true, true) { Text = title };
+                                        main.Show();
+                                        active.Close();
+                                        active = main;
+                                        break;
+                                    case "show-same-title-popup":
+                                        popup = new Probe("Popup", Color.FromArgb(218, 24, 124), true, true) { Text = title };
+                                        popup.Show(active);
+                                        break;
+                                    case "close-popup": popup.Dispose(); popup = null; break;
+                                    case "move-main": active.Left += 170; active.Top += 60; break;
+                                    case "park-main": Marshal.ThrowExceptionForHR(desktop.MoveWindowToDesktop(active.Handle, ref other)); break;
+                                    case "return-main": Marshal.ThrowExceptionForHR(desktop.MoveWindowToDesktop(active.Handle, ref original)); break;
+                                    case "quit": Application.ExitThread(); return;
+                                    default: throw new InvalidOperationException("Unknown lifecycle command: " + fields[1]);
+                                }
+                            } catch (Exception problem) { error = problem.ToString(); }
+                        }
+                    }
+                    var snapshot = new { pid = System.Diagnostics.Process.GetCurrentProcess().Id, serial, error, desktopError,
+                        foreground = GetForegroundWindow().ToInt64(), originalForeground = foreground,
+                        a = active.Snapshot(desktop), b = popup == null ? null : popup.Snapshot(desktop),
+                        other = other != Guid.Empty, leftDown = IsDown(1) };
+                    try { File.WriteAllText(state, json.Serialize(snapshot)); } catch (IOException) {}
+                };
+                timer.Start();
+                Application.Run();
+            }
+        } finally {
+            if (popup != null) popup.Dispose();
+            active.Dispose();
+            if (desktop != null) Marshal.ReleaseComObject(desktop);
+        }
+    }
 
     public static void Run(string state, string command, bool useDesktops) {
         SetProcessDPIAware();
