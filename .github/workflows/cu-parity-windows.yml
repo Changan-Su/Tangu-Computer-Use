@@ -7,6 +7,8 @@ on:
       - 'native/windows/bridge-rs/**'
       - 'scripts/windows-parity.check.mjs'
       - 'scripts/vision-fixture/windows-parity.cs'
+      - 'scripts/windows-launch-input.check.mjs'
+      - 'scripts/vision-fixture/windows-launch-input.cs'
       - '.github/workflows/cu-parity-windows.yml'
 
 permissions:
@@ -72,6 +74,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/windows-chrome-address.check.mjs "$PWD/parity-helper/windows-bridge.exe"
           exit $LASTEXITCODE
+      - name: Verify cold launch and background Unicode input with a native fixture
+        if: ${{ !cancelled() && matrix.variant == 'candidate' && matrix.mode == 'input' }}
+        run: |
+          $appPaths = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths'
+          if (!(Test-Path -LiteralPath $appPaths)) { New-Item -Path $appPaths | Out-Null }
+          New-Item -ItemType Directory -Force outputs/windows-launch-input | Out-Null
+          node scripts/windows-launch-input.check.mjs | Tee-Object outputs/windows-launch-input/checks.jsonl
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: ${{ always() && matrix.variant == 'candidate' && matrix.mode == 'input' }}
         with:
@@ -84,3 +94,9 @@ jobs:
           name: windows-parity-${{ matrix.variant }}-${{ matrix.mode }}
           path: outputs/windows-parity/
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && matrix.variant == 'candidate' && matrix.mode == 'input' }}
+        with:
+          name: windows-launch-input
+          path: outputs/windows-launch-input/
+          if-no-files-found: warn
