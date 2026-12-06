@@ -509,6 +509,26 @@ pub(crate) fn on_current_virtual_desktop(hwnd: HWND) -> Option<bool> {
     }
 }
 
+/// An accessibility provider called with foreground permission may activate its
+/// window, even if the operation does not send physical input.
+pub fn check_ref_target(hwnd: isize, pid: u64, foreground_allowed: bool) -> Result<(), ProtocolError> {
+    #[cfg(windows)]
+    {
+        let target = HWND(hwnd as *mut _);
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(target, Some(&mut owner)) };
+        if owner == 0 || u64::from(owner) != pid {
+            return Err(ProtocolError::new("The referenced window changed owners", ErrorCode::StaleLook));
+        }
+        if foreground_allowed && unsafe { GetForegroundWindow() } != target && !can_raise_for_input(target) {
+            return Err(ProtocolError::new("The referenced window is off screen", ErrorCode::ForegroundRequired));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (hwnd, pid, foreground_allowed);
+    Ok(())
+}
+
 /// Validate the exact image-bearing window before physical pointer delivery.
 /// A stale look must not bring a different window forward or use its coordinates.
 pub fn check_observed_frame(hwnd: isize, pid: u64, observed: [f64; 4]) -> Result<(), ProtocolError> {

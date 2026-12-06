@@ -420,6 +420,9 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         .unwrap_or(&identity)
         .to_owned();
     let kind = root.get("kind").and_then(Value::as_str).unwrap_or("window");
+    let root_hwnd = root["windowId"].as_i64().unwrap_or(0) as isize;
+    let root_pid = root["pid"].as_u64().unwrap_or(0);
+    window::check_ref_target(root_hwnd, root_pid, false)?;
     let is_outline_only = kind == "menu" || (!include_image && read_text != "always");
     let mut frame = root
         .get("framePoints")
@@ -471,7 +474,7 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
     let fh = number_at(&frame, "h", number_at(&frame, "height", 1.0)).max(1.0);
     let (image_w, image_h) = captured_size.unwrap_or((fw, fh));
     let capture_ms = capture_started.elapsed().as_millis() as u64;
-    let root_hwnd = root.get("windowId").and_then(Value::as_i64).unwrap_or(0) as isize;
+    window::check_ref_target(root_hwnd, root_pid, false)?;
     let mut base_look = None;
     if let Some(scope_ref) = scope_ref.as_deref() {
         let (owning_look, scope) =
@@ -541,7 +544,7 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         image_payload = None;
     }
     let record = LookRecord {
-        pid: root.get("pid").and_then(Value::as_u64).unwrap_or(0),
+        pid: root_pid,
         hwnd: root_hwnd,
         frame_x: base_look.as_ref().map(|look| look.frame_x).unwrap_or(fx),
         frame_y: base_look.as_ref().map(|look| look.frame_y).unwrap_or(fy),
@@ -1057,6 +1060,7 @@ fn act_on_ref(
         .get(reference)
         .cloned()
         .ok_or_else(|| ProtocolError::new("Element reference is stale", ErrorCode::StaleRef))?;
+    window::check_ref_target(element.hwnd, record.pid, parsed.policy == "foreground")?;
     // UIA Invoke represents one primary activation. Context clicks and
     // multi-clicks need the requested physical gesture, even on an invokable ref.
     if non_primary_click(parsed) {
