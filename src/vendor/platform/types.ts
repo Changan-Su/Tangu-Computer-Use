@@ -112,6 +112,7 @@ export interface HelperActPerformed {
 }
 
 export interface PlatformRootDelta {
+	windowId?: number;
 	change: "appeared" | "closed" | "focused";
 	kind: string;
 	ref?: string;

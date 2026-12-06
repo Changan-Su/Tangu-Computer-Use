@@ -4,6 +4,8 @@
 //! the search. No synthetic physical input or window activation is used.
 
 use serde_json::{json, Value};
+use std::thread;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON};
@@ -23,6 +25,7 @@ use crate::input::{ActTarget, ParsedActRequest};
 mod tests;
 
 const MESSAGE_TIMEOUT_MS: u32 = 350;
+const SCROLL_READBACK_TIMEOUT: Duration = Duration::from_millis(850);
 const LVM_SCROLL: u32 = 0x1014;
 const LVM_GETTOPINDEX: u32 = 0x1027;
 const LVM_GETCOUNTPERPAGE: u32 = 0x1028;
@@ -145,7 +148,9 @@ pub fn act(
         return Err(blocked("The physical left button is already held"));
     }
     if crate::window::on_current_virtual_desktop(target.root) != Some(false) {
-        return Err(needs_foreground("This native button is not on a verified inactive virtual desktop"));
+        return Err(needs_foreground(
+            "This native button is not on a verified inactive virtual desktop",
+        ));
     }
     target.check(&control)?;
     if (unsafe { GetWindowLongW(target.root, GWL_EXSTYLE) } as u32) & WS_EX_NOACTIVATE.0 == 0
@@ -308,15 +313,25 @@ fn scroll(
     // A timeout does not mean the control rejected the write. Read the exact
     // control once, independently of the dispatch acknowledgement, and never
     // send another mutation for this action.
-    let outcome = target
-        .check(&control)
-        .and_then(|_| read(top_message))
-        .and_then(|after| target.check(&control).map(|_| after))
-        .ok()
-        .and_then(|after| {
+    let deadline = Instant::now() + SCROLL_READBACK_TIMEOUT;
+    let outcome = loop {
+        if target.check(&control).is_err() {
+            break None;
+        }
+        if let Ok(after) = read(top_message) {
+            if target.check(&control).is_err() {
+                break None;
+            }
             let moved = (after - before).signum() == direction;
-            (acknowledged || moved).then_some(moved)
-        });
+            if acknowledged || moved {
+                break Some(moved);
+            }
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
     delivered(target, outcome)
 }
 

@@ -85,7 +85,7 @@ Dependabot 提 PR 升级内置版本。首个版本需按上面两条命令人�
 
 ## Tools
 
-### Jev experimental acceleration / Jev 实验加速（macOS）
+### Jev experimental acceleration / Jev 实验加速（macOS 和 Windows）
 
 **Where:** Settings → **Computer Use** (AI group, right after Browser control). Searching settings for
 "Jev" lands there too. Enable **Jev experimental acceleration** and enter the
@@ -176,6 +176,7 @@ Ask: **“Use Jev: open the daily recommendations and play the third song. Repor
 
 **Checks / 台架**
 - `npm run check:jev` — API, geometry, verification, cancellation and progress against fixture responses.
+- `node scripts/windows-jev.check.mjs` — after building the plugin, exercise the registered Windows tool with a synthetic window and a loopback endpoint.
 - `PI_COMPUTER_USE_HELPER_APP_PATH=<authorized.app> PI_CU_SOCKET_PATH=<isolated.sock> node scripts/jev-native.check.mjs`
   — real macOS capture/input against a local HTTP oracle, without replacing the installed helper.
   `JEV_SETTINGS_FILE=<Forsion config.json>` opts into the configured real API (only synthetic fixture

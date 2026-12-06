@@ -28,7 +28,7 @@ application on macOS or Windows, start with `ensure_app({app})` using its locali
 
 ## The loop
 
-When `jev_ui` is available (macOS, Jev experiment enabled), **you plan and Jev executes** inside one
+When `jev_ui` is available (macOS or Windows, Jev experiment enabled), **you plan and Jev executes** inside one
 known native window. Work out the whole on-screen sequence first, then send it in one call: the root
 from the first observation and 1–8 steps:
 
@@ -99,6 +99,8 @@ find_roots  →  observe_ui  →  (search_ui / expand_ui / inspect_ui)  →  act
 4. **`search_ui` / `expand_ui` / `inspect_ui`** — drill into what the compact outline folded away.
    Refine your predicates rather than asking for more results; the output is deliberately bounded.
 5. **`act_ui`** — perform the action(s).
+
+For a known URL in the Windows Chrome pixels workflow, keep the exact Chrome window in the foreground. Send `Mod+L` by itself, then type the complete HTTP(S) URL after `address_focus`, and send Return only after `address_value`. Observe the destination. A follow-up Return after `address_pending` checks status without submitting again.
 
 Tools already listed in your callable tool definitions do not need `load_tools`; call them directly.
 Only use `load_tools` for exact names from the Additional Tools catalog. The absence of `ensure_app`

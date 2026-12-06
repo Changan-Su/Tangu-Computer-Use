@@ -395,32 +395,24 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         return Err(invalid("look requires rootRef or windowId"));
     }
 
-    let roots_missing = helper_state()
-        .lock()
-        .map_err(|_| internal("helper state lock poisoned"))?
-        .roots
-        .is_empty();
-    if roots_missing {
-        let _ = handle_list_roots(&json!({}));
-    }
-    let (mut store, roots) = {
+    let pid = args["pid"].as_u64();
+    let lookup = || -> Result<_, ProtocolError> {
         let state = helper_state()
             .lock()
             .map_err(|_| internal("helper state lock poisoned"))?;
-        (state.store.clone(), state.roots.clone())
+        let found = state.roots.iter().find(|(_, row)| {
+            root_ref.as_deref().is_none_or(|r| row["rootRef"].as_str() == Some(r) || row["windowRef"].as_str() == Some(r))
+                && window_id.is_none_or(|id| row["windowId"].as_i64() == Some(id))
+                && pid.is_none_or(|p| row["pid"].as_u64() == Some(p))
+        });
+        Ok(found.map(|(identity, root)| (state.store.clone(), identity.clone(), root.clone())))
     };
-
-    let (identity, root) = roots
-        .iter()
-        .find(|(_, root)| {
-            root_ref.as_deref().is_some_and(|r| {
-                root.get("rootRef").and_then(Value::as_str) == Some(r)
-                    || root.get("windowRef").and_then(Value::as_str) == Some(r)
-            }) || window_id
-                .is_some_and(|id| root.get("windowId").and_then(Value::as_i64) == Some(id))
-        })
-        .map(|(id, root)| (id.clone(), root.clone()))
-        .ok_or_else(|| ProtocolError::new("Root not found", ErrorCode::TargetNotFound))?;
+    let (mut store, identity, root) = if let Some(found) = lookup()? {
+        found
+    } else {
+        handle_list_roots(&json!({ "pid": pid }))?;
+        lookup()?.ok_or_else(|| ProtocolError::new("Root not found", ErrorCode::TargetNotFound))?
+    };
 
     let root_ref = root
         .get("rootRef")
@@ -1289,8 +1281,8 @@ fn screen_point(record: &LookRecord, x: f64, y: f64) -> Result<Value, ProtocolEr
 }
 
 fn snapshot_roots(pid: u64) -> Result<RootSnapshot, ProtocolError> {
-    let mut store = RefStore::new();
-    let value = window::list_windows(&mut store, Some(pid))?;
+    // A ref returned for a newly opened dialog must resolve in the store used by look.
+    let value = handle_list_roots(&json!({ "pid": pid }))?;
     Ok(RootSnapshot {
         roots: roots_array(&value)
             .into_iter()
@@ -1356,9 +1348,12 @@ fn combined_root_delta(
     for event in events {
         let duplicate = delta.iter().any(|item| {
             item.get("change") == event.get("change")
-                && item.get("kind") == event.get("kind")
-                && item.get("title") == event.get("title")
                 && item.get("pid") == event.get("pid")
+                && if let (Some(a), Some(b)) = (item.get("windowId"), event.get("windowId")) {
+                    a == b
+                } else {
+                    item.get("kind") == event.get("kind") && item.get("title") == event.get("title")
+                }
         });
         if !duplicate {
             delta.push(event);
@@ -1400,6 +1395,7 @@ fn root_delta(before: &RootSnapshot, after: &RootSnapshot, target_pid: u64) -> V
 fn delta_item(change: &str, root: &Value) -> Value {
     let mut item = json!({
         "change": change,
+        "windowId": root.get("windowId"),
         "kind": root.get("kind").and_then(Value::as_str).unwrap_or("window"),
         "ref": root.get("rootRef").and_then(Value::as_str).unwrap_or(""),
         "title": root.get("title").and_then(Value::as_str).unwrap_or(""),

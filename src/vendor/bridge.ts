@@ -1231,7 +1231,8 @@ function modelRefForRootDelta(delta: NonNullable<HelperActResult["rootDelta"]>[n
 	if (!delta.ref) return undefined;
 	if (delta.ref.startsWith("@r")) return delta.ref;
 	for (const record of runtimeState.windowRefs.values()) {
-		if (record.nativeWindowRef === delta.ref || record.ref === delta.ref) return record.ref;
+		if (record.pid === delta.pid && (!delta.windowId || record.windowId === delta.windowId)
+			&& (record.nativeWindowRef === delta.ref || record.ref === delta.ref)) return record.ref;
 	}
 	const ref = `@r${runtimeState.nextRootRefIndex++}`;
 	const current = operationState().currentTarget;
@@ -1242,6 +1243,7 @@ function modelRefForRootDelta(delta: NonNullable<HelperActResult["rootDelta"]>[n
 		pid: delta.pid,
 		windowTitle: delta.title ?? "(untitled)",
 		nativeWindowRef: delta.ref,
+		windowId: delta.windowId,
 		framePoints: { x: 0, y: 0, w: 1, h: 1 },
 		scaleFactor: 1,
 		isMinimized: false,

@@ -289,6 +289,16 @@ async function input() {
   check('batch stops or keeps keyboard input out of Beta after Beta takes focus', after.steals > armed.steals &&
     after.stolenTo === armed.b.hwnd && after.b.input === armed.b.input, { batch, before: armed, after });
   check('fixture identity remains stable', first.a.hwnd === start.a.hwnd, { alpha: first.a.hwnd, beta: start.b.hwnd });
+  const alpha = await command('focus-a', s => s.foreground === s.a.hwnd);
+  seen = await look(alpha.a);
+  await command('arm-details');
+  const opened = await run('click', xy(seen, alpha.a.button));
+  const details = await until('details is a distinct window', s => s.details && s.details !== s.a.hwnd);
+  const item = opened.result?.rootDelta?.find(d => d.change === 'appeared' && d.title === 'CU details from Alpha' && d.ref);
+  const acquired = item && await request('look', { pid: start.pid, rootRef: item.ref, readText: 'never', includeImage: false });
+  check('new details root is actionable from the first click without another enumeration',
+    accepted(opened) && details.a.clicks === alpha.a.clicks + 1 && acquired?.result?.window?.windowId === details.details,
+    { ref: item?.ref, actual: acquired?.result?.window?.windowId, expected: details.details });
 }
 
 let secondDesktopCreated = false;

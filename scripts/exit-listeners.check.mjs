@@ -25,6 +25,7 @@ const temp = mkdtempSync(path.join(os.tmpdir(), 'cu-exit-listeners-'));
 try {
   const bundle = path.join(temp, 'plugin.mjs');
   await build({ entryPoints: [path.join(root, 'src/index.ts')], outfile: bundle, bundle: true, platform: 'node', format: 'esm',
+    banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' },
     plugins: [{ name: 'lifecycle-fixture', setup(b) {
       b.onResolve({ filter: /^\.\/(tools|setup|jevRun|vendor\/bridge)\.ts$/ }, (args) => ({ path: args.path, namespace: 'fixture' }));
       b.onLoad({ filter: /.*/, namespace: 'fixture' }, (args) => ({ contents: FIXTURES[args.path] }));

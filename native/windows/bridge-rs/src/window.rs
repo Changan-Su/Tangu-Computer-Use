@@ -221,6 +221,12 @@ unsafe extern "system" fn root_event_callback(
     if event != EVENT_OBJECT_DESTROY && GetAncestor(hwnd, GA_ROOT) != hwnd {
         return;
     }
+    if event == EVENT_SYSTEM_FOREGROUND && (GetForegroundWindow() != hwnd || is_cloaked(hwnd)) {
+        return;
+    }
+    if event != EVENT_OBJECT_HIDE && event != EVENT_OBJECT_DESTROY && !IsWindowVisible(hwnd).as_bool() {
+        return;
+    }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 {
@@ -237,11 +243,8 @@ unsafe extern "system" fn root_event_callback(
         _ => "appeared",
     };
     let root = if change == "closed" {
-        journal.roots.remove(&raw).unwrap_or_else(|| {
-            json!({
-                "kind": "window", "title": "", "pid": pid, "windowId": raw
-            })
-        })
+        let Some(known) = journal.roots.remove(&raw) else { return };
+        known
     } else {
         let root = event_root_payload(hwnd, pid);
         journal.roots.insert(raw, root.clone());
@@ -250,6 +253,7 @@ unsafe extern "system" fn root_event_callback(
     let sequence = event_sequence().fetch_add(1, Ordering::AcqRel) + 1;
     let payload = json!({
         "change": change,
+        "windowId": raw,
         "kind": root.get("kind").and_then(Value::as_str).unwrap_or("window"),
         "title": root.get("title").and_then(Value::as_str).unwrap_or(""),
         "pid": pid,

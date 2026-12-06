@@ -199,6 +199,7 @@ public static class WindowsParityFixture {
         var a = new Probe("Alpha", Color.FromArgb(19, 132, 214));
         Probe b = null;
         Probe c = null;
+        Form details = null;
         var lastSerial = 0;
         string currentError = null;
         int steals = 0;
@@ -218,6 +219,12 @@ public static class WindowsParityFixture {
                         try {
                             switch (fields[1]) {
                                 case "focus-a": Activate(a); break;
+                                case "arm-details":
+                                    a.Action.Click += (sender, args) => {
+                                        details = new Form { Text = "CU details from Alpha" };
+                                        details.Show(a);
+                                    };
+                                    break;
                                 case "focus-b": Activate(b); break;
                                 case "move-a": a.Left += 180; a.Top += 90; break;
                                 case "restore-a": a.Location = new Point(58, 66); break;
@@ -255,6 +262,7 @@ public static class WindowsParityFixture {
                     pid = System.Diagnostics.Process.GetCurrentProcess().Id,
                     serial = lastSerial, foreground = foreground.ToInt64(), foregroundClass = foregroundClass.ToString(),
                     shell = GetShellWindow().ToInt64(),
+                    details = details == null ? 0L : details.Handle.ToInt64(),
                     a = a.Snapshot(desktop), b = b == null ? null : b.Snapshot(desktop), c = c == null ? null : c.Snapshot(desktop),
                     desktopError = desktopError, error = currentError, steals = steals, stolenTo = stolenTo,
                     leftDown = IsDown(0x01), controlDown = IsDown(0x11), shiftDown = IsDown(0x10),
