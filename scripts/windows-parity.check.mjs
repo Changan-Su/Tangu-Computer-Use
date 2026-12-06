@@ -1,0 +1,323 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { PNG } from 'pngjs';
+
+if (process.platform !== 'win32' || process.env.GITHUB_ACTIONS !== 'true' ||
+    process.env.CU_PARITY_DEDICATED_DESKTOP !== 'true') {
+  throw new Error('This check requires a dedicated GitHub Actions Windows desktop');
+}
+
+const [helper, mode = 'input'] = process.argv.slice(2);
+assert.ok(helper && ['input', 'virtual-desktops'].includes(mode), 'Pass the Windows helper path and a test mode');
+const output = path.resolve('outputs/windows-parity', mode);
+fs.mkdirSync(output, { recursive: true });
+const stateFile = path.join(output, 'fixture.json');
+const commandFile = path.join(output, 'fixture-command.txt');
+const quote = value => "'" + value.replaceAll("'", "''") + "'";
+const script = [
+  '$ErrorActionPreference = "Stop"',
+  'Add-Type -AssemblyName System.Windows.Forms,System.Drawing,System.Web.Extensions',
+  '$refs = @([System.Windows.Forms.Form].Assembly.Location,[System.Drawing.Bitmap].Assembly.Location,[System.Web.Script.Serialization.JavaScriptSerializer].Assembly.Location)',
+  `Add-Type -TypeDefinition (Get-Content -LiteralPath ${quote(path.resolve('scripts/vision-fixture/windows-parity.cs'))} -Raw) -ReferencedAssemblies $refs`,
+  `[WindowsParityFixture]::Run(${quote(stateFile)}, ${quote(commandFile)}, $${mode === 'virtual-desktops'})`,
+].join('\r\n');
+const fixture = spawn('powershell.exe', [
+  '-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64'),
+], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+fixture.on('error', err => fs.appendFileSync(path.join(output, 'fixture-log.txt'), String(err)));
+for (const stream of [fixture.stdout, fixture.stderr]) {
+  stream.on('data', data => fs.appendFileSync(path.join(output, 'fixture-log.txt'), data));
+}
+const bridge = spawn(path.resolve(helper), [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+bridge.stderr.on('data', data => fs.appendFileSync(path.join(output, 'bridge-stderr.txt'), data));
+const replies = new Map();
+let sequence = 0;
+const bridgeLog = path.join(output, 'protocol.ndjson');
+function settleRequests(error) {
+  for (const complete of replies.values()) complete(error);
+}
+bridge.on('error', settleRequests);
+bridge.on('close', code => settleRequests(new Error(`Helper exited with code ${code}`)));
+createInterface({ input: bridge.stdout }).on('line', line => {
+  let reply;
+  try { reply = JSON.parse(line); } catch (err) { settleRequests(err); return; }
+  replies.get(reply.id)?.(null, reply);
+});
+function request(cmd, args = {}) {
+  const id = String(++sequence);
+  return new Promise((resolve, reject) => {
+    const complete = (error, reply) => {
+      clearTimeout(timeout);
+      replies.delete(id);
+      if (error) return reject(error);
+      const result = reply.result;
+      const loggedReply = result?.image
+        ? { ...reply, result: { ...result, image: { ...result.image, jpegBase64: '<omitted>' } } }
+        : reply;
+      fs.appendFileSync(bridgeLog, JSON.stringify({ id, cmd, args, reply: loggedReply }) + '\n');
+      resolve(reply);
+    };
+    const timeout = setTimeout(() => complete(new Error(`${cmd} timed out`)), 16000);
+    replies.set(id, complete);
+    bridge.stdin.write(JSON.stringify({ protocolVersion: 4, id, cmd, args }) + '\n', error => {
+      if (error && replies.has(id)) complete(error);
+    });
+  });
+}
+function snapshot() {
+  if (fixture.exitCode !== null || fixture.signalCode) {
+    throw new Error(`Fixture exited (${fixture.exitCode ?? fixture.signalCode}); see fixture-log.txt`);
+  }
+  try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { return null; }
+}
+async function until(label, predicate, timeout = 6000) {
+  const end = Date.now() + timeout;
+  do {
+    const info = snapshot();
+    if (info && predicate(info)) return info;
+    await delay(40);
+  } while (Date.now() < end);
+  throw new Error(`${label}: ${JSON.stringify(snapshot())}`);
+}
+let serial = 0;
+async function command(name, predicate = () => true) {
+  const id = ++serial;
+  fs.writeFileSync(commandFile, `${id}:${name}`);
+  return until(name, info => {
+    if (info.serial >= id && info.error) throw new Error(info.error);
+    return info.serial >= id && predicate(info);
+  });
+}
+let checks = [];
+function check(name, pass, detail) {
+  const record = { name, pass: !!pass, detail };
+  checks.push(record);
+  console.log(JSON.stringify(record));
+}
+function accepted(reply) { return reply.ok && reply.result.outcome !== 'didnt' && !reply.result.error; }
+function rejected(reply) { return !reply.ok || reply.result.outcome === 'didnt' || !!reply.result.error; }
+const list = async () => {
+  const rows = await request('listRoots');
+  assert.equal(rows.ok, true, JSON.stringify(rows.error));
+  return rows.result.roots ?? rows.result.windows ?? rows.result;
+};
+const look = (row, image = true) => request('look', {
+  windowId: row.hwnd, includeImage: image, readText: 'never',
+});
+function checkImage(name, reply, target) {
+  if (!reply.ok || !reply.result.image?.jpegBase64) {
+    check(name, false, { error: reply.error ?? reply.result });
+    return;
+  }
+  const bytes = Buffer.from(reply.result.image.jpegBase64, 'base64');
+  const png = PNG.sync.read(bytes);
+  let same = 0, opacity = 0;
+  for (let i = 0; i < png.data.length; i += 4) {
+    if (png.data[i + 3] === 255) opacity++;
+    if (target.marker.every((channel, j) => Math.abs(channel - png.data[i + j]) <= 5)) same++;
+  }
+  fs.writeFileSync(path.join(output, name.replaceAll(' ', '-') + '.png'), bytes);
+  const total = png.width * png.height;
+  check(name, reply.result.window.windowId === target.hwnd && same / total > 0.2 && opacity / total > 0.99,
+    { windowId: reply.result.window.windowId, marker: same / total, opacity: opacity / total });
+}
+function xy(looked, rectangle, x = 0.5, y = 0.5) {
+  const { framePoints: frame } = looked.result.window;
+  const image = looked.result.image;
+  return {
+    x: Math.round((rectangle[0] + rectangle[2] * x - frame.x) * image.width / frame.w),
+    y: Math.round((rectangle[1] + rectangle[3] * y - frame.y) * image.height / frame.h),
+  };
+}
+function activity(row) {
+  return [row.clicks, row.input, row.shortcut, row.down, row.heldMoves, row.up, row.wheel, row.top, row.doubles, row.rights];
+}
+function unchanged(before, after) { return JSON.stringify(activity(before)) === JSON.stringify(activity(after)); }
+function action(looked, pid, name, target, params = {}, policy = 'foreground') {
+  assert.ok(looked.ok && looked.result.lookId, JSON.stringify(looked.error));
+  return { lookId: looked.result.lookId, pid, policy, action: name, target, params };
+}
+function nodeByLabel(node, name) {
+  if ((node?.label ?? node?.name ?? node?.title) === name) return node;
+  for (const child of node?.children ?? []) {
+    const found = nodeByLabel(child, name);
+    if (found) return found;
+  }
+}
+async function input() {
+  const first = await until('Alpha starts and owns foreground', s => s.a.hwnd === s.foreground && s.a.inputFocused);
+  await command('show-b', s => s.b?.hwnd === s.foreground);
+  const start = await command('focus-a', s => s.a.hwnd === s.foreground);
+  let seen = await look(start.a);
+  checkImage('same desktop foreground screenshot', seen, start.a);
+  let current = () => snapshot() ?? start;
+  const run = (name, target, params, policy) => request('act', action(seen, start.pid, name, target, params, policy));
+  const button = xy(seen, start.a.button);
+  const result = await run('click', button);
+  await delay(130);
+  check('coordinate button click reaches Alpha once', accepted(result) && current().a.clicks === 1 && current().b.clicks === 0, result);
+  const outline = await look(start.a, false);
+  const buttonRef = nodeByLabel(outline.result?.outline, 'Parity button Alpha')?.ref;
+  if (buttonRef) {
+    const semantic = await request('act', action(outline, start.pid, 'click', { ref: buttonRef }));
+    await delay(120);
+    check('semantic button reference invokes Alpha once', accepted(semantic) && current().a.clicks === 2 && current().b.clicks === 0, semantic);
+  } else {
+    check('semantic button reference invokes Alpha once', false, { reason: 'no real UIA ref', outline });
+  }
+
+  const canvas = start.a.canvas;
+  const doubleAt = xy(seen, canvas, 0.25, 0.25);
+  const double = await run('click', doubleAt, { clickCount: 2 });
+  await delay(120);
+  check('native WM double-click reaches Alpha', accepted(double) && current().a.doubles === 1 && current().b.doubles === 0,
+    { reply: double, alpha: current().a, beta: current().b });
+  const right = await run('click', xy(seen, canvas, 0.75, 0.25), { button: 'right' });
+  await delay(120);
+  check('native right button release reaches Alpha', accepted(right) && current().a.rights === 1 && current().b.rights === 0, right);
+
+  await command('focus-a', s => s.a.inputFocused && s.foreground === s.a.hwnd);
+  const inputPoint = xy(seen, start.a.inputBox);
+  const select = await run('keypress', inputPoint, { keys: ['ctrl', 'a'] });
+  const unicode = '线路 café 😀';
+  const typed = await run('typeText', inputPoint, { text: unicode });
+  const shortcut = await run('keypress', inputPoint, { keys: ['ctrl', 'shift', 'k'] });
+  await delay(120);
+  check('shortcut and Unicode keyboard input reach only Alpha', accepted(select) && accepted(typed) && accepted(shortcut) &&
+    current().a.input === unicode && current().a.shortcut === 1 && current().b.input === 'initial-Beta' && current().b.shortcut === 0 &&
+    !current().controlDown && !current().shiftDown, { alpha: current().a, beta: current().b });
+  const listAt = xy(seen, start.a.list);
+  await run('click', listAt);
+  const wheel = await run('scroll', listAt, { scrollY: 3 });
+  await delay(120);
+  check('wheel scroll reaches the native Alpha list', accepted(wheel) && current().a.wheel < 0 && current().a.top > 0 && current().b.wheel === 0, wheel);
+
+  const dragPath = [[0.2, 0.45], [0.45, 0.78], [0.82, 0.62]].map(([x, y]) => xy(seen, canvas, x, y));
+  const initialDrag = current();
+  const drag = await run('drag', dragPath[0], { path: dragPath });
+  await delay(120);
+  const endDrag = current();
+  check('native drag follows held moves and releases the button and capture', accepted(drag)
+    && endDrag.a.down === initialDrag.a.down + 1 && endDrag.a.heldMoves >= initialDrag.a.heldMoves + 3
+    && endDrag.a.up === initialDrag.a.up + 1 && !endDrag.a.mouseCapture && !endDrag.leftDown
+    && Math.abs(endDrag.a.last[0] - canvas[2] * 0.82) <= 4 && Math.abs(endDrag.a.last[1] - canvas[3] * 0.62) <= 4
+    && unchanged(initialDrag.b, endDrag.b), { before: initialDrag.a, after: endDrag.a, reply: drag });
+
+  const preMove = await command('move-a', s => s.a.button[0] > start.a.button[0]);
+  const stale = await run('click', button);
+  await delay(130);
+  check('old screenshot coordinates are rejected after the window moves', rejected(stale) && unchanged(preMove.a, current().a) && unchanged(preMove.b, current().b), stale);
+  await command('restore-a', s => s.a.button[0] === start.a.button[0]);
+  await command('focus-b', s => s.foreground === s.b.hwnd && s.b.inputFocused);
+  const covered = current();
+  const blocked = await run('typeText', inputPoint, { text: 'Strict background should refuse' }, 'ax_only');
+  await delay(120);
+  check('strict background protects the foreground window from raw typing', rejected(blocked) &&
+    current().foreground === covered.b.hwnd && unchanged(covered.a, current().a) && unchanged(covered.b, current().b), blocked);
+
+  await command('focus-a', s => s.foreground === s.a.hwnd);
+  seen = await look(start.a);
+  const armed = await command('steal-on-held-move');
+  const batch = await request('actBatch', { actions: [
+    action(seen, start.pid, 'drag', dragPath[0], { path: dragPath }),
+    action(seen, start.pid, 'typeText', inputPoint, { text: '[parity foreign keyboard]', preserveFocus: true }),
+  ] });
+  await delay(160);
+  const after = current();
+  check('batch stops or keeps keyboard input out of Beta after Beta takes focus', after.b.input === armed.b.input &&
+    (after.foreground === armed.b.hwnd || after.a.heldMoves > armed.a.heldMoves), { batch, before: armed, after });
+  check('fixture identity remains stable', first.a.hwnd === start.a.hwnd, { alpha: first.a.hwnd, beta: start.b.hwnd });
+}
+
+let secondDesktopCreated = false;
+async function virtualDesktops() {
+  const initial = await until('Alpha starts and owns foreground', s => s.a.hwnd === s.foreground);
+  assert.equal(initial.desktopError, null, 'Public IVirtualDesktopManager must be available on the Windows 11 runner');
+  assert.ok(initial.a.current && initial.a.currentResult === 0 && initial.a.idResult === 0,
+    `Cannot independently confirm the initial virtual desktop: ${JSON.stringify(initial.a)}`);
+  const seen = await look(initial.a);
+  checkImage('virtual desktop foreground screenshot', seen, initial.a);
+  const alphaBefore = (await list()).find(row => row.windowId === initial.a.hwnd);
+  check('virtual desktop foreground is enumerated, visible and focused',
+    alphaBefore?.isOnscreen && alphaBefore.isFocused, alphaBefore);
+  await command('new-desktop', s => s.a.currentResult === 0 && !s.a.current);
+  secondDesktopCreated = true;
+  const other = await command('show-b', s => s.b?.current && s.b.hwnd === s.foreground);
+  assert.equal(other.b.idResult, 0, JSON.stringify(other.b));
+  assert.notEqual(other.a.desktopId, other.b.desktopId, 'Fixture windows must have distinct desktop GUIDs');
+  const rows = await list();
+  const alphaAway = rows.find(row => row.windowId === other.a.hwnd);
+  const betaHere = rows.find(row => row.windowId === other.b.hwnd);
+  check('other desktop window remains discoverable and is marked off screen', alphaAway?.isOnscreen === false && !alphaAway.isFocused, alphaAway);
+  check('current desktop reports the correct active Beta root', betaHere?.isOnscreen && betaHere.isFocused, betaHere);
+  const off = await look(other.a);
+  checkImage('virtual desktop background screenshot', off, other.a);
+  let after = await until('Beta remained foreground for capture', s => s.foreground === other.b.hwnd, 1200).catch(() => snapshot());
+  check('capture leaves the virtual desktop and foreground unchanged', after?.foreground === other.b.hwnd && !after.a.current && after.b.current, after);
+  const hit = xy(seen, initial.a.button);
+  const track = [[0.25, 0.36], [0.41, 0.75], [0.8, 0.58]].map(([x, y]) => xy(seen, initial.a.canvas, x, y));
+  for (const policy of ['ax_only', 'foreground']) {
+    for (const [name, target, params] of [['click', hit, {}], ['drag', track[0], { path: track }]]) {
+      const before = snapshot() ?? other;
+      const reply = await request('act', action(seen, initial.pid, name, target, params, policy));
+      await delay(150);
+      after = snapshot();
+      check(`virtual desktop ${policy} ${name} refuses physical input without retargeting`,
+        rejected(reply) && after.foreground === other.b.hwnd && !after.a.current && after.b.current &&
+          unchanged(before.a, after.a) && unchanged(before.b, after.b) && !after.leftDown, { reply, before, after });
+    }
+  }
+  const back = await command('switch-left', s => s.a.current && !s.b.current);
+  await command('focus-a', s => s.foreground === s.a.hwnd);
+  const returned = (await list()).find(row => row.windowId === initial.a.hwnd);
+  check('switching back restores visibility and focus to the same Alpha HWND',
+    back.a.desktopId === initial.a.desktopId && returned?.isOnscreen && returned.isFocused, returned);
+  const returnedLook = await look(back.a);
+  checkImage('virtual desktop returned screenshot', returnedLook, back.a);
+  const click = await request('act', action(returnedLook, initial.pid, 'click', xy(returnedLook, back.a.button)));
+  await delay(130);
+  after = snapshot();
+  check('returned virtual desktop accepts click on Alpha only', accepted(click) && after.a.clicks === back.a.clicks + 1 &&
+    after.b.clicks === back.b.clicks, { click, after });
+  const canvas = back.a.canvas;
+  const dragPath = [[0.2, 0.42], [0.5, 0.68], [0.77, 0.53]].map(([x, y]) => xy(returnedLook, canvas, x, y));
+  const drag = await request('act', action(returnedLook, initial.pid, 'drag', dragPath[0], { path: dragPath }));
+  await delay(130);
+  after = snapshot();
+  check('returned virtual desktop accepts drag and releases its left button', accepted(drag) &&
+    after.a.up === back.a.up + 1 && after.a.heldMoves >= back.a.heldMoves + 3 && !after.leftDown &&
+    !after.a.mouseCapture && after.b.up === back.b.up, { drag, after });
+}
+
+try {
+  await (mode === 'virtual-desktops' ? virtualDesktops() : input());
+} catch (error) {
+  check('suite completed', false, error.stack ?? String(error));
+} finally {
+  try {
+    if (secondDesktopCreated) {
+      let active = snapshot();
+      if (active?.a.current) active = await command('switch-right', s => !s.a.current && s.b?.current);
+      if (active && !active.a.current) {
+        await command('close-desktop', s => s.a.current);
+        check('temporary virtual desktop closed and original restored', true);
+      }
+    }
+    const exited = once(fixture, 'exit');
+    fs.writeFileSync(commandFile, `${++serial}:quit`);
+    await Promise.race([exited, delay(2000)]);
+  } catch (error) {
+    check('fixture cleanup', false, error.stack ?? String(error));
+  } finally {
+    if (fixture.exitCode === null && !fixture.signalCode) fixture.kill();
+    bridge.stdin.end();
+    if (bridge.exitCode === null && !bridge.signalCode) bridge.kill();
+    fs.writeFileSync(path.join(output, 'checks.json'), JSON.stringify(checks, null, 2));
+  }
+}
+if (checks.some(record => !record.pass)) process.exitCode = 1;

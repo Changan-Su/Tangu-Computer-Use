@@ -1,0 +1,72 @@
+name: cu-parity-windows
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'native/windows/bridge-rs/**'
+      - 'scripts/windows-parity.check.mjs'
+      - 'scripts/vision-fixture/windows-parity.cs'
+      - '.github/workflows/cu-parity-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - variant: candidate
+          - variant: baseline
+            ref: 1b008f68de892737955b3197f688e160400f894b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+      - name: Build the shipped x64 native helper
+        run: cargo build --locked --release --manifest-path native/windows/bridge-rs/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-parity-helper-${{ matrix.variant }}
+          path: native/windows/bridge-rs/target/release/windows-bridge.exe
+          if-no-files-found: error
+
+  live:
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [candidate, baseline]
+        mode: [input, virtual-desktops]
+        include:
+          - runner: windows-2022
+            mode: input
+          - runner: windows-11-arm
+            mode: virtual-desktops
+    env:
+      CU_PARITY_DEDICATED_DESKTOP: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-parity-helper-${{ matrix.variant }}
+          path: parity-helper
+      - name: Exercise native Windows input and window identity
+        continue-on-error: ${{ matrix.variant == 'baseline' }}
+        run: node scripts/windows-parity.check.mjs parity-helper/windows-bridge.exe ${{ matrix.mode }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-parity-${{ matrix.variant }}-${{ matrix.mode }}
+          path: outputs/windows-parity/
+          if-no-files-found: error
+
