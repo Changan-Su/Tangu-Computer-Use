@@ -190,7 +190,7 @@ pub(super) fn handle(
         window::check_observed_frame(record.hwnd, record.pid, frame)?;
         window::require_foreground(record.hwnd)?;
         if let Some((field, value)) = expected {
-            if !focused_value_matches(record.pid, field, value) {
+            if !focused_value_matches(record.hwnd, record.pid, field, value) {
                 return Err(blocked(
                     "No input sent. Chrome address focus or value changed before delivery.",
                 ));
@@ -238,9 +238,19 @@ pub(super) fn handle(
             blocked("No input sent. Chrome did not expose a unique selected tab and document URL.")
         })?;
         send(None)?;
+        let mut check = "snapshot_unavailable";
         for _ in 0..5 {
             if let Ok(after) = snapshot() {
-                if after.same_source(&source) && after.focused {
+                check = if after.tab != source.tab {
+                    "selected_tab_changed"
+                } else if after.document.as_deref() != Some(&source.url) {
+                    "document_not_confirmed"
+                } else if !after.focused {
+                    "omnibox_not_focused"
+                } else {
+                    "exact_focus"
+                };
+                if check == "exact_focus" {
                     attempts.insert(
                         scope,
                         Attempt {
@@ -257,7 +267,9 @@ pub(super) fn handle(
             }
             sleep(Duration::from_millis(30));
         }
-        return Ok(Some(receipt("unknown", "address_focus_unconfirmed", "hid")));
+        let mut unconfirmed = receipt("unknown", "address_focus_unconfirmed", "hid");
+        unconfirmed["evidence"] = json!({ "addressCheck": check });
+        return Ok(Some(unconfirmed));
     }
 
     if let Some(key) = &scope {
@@ -395,8 +407,8 @@ impl Drop for Com {
     }
 }
 
-fn focused_value_matches(pid: u64, field: &[i32], value: &str) -> bool {
-    unsafe {
+fn focused_value_matches(hwnd: isize, pid: u64, field: &[i32], value: &str) -> bool {
+    let focused = unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
             return false;
         }
@@ -413,7 +425,11 @@ fn focused_value_matches(pid: u64, field: &[i32], value: &str) -> bool {
             )
         })();
         result.unwrap_or(false)
-    }
+    };
+    focused
+        || BrowserSnapshot::read(hwnd, pid).is_ok_and(|current| {
+            current.focused && current.field == field && current.value == value
+        })
 }
 
 unsafe fn configure_uia_timeout(uia: &IUIAutomation) {
@@ -466,37 +482,34 @@ impl BrowserSnapshot {
             return None;
         }
         let walker = uia.ControlViewWalker().ok()?;
-        let focus = uia
-            .GetFocusedElement()
-            .ok()
-            .and_then(|element| runtime_id(&element));
+        let focus = uia.GetFocusedElement().ok();
         let mut nodes = VecDeque::from([(root, 0)]);
         let mut seen = 0;
-        let mut visible_document = false;
         let timer = Instant::now();
         let mut snapshot = Self::default();
         while let Some((element, depth)) = nodes.pop_front() {
             seen += 1;
-            if seen > 400 || timer.elapsed() > Duration::from_millis(500) {
+            if seen > 400 || timer.elapsed() > Duration::from_millis(950) {
                 return None;
             }
-            let kind = element.CurrentControlType().ok()?;
-            let visible = !element.CurrentIsOffscreen().ok()?.as_bool();
+            let Ok(kind) = element.CurrentControlType() else {
+                continue; // Chrome withdraws transient suggestion nodes while walking.
+            };
+            let visible = element
+                .CurrentIsOffscreen()
+                .is_ok_and(|value| !value.as_bool());
             if kind == UIA_DocumentControlTypeId {
-                if visible {
-                    let url = read_value(&element);
-                    if url
-                        .as_deref()
-                        .is_some_and(|url| url.starts_with("chrome://omnibox-popup.top-chrome/"))
-                    {
-                        continue;
-                    }
-                    if visible_document {
-                        return None;
-                    }
-                    visible_document = true;
-                    if element.CurrentAutomationId().ok()?.to_string() == "RootWebArea" {
-                        snapshot.document = url.filter(|url| exact_http_url(url));
+                if visible
+                    && element
+                        .CurrentAutomationId()
+                        .is_ok_and(|id| id.to_string() == "RootWebArea")
+                {
+                    if let Some(url) = read_value(&element).filter(|url| exact_http_url(url)) {
+                        // Chrome suggestion WebUI documents may be visible
+                        // here, but only an HTTP(S) renderer is a page baseline.
+                        if snapshot.document.replace(url).is_some() {
+                            return None;
+                        }
                     }
                 }
                 // Do not trust tab/page controls supplied by the web document.
@@ -519,14 +532,22 @@ impl BrowserSnapshot {
             }
             if visible
                 && kind == UIA_EditControlTypeId
-                && element.CurrentClassName().ok()?.to_string() == "OmniboxViewViews"
+                && element
+                    .CurrentClassName()
+                    .is_ok_and(|name| name.to_string() == "OmniboxViewViews")
             {
                 if !snapshot.field.is_empty() || element.CurrentProcessId().ok()? as u64 != pid {
                     return None;
                 }
                 snapshot.field = runtime_id(&element)?;
                 snapshot.value = read_value(&element)?;
-                snapshot.focused = focus.as_ref() == Some(&snapshot.field);
+                snapshot.focused = element
+                    .CurrentHasKeyboardFocus()
+                    .is_ok_and(|value| value.as_bool())
+                    || focus.as_ref().is_some_and(|focused| {
+                        uia.CompareElements(&element, focused)
+                            .is_ok_and(|same| same.as_bool())
+                    });
             }
             if depth < 12 {
                 let mut child = walker.GetFirstChildElement(&element).ok();

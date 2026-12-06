@@ -85,7 +85,8 @@ try {
     frame = await call('act_ui', { stateId, actions: [action] });
     const verification = /"verification":"([^"]+)"/.exec(frame)?.[1];
     const delivery = /"delivery":"([^"]+)"/.exec(frame)?.[1];
-    steps.push({ label, verification, delivery });
+    const addressCheck = /"addressCheck":"([^"]+)"/.exec(frame)?.[1];
+    steps.push({ label, verification, delivery, addressCheck });
     return { verification, delivery };
   };
   const focus = () => send('focus', { action: 'keypress', keys: ['Mod+L'] });
