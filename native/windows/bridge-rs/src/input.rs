@@ -207,6 +207,7 @@ mod native {
                 let (x, y) = point.ok_or_else(|| invalid("moveMouse requires resolvedPoint"))?;
                 crate::window::require_pointer_target(hwnd, x, y)?;
                 unsafe { SetCursorPos(x, y) }.map_err(input_failed)?;
+                crate::foreground::took_foreground();
                 ok("unknown", "coordinates", "hid")
             }
             "drag" => {
@@ -306,6 +307,9 @@ mod native {
 
     fn send(inputs: &[INPUT]) -> Result<(), ProtocolError> {
         let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent != 0 {
+            crate::foreground::took_foreground();
+        }
         if sent == inputs.len() as u32 {
             Ok(())
         } else {
