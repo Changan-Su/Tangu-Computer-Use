@@ -1,3 +1,5 @@
+import { beginWindowsView, endWindowsView } from '../../../windowsLiveView.ts';
+import { currentOverlayRunId } from '../../../overlayState.ts';
 import { parseLookResponse, type LookResponse } from "../../outline.ts";
 import { toBoolean, toFiniteNumber, toOptionalString } from "../coerce.ts";
 import type { ComputerUsePlatformBackend, FramePoints, HelperActResult, PlatformActRequest, PlatformApp, PlatformFocusWindowResult, PlatformFrontmostResult, PlatformObserveRequest, PlatformReadTextRequest, PlatformReadTextResponse, PlatformReadyState, PlatformRoot, PlatformRootKind, PlatformRootQuery, PlatformTarget, PlatformWaitForRequest, PlatformWaitForResponse } from "../types.ts";
@@ -155,10 +157,9 @@ export const windowsBackend: ComputerUsePlatformBackend = {
 	},
 	async observe(request: PlatformObserveRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<LookResponse> {
 		if (request.sampleOnly) return sampleWindow(request, options?.signal, options?.timeoutMs);
+		const pendingView = !request.preserveLiveTarget && !request.scopeRef ? beginWindowsView(currentOverlayRunId()) : undefined;
 		const look = parseLookResponse(await windowsHelper.command("look", { ...request.target, baseLookId: request.baseLookId, maxDimension: request.maxDimension, readText: request.readText, scopeRef: request.scopeRef, includeImage: request.includeImage }, options));
-		if (!request.preserveLiveTarget && !request.scopeRef) {
-			rememberWindowsView(currentOverlayRunId(), look.lookId, request.target.pid, look.window.windowId);
-		}
+		pendingView?.(look.image ? look.lookId : undefined, request.target.pid, look.window.windowId);
 		return look;
 	},
 	async act(request: PlatformActRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<HelperActResult> {
@@ -183,5 +184,3 @@ export const windowsBackend: ComputerUsePlatformBackend = {
 		return true;
 	},
 };
-import { rememberWindowsView, endWindowsView } from '../../../windowsLiveView.ts';
-import { currentOverlayRunId } from '../../../overlayState.ts';

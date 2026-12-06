@@ -900,21 +900,18 @@ fn act_on_point(
     }
     input::policy_allows_raw_input(parsed)?;
     let mut executable = args.clone();
-    executable["resolvedPoint"] = json!(screen_point(record, x, y));
+    executable["resolvedPoint"] = screen_point(record, x, y)?;
     if parsed.action == "drag" {
-        if let Some(path) = parsed.params.get("path").and_then(Value::as_array) {
-            executable["resolvedPath"] = Value::Array(
-                path.iter()
-                    .filter_map(|point| {
-                        Some(json!(screen_point(
-                            record,
-                            point.get("x")?.as_f64()?,
-                            point.get("y")?.as_f64()?
-                        )))
-                    })
-                    .collect(),
-            );
+        let path = parsed.params["path"].as_array().ok_or_else(|| invalid("drag requires a path"))?;
+        if path.len() < 2 {
+            return Err(invalid("drag requires at least two points"));
         }
+        let points = path.iter().map(|point| {
+            let x = point["x"].as_f64().ok_or_else(|| invalid("Missing drag x coordinate"))?;
+            let y = point["y"].as_f64().ok_or_else(|| invalid("Missing drag y coordinate"))?;
+            screen_point(record, x, y)
+        }).collect::<Result<Vec<_>, _>>()?;
+        executable["resolvedPath"] = Value::Array(points);
     }
     with_physical_input(|| {
         let preserve_focus = parsed
@@ -1281,11 +1278,14 @@ fn stale_ref_from_uia(message: String) -> ProtocolError {
     }
 }
 
-fn screen_point(record: &LookRecord, x: f64, y: f64) -> Value {
-    json!({
-        "x": record.frame_x + record.frame_w * (x / record.image_w.max(1.0)).clamp(0.0, 1.0),
-        "y": record.frame_y + record.frame_h * (y / record.image_h.max(1.0)).clamp(0.0, 1.0)
-    })
+fn screen_point(record: &LookRecord, x: f64, y: f64) -> Result<Value, ProtocolError> {
+    if !(0.0..record.image_w).contains(&x) || !(0.0..record.image_h).contains(&y) {
+        return Err(invalid("Coordinates fall outside the observed image"));
+    }
+    Ok(json!({
+        "x": record.frame_x + (record.frame_w * x / record.image_w).floor(),
+        "y": record.frame_y + (record.frame_h * y / record.image_h).floor()
+    }))
 }
 
 fn snapshot_roots(pid: u64) -> Result<RootSnapshot, ProtocolError> {

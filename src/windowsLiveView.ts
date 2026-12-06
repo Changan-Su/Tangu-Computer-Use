@@ -5,10 +5,19 @@ import { windowsHelper } from './vendor/platform/windows/helper.ts';
 // running CU tool can supply a target, and only that helper owns its look ID.
 let active: { runId: string; lookId: string; pid: number; windowId: number; observedAt: number } | undefined;
 const MAX_AGE_MS = 60_000;
-export function rememberWindowsView(runId: string | undefined, lookId: string, pid: number | undefined, windowId: number) {
-  active = runId && lookId && pid && windowId ? { runId, lookId, pid, windowId, observedAt: Date.now() } : undefined;
+let pending: { runId: string } | undefined;
+export function beginWindowsView(runId: string | undefined) {
+  if (!runId) return;
+  const ticket = pending = { runId };
+  active = undefined;
+  return (lookId: string | undefined, pid: number | undefined, windowId: number) => {
+    if (pending !== ticket) return;
+    pending = undefined;
+    active = lookId && pid && windowId ? { runId, lookId, pid, windowId, observedAt: Date.now() } : undefined;
+  };
 }
 export function endWindowsView(runId?: string) {
+  if (!runId || pending?.runId === runId) pending = undefined;
   if (!runId || active?.runId === runId) active = undefined;
 }
 export async function windowsLiveFrame(options: { image?: boolean; maxDimension?: number; sinceFrame?: string } = {}) {

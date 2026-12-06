@@ -145,7 +145,9 @@ try {
   const before = state().topIndex;
   const scrolled = await act(seen, [{ action: 'scroll', ...point(120, 210), scrollY: 3 }]);
   await until('coordinate scroll changes native list position', s => s.topIndex > before);
-  check('coordinate scroll uses foreground native input', scrolled.said.includes('[foreground]'), scrolled.said);
+  check('supported coordinate scroll changes the target list without activating its covered root',
+    scrolled.details.execution.steps[0].delivery === 'pid' && !scrolled.said.includes('[foreground]') &&
+      (await front())?.windowId === state().cover, scrolled.said);
   check('Windows scroll does not show macOS scroll note', !scrolled.said.includes('[scroll]'));
   seen = await observe();
   const drags = state().drags;
@@ -295,8 +297,11 @@ try {
   await until('native input normalizes its value', s => s.input === 'NORMALIZE VALUE');
   check('native normalization does not repeat or escalate the write', normalized.details.execution.steps[0].outcome === 'unknown' && normalized.details.execution.steps[0].evidence?.reason?.includes('normalized') && state().writes - writesBefore === 2 && (await front())?.windowId === state().cover, normalized.said);
   seen = await observe();
-  const resumed = await act(seen, [{ action: 'scroll', ...point(120, 210), scrollY: 3 }]);
-  check('disabling strict background restores foreground routing', resumed.said.includes('[foreground]'), resumed.said);
+  const beforeResume = state().presses;
+  const resumed = await act(seen, [{ action: 'click', ...point(80, 32) }]);
+  await until('coordinate click invokes the native button after strict mode is disabled', s => s.presses === beforeResume + 1);
+  check('disabling strict background restores foreground routing for an unsupported background click',
+    resumed.said.includes('[foreground]') && (await front())?.windowId === state().hwnd, resumed.said);
 } finally {
   try { fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ checks, home }, null, 2)); }
   finally {
