@@ -1396,7 +1396,8 @@ async function helperAct(
 	};
 	const textTimeout = "text" in action.params ? action.params.text.length * 25 + 4_000 : COMMAND_TIMEOUT_MS;
 	const timeoutMs = Math.max(COMMAND_TIMEOUT_MS, textTimeout);
-	if (currentPlatformBackend.name === "windows" && !headless && isBackgroundPointer(action)) {
+	if (currentPlatformBackend.name === "windows" && !headless &&
+		(isBackgroundPointer(action) || (action.action === "drag" && "x" in action.target))) {
 		// A normal foreground gesture stays physical while this exact window
 		// owns focus. Every other window gets one target-scoped attempt.
 		// An unsupported control can use the ordinary, allowed foreground

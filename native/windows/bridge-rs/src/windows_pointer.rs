@@ -12,13 +12,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnab
 use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
     GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SendMessageTimeoutW, BM_CLICK, CWP_SKIPINVISIBLE, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, LB_GETCOUNT,
-    LB_GETTOPINDEX, LB_SETTOPINDEX, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
+    SendMessageTimeoutW, BM_CLICK, CWP_SKIPINVISIBLE, ES_PASSWORD, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
+    LB_GETCOUNT, LB_GETTOPINDEX, LB_SETTOPINDEX, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
     WS_EX_NOACTIVATE,
 };
 
 use crate::error::{ErrorCode, ProtocolError};
 use crate::input::{ActTarget, ParsedActRequest};
+
+#[path = "windows_selection_drag.rs"]
+mod selection_drag;
 
 #[cfg(test)]
 #[path = "windows_pointer_tests.rs"]
@@ -35,6 +38,7 @@ enum ControlKind {
     PushButton,
     ListBox,
     ReportList,
+    Edit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,7 +61,10 @@ struct Target {
 pub fn can_attempt(request: &ParsedActRequest) -> bool {
     request.policy == "background"
         && matches!(request.target, ActTarget::Point { .. })
-        && matches!(request.action.as_str(), "click" | "press" | "scroll")
+        && matches!(
+            request.action.as_str(),
+            "click" | "press" | "scroll" | "drag"
+        )
 }
 
 /// Deliver a semantic pointer action through the native control selected by an
@@ -76,22 +83,8 @@ pub fn act(
     if !can_attempt(request) {
         return Err(blocked("This background pointer policy is unavailable"));
     }
+    let point = screen_point(frame, image_size, x, y)?;
     let (left, top, width, height) = frame;
-    let (image_width, image_height) = image_size;
-    if ![left, top, width, height, x, y, image_width, image_height]
-        .into_iter()
-        .all(f64::is_finite)
-        || width <= 0.0
-        || height <= 0.0
-        || image_width <= 0.0
-        || image_height <= 0.0
-        || x < 0.0
-        || y < 0.0
-        || x >= image_width
-        || y >= image_height
-    {
-        return Err(blocked("The screenshot coordinates are out of bounds"));
-    }
     let pid = u32::try_from(pid).map_err(|_| stale())?;
     if pid == 0
         || request
@@ -112,12 +105,12 @@ pub fn act(
             right: (left + width) as i32,
             bottom: (top + height) as i32,
         },
-        point: POINT {
-            x: (left + (width * x / image_width).floor()) as i32,
-            y: (top + (height * y / image_height).floor()) as i32,
-        },
+        point,
         foreground: unsafe { GetForegroundWindow() },
     };
+    if request.action == "drag" {
+        return selection_drag::act(request, &target, frame, image_size);
+    }
     let control = target.resolve()?;
     if request.action == "scroll" {
         return scroll(request, &target, control);
@@ -162,15 +155,43 @@ pub fn act(
     delivered(&target, sent.map(|_| false))
 }
 
+fn screen_point(
+    frame: (f64, f64, f64, f64),
+    image_size: (f64, f64),
+    x: f64,
+    y: f64,
+) -> Result<POINT, ProtocolError> {
+    let (left, top, width, height) = frame;
+    let (image_width, image_height) = image_size;
+    if ![left, top, width, height, image_width, image_height]
+        .into_iter()
+        .all(f64::is_finite)
+        || width <= 0.0
+        || height <= 0.0
+        || !(0.0..image_width).contains(&x)
+        || !(0.0..image_height).contains(&y)
+    {
+        return Err(blocked("The screenshot coordinates are out of bounds"));
+    }
+    Ok(POINT {
+        x: (left + (width * x / image_width).floor()) as i32,
+        y: (top + (height * y / image_height).floor()) as i32,
+    })
+}
+
 impl Target {
     fn resolve(&self) -> Result<Control, ProtocolError> {
+        self.resolve_at(self.point)
+    }
+
+    fn resolve_at(&self, at: POINT) -> Result<Control, ProtocolError> {
         let mut frame = RECT::default();
         if window_thread(self.root, self.pid) != Some(self.thread)
             || unsafe { GetAncestor(self.root, GA_ROOT) } != self.root
             || unsafe { IsIconic(self.root).as_bool() }
             || unsafe { GetWindowRect(self.root, &mut frame) }.is_err()
             || frame != self.frame
-            || !contains(frame, self.point)
+            || !contains(frame, at)
         {
             return Err(stale());
         }
@@ -185,7 +206,7 @@ impl Target {
                     "The control or one of its parents is hidden or disabled",
                 ));
             }
-            let mut point = self.point;
+            let mut point = at;
             let mut client = RECT::default();
             if !unsafe { ScreenToClient(hwnd, &mut point).as_bool() }
                 || unsafe { GetClientRect(hwnd, &mut client) }.is_err()
@@ -250,6 +271,8 @@ fn control_kind(hwnd: HWND) -> Option<ControlKind> {
         && style & 3 == 1
     {
         Some(ControlKind::ReportList)
+    } else if name == "edit" && style & ES_PASSWORD as u32 == 0 {
+        Some(ControlKind::Edit)
     } else {
         None
     }
@@ -270,7 +293,11 @@ fn scroll(
         .get("scrollY")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    if x != 0.0 || y == 0.0 || !y.is_finite() || control.kind == ControlKind::PushButton {
+    if x != 0.0
+        || y == 0.0
+        || !y.is_finite()
+        || !matches!(control.kind, ControlKind::ListBox | ControlKind::ReportList)
+    {
         return Err(needs_foreground(
             "Background scrolling requires vertical input over a supported native list",
         ));

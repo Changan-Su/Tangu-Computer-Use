@@ -21,8 +21,8 @@ interface ExecStep {
   recoveryHint?: string;
   outcome?: string;
   error?: { code?: string; message?: string };
-  evidence?: { addressCheck?: string };
-  performed?: { delivery?: string; grounding?: string; verification?: string };
+  evidence?: { addressCheck?: string; confirmedWaypoints?: number; requestedWaypoints?: number };
+  performed?: { delivery?: string; grounding?: string; verification?: string; semanticAction?: string };
   accessibilityPress?: boolean;
   pressUnconfirmed?: string;
   pressConfirmed?: boolean;
@@ -51,6 +51,9 @@ export function executionSummary(details: unknown) {
     pressConfirmed: s.pressConfirmed || undefined,
     grounding: s.performed?.grounding,
     verification: s.performed?.verification,
+    semanticAction: s.performed?.semanticAction,
+    confirmedWaypoints: s.evidence?.confirmedWaypoints,
+    requestedWaypoints: s.evidence?.requestedWaypoints,
     addressCheck: typeof s.evidence?.addressCheck === 'string' ? s.evidence.addressCheck : undefined,
     error: s.error ? { code: s.error.code, message: s.error.message?.slice(0, 384) } : undefined,
   }));
