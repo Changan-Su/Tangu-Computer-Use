@@ -250,12 +250,16 @@ unsafe fn bounds(action: &Action) -> Option<(HWND, RECT, RECT)> {
     let mut raw = RECT::default();
     GetWindowRect(hwnd, &mut raw).ok()?;
     let mut frame = raw;
-    let _ = DwmGetWindowAttribute(
+    if DwmGetWindowAttribute(
         hwnd,
         DWMWA_EXTENDED_FRAME_BOUNDS,
         (&mut frame as *mut RECT).cast(),
         std::mem::size_of::<RECT>() as u32,
-    );
+    )
+    .is_err()
+    {
+        frame = raw;
+    }
     (frame.right > frame.left && frame.bottom > frame.top).then_some((hwnd, frame, raw))
 }
 
@@ -308,9 +312,13 @@ impl Indicator {
         alpha: u8,
     ) -> bool {
         paint.scale = ((GetDpiForWindow(target).max(96) + 48) / 96) as i32;
-        paint.point = paint
-            .point
-            .map(|(x, y)| (x + raw.left - frame.left, y + raw.top - frame.top));
+        paint.point = paint.point.and_then(|(x, y)| {
+            let x = x.checked_add(raw.left)?.checked_sub(frame.left)?;
+            let y = y.checked_add(raw.top)?.checked_sub(frame.top)?;
+            ((0..frame.right - frame.left).contains(&x)
+                && (0..frame.bottom - frame.top).contains(&y))
+            .then_some((x, y))
+        });
         let changed = PAINT.with(|p| p.replace(Some(paint)) != Some(paint));
         if alpha != self.alpha {
             if SetLayeredWindowAttributes(self.hwnd, KEY, alpha, LWA_ALPHA | LWA_COLORKEY).is_err()
