@@ -11,6 +11,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { HELPER_APP_EXECUTABLE_PATH, macosHelper } from './vendor/platform/macos/helper.ts';
 import { windowsHelper } from './vendor/platform/windows/helper.ts';
+import { endWindowsView } from './windowsLiveView.ts';
 
 export interface OverlayStyle { fill: string; edge?: string }
 
@@ -93,6 +94,7 @@ export type OverlayTurnTransport = (args: Record<string, unknown>) => Promise<un
 /** End the turn only on an existing helper. Opening/closing a view while idle must not start one. */
 export async function sendOverlayTurnEnd(runId: string | undefined, transport?: OverlayTurnTransport, platform: NodeJS.Platform = process.platform): Promise<boolean> {
   if (platform !== 'darwin' && platform !== 'win32') return false;
+  if (platform === 'win32' && runId) endWindowsView(runId);
   const args = { phase: 'end', ...(runId ? { runId } : {}) };
   try {
     if (transport) await transport(args);

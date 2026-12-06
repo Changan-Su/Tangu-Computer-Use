@@ -29,6 +29,8 @@ try {
   writeFileSync(entry, [
     `export * from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`,
     `export * from ${JSON.stringify(path.join(root, 'src/overlayRoutes.ts'))};`,
+    `export { beginWindowsView, windowsLiveFrame } from ${JSON.stringify(path.join(root, 'src/windowsLiveView.ts'))};`,
+    `export { windowsHelper } from ${JSON.stringify(path.join(root, 'src/vendor/platform/windows/helper.ts'))};`,
     `export { macosBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/macos/backend.ts'))};`,
     `export { macosHelper } from ${JSON.stringify(path.join(root, 'src/vendor/platform/macos/helper.ts'))};`,
   ].join('\n'));
@@ -118,6 +120,18 @@ assert.equal(await sendOverlayTurnEnd(fixture.helperOverlayTurn.runId, async (ar
 assert.deepEqual(wire, [fixture.helperOverlayTurn], 'overlayTurn 命令和样例一致');
 assert.equal(await sendOverlayTurnEnd('r', async () => { throw Object.assign(new Error('Unknown command'), { code: 'unknown_command' }); }, 'darwin'), false, '老 helper(19)吞掉');
 assert.equal(await sendOverlayTurnEnd('r', async args => assert.deepEqual(args, {phase:'end', runId:'r'}), 'win32'), true);
+const originalCommandIfRunning = mod.windowsHelper.commandIfRunning;
+try {
+  mod.windowsHelper.commandIfRunning = async () => ({ app: 'Fixture', title: 'Window' });
+  mod.beginWindowsView('active-win')('look1', 31, 42, { width: 50, height: 40 });
+  await sendOverlayTurnEnd(undefined, async () => {}, 'win32');
+  await sendOverlayTurnEnd('other-run', async () => {}, 'win32');
+  assert.equal((await mod.windowsLiveFrame({ image: false })).active, true);
+  await sendOverlayTurnEnd('active-win', async () => {}, 'win32');
+  assert.equal((await mod.windowsLiveFrame({ image: false })).active, false);
+} finally {
+  mod.windowsHelper.commandIfRunning = originalCommandIfRunning;
+}
 assert.equal(await sendOverlayTurnEnd('r', async () => { throw new Error('unexpected transport'); }, 'linux'), false);
 // 默认收发:socket 不存在(= helper 没在跑)→ false,而且没去拉起 helper。
 if (process.platform === 'darwin') {

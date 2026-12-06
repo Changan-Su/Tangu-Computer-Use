@@ -8,7 +8,7 @@
  */
 import type { ScopedPluginRouter, TanguPluginContext } from '@forsion/tangu-agent';
 import { parseOverlayStyleBody, sendOverlayTurnEnd, setOverlayStyle } from './overlayState.ts';
-import { endWindowsView, windowsLiveFrame } from './windowsLiveView.ts';
+import { windowsLiveFrame } from './windowsLiveView.ts';
 
 export interface RouteReply { status: number; body: Record<string, unknown> }
 
@@ -25,7 +25,6 @@ export async function handleOverlayTurn(body: unknown, send: (runId: string | un
     return { status: 400, body: { ok: false, error: 'invalid_overlay_turn' } };
   }
   const runId = typeof raw.runId === 'string' && raw.runId ? raw.runId : undefined;
-  if (process.platform === 'win32') endWindowsView(runId);
   return { status: 200, body: { ok: await send(runId) } };
 }
 
