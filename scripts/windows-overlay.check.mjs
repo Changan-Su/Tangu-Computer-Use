@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
+import {once} from 'node:events';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
@@ -33,7 +34,7 @@ function fixture(id, independent = false) {
     'Add-Type -TypeDefinition (Get-Content -LiteralPath ' + quote(fixtureSource) + ' -Raw) -ReferencedAssemblies $refs',
     '[WindowsOverlayFixture]::Run(' + quote(state) + ',' + quote(cmd) + ',$' + independent + ')'
   ].join('\r\n');
-  const process = spawn('powershell.exe',['-NoProfile','-NonInteractive','-STA','-EncodedCommand',Buffer.from(userScript,'utf16le').toString('base64')],{windowsHide:true,stdio:['ignore','ignore','pipe']});
+  const process = spawn('powershell.exe',['-NoProfile','-NonInteractive','-STA','-EncodedCommand',Buffer.from(userScript,'utf16le').toString('base64')],{windowsHide:true,stdio:['ignore','ignore','pipe'],env:{...globalThis.process.env,CU_OVERLAY_HELPER_PID:String(bridge.pid)}});
   process.stderr.on('data',data => fs.appendFileSync(path.join(stage,id + '.log'),data));
   procs.push(process);
   let serial=0;
@@ -197,12 +198,61 @@ try {
   log('restoring the window returns its own image',restored,restored.good);
   const end=await probe.wait();
   log('foreground remains with the original window and input reaches fixture',{before:boot.fg,after:end.foreground,input:end.a.input},end.foreground===boot.fg && end.a.input==='test-overlay-qa-run-3-true');
+  healthy=fixture('healthy',true);
+  const second=await healthy.wait();
+  const otherRoot=(await roots(second.pid)).find(candidate=>candidate.windowId===second.a.hwnd);
+  assert.ok(otherRoot && otherRoot.title===root.title && otherRoot.pid!==root.pid);
+  assert.ok(imageInfo(await look(otherRoot),otherRoot.windowId,[255,165,0]).good);
   if (dedicated) {
-    await probe.command('enable-focus');
-    const focused=await request('focusWindow',{rootRef:root.rootRef});
-    assert.ok(focused.ok, JSON.stringify(focused.error));
-    const firstState=await probe.wait();
-    assert.equal(firstState.foreground, root.windowId, 'Fixture must have focus before using physical input');
+    const exactArgs={rootRef:root.rootRef,pid:root.pid,windowId:root.windowId};
+    const wrongPid=await request('focusWindow',{...exactArgs,pid:otherRoot.pid});
+    const wrongWindow=await request('focusWindow',{...exactArgs,windowId:otherRoot.windowId});
+    const untouched=await probe.wait();
+    log('focusWindow refuses the wrong process or window before changing foreground',
+      {wrongPid:wrongPid.error,wrongWindow:wrongWindow.error,foreground:untouched.foreground},
+      !wrongPid.ok&&wrongPid.error?.code==='stale_ref'&&!wrongWindow.ok&&wrongWindow.error?.code==='stale_ref'&&untouched.foreground===boot.fg&&!untouched.a.minimized);
+    async function waitForFocus(fixture, hwnd, check) {
+      const deadline=performance.now()+2800;
+      let state;
+      do {
+        state=await fixture.wait();
+        if(state.foreground===hwnd&&check(state)) return state;
+        await delay(75);
+      } while(performance.now()<deadline);
+      throw new Error('Focus did not reach owned fixture HWND '+hwnd+': '+JSON.stringify(state));
+    }
+    async function grantFromOther() {
+      await healthy.command('grant-helper-focus');
+      await waitForFocus(healthy,otherRoot.windowId,state=>state.granted===true);
+    }
+    await grantFromOther();
+    const granted=await request('focusWindow',exactArgs);
+    const foregrounded=await waitForFocus(probe,root.windowId,state=>!state.a.minimized);
+    log('focusWindow reports actual foreground after the explicit focus grant',
+      {reply:granted.result??granted.error,foreground:foregrounded.foreground},
+      granted.ok&&granted.result?.focused===true&&foregrounded.foreground===root.windowId);
+    const minimizedBeforeFocus=await probe.command('minimize');
+    assert.equal(minimizedBeforeFocus.a.minimized,true);
+    await grantFromOther();
+    const restoredFocus=await request('focusWindow',exactArgs);
+    const firstState=await waitForFocus(probe,root.windowId,state=>!state.a.minimized);
+    log('focusWindow explicitly restores the minimized target and verifies its foreground',
+      {reply:restoredFocus.result??restoredFocus.error,foreground:firstState.foreground,wasMinimized:minimizedBeforeFocus.a.minimized},
+      restoredFocus.ok&&restoredFocus.result?.focused===true&&firstState.foreground===root.windowId);
+    const justExited=spawn(globalThis.process.execPath,['-e',''],{windowsHide:true,stdio:'ignore'});
+    const exitedPid=justExited.pid;
+    assert.ok(exitedPid);
+    assert.equal((await once(justExited,'exit'))[0],0);
+    const leaseRun='overlay-qa-launch-foreground';
+    const matching=await request('reportLaunchForeground',{pid:boot.pid,runId:leaseRun});
+    const background=await request('reportLaunchForeground',{pid:otherRoot.pid,runId:leaseRun});
+    const dead=await request('reportLaunchForeground',{pid:exitedPid,runId:leaseRun});
+    const afterLease=await probe.wait();
+    log('a launch lease is issued only for the exact live foreground process',
+      {matching:matching.result??matching.error,background:background.result??background.error,exited:dead.result??dead.error,
+        foreground:afterLease.foreground},
+      matching.ok&&matching.result?.active===true && background.ok&&background.result?.active===false &&
+      dead.ok&&dead.result?.active===false && afterLease.foreground===root.windowId);
     const frame=await look(root);
     assert.ok(frame.ok, JSON.stringify(frame.error));
     const bounds=frame.result.window.framePoints;
@@ -235,11 +285,6 @@ try {
   } else {
     console.log('Physical foreground clicks require the dedicated Windows Actions runner.');
   }
-  healthy=fixture('healthy',true);
-  const second=await healthy.wait();
-  const otherRoot=(await roots(second.pid)).find(candidate=>candidate.windowId===second.a.hwnd);
-  assert.ok(otherRoot && otherRoot.title===root.title && otherRoot.pid!==root.pid);
-  assert.ok(imageInfo(await look(otherRoot),otherRoot.windowId,[255,165,0]).good);
   await probe.command('stall');
   const started=performance.now();
   const timedLook=async (target,color)=>{
@@ -264,10 +309,3 @@ try {
   console.log(stage);
 }
 if(outputs.some(row=>!row.pass)) process.exitCode=1;
-
-
-
-
-
-
-

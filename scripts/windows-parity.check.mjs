@@ -195,7 +195,7 @@ async function input() {
   await command('focus-a', s => s.a.inputFocused && s.foreground === s.a.hwnd);
   const inputPoint = xy(seen, start.a.inputBox);
   const select = await run('keypress', inputPoint, { keys: ['ctrl', 'a'] });
-  const unicode = '线路 café 😀';
+  const unicode = '%%%%% 线路 café 😀';
   const typed = await run('typeText', inputPoint, { text: unicode });
   const shortcut = await run('keypress', inputPoint, { keys: ['ctrl', 'shift', 'k'] });
   await delay(120);

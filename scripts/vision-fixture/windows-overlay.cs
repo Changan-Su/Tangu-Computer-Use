@@ -25,6 +25,35 @@ public class WindowsOverlayFixture : Form {
   [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point screen);
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd,int command);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd,IntPtr pid);
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from,uint to,bool attach);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint pid);
+  [DllImport("user32.dll")] static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
+
+  static void FocusOnDedicatedDesktop(WindowsOverlayFixture fixture) {
+    if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
+        Environment.GetEnvironmentVariable("CU_PARITY_DEDICATED_DESKTOP") != "true")
+      throw new InvalidOperationException("Physical input requires a dedicated Windows desktop.");
+    SetWindowLong(fixture.Handle,-20,GetWindowLong(fixture.Handle,-20)&~0x08000000);
+    ShowWindow(fixture.Handle,9);
+    // Alt+F24 grants the owned fixture the runner's foreground permission.
+    keybd_event(0x12,0,0,UIntPtr.Zero);
+    keybd_event(0x87,0,0,UIntPtr.Zero);
+    keybd_event(0x87,0,2,UIntPtr.Zero);
+    keybd_event(0x12,0,2,UIntPtr.Zero);
+    Thread.Sleep(45);
+    uint own=GetCurrentThreadId(), active=GetWindowThreadProcessId(GetForegroundWindow(),IntPtr.Zero);
+    bool attached=active!=0 && own!=active && AttachThreadInput(own,active,true);
+    try {
+      SetForegroundWindow(fixture.Handle);
+      fixture.Activate();
+    } finally {
+      if (attached) AttachThreadInput(own,active,false);
+    }
+  }
+
   static object Sample(WindowsOverlayFixture target, WindowsOverlayFixture cover) {
     Rect a; GetWindowRect(target.Handle,out a);
     Rect c = new Rect();
@@ -98,11 +127,11 @@ public class WindowsOverlayFixture : Form {
     var fg = GetForegroundWindow().ToInt64();
     var a = new WindowsOverlayFixture(45, independent ? 420 : 90, independent ? Color.Orange : Color.RoyalBlue);
     WindowsOverlayFixture cover = null;
-    var serial = 0; object sample=null;
+    var serial = 0; object sample=null; bool granted=false;
     var timer = new System.Windows.Forms.Timer {Interval = 30};
     var json = new JavaScriptSerializer();
     Action write = () => {
-      var line = json.Serialize(new {serial,sample, a = Row(a), fg, foreground = GetForegroundWindow().ToInt64(), pid=System.Diagnostics.Process.GetCurrentProcess().Id, displays = Array.ConvertAll(Screen.AllScreens, s=> new {s.DeviceName, s.Primary, x=s.Bounds.X, y=s.Bounds.Y, w=s.Bounds.Width, h=s.Bounds.Height})});
+      var line = json.Serialize(new {serial,sample,granted, a = Row(a), fg, foreground = GetForegroundWindow().ToInt64(), pid=System.Diagnostics.Process.GetCurrentProcess().Id, displays = Array.ConvertAll(Screen.AllScreens, s=> new {s.DeviceName, s.Primary, x=s.Bounds.X, y=s.Bounds.Y, w=s.Bounds.Width, h=s.Bounds.Height})});
       File.WriteAllText(state + ".tmp", line);
       if (File.Exists(state)) File.Replace(state + ".tmp",state,null); else File.Move(state + ".tmp",state);
     };
@@ -114,8 +143,11 @@ public class WindowsOverlayFixture : Form {
         int id;
         if (parts.Length == 2 && Int32.TryParse(parts[0],out id) && id > serial) {
           switch(parts[1]) {
-            case "enable-focus":
-              SetWindowLong(a.Handle,-20,GetWindowLong(a.Handle,-20)&~0x08000000);
+            case "grant-helper-focus":
+              FocusOnDedicatedDesktop(a);
+              uint bridgePid;
+              granted = UInt32.TryParse(Environment.GetEnvironmentVariable("CU_OVERLAY_HELPER_PID"), out bridgePid)
+                && AllowSetForegroundWindow(bridgePid);
               break;
             case "sample": try { sample=Sample(a,cover); } catch(Exception ex) { Console.Error.WriteLine(ex); sample=new {error=ex.Message}; } break;
             case "move": a.Left+=420; a.Top+=250; a.Update(); break;
@@ -146,13 +178,3 @@ public class WindowsOverlayFixture : Form {
     Application.Run();
   }
 }
-
-
-
-
-
-
-
-
-
-

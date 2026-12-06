@@ -116,7 +116,7 @@ try {
   const stateId = seen.match(/\bstate(?:Id)?\s*[:=]?\s*([\da-f-]{36})\b/i)?.[1];
   assert.ok(ref && stateId, 'The fixture editor must be visible in the exact observation. ' + seen.slice(0, 800));
   const before = await readFixture();
-  const synthetic = '后台输入 你好 — Καλημέρα 🧪';
+  const synthetic = '%%%%% 后台输入 你好 — Καλημέρα 🧪';
   const receipt = await call('act_ui', { stateId, actions: [{ action: 'setText', ref, text: synthetic }] });
   const after = await waitForFixture(info => value(info) === synthetic);
   assert.match(receipt, /"delivery":"ax","policy":"background"/);
