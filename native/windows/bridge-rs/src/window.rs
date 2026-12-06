@@ -66,10 +66,14 @@ pub fn classify_browser(process_name: &str) -> (bool, Option<&'static str>) {
 /// process are returned. When `filter_pid` is `None`, all visible windows
 /// are enumerated (used by the TypeScript `listApps` fallback).
 pub fn list_windows(store: &mut RefStore, filter_pid: Option<u64>) -> Result<Value, ProtocolError> {
+    list_named_windows(store, filter_pid, false)
+}
+
+pub fn list_named_windows(store: &mut RefStore, filter_pid: Option<u64>, include_app_names: bool) -> Result<Value, ProtocolError> {
     #[cfg(not(windows))]
     {
         let _ = store; // unused on non-Windows
-        let _ = filter_pid;
+        let _ = (filter_pid, include_app_names);
         Err(ProtocolError::new(
             "Window discovery is only supported on Windows",
             ErrorCode::UnsupportedPlatform,
@@ -78,7 +82,7 @@ pub fn list_windows(store: &mut RefStore, filter_pid: Option<u64>) -> Result<Val
 
     #[cfg(windows)]
     {
-        list_windows_impl(store, filter_pid)
+        list_windows_impl(store, filter_pid, include_app_names)
     }
 }
 
@@ -376,6 +380,7 @@ unsafe fn get_window_bounds_json(hwnd: HWND) -> Value {
 fn list_windows_impl(
     store: &mut RefStore,
     filter_pid: Option<u64>,
+    include_app_names: bool,
 ) -> Result<Value, ProtocolError> {
     let mut hwnds: Vec<HWND> = Vec::new();
     unsafe {
@@ -390,6 +395,7 @@ fn list_windows_impl(
 
     let foreground = unsafe { GetForegroundWindow() };
     let mut windows_info = Vec::new();
+    let mut display_names = HashMap::new();
 
     for hwnd in hwnds {
         if !unsafe { IsWindowVisible(hwnd).as_bool() } {
@@ -417,6 +423,13 @@ fn list_windows_impl(
         let class_name = unsafe { get_window_class(hwnd) };
         if class_name == crate::overlay::WINDOW_CLASS { continue; }
         let (is_browser, browser_family) = classify_browser(&process_name);
+        let mut metadata = json!({ "className": class_name, "isBrowser": is_browser, "browserFamily": browser_family });
+        if include_app_names {
+            let display = display_names.entry(pid).or_insert_with(|| {
+                crate::recorder::process_path(pid).and_then(|p| crate::recorder::file_description(&p))
+            });
+            if let Some(name) = display.as_deref() { metadata["appDisplayName"] = json!(name); }
+        }
         let wref = store.insert_window(NativeHandle::new(hwnd.0 as isize));
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let scale_factor = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
@@ -433,6 +446,7 @@ fn list_windows_impl(
         };
         let role = if kind == "menu" { "Menu" } else { "Window" };
         let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        metadata["exStyle"] = json!(ex_style);
         let is_modal = class_name == "#32770" || (ex_style & WS_EX_DLGMODALFRAME.0) != 0;
 
         windows_info.push(json!({
@@ -456,7 +470,7 @@ fn list_windows_impl(
             "isMinimized": is_minimized,
             "isOnscreen": !is_minimized && !is_cloaked(hwnd),
             "isModal": is_modal,
-            "metadata": { "className": class_name, "exStyle": ex_style, "isBrowser": is_browser, "browserFamily": browser_family },
+            "metadata": metadata,
             "isBrowser": is_browser,
             "browserFamily": browser_family,
         }));

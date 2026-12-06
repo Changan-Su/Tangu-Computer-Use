@@ -122,9 +122,22 @@ export const windowsAppCatalog = {
   },
 };
 
+const appAliases = new Map([['cloudmusic', ['网易云音乐', 'NetEase Cloud Music']]]);
+
+function normalizedName(value: string): string {
+  return value.normalize('NFKC').trim().toLowerCase().replace(/\.exe$/, '').replace(/[\s_-]+/g, '');
+}
+
 export function windowsAppName(value: string): string {
-  const name = value.normalize('NFKC').trim().toLowerCase().replace(/\.exe$/, '').replace(/[\s_-]+/g, '');
-  return name === '网易云音乐' || name === 'neteasecloudmusic' ? 'cloudmusic' : name;
+  const name = normalizedName(value);
+  for (const [key, aliases] of appAliases) {
+    if (aliases.some(alias => normalizedName(alias) === name)) return key;
+  }
+  return name;
+}
+
+export function windowsSearchNames(processName: string, displayName?: string): string[] {
+  return [processName, ...(displayName ? [displayName] : []), ...(appAliases.get(windowsAppName(processName)) ?? [])];
 }
 
 function normalizedPath(value: string): string {

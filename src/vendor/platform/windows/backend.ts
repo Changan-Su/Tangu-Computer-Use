@@ -145,7 +145,10 @@ export const windowsBackend: ComputerUsePlatformBackend = {
 		return appsFromRoots(parseRoots(await windowsHelper.command("listRoots", {}, { signal })));
 	},
 	async listRoots(query: PlatformRootQuery, signal?: AbortSignal): Promise<PlatformRoot[]> {
-		const roots = parseRoots(await windowsHelper.command("listRoots", Number.isFinite(query.pid) ? { pid: Math.trunc(query.pid!) } : {}, { signal }));
+		const roots = parseRoots(await windowsHelper.command("listRoots", {
+			...(Number.isFinite(query.pid) ? { pid: Math.trunc(query.pid!) } : {}),
+			...(query.includeAppNames ? { includeAppNames: true } : {}),
+		}, { signal }));
 		const title = query.title?.trim().toLowerCase();
 		return title ? roots.filter((root) => root.title.trim().toLowerCase().includes(title)) : roots;
 	},

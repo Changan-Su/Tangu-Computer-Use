@@ -38,6 +38,7 @@ export interface PlatformReadyState {
 export interface PlatformRootQuery {
 	pid?: number;
 	title?: string;
+	includeAppNames?: boolean;
 }
 
 export interface PlatformApp {

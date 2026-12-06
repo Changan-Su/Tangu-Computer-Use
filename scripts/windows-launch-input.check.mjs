@@ -101,6 +101,10 @@ try {
   assert.ok(marker > png.width * png.height * 0.3, 'The first screenshot is the synthetic window');
   const first = await waitForFixture(info => info.hwnd > 0);
   assert.equal(first.foregroundPreserved, true);
+  for (const filter of ['app', 'text']) {
+    const byDisplayName = await call('find_roots', { [filter]: 'Cu Localized Launcher Fixture', pid: first.pid });
+    assert.ok(byDisplayName.includes(rootRef), 'The executable display name should find the original window');
+  }
   const rediscovered = await call('ensure_app', { app: executable, mode: 'roots', launch: false });
   assert.match(rediscovered, /Observed the running app .* without requesting activation/);
   assert.match(rediscovered, new RegExp(`\\bpid ${first.pid}\\b`));

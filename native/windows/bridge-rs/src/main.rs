@@ -301,7 +301,7 @@ fn handle_list_roots(args: &Value) -> Result<Value, ProtocolError> {
     let mut state = helper_state()
         .lock()
         .map_err(|_| internal("helper state lock poisoned"))?;
-    let result = window::list_windows(&mut state.store, filter_pid)?;
+    let result = window::list_named_windows(&mut state.store, filter_pid, args["includeAppNames"] == true)?;
     let discovered = roots_array(&result);
     if filter_pid.is_none() {
         state.store.retain_window_refs(

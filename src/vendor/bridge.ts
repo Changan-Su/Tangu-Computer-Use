@@ -1,6 +1,7 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
 import { clickReceipt, frameFingerprint, guardDraftSubmission, hasLiveDraft, hasUnconfirmedSubmitAt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
+import { windowsAppName, windowsSearchNames } from "../windowsApp.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
 import { randomUUID } from "node:crypto";
 import { inspectMissedLink } from "../clickInspection.ts";
@@ -165,6 +166,7 @@ interface ListWindowsDetails {
 	hasMore?: boolean;
 	windows: Array<{
 		app: string;
+		appDisplayName?: string;
 		bundleId?: string;
 		pid: number;
 		kind: string;
@@ -1587,6 +1589,7 @@ function windowDetails(app: HelperApp, window: HelperWindow, config: ReturnType<
 	const storedRef = storeWindowRefForAppWindow(app, window);
 	return {
 		app: app.appName,
+		...(typeof window.metadata?.appDisplayName === "string" ? { appDisplayName: window.metadata.appDisplayName } : {}),
 		bundleId: app.bundleId,
 		pid: app.pid,
 		kind: window.kind,
@@ -1631,6 +1634,18 @@ function collectBroadWindowDetails(roots: HelperWindow[], config: ReturnType<typ
 }
 
 async function windowDetailsForFind(query: FindParams, config: ReturnType<typeof getComputerUseConfig>, signal?: AbortSignal): Promise<ListWindowsDetails["windows"]> {
+	if (currentPlatformBackend.name === "windows" && (query.text || query.app)) {
+		const roots = await currentPlatformBackend.listRoots({ pid: query.pid, includeAppNames: true }, signal);
+		const selected = roots.filter(root => {
+			if (query.bundleId && normalizeText(root.bundleId ?? "") !== normalizeText(query.bundleId)) return false;
+			if (!query.app) return true;
+			const display = root.metadata?.appDisplayName;
+			return windowsSearchNames(root.appName ?? "", typeof display === "string" ? display : undefined)
+				.some(name => windowsAppName(name) === windowsAppName(query.app!));
+		});
+		for (const root of selected) if (root.pid !== undefined) noteContact(root.pid);
+		return collectBroadWindowDetails(selected, config);
+	}
 	if (!query.app && !query.bundleId && !Number.isFinite(query.pid)) {
 		const roots = await currentPlatformBackend.listRoots({}, signal);
 		for (const root of roots) if (root.pid !== undefined) noteContact(root.pid); // Forsion patch, see UPSTREAM.md
@@ -1673,7 +1688,10 @@ async function performListWindows(params: FindParams, signal?: AbortSignal): Pro
 		}));
 	const allRoots = [...desktopForest, ...browserForest];
 	const forest = allRoots.filter((root) => !query.kind || root.kind === query.kind);
-	const ranked = forest.map((root, order) => ({ root, order, match: query.text ? rankedTextMatch([root.app, root.windowTitle], query.text) : { reason: "filter" as const, score: 1 } }))
+	const ranked = forest.map((root, order) => {
+		const names = currentPlatformBackend.name === "windows" && root.kind !== "browser_page" ? windowsSearchNames(root.app, root.appDisplayName) : [root.app];
+		return { root, order, match: query.text ? rankedTextMatch([...names, root.windowTitle], query.text) : { reason: "filter" as const, score: 1 } };
+	})
 		.filter((entry) => entry.match)
 		.sort((a, b) => b.match!.score - a.match!.score || Number(b.root.isFocused) - Number(a.root.isFocused) || a.root.zOrder - b.root.zOrder || a.order - b.order);
 	const totalMatches = ranked.length;
