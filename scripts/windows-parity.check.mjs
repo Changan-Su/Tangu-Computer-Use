@@ -102,13 +102,15 @@ function check(name, pass, detail) {
 function accepted(reply) { return reply.ok && reply.result.outcome !== 'didnt' && !reply.result.error; }
 function rejected(reply) { return !reply.ok || reply.result.outcome === 'didnt' || !!reply.result.error; }
 const list = async () => {
-  const rows = await request('listRoots');
+  const rows = await request('listRoots', { pid: snapshot()?.pid });
   assert.equal(rows.ok, true, JSON.stringify(rows.error));
   return rows.result.roots ?? rows.result.windows ?? rows.result;
 };
-const look = (row, image = true) => request('look', {
-  windowId: row.hwnd, includeImage: image, readText: 'never',
-});
+async function look(row, image = true) {
+  const root = (await list()).find(candidate => candidate.windowId === row.hwnd);
+  if (!root) return { ok: false, error: { message: 'Fresh listRoots did not include the owned fixture HWND', windowId: row.hwnd } };
+  return request('look', { rootRef: root.rootRef, includeImage: image, readText: 'never' });
+}
 function checkImage(name, reply, target) {
   if (!reply.ok || !reply.result.image?.jpegBase64) {
     check(name, false, { error: reply.error ?? reply.result });
@@ -150,11 +152,13 @@ function nodeByLabel(node, name) {
   }
 }
 async function input() {
-  const first = await until('Alpha starts and owns foreground', s => s.a.hwnd === s.foreground && s.a.inputFocused, 45000);
+  const first = await until('Alpha fixture is visible', s => s.a.visible, 45000);
+  await command('focus-a', s => s.a.hwnd === s.foreground && s.a.inputFocused);
   await command('show-b', s => s.b?.hwnd === s.foreground);
   const start = await command('focus-a', s => s.a.hwnd === s.foreground);
   let seen = await look(start.a);
   checkImage('same desktop foreground screenshot', seen, start.a);
+  assert.ok(seen.ok, JSON.stringify(seen.error));
   let current = () => snapshot() ?? start;
   const run = (name, target, params, policy) => request('act', action(seen, start.pid, name, target, params, policy));
   const button = xy(seen, start.a.button);
@@ -265,7 +269,8 @@ async function input() {
 
 let secondDesktopCreated = false;
 async function virtualDesktops() {
-  const initial = await until('Alpha starts and owns foreground', s => s.a.hwnd === s.foreground, 45000);
+  await until('Alpha fixture is visible', s => s.a.visible, 45000);
+  const initial = await command('focus-a', s => s.a.hwnd === s.foreground);
   assert.equal(initial.desktopError, null, 'Public IVirtualDesktopManager must be available on the Windows 11 runner');
   assert.ok(initial.a.current && initial.a.currentResult === 0 && initial.a.idResult === 0,
     `Cannot independently confirm the initial virtual desktop: ${JSON.stringify(initial.a)}`);

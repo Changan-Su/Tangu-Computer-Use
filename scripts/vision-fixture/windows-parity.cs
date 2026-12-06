@@ -14,6 +14,12 @@ public static class WindowsParityFixture {
         [PreserveSig] int GetWindowDesktopId(IntPtr window, out Guid id);
     }
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, IntPtr pid);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint first, uint second, bool attach);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint pid);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
@@ -137,7 +143,7 @@ public static class WindowsParityFixture {
             int currentResult = desktop == null ? -1 : desktop.IsWindowOnCurrentVirtualDesktop(Handle, out current);
             int idResult = desktop == null ? -1 : desktop.GetWindowDesktopId(Handle, out id);
             return new {
-                hwnd = Handle.ToInt64(), desktopId = id.ToString(), current = current,
+                hwnd = Handle.ToInt64(), visible = IsWindowVisible(Handle), desktopId = id.ToString(), current = current,
                 currentResult = currentResult, idResult = idResult, input = Input.Text,
                 clicks = Clicks, shortcut = Shortcuts, down = Down, heldMoves = HeldMoves, up = Up,
                 doubles = Doubles, rights = Rights, heldPath = heldPath.ToArray(),
@@ -161,9 +167,17 @@ public static class WindowsParityFixture {
     }
     static void Activate(Probe probe) {
         // On the dedicated runner, allow ordinary foreground transfer to owned windows.
+        ShowWindow(probe.Handle, 9); // SW_RESTORE
         Shortcut(0x12, 0x87);
-        SetForegroundWindow(probe.Handle);
-        probe.Activate();
+        Thread.Sleep(45);
+        uint own = GetCurrentThreadId(), foreground = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
+        bool attached = foreground != 0 && own != foreground && AttachThreadInput(own, foreground, true);
+        try {
+            SetForegroundWindow(probe.Handle);
+            probe.Activate();
+        } finally {
+            if (attached) AttachThreadInput(own, foreground, false);
+        }
         probe.ActiveControl = probe.Input;
         AllowSetForegroundWindow(0xffffffff);
     }
@@ -234,7 +248,7 @@ public static class WindowsParityFixture {
                 }
                 var snapshot = new {
                     pid = System.Diagnostics.Process.GetCurrentProcess().Id,
-                    serial = lastSerial, foreground = GetForegroundWindow().ToInt64(),
+                    serial = lastSerial, foreground = GetForegroundWindow().ToInt64(), shell = GetShellWindow().ToInt64(),
                     a = a.Snapshot(desktop), b = b == null ? null : b.Snapshot(desktop), c = c == null ? null : c.Snapshot(desktop),
                     desktopError = desktopError, error = currentError, steals = steals, stolenTo = stolenTo,
                     leftDown = IsDown(0x01), controlDown = IsDown(0x11), shiftDown = IsDown(0x10),
