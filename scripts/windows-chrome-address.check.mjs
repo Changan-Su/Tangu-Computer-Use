@@ -36,6 +36,8 @@ const server = http.createServer((request, response) => {
 const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 let chrome;
 let meta;
+let runtimePlugin;
+const writeResult = () => fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify({ steps, requests: Object.fromEntries(counts) }, null, 2));
 try {
   assert.ok(helper && fs.existsSync(helper), 'Pass the candidate helper executable');
   assert.equal(hash(path.resolve('prebuilt/windows/windows-bridge.exe')), hash(helper), 'The normal plugin installer must copy the candidate helper');
@@ -59,6 +61,7 @@ try {
   ], { stdio: 'ignore' });
   await once(chrome, 'spawn');
   const { default: plugin } = await import('../tangu-plugins/computer-use/dist/index.js');
+  runtimePlugin = plugin;
   plugin.activate({
     registerPlugin(value) { meta = value; }, registerCommand() {}, log() {},
     sdk: { pluginStore: { isPluginEnabledSync: () => true, getScopeSettings: () => ({}) } },
@@ -87,6 +90,7 @@ try {
     const delivery = /"delivery":"([^"]+)"/.exec(frame)?.[1];
     const addressCheck = /"addressCheck":"([^"]+)"/.exec(frame)?.[1];
     steps.push({ label, verification, delivery, addressCheck });
+    writeResult();
     return { verification, delivery };
   };
   const focus = () => send('focus', { action: 'keypress', keys: ['Mod+L'] });
@@ -127,8 +131,8 @@ try {
   steps.push({ error: error instanceof Error ? error.message : String(error) });
   throw error;
 } finally {
-  fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify({ steps, requests: Object.fromEntries(counts) }, null, 2));
-  try { meta?.toolProvider?.dispose?.(); } catch {}
+  writeResult();
+  try { await runtimePlugin?.deactivate(); } catch {}
   if (chrome?.pid && chrome.exitCode === null) {
     try { execFileSync('taskkill.exe', ['/PID', String(chrome.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {}
   }

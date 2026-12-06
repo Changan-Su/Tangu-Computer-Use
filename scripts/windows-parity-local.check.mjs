@@ -135,7 +135,8 @@ try {
     const same = after.clicks === before.clicks && after.top === before.top;
     const rejected = !result.ok || result.result.outcome === 'didnt' || !!result.result.error;
     const landed = probe.action === 'scroll' ? after.top > before.top : after.clicks === before.clicks + 1;
-    put(name, probe.policy === 'ax_only' ? rejected && same : !rejected && landed, {
+    const focusReported = result.result?.rootDelta?.some(delta => delta.change === 'focused');
+    put(name, probe.policy === 'ax_only' ? rejected && same : !rejected && landed && !focusReported, {
       before: { clicks: before.clicks, top: before.top }, after: { clicks: after.clicks, top: after.top, foreground: after.foreground }, result,
     });
   }

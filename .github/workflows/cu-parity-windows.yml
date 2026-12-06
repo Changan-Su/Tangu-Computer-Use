@@ -66,6 +66,7 @@ jobs:
         continue-on-error: ${{ matrix.variant == 'baseline' }}
         run: node scripts/windows-parity.check.mjs parity-helper/windows-bridge.exe ${{ matrix.mode }}
       - name: Exercise Chrome address entry on the isolated runner
+        timeout-minutes: 3
         if: ${{ !cancelled() && matrix.variant == 'candidate' && matrix.mode == 'input' }}
         run: |
           New-Item -ItemType Directory -Force prebuilt/windows | Out-Null
