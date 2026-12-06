@@ -1,0 +1,32 @@
+name: cu-parity-macos
+on:
+  pull_request:
+    paths:
+      - 'native/macos/**'
+      - 'native/windows/**'
+      - 'src/**'
+      - 'scripts/**'
+      - 'package*.json'
+      - '.github/workflows/cu-parity-macos.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac-baseline:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - run: node scripts/build-native.mjs --platform darwin
+      - name: Exercise real macOS window capture and input
+        run: node scripts/mac-parity.check.mjs "$RUNNER_TEMP/cu-parity-macos"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cu-parity-macos
+          path: ${{ runner.temp }}/cu-parity-macos
