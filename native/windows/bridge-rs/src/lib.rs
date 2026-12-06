@@ -6,6 +6,8 @@
 pub mod agent_marker;
 pub mod capture;
 #[cfg(windows)]
+pub mod desktop_window;
+#[cfg(windows)]
 pub mod overlay;
 pub mod error;
 pub mod foreground;
