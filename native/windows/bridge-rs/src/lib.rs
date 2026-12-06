@@ -5,7 +5,10 @@
 
 pub mod agent_marker;
 pub mod capture;
+#[cfg(windows)]
+pub mod overlay;
 pub mod error;
+pub mod foreground;
 #[cfg(windows)]
 pub mod hotkey;
 pub mod hotkey_logic;

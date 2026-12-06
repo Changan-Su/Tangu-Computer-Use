@@ -117,7 +117,8 @@ const wire = [];
 assert.equal(await sendOverlayTurnEnd(fixture.helperOverlayTurn.runId, async (args) => { wire.push({ cmd: 'overlayTurn', ...args }); }, 'darwin'), true);
 assert.deepEqual(wire, [fixture.helperOverlayTurn], 'overlayTurn 命令和样例一致');
 assert.equal(await sendOverlayTurnEnd('r', async () => { throw Object.assign(new Error('Unknown command'), { code: 'unknown_command' }); }, 'darwin'), false, '老 helper(19)吞掉');
-assert.equal(await sendOverlayTurnEnd('r', async () => { throw new Error('不该发'); }, 'win32'), false, '不是 macOS 不发');
+assert.equal(await sendOverlayTurnEnd('r', async args => assert.deepEqual(args, {phase:'end', runId:'r'}), 'win32'), true);
+assert.equal(await sendOverlayTurnEnd('r', async () => { throw new Error('unexpected transport'); }, 'linux'), false);
 // 默认收发:socket 不存在(= helper 没在跑)→ false,而且没去拉起 helper。
 if (process.platform === 'darwin') {
   assert.equal(await sendOverlayTurnEnd('r'), false, 'helper 没在跑 → false');
@@ -191,7 +192,11 @@ watchRunAbort('run_abort', ac.signal, (id) => ended.push(id), 'darwin');
 ac.abort();
 await new Promise((r) => setTimeout(r, 0));
 assert.deepEqual(ended, ['run_abort'], '中止时发一次 end,带 runId');
-watchRunAbort('run_win', new AbortController().signal, () => { throw new Error('不是 macOS 不挂'); }, 'win32');
+const winAbort = new AbortController();
+watchRunAbort('run_win', winAbort.signal, id => ended.push(id), 'win32');
+winAbort.abort();
+await new Promise(r => setTimeout(r, 0));
+assert.equal(ended.at(-1), 'run_win');
 watchRunAbort(undefined, new AbortController().signal, () => { throw new Error('没有 runId 不发'); }, 'darwin');
 const controllers = Array.from({ length: 24 }, () => new AbortController());
 controllers.forEach((c, i) => watchRunAbort(`run_${i}`, c.signal, (id) => ended.push(id), 'darwin'));
@@ -223,7 +228,7 @@ assert.equal(watchedRunCount(), 1, '旧调用的 unwatch 不摘新调用的监�
 second.abort();
 await new Promise((r) => setTimeout(r, 0));
 assert.equal(ended.at(-1), 'two:run_two');
-assert.equal(typeof watchRunAbort('run_win2', new AbortController().signal, () => undefined, 'win32'), 'function', '不挂的时候也回一个能调的 unwatch');
+assert.equal(typeof watchRunAbort('run_unsupported', new AbortController().signal, () => undefined, 'linux'), 'function');
 
 // 工具自己的超时也会 abort 这只 signal(引擎按 defaultTimeoutMs 给每次调用一个独立 signal),但这一轮并没结束:
 // 显式 end 会让 helper 把这一轮之后的动作都当迟到的,所以超时那下不发。

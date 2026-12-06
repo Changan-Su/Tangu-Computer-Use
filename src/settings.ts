@@ -4,7 +4,7 @@ import { JEV_API_URL, DEFAULT_THRESHOLD } from './jev.ts';
 
 export const SETTINGS: PluginSettingsSchema = {
   fields: [
-    { key: 'cursor_overlay', type: 'toggle', label: '操作可视化', labelEn: 'Show what the agent is doing', default: true, help: 'macOS 上把 Agent 的动作画出来：指针动作画一个点击穿透的示意光标（不移动系统指针），并给正在被操控的窗口加一圈边缘光效。都不吃鼠标事件、不抢焦点。', helpEn: 'On macOS, draw the agent\'s actions: a click-through cursor for pointer actions (the real pointer never moves) and a glowing edge around the window being controlled. Both are click-through and never take focus.' },
+    { key: 'cursor_overlay', type: 'toggle', label: '操作可视化', labelEn: 'Show what the agent is doing', default: true, help: '在 Windows 和 macOS 上高亮正在操作的窗口，并标出指针动作的位置。你可以直接点击高亮覆盖的区域。', helpEn: 'On Windows and macOS, highlight the controlled window and mark pointer actions. You can click through the indicator.' },
     { key: 'browser_use', type: 'toggle', label: '浏览器工具', labelEn: 'Browser tools', default: true, help: '允许 launch / navigate / evaluate_browser（操作 CDP 浏览器页）。', helpEn: 'Allow launch/navigate/evaluate_browser (CDP browser pages).' },
     { key: 'managed_browser', type: 'select', label: '受管浏览器', labelEn: 'Managed browser', default: 'chrome', options: [{ value: 'chrome', label: 'Chrome' }, { value: 'helium', label: 'Helium' }], help: 'launch_browser 启动哪个浏览器建立 CDP 上下文。', helpEn: 'Which browser launch_browser starts for its CDP context.' },
     { key: 'compact_browser_controls', type: 'toggle', label: '简短截图点击（实验）', labelEn: 'Compact screenshot clicks (experimental)', default: false, help: '浏览器截图提供短句柄，模型可直接点击全图或局部图中的坐标。', helpEn: 'Give the model a short handle to click a point in a full browser screenshot or detail.' },

@@ -17,6 +17,8 @@ mod windows_address;
 #[derive(Clone, Debug)]
 struct ElementRecord {
     hwnd: isize,
+    #[cfg(windows)]
+    pointer_offset: Option<(i32, i32)>,
     automation_id: String,
     class_name: String,
     is_secure: bool,
@@ -244,9 +246,15 @@ fn handle_request(request: &Request) -> Response {
         .then(windows_bridge::agent_marker::enter);
     let result = match request.cmd.as_str() {
         "diagnostics" => Ok(diagnostics()),
+        "getFrontmost" => Ok(json!({ "pid": window::foreground_pid() })),
         "listRoots" | "listWindows" => handle_list_roots(&request.args),
         "look" | "screenshot" => handle_look(&request.args),
         "liveWindowFrame" => live_window_frame(&request.args),
+        #[cfg(windows)]
+        "overlayTurn" if request.args["phase"] == "end" => {
+            windows_bridge::overlay::end(request.args["runId"].as_str());
+            Ok(json!({ "ok": true }))
+        }
         "focusWindow" => handle_focus_window(&request.args),
         "act" => handle_act(&request.args),
         #[cfg(windows)]
@@ -638,7 +646,13 @@ fn outline_from_elements(
         let can_press = caps.get("canPress").or_else(|| caps.get("canInvoke")).and_then(Value::as_bool).unwrap_or(false);
         let can_set_value = caps.get("canSetValue").or_else(|| caps.get("canEditText")).and_then(Value::as_bool).unwrap_or(false);
         let can_scroll = caps.get("canScroll").and_then(Value::as_bool).unwrap_or(false);
-        if !reference.is_empty() { records.insert(reference.clone(), ElementRecord { hwnd, automation_id: automation_id.clone(), class_name, is_secure, can_press, can_set_value, can_scroll, runtime_id: runtime_id.clone() }); }
+        if !reference.is_empty() {
+            records.insert(reference.clone(), ElementRecord {
+                hwnd, automation_id: automation_id.clone(), class_name, is_secure, can_press, can_set_value, can_scroll, runtime_id: runtime_id.clone(),
+                #[cfg(windows)]
+                pointer_offset: bounds.is_object().then_some(((screen_x + screen_w / 2.0 - fx) as i32, (screen_y + screen_h / 2.0 - fy) as i32)),
+            });
+        }
         let node = json!({
             "ref": reference,
             "role": role,
@@ -843,19 +857,26 @@ fn handle_act(args: &Value) -> Result<Value, ProtocolError> {
     };
 
     #[cfg(windows)]
-    let address = if args.get("windowsAddress").and_then(Value::as_bool) == Some(true) {
-        with_physical_input(|| windows_address::handle(args, &parsed, &record))?
-    } else {
-        None
-    };
-    #[cfg(not(windows))]
-    let address: Option<Value> = None;
-    let mut response = match (address, &parsed.target) {
-        (Some(receipt), _) => receipt,
-        (None, input::ActTarget::Ref(reference)) => act_on_ref(args, &parsed, &record, reference)?,
-        (None, input::ActTarget::Point { x, y }) => act_on_point(args, &parsed, &record, *x, *y)?,
-    };
-
+    let indicator = start_action_indicator(args, &parsed, &record);
+    let response = windows_bridge::foreground::with_target(
+        args["runId"].as_str(), target_pid, || {
+            #[cfg(windows)]
+            if args.get("windowsAddress").and_then(Value::as_bool) == Some(true) {
+                if let Some(receipt) = with_physical_input(|| windows_address::handle(args, &parsed, &record))? {
+                    return Ok(receipt);
+                }
+            }
+            match &parsed.target {
+                input::ActTarget::Ref(reference) => act_on_ref(args, &parsed, &record, reference),
+                input::ActTarget::Point { x, y } => act_on_point(args, &parsed, &record, *x, *y),
+            }
+        },
+    );
+    #[cfg(windows)]
+    windows_bridge::overlay::complete(indicator, response.as_ref().is_ok_and(|r| {
+        r["performed"]["inputDispatch"] != "none" && r["outcome"] != "didnt" && r["error"].is_null()
+    }));
+    let mut response = response?;
     if let Some(before) = before {
         let (after, source, events) = await_delta_snapshot(target_pid, &before, event_cursor)?;
         response = input::response_with_delta(
@@ -865,6 +886,23 @@ fn handle_act(args: &Value) -> Result<Value, ProtocolError> {
         );
     }
     Ok(response)
+}
+
+#[cfg(windows)]
+fn start_action_indicator(args: &Value, parsed: &input::ParsedActRequest, record: &LookRecord) -> Option<Instant> {
+    let point = match parsed.target {
+        input::ActTarget::Point { x, y } if record.has_image => {
+            let end = parsed.params["path"].as_array().and_then(|p| p.last());
+            let x = end.and_then(|p| p["x"].as_f64()).unwrap_or(x);
+            let y = end.and_then(|p| p["y"].as_f64()).unwrap_or(y);
+            Some(((x * record.frame_w / record.image_w) as i32, (y * record.frame_h / record.image_h) as i32))
+        }
+        input::ActTarget::Ref(ref r) if matches!(parsed.action.as_str(), "click" | "press" | "scroll") => {
+            record.elements.get(r)?.pointer_offset
+        }
+        _ => None,
+    };
+    windows_bridge::overlay::start(args, record.hwnd, record.pid, point)
 }
 
 fn act_on_point(
@@ -1768,6 +1806,8 @@ mod tests {
                 "same-ref".to_owned(),
                 ElementRecord {
                     hwnd: 1,
+                    #[cfg(windows)]
+                    pointer_offset: None,
                     automation_id: String::new(),
                     class_name: String::new(),
                     is_secure: false,

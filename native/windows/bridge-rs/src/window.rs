@@ -229,7 +229,7 @@ unsafe extern "system" fn root_event_callback(
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == 0 {
+    if pid == 0 || get_window_class(hwnd) == crate::overlay::WINDOW_CLASS {
         return;
     }
     let raw = hwnd.0 as isize;
@@ -415,6 +415,7 @@ fn list_windows_impl(
         };
         let bounds = unsafe { get_window_bounds_json(hwnd) };
         let class_name = unsafe { get_window_class(hwnd) };
+        if class_name == crate::overlay::WINDOW_CLASS { continue; }
         let (is_browser, browser_family) = classify_browser(&process_name);
         let wref = store.insert_window(NativeHandle::new(hwnd.0 as isize));
         let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -482,7 +483,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 /// The shell is authoritative during a desktop transition, when the DWM
 /// cloaking flag can lag. Older editions can still report visibility and cloaking.
 #[cfg(windows)]
-fn can_raise_for_input(hwnd: HWND) -> bool {
+pub(crate) fn can_raise_for_input(hwnd: HWND) -> bool {
     if hwnd.is_invalid() || is_cloaked(hwnd) || !unsafe { IsWindowVisible(hwnd).as_bool() }
         || unsafe { IsIconic(hwnd).as_bool() }
     {
@@ -647,6 +648,10 @@ pub fn ensure_foreground(hwnd: isize) -> Result<(), ProtocolError> {
             }
             let _ = unsafe { SetForegroundWindow(target) };
             thread::sleep(Duration::from_millis(20));
+            if unsafe { GetForegroundWindow() == target } {
+                crate::foreground::took_foreground();
+                return Ok(());
+            }
         }
         if unsafe { GetForegroundWindow() == target } {
             Ok(())

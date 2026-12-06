@@ -108,10 +108,10 @@ fn screenshot_impl(
 
     let mut warnings: Vec<String> = Vec::new();
 
-    // 2. Check for minimized state.
-    let is_minimized = unsafe { IsIconic(hwnd).as_bool() };
-    if is_minimized {
-        warnings.push("window_minimized".to_owned());
+    // A minimized HWND can successfully paint a taskbar-sized placeholder.
+    // It has no valid content pixels for OCR or subsequent coordinate input.
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return Err(ProtocolError::new("The target is minimized. Restore the window to capture its content, or request the accessibility outline.", ErrorCode::CaptureFailed));
     }
 
     // 3. Get the window rect so we know capture dimensions.
@@ -162,7 +162,7 @@ fn screenshot_impl(
         _ => wgc::capture(hwnd, width, height)?,
     };
     let mut current = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut current) }.is_err()
+    if unsafe { IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut current).is_err() }
         || (
             current.left,
             current.top,

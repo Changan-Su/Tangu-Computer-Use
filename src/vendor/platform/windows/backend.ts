@@ -1,5 +1,6 @@
 import { beginWindowsView, endWindowsView, recordWindowsAction } from '../../../windowsLiveView.ts';
-import { currentOverlayRunId } from '../../../overlayState.ts';
+import { currentOverlayRunId, withOverlayActExtras } from '../../../overlayState.ts';
+import { getComputerUseConfig } from '../../config.ts';
 import { parseLookResponse, type LookResponse } from "../../outline.ts";
 import { toBoolean, toFiniteNumber, toOptionalString } from "../coerce.ts";
 import type { ComputerUsePlatformBackend, FramePoints, HelperActResult, PlatformActRequest, PlatformApp, PlatformFocusWindowResult, PlatformFrontmostResult, PlatformObserveRequest, PlatformReadTextRequest, PlatformReadTextResponse, PlatformReadyState, PlatformRoot, PlatformRootKind, PlatformRootQuery, PlatformTarget, PlatformWaitForRequest, PlatformWaitForResponse } from "../types.ts";
@@ -85,8 +86,10 @@ function appsFromRoots(roots: PlatformRoot[]): PlatformApp[] {
 }
 
 function helperAction(request: PlatformActRequest): Record<string, unknown> {
-	if (!("focus" in request.target)) return { ...request };
-	return { ...request, target: request.target.focus, params: { ...request.params, preserveFocus: true } };
+	const action = "focus" in request.target
+		? { ...request, target: request.target.focus, params: { ...request.params, preserveFocus: true } }
+		: { ...request };
+	return withOverlayActExtras({ ...action, cursorOverlay: getComputerUseConfig().cursor_overlay });
 }
 
 const sampleClients = new WeakMap<AbortSignal, { client: WindowsHelperClient; closing?: Promise<void> }>();
