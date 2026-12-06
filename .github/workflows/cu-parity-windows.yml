@@ -1,12 +1,17 @@
 name: cu-parity-windows
 
 on:
+  workflow_call:
   workflow_dispatch:
   pull_request:
     paths:
       - 'native/windows/bridge-rs/**'
       - 'scripts/windows-parity.check.mjs'
       - 'scripts/vision-fixture/windows-parity.cs'
+      - 'scripts/windows-overlay.check.mjs'
+      - 'scripts/vision-fixture/windows-overlay.cs'
+      - 'scripts/windows-selection-drag.check.mjs'
+      - 'scripts/vision-fixture/windows-selection-drag.cs'
       - 'scripts/windows-launch-input.check.mjs'
       - 'scripts/vision-fixture/windows-launch-input.cs'
       - '.github/workflows/cu-parity-windows.yml'
@@ -65,6 +70,15 @@ jobs:
       - name: Exercise native Windows input and window identity
         continue-on-error: ${{ matrix.variant == 'baseline' }}
         run: node scripts/windows-parity.check.mjs parity-helper/windows-bridge.exe ${{ matrix.mode }}
+      - name: Verify native highlights and minimized window capture
+        if: ${{ !cancelled() && matrix.variant == 'candidate' && matrix.mode == 'input' }}
+        run: node scripts/windows-overlay.check.mjs parity-helper/windows-bridge.exe outputs/windows-parity/overlay
+      - name: Verify background text selection through the registered Windows tools
+        if: ${{ !cancelled() && matrix.variant == 'candidate' && matrix.mode == 'input' }}
+        run: node scripts/windows-selection-drag.check.mjs parity-helper/windows-bridge.exe outputs/windows-parity/selection-drag
+      - name: Exercise splash, replacement windows, and stale references
+        if: ${{ !cancelled() && matrix.variant == 'candidate' && matrix.mode == 'input' }}
+        run: node scripts/windows-parity.check.mjs parity-helper/windows-bridge.exe lifecycle
       - name: Exercise Chrome address entry on the isolated runner
         timeout-minutes: 3
         if: ${{ !cancelled() && matrix.variant == 'candidate' && matrix.mode == 'input' }}
