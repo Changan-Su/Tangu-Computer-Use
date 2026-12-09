@@ -164,6 +164,29 @@ fn drag_motion(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     motion
 }
 
+// One injected character per SendInput call, paced. Windows 11 Notepad stalls
+// after a word boundary (whitespace or punctuation) and then drops the next
+// character or resolves queued VK_PACKETs to the newest one, repeating it.
+// Messaging the target to sync made this worse, and a uniform 35 ms gap still
+// dropped characters after boundaries. A short gap between letters plus a
+// longer one after each boundary kept every Notepad trial exact.
+// Surrogate pairs stay together.
+#[cfg(any(windows, test))]
+const TEXT_INPUT_GAP_MS: u64 = 10;
+#[cfg(any(windows, test))]
+const TEXT_BOUNDARY_GAP_MS: u64 = 150;
+
+#[cfg(any(windows, test))]
+fn text_characters(text: &str) -> Vec<(Vec<u16>, u64)> {
+    let mut characters = Vec::new();
+    let mut buffer = [0u16; 2];
+    for ch in text.chars() {
+        let gap = if ch.is_alphanumeric() { TEXT_INPUT_GAP_MS } else { TEXT_BOUNDARY_GAP_MS };
+        characters.push((ch.encode_utf16(&mut buffer).to_vec(), gap));
+    }
+    characters
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -473,16 +496,29 @@ mod native {
     }
 
     fn send_text(hwnd: isize, text: &str) -> Result<(), ProtocolError> {
-        let mut inputs = Vec::new();
-        for unit in text.encode_utf16() {
-            inputs.push(unicode(unit, false));
-            inputs.push(unicode(unit, true));
-        }
+        let characters = text_characters(text);
         crate::window::require_foreground(hwnd)?;
-        if inputs.is_empty() {
-            return Ok(());
+        for (index, (units, gap)) in characters.iter().enumerate() {
+            if index > 0 {
+                crate::window::require_foreground(hwnd).map_err(|_| {
+                    ProtocolError::new(
+                        format!(
+                            "Text input stopped after {index}/{} characters because the target window lost focus; observe it again.",
+                            characters.len()
+                        ),
+                        ErrorCode::ForegroundRequired,
+                    )
+                })?;
+            }
+            let mut inputs = Vec::with_capacity(units.len() * 2);
+            for &unit in units {
+                inputs.push(unicode(unit, false));
+                inputs.push(unicode(unit, true));
+            }
+            send(&inputs)?;
+            std::thread::sleep(Duration::from_millis(*gap));
         }
-        send(&inputs)
+        Ok(())
     }
 
     fn send_keys(hwnd: isize, keys: &[Value]) -> Result<(), ProtocolError> {
@@ -673,5 +709,17 @@ mod tests {
                 "{action} must not report worked without verification"
             );
         }
+    }
+
+    #[test]
+    fn text_input_sends_one_character_at_a_time_and_waits_after_boundaries() {
+        let characters = text_characters("Hi, 你好。😀a");
+        let units: Vec<Vec<u16>> = characters.iter().map(|(units, _)| units.clone()).collect();
+        assert_eq!(units.len(), 9);
+        assert_eq!(units[7], "😀".encode_utf16().collect::<Vec<_>>(), "surrogate pair stays in one injection");
+        let gaps: Vec<u64> = characters.iter().map(|(_, gap)| *gap).collect();
+        let (short, long) = (TEXT_INPUT_GAP_MS, TEXT_BOUNDARY_GAP_MS);
+        assert_eq!(gaps, vec![short, short, long, long, short, short, long, long, short]);
+        assert!(text_characters("").is_empty());
     }
 }
