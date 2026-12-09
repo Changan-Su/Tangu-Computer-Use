@@ -200,7 +200,7 @@ const toolSpecs = (compact: boolean, panels = false): ToolSpec[] => [
     }, compact ? [] : ['stateId', 'actions']),
   },
   {
-    name: 'ensure_app', run: (args, tcx, pctx) => runEnsureApp(args, tcx, pctx), sideEffect: 'system', approval: 'command', nativeAppOnly: true, timeoutMs: 35_000,
+    name: 'ensure_app', run: (args, tcx, pctx) => runEnsureApp(args, tcx, pctx), sideEffect: 'system', approval: 'command', nativeAppOnly: true, timeoutMs: process.platform === 'win32' ? 60_000 : 35_000,
     description: 'Start here for a named Windows or Mac app. Resolve its localized name, find the running window without activation and return its first screenshot and actionable state. Use pixels for screenshot-only work. Cold launches follow the normal host tool permission tier. Windows launches may take focus and require foreground access. If several windows match, choose a returned root. Use this again to recover a stale window.',
     parameters: obj({
       app: S('Installed app name in the user’s language, or the exact installed executable or app bundle path'),
