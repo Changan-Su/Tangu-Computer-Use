@@ -172,10 +172,36 @@ fn drag_motion(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
 // Other controls get one paced SendInput per character, with a longer wait after
 // each boundary. That lowers the failure rate but cannot rule it out.
 // Surrogate pairs stay together.
+//
+// Posted messages can be processed ahead of SendInput events still queued for
+// the same thread, so a click or Ctrl+A that prepares the field must settle
+// before focus is sampled and characters are posted.
 #[cfg(any(windows, test))]
 const TEXT_INPUT_GAP_MS: u64 = 10;
 #[cfg(any(windows, test))]
 const TEXT_BOUNDARY_GAP_MS: u64 = 150;
+#[cfg(any(windows, test))]
+const INPUT_SETTLE_MS: u64 = 400;
+// The client gives an action 15 s by default; stop typing well before it
+// abandons the reply so nothing keeps arriving after a reported timeout.
+const COMMAND_BUDGET_MS: u64 = 12_000;
+#[cfg(any(windows, test))]
+const DEADLINE_MARGIN_MS: u64 = 1_000;
+
+static COMMAND_DEADLINE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+pub fn start_command() {
+    *COMMAND_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(COMMAND_BUDGET_MS));
+}
+
+#[cfg(any(windows, test))]
+fn command_deadline() -> std::time::Instant {
+    COMMAND_DEADLINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_millis(COMMAND_BUDGET_MS))
+}
 
 #[cfg(any(windows, test))]
 fn accepts_posted_chars(class: &str) -> bool {
@@ -200,20 +226,46 @@ fn text_characters(text: &str) -> Vec<(Vec<u16>, u64)> {
     characters
 }
 
+// Shrinks every gap by the same factor when the paced text would otherwise run
+// past the available time.
+#[cfg(any(windows, test))]
+fn fit_gaps(characters: &mut [(Vec<u16>, u64)], available_ms: u64) {
+    let total: u64 = characters.iter().map(|(_, gap)| *gap).sum();
+    if total > available_ms {
+        for (_, gap) in characters.iter_mut() {
+            *gap = *gap * available_ms / total;
+        }
+    }
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetClassNameW, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, PostMessageW,
-        SetCursorPos, GA_ROOT, GUITHREADINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, WM_CHAR,
+        SendMessageTimeoutW, SetCursorPos, GA_ROOT, GUITHREADINFO, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_CHAR, WM_NULL,
     };
 
+    static LAST_SEND_INPUT: Mutex<Option<Instant>> = Mutex::new(None);
+
     pub fn open_browser_location(hwnd: isize, url: &str) -> Result<(), ProtocolError> {
+        // Browser address bars are not Win32 edit controls, and this command has
+        // a 10 s client deadline, so the URL goes in one ordered batch.
         hotkey(hwnd, &[VK_CONTROL], VK_L)?;
-        send_text(hwnd, url)?;
+        let mut inputs = Vec::new();
+        for unit in url.encode_utf16() {
+            inputs.push(unicode(unit, false));
+            inputs.push(unicode(unit, true));
+        }
+        crate::window::require_foreground(hwnd)?;
+        if !inputs.is_empty() {
+            send(&inputs)?;
+        }
         crate::window::require_foreground(hwnd)?;
         send(&[key(VK_RETURN, false), key(VK_RETURN, true)])
     }
@@ -349,6 +401,7 @@ mod native {
     fn send(inputs: &[INPUT]) -> Result<(), ProtocolError> {
         let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent != 0 {
+            *LAST_SEND_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             crate::foreground::took_foreground();
         }
         if sent == inputs.len() as u32 {
@@ -513,8 +566,8 @@ mod native {
         send(&inputs)
     }
 
-    fn focused_text_control(hwnd: isize) -> Option<windows::Win32::Foundation::HWND> {
-        let root = windows::Win32::Foundation::HWND(hwnd as *mut _);
+    fn focused_control(hwnd: isize) -> Option<HWND> {
+        let root = HWND(hwnd as *mut _);
         let thread = unsafe { GetWindowThreadProcessId(root, None) };
         let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
         unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
@@ -522,9 +575,59 @@ mod native {
         if focus.is_invalid() || unsafe { GetAncestor(focus, GA_ROOT) } != root {
             return None;
         }
+        Some(focus)
+    }
+
+    fn focused_text_control(hwnd: isize) -> Option<HWND> {
+        let focus = focused_control(hwnd)?;
         let mut class = [0u16; 64];
         let len = unsafe { GetClassNameW(focus, &mut class) } as usize;
         accepts_posted_chars(&String::from_utf16_lossy(&class[..len])).then_some(focus)
+    }
+
+    fn stopped(sent: usize, total: usize, reason: &str, code: ErrorCode) -> ProtocolError {
+        ProtocolError::new(
+            format!("Text input stopped after {sent}/{total} characters because {reason}; observe it again."),
+            code,
+        )
+    }
+
+    // Lets SendInput events that prepared the field (click, Ctrl+A) reach the
+    // target before characters are posted past them, then waits for the target
+    // thread to answer a sent message so it is back in its message loop.
+    fn settle_queued_input(hwnd: isize) {
+        let last = *LAST_SEND_INPUT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(wait) = last.and_then(|at| Duration::from_millis(INPUT_SETTLE_MS).checked_sub(at.elapsed())) {
+            std::thread::sleep(wait);
+        }
+        unsafe {
+            SendMessageTimeoutW(HWND(hwnd as *mut _), WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1_000, None);
+        }
+    }
+
+    fn post_text(hwnd: isize, control: HWND, text: &str) -> Result<(), ProtocolError> {
+        let units = posted_char_units(text);
+        let total = units.len();
+        let deadline = command_deadline();
+        for (index, &unit) in units.iter().enumerate() {
+            if index > 0 && index % 1_000 == 0 {
+                std::thread::sleep(Duration::from_millis(20));
+                if focused_text_control(hwnd) != Some(control) {
+                    return Err(stopped(index, total, "the focused field changed", ErrorCode::ForegroundRequired));
+                }
+            }
+            // A full message queue (10,000 posts) rejects the post; wait for the
+            // control to drain it instead of dropping the rest of the text.
+            while unsafe { PostMessageW(control, WM_CHAR, WPARAM(unit as usize), LPARAM(1)) }.is_err() {
+                if Instant::now() >= deadline {
+                    return Err(stopped(index, total, "the target stopped accepting characters", ErrorCode::CaptureFailed));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        crate::foreground::took_foreground();
+        std::thread::sleep(Duration::from_millis(TEXT_BOUNDARY_GAP_MS));
+        Ok(())
     }
 
     fn send_text(hwnd: isize, text: &str) -> Result<&'static str, ProtocolError> {
@@ -532,34 +635,31 @@ mod native {
         if text.is_empty() {
             return Ok("none");
         }
+        settle_queued_input(hwnd);
+        crate::window::require_foreground(hwnd)?;
         if let Some(control) = focused_text_control(hwnd) {
-            for unit in posted_char_units(text) {
-                unsafe {
-                    PostMessageW(
-                        control,
-                        WM_CHAR,
-                        windows::Win32::Foundation::WPARAM(unit as usize),
-                        windows::Win32::Foundation::LPARAM(1),
-                    )
-                }
-                .map_err(input_failed)?;
-            }
-            crate::foreground::took_foreground();
-            std::thread::sleep(Duration::from_millis(TEXT_BOUNDARY_GAP_MS));
+            post_text(hwnd, control, text)?;
             return Ok("message");
         }
-        let characters = text_characters(text);
+        let field = focused_control(hwnd);
+        let deadline = command_deadline();
+        let mut characters = text_characters(text);
+        let available = deadline
+            .checked_duration_since(Instant::now())
+            .map_or(0, |left| left.as_millis() as u64)
+            .saturating_sub(DEADLINE_MARGIN_MS);
+        fit_gaps(&mut characters, available);
         for (index, (units, gap)) in characters.iter().enumerate() {
             if index > 0 {
-                crate::window::require_foreground(hwnd).map_err(|_| {
-                    ProtocolError::new(
-                        format!(
-                            "Text input stopped after {index}/{} characters because the target window lost focus; observe it again.",
-                            characters.len()
-                        ),
-                        ErrorCode::ForegroundRequired,
-                    )
-                })?;
+                let total = characters.len();
+                crate::window::require_foreground(hwnd)
+                    .map_err(|_| stopped(index, total, "the target window lost focus", ErrorCode::ForegroundRequired))?;
+                if focused_control(hwnd) != field {
+                    return Err(stopped(index, total, "the focused field changed", ErrorCode::ForegroundRequired));
+                }
+                if Instant::now() >= deadline {
+                    return Err(stopped(index, total, "it ran out of time", ErrorCode::CaptureFailed));
+                }
             }
             let mut inputs = Vec::with_capacity(units.len() * 2);
             for &unit in units {
@@ -788,5 +888,18 @@ mod tests {
     fn posted_characters_use_carriage_return_for_new_lines() {
         assert_eq!(posted_char_units("a\r\nb\nc"), "a\rb\rc".encode_utf16().collect::<Vec<_>>());
         assert_eq!(posted_char_units("😀").len(), 2);
+    }
+
+    #[test]
+    fn paced_text_fits_the_remaining_command_time() {
+        let mut characters = text_characters("a b c");
+        fit_gaps(&mut characters, 10_000);
+        assert_eq!(characters.iter().map(|(_, gap)| *gap).sum::<u64>(), 330, "short text keeps its pacing");
+        let mut characters = text_characters(&". ".repeat(100));
+        fit_gaps(&mut characters, 6_000);
+        assert!(characters.iter().map(|(_, gap)| *gap).sum::<u64>() <= 6_000);
+        let mut characters = text_characters("a.");
+        fit_gaps(&mut characters, 0);
+        assert!(characters.iter().all(|(_, gap)| *gap == 0));
     }
 }

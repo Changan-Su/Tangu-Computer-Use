@@ -260,6 +260,7 @@ fn handle_request(request: &Request) -> Response {
     // Tangu 新增:执行动作期间亮起跨进程标记,电脑历史据此给这段时间的事件打 origin:"agent"(见 agent_marker.rs)。
     let _agent = matches!(request.cmd.as_str(), "act" | "actChromeAddress" | "actBatch" | "focusWindow" | "openBrowserLocation")
         .then(windows_bridge::agent_marker::enter);
+    input::start_command();
     let result = match request.cmd.as_str() {
         "diagnostics" => Ok(diagnostics()),
         "getFrontmost" => Ok(json!({ "pid": window::foreground_pid() })),
