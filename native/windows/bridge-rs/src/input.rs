@@ -164,17 +164,30 @@ fn drag_motion(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     motion
 }
 
-// One injected character per SendInput call, paced. Windows 11 Notepad stalls
-// after a word boundary (whitespace or punctuation) and then drops the next
-// character or resolves queued VK_PACKETs to the newest one, repeating it.
-// Messaging the target to sync made this worse, and a uniform 35 ms gap still
-// dropped characters after boundaries. A short gap between letters plus a
-// longer one after each boundary kept every Notepad trial exact.
+// Windows 11 Notepad stalls after a word boundary (whitespace or punctuation)
+// and then resolves every queued VK_PACKET to the newest injected character, so
+// text typed through SendInput drops and repeats characters. Standard Win32 edit
+// controls take WM_CHAR posted to the focused control instead: the character
+// travels in the message and stays in order however long the stall lasts.
+// Other controls get one paced SendInput per character, with a longer wait after
+// each boundary. That lowers the failure rate but cannot rule it out.
 // Surrogate pairs stay together.
 #[cfg(any(windows, test))]
 const TEXT_INPUT_GAP_MS: u64 = 10;
 #[cfg(any(windows, test))]
 const TEXT_BOUNDARY_GAP_MS: u64 = 150;
+
+#[cfg(any(windows, test))]
+fn accepts_posted_chars(class: &str) -> bool {
+    let class = class.to_ascii_lowercase();
+    class == "edit" || class.starts_with("richedit")
+}
+
+// WM_CHAR uses a carriage return for Enter; a bare line feed is Ctrl+Enter.
+#[cfg(any(windows, test))]
+fn posted_char_units(text: &str) -> Vec<u16> {
+    text.replace("\r\n", "\r").replace('\n', "\r").encode_utf16().collect()
+}
 
 #[cfg(any(windows, test))]
 fn text_characters(text: &str) -> Vec<(Vec<u16>, u64)> {
@@ -193,8 +206,9 @@ mod native {
     use std::time::{Duration, Instant};
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, GetWindowThreadProcessId, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        GetAncestor, GetClassNameW, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, PostMessageW,
+        SetCursorPos, GA_ROOT, GUITHREADINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, WM_CHAR,
     };
 
     pub fn open_browser_location(hwnd: isize, url: &str) -> Result<(), ProtocolError> {
@@ -267,14 +281,18 @@ mod native {
                 ok("unknown", grounding, "hid")
             }
             "typeText" => {
-                send_text(
+                let route = send_text(
                     hwnd, request
                         .params
                         .get("text")
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                 )?;
-                ok("unknown", "coordinates", "hid")
+                Ok(json!({
+                    "outcome": "unknown",
+                    "performed": { "grounding": "coordinates", "delivery": "hid" },
+                    "evidence": { "textInput": route }
+                }))
             }
             "setText" => {
                 if let Some((x, y)) = point {
@@ -286,9 +304,9 @@ mod native {
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                send_text(hwnd, text)?;
+                let route = send_text(hwnd, text)?;
                 Ok(
-                    json!({ "outcome": "unknown", "performed": { "grounding": grounding, "delivery": "hid" }, "evidence": { "value": text } }),
+                    json!({ "outcome": "unknown", "performed": { "grounding": grounding, "delivery": "hid" }, "evidence": { "value": text, "textInput": route } }),
                 )
             }
             "keypress" => {
@@ -495,9 +513,42 @@ mod native {
         send(&inputs)
     }
 
-    fn send_text(hwnd: isize, text: &str) -> Result<(), ProtocolError> {
-        let characters = text_characters(text);
+    fn focused_text_control(hwnd: isize) -> Option<windows::Win32::Foundation::HWND> {
+        let root = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        let thread = unsafe { GetWindowThreadProcessId(root, None) };
+        let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+        let focus = info.hwndFocus;
+        if focus.is_invalid() || unsafe { GetAncestor(focus, GA_ROOT) } != root {
+            return None;
+        }
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(focus, &mut class) } as usize;
+        accepts_posted_chars(&String::from_utf16_lossy(&class[..len])).then_some(focus)
+    }
+
+    fn send_text(hwnd: isize, text: &str) -> Result<&'static str, ProtocolError> {
         crate::window::require_foreground(hwnd)?;
+        if text.is_empty() {
+            return Ok("none");
+        }
+        if let Some(control) = focused_text_control(hwnd) {
+            for unit in posted_char_units(text) {
+                unsafe {
+                    PostMessageW(
+                        control,
+                        WM_CHAR,
+                        windows::Win32::Foundation::WPARAM(unit as usize),
+                        windows::Win32::Foundation::LPARAM(1),
+                    )
+                }
+                .map_err(input_failed)?;
+            }
+            crate::foreground::took_foreground();
+            std::thread::sleep(Duration::from_millis(TEXT_BOUNDARY_GAP_MS));
+            return Ok("message");
+        }
+        let characters = text_characters(text);
         for (index, (units, gap)) in characters.iter().enumerate() {
             if index > 0 {
                 crate::window::require_foreground(hwnd).map_err(|_| {
@@ -518,7 +569,7 @@ mod native {
             send(&inputs)?;
             std::thread::sleep(Duration::from_millis(*gap));
         }
-        Ok(())
+        Ok("sendInput")
     }
 
     fn send_keys(hwnd: isize, keys: &[Value]) -> Result<(), ProtocolError> {
@@ -721,5 +772,21 @@ mod tests {
         let (short, long) = (TEXT_INPUT_GAP_MS, TEXT_BOUNDARY_GAP_MS);
         assert_eq!(gaps, vec![short, short, long, long, short, short, long, long, short]);
         assert!(text_characters("").is_empty());
+    }
+
+    #[test]
+    fn only_win32_edit_controls_take_posted_characters() {
+        for class in ["Edit", "RichEditD2DPT", "RICHEDIT50W", "RichEdit20W"] {
+            assert!(accepts_posted_chars(class), "{class}");
+        }
+        for class in ["Chrome_RenderWidgetHostHWND", "_WwG", "Windows.UI.Core.CoreWindow", "Scintilla", ""] {
+            assert!(!accepts_posted_chars(class), "{class}");
+        }
+    }
+
+    #[test]
+    fn posted_characters_use_carriage_return_for_new_lines() {
+        assert_eq!(posted_char_units("a\r\nb\nc"), "a\rb\rc".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(posted_char_units("😀").len(), 2);
     }
 }
