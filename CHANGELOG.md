@@ -8,12 +8,14 @@
 - Windows 上在 Chrome 地址栏打开网址时，先聚焦地址栏、输入完整网址，核对无误后只回车一次。
 - Windows 新增本机文字识别（读出窗口画面里的字）、实时画面、目标窗口高亮和指针标记；Jev 实验加速也能在 Windows 上开启。窗口停止响应时截图会限时返回，不再一直卡住。
 - Windows 上确认送达的输入和启动会记为这一轮的前台占用，支持它的桌面版本据此在任务结束后交还窗口，并提供 App Dock。
+- Windows 上往记事本等标准编辑框打字不再丢字或重复：字符直接投递给当前输入框。其他应用改为逐字输入，空格和标点后稍停一下；中途换了窗口或输入框、或者超出时限，会停下并说明已经输入了几个字。
 - Windows screenshots are no longer blank and no longer include another window covering the target. When a window cannot draw its own image, the helper uses Windows Graphics Capture; if that also fails, the call reports an error instead of returning the desktop pixels from the same area.
 - On Windows, discovery, screenshots and input stay on the same process and window. Input is refused when the screenshot is stale or the window has moved, and a batch stops as soon as another window takes the foreground, so text never lands in the wrong window. Double-click, releasing a drag and focusing a field before typing are fixed.
 - On Windows, ensure_app finds an open app by name without bringing it forward. An installed app that is not running is launched when foreground access is allowed. Windows on other virtual desktops can be captured and operated without switching desktops.
 - On Windows, opening a URL from Chrome's address bar focuses the address bar, types the full URL, checks it, and presses Return once.
 - Windows gains local text recognition for what is drawn in a window, the live view, a target-window highlight and pointer marker, and Jev experimental acceleration. Capturing a window that stops responding now returns within a time limit instead of hanging.
 - On Windows, confirmed input and launches are recorded as foreground use for the current turn. Desktop versions that support this use it to hand the window back when the task ends and to offer App Dock.
+- On Windows, typing into Notepad and other standard edit fields no longer drops or repeats characters: the characters go straight to the focused field. Other apps receive text one character at a time, with a short pause after spaces and punctuation. If the window or field changes, or time runs out, typing stops and reports how many characters were sent.
 
 ## 0.7.9 — 2026-12-03
 
