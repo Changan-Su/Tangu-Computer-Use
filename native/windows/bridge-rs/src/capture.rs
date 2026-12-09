@@ -108,10 +108,10 @@ fn screenshot_impl(
 
     let mut warnings: Vec<String> = Vec::new();
 
-    // 2. Check for minimized state.
-    let is_minimized = unsafe { IsIconic(hwnd).as_bool() };
-    if is_minimized {
-        warnings.push("window_minimized".to_owned());
+    // A minimized HWND can successfully paint a taskbar-sized placeholder.
+    // It has no valid content pixels for OCR or subsequent coordinate input.
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return Err(ProtocolError::new("The target is minimized. Restore the window to capture its content, or request the accessibility outline.", ErrorCode::CaptureFailed));
     }
 
     // 3. Get the window rect so we know capture dimensions.
@@ -155,14 +155,20 @@ fn screenshot_impl(
         ));
     }
 
-    let bits = match unsafe { print_window(hwnd, width, height) } {
+    let responsive = responds_to_messages(hwnd);
+    let (print, painted_in_time) = if responsive {
+        bounded_print(hwnd, width, height)
+    } else {
+        (None, false)
+    };
+    let bits = match print {
         Some(bits) if !looks_like_empty_print(&bits, width as usize, height as usize) => bits,
         // The compositor can distinguish a real solid window from a GDI paint
         // that returned success without drawing the application's content.
         _ => wgc::capture(hwnd, width, height)?,
     };
     let mut current = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut current) }.is_err()
+    if unsafe { IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut current).is_err() }
         || (
             current.left,
             current.top,
@@ -197,7 +203,7 @@ fn screenshot_impl(
     });
 
     // 5. Optionally extract UIA accessibility elements.
-    if include_elements {
+    if include_elements && painted_in_time && responds_to_messages(hwnd) {
         let elements = crate::uia::extract_elements(store, hwnd.0 as isize);
         if !elements.is_empty() {
             if let Some(obj) = result.as_object_mut() {
@@ -210,6 +216,49 @@ fn screenshot_impl(
 }
 
 /// Print into an HWND-local bitmap. Only a complete, successful read is usable.
+#[cfg(windows)]
+fn responds_to_messages(hwnd: HWND) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, WM_NULL,
+    };
+    unsafe {
+        SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 250, None).0 != 0
+    }
+}
+
+/// PrintWindow synchronously calls the target. A window can hang after a
+/// successful WM_NULL probe. Keep its GDI objects on the printing thread
+/// until it returns, and cap abandoned calls across all helper requests.
+#[cfg(windows)]
+fn bounded_print(hwnd: HWND, width: i32, height: i32) -> (Option<Vec<u8>>, bool) {
+    use std::collections::HashSet;
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::time::Duration;
+    static PRINTING: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    let slots = PRINTING.get_or_init(Default::default);
+    let id = hwnd.0 as isize;
+    {
+        let Ok(mut in_flight) = slots.lock() else { return (None, false) };
+        if in_flight.len() >= 4 || !in_flight.insert(id) { return (None, false); }
+    }
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::Builder::new().name("cu-window-print".into()).spawn(move || {
+        let pixels = unsafe { print_window(HWND(id as *mut _), width, height) };
+        if let Ok(mut in_flight) = slots.lock() { in_flight.remove(&id); }
+        let _ = tx.send(pixels);
+    });
+    if worker.is_err() {
+        if let Ok(mut in_flight) = slots.lock() { in_flight.remove(&id); }
+        return (None, false);
+    }
+    match rx.recv_timeout(Duration::from_millis(850)) {
+        Ok(frame) => (frame, true),
+        Err(_) => (None, false),
+    }
+}
+
 #[cfg(windows)]
 unsafe fn print_window(hwnd: HWND, width: i32, height: i32) -> Option<Vec<u8>> {
     let byte_count = (width as usize)

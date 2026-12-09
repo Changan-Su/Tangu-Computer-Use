@@ -15,7 +15,8 @@ export function inputWasSent(tool: string, result: string): boolean {
     if (tool === 'act_ui') {
       if (!first.startsWith('[execution] ')) return false;
       const s = JSON.parse(first.slice('[execution] '.length));
-      return !s.error && s.outcome !== 'didnt';
+      return !s.error && s.outcome !== 'didnt'
+        && !(Array.isArray(s.steps) && s.steps.every((step: { delivery?: string }) => step.delivery === 'none'));
     }
     const r = JSON.parse(first);
     return r.status !== 'preview' && r.preview !== true && Number(r.attemptedSteps) > 0;
@@ -30,8 +31,7 @@ export function inputWasSent(tool: string, result: string): boolean {
  * ponytail: run 记录只留最近 50 个;每个新 run 第一次动手都会重摆一次(画面已在 Desk 上也会重挂一下)。
  */
 export function presentLiveViewOnce(tool: string, tcx: ToolContext, result: string, platform: string = process.platform): string {
-  // 实时画面视图只有 macOS 有(Windows helper 是 stdio 子进程,桌面拿不到画面):别的平台摆上去只是一块报错
-  if (platform !== 'darwin' || !LIVE_VIEW_TOOLS.has(tool) || !tcx.presentDesk || !inputWasSent(tool, result)) return result;
+  if ((platform !== 'darwin' && platform !== 'win32') || !LIVE_VIEW_TOOLS.has(tool) || !tcx.presentDesk || !inputWasSent(tool, result)) return result;
   const run = tcx.runId || tcx.sessionId;
   if (!run || presentedRuns.includes(run)) return result;
   presentedRuns.push(run);

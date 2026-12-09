@@ -1,3 +1,6 @@
+import { beginWindowsView, endWindowsView, recordWindowsAction } from '../../../windowsLiveView.ts';
+import { currentOverlayRunId, withOverlayActExtras } from '../../../overlayState.ts';
+import { getComputerUseConfig } from '../../config.ts';
 import { parseLookResponse, type LookResponse } from "../../outline.ts";
 import { toBoolean, toFiniteNumber, toOptionalString } from "../coerce.ts";
 import type { ComputerUsePlatformBackend, FramePoints, HelperActResult, PlatformActRequest, PlatformApp, PlatformFocusWindowResult, PlatformFrontmostResult, PlatformObserveRequest, PlatformReadTextRequest, PlatformReadTextResponse, PlatformReadyState, PlatformRoot, PlatformRootKind, PlatformRootQuery, PlatformTarget, PlatformWaitForRequest, PlatformWaitForResponse } from "../types.ts";
@@ -83,8 +86,10 @@ function appsFromRoots(roots: PlatformRoot[]): PlatformApp[] {
 }
 
 function helperAction(request: PlatformActRequest): Record<string, unknown> {
-	if (!("focus" in request.target)) return { ...request };
-	return { ...request, target: request.target.focus, params: { ...request.params, preserveFocus: true } };
+	const action = "focus" in request.target
+		? { ...request, target: request.target.focus, params: { ...request.params, preserveFocus: true } }
+		: { ...request };
+	return withOverlayActExtras({ ...action, cursorOverlay: getComputerUseConfig().cursor_overlay });
 }
 
 const sampleClients = new WeakMap<AbortSignal, { client: WindowsHelperClient; closing?: Promise<void> }>();
@@ -134,34 +139,49 @@ async function ensureReady(_ctx: unknown, state: PlatformReadyState, signal?: Ab
 
 export const windowsBackend: ComputerUsePlatformBackend = {
 	name: "windows",
-	shutdown(): void { windowsHelper.dispose(); },
+	shutdown(): void { endWindowsView(); windowsHelper.dispose(); },
 	ensureReady,
 	async listApps(signal?: AbortSignal): Promise<PlatformApp[]> {
 		return appsFromRoots(parseRoots(await windowsHelper.command("listRoots", {}, { signal })));
 	},
 	async listRoots(query: PlatformRootQuery, signal?: AbortSignal): Promise<PlatformRoot[]> {
-		const roots = parseRoots(await windowsHelper.command("listRoots", Number.isFinite(query.pid) ? { pid: Math.trunc(query.pid!) } : {}, { signal }));
+		const roots = parseRoots(await windowsHelper.command("listRoots", {
+			...(Number.isFinite(query.pid) ? { pid: Math.trunc(query.pid!) } : {}),
+			...(query.includeAppNames ? { includeAppNames: true } : {}),
+		}, { signal }));
 		const title = query.title?.trim().toLowerCase();
 		return title ? roots.filter((root) => root.title.trim().toLowerCase().includes(title)) : roots;
 	},
-	async getFrontmost(signal?: AbortSignal): Promise<PlatformFrontmostResult> {
+	async getFrontmost(signal?: AbortSignal, requireExactWindow = false): Promise<PlatformFrontmostResult> {
 		const roots = parseRoots(await windowsHelper.command("listRoots", {}, { signal }));
-		const focused = roots.find((root) => root.isFocused) ?? roots[0];
+		const focused = roots.find((root) => root.isFocused) ?? (requireExactWindow ? undefined : roots[0]);
 		if (!focused?.pid) throw new Error("No frontmost window was available.");
 		return { appName: focused.appName ?? "Unknown", bundleId: focused.bundleId, pid: focused.pid, windowTitle: focused.title, windowId: focused.windowId, rootRef: focused.rootRef };
 	},
 	async focusWindow(target: PlatformTarget, signal?: AbortSignal): Promise<PlatformFocusWindowResult> {
-		return await windowsHelper.command<PlatformFocusWindowResult>("focusWindow", { ...target }, { signal });
+		return await windowsHelper.command<PlatformFocusWindowResult>("focusWindow", { ...target, runId: currentOverlayRunId() }, { signal });
 	},
 	async observe(request: PlatformObserveRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<LookResponse> {
 		if (request.sampleOnly) return sampleWindow(request, options?.signal, options?.timeoutMs);
-		return parseLookResponse(await windowsHelper.command("look", { ...request.target, baseLookId: request.baseLookId, maxDimension: request.maxDimension, readText: request.readText, scopeRef: request.scopeRef, includeImage: request.includeImage }, options));
+		const pendingView = !request.preserveLiveTarget && !request.scopeRef ? beginWindowsView(currentOverlayRunId()) : undefined;
+		const look = parseLookResponse(await windowsHelper.command("look", { ...request.target, baseLookId: request.baseLookId, maxDimension: request.maxDimension, readText: request.readText, scopeRef: request.scopeRef, includeImage: request.includeImage }, options));
+		pendingView?.(look.lookId, request.target.pid, look.window.windowId, look.image);
+		return look;
 	},
 	async act(request: PlatformActRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<HelperActResult> {
-		return await windowsHelper.command<HelperActResult>("act", helperAction(request), options);
+		// An older helper must report unsupported, never interpret an address
+		// step as an ordinary unfenced keyboard event.
+		const result = await windowsHelper.command<HelperActResult>(request.windowsAddress ? "actChromeAddress" : "act", helperAction(request), options);
+		recordWindowsAction(currentOverlayRunId(), request, result);
+		return result;
 	},
 	async actBatch(requests: PlatformActRequest[], options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<HelperActResult> {
-		return await windowsHelper.command<HelperActResult>("actBatch", { actions: requests.map(helperAction) }, options);
+		if (requests.some(request => request.windowsAddress)) throw new Error("Chrome address navigation needs one verified action per screenshot.");
+		const result = await windowsHelper.command<HelperActResult>("actBatch", { actions: requests.map(helperAction) }, options);
+		result.steps?.forEach((step, i) => {
+			if (requests[i]) recordWindowsAction(currentOverlayRunId(), requests[i], step);
+		});
+		return result;
 	},
 	async readText(args: PlatformReadTextRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<PlatformReadTextResponse> {
 		return await windowsHelper.command("uiaReadText", { ...args }, options);

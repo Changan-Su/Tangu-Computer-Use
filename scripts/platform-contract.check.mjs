@@ -27,7 +27,7 @@ if (!process.env.CU_CONTRACT_PLATFORM) {
   assert(!visible.some((t) => t.name === 'jev_ui'), 'Jev defaults off');
   stored.jev_enabled = true;
   const jev = listed().find((t) => t.name === 'jev_ui');
-  assert.equal(!!jev, platform === 'darwin', 'Jev experimental support is macOS-only');
+  assert.equal(!!jev, platform === 'darwin' || platform === 'win32', 'Jev supports native macOS and Windows windows');
   if (jev) {
     assert.equal(jev.capabilities.approval, 'command');
     assert.equal(jev.capabilities.concurrencyKey, 'computer-use');
@@ -35,6 +35,7 @@ if (!process.env.CU_CONTRACT_PLATFORM) {
   }
   stored.jev_enabled = false;
   assert(!listed().some((t) => t.name === 'jev_ui'), 'Jev disappears immediately when disabled');
+  assert.doesNotMatch(meta.promptSection({ execMode: 'host' }), /Jev experimental acceleration is enabled/);
   assert(meta.settings.fields.some((f) => f.key === 'jev_api_key' && f.secret === true), 'API key must use a masked settings field');
   assert(meta.settings.fields.some((f) => f.key === 'jev_api_url'), 'API endpoint must be configurable');
   // 「浏览器工具」关掉之后,这个进程里一次工具都还没调过也得立刻不列出来(以前要等调过一次才同步,而且同步了也会被冲掉)。
@@ -44,12 +45,13 @@ if (!process.env.CU_CONTRACT_PLATFORM) {
   assert(listed().some((t) => t.name === 'act_ui'), `${platform}: the setting only hides the browser tools`);
   delete stored.browser_use;
   for (const name of ['find_roots', 'observe_ui', 'search_ui', 'expand_ui', 'inspect_ui', 'act_ui']) assert(visible.some((t) => t.name === name), `${platform}: missing ${name}`);
-  assert.equal(visible.some((t) => t.name === 'ensure_app'), platform === 'darwin');
+  assert.equal(visible.some((t) => t.name === 'ensure_app'), platform === 'darwin' || platform === 'win32');
   const prompt = meta.promptSection({ execMode: 'host' });
   assert.match(prompt, /already available|directly callable/i);
-  if (platform !== 'darwin') assert.doesNotMatch(prompt, /call ensure_app first/);
+  if (platform === 'win32') assert.match(prompt, /On Windows start a named desktop task with ensure_app/);
+  if (platform === 'linux') assert.doesNotMatch(prompt, /call ensure_app first/);
   const skill = readFileSync(new URL('../skills/computer-use/SKILL.md', import.meta.url), 'utf8');
-  assert.match(skill, /macOS only/);
+  assert.match(skill, /ensure_app` \(macOS and Windows\)/);
   assert.match(skill, /Windows.*Linux/);
   console.log(`${platform}: Computer Use tool and prompt contract passed`);
 }

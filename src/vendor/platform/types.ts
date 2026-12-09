@@ -38,6 +38,7 @@ export interface PlatformReadyState {
 export interface PlatformRootQuery {
 	pid?: number;
 	title?: string;
+	includeAppNames?: boolean;
 }
 
 export interface PlatformApp {
@@ -96,6 +97,7 @@ export interface PlatformFocusWindowResult {
 export interface HelperActPerformed {
 	inputDispatch?: "none" | "unknown";
 	verification?: string;
+	semanticAction?: "edit_selection";
 	grounding?: "description" | "coordinates" | "keyboard-events";
 	/** `ax` means the platform accessibility API (AX on macOS, UIA on Windows). */
 	delivery?: "ax" | NativeInputDelivery;
@@ -112,6 +114,7 @@ export interface HelperActPerformed {
 }
 
 export interface PlatformRootDelta {
+	windowId?: number;
 	change: "appeared" | "closed" | "focused";
 	kind: string;
 	ref?: string;
@@ -165,6 +168,7 @@ export interface PlatformActRequestBase {
 	expectedWindowId?: number;
 	/** A standalone text insertion may compare its observed window before using its caret. */
 	verifyTextScreenshot?: boolean;
+	windowsAddress?: boolean;
 	/** Only send the recovered physical click if this exact window still holds the focus and point. */
 	recoveredWindow?: number;
 	lookId: string;

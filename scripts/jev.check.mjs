@@ -3,7 +3,8 @@ import { build } from 'esbuild';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { deflateSync } from 'node:zlib';
+import { PNG } from 'pngjs';
+import { decode as decodeJpeg, encode as encodeJpeg } from 'jpeg-js';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outfile = path.join(root, 'tangu-plugins/computer-use/dist/jev-check.mjs');
 await build({ stdin: { contents: 'export * from "./src/jev.ts"; export * from "./src/jevRun.ts"; export {render} from "./src/tools.ts"; export {expectCannotMatch, formatWindowLine} from "./src/vendor/bridge.ts"; export {parseLookResponse} from "./src/vendor/outline.ts";', resolveDir: root }, outfile, bundle: true, platform: 'node', format: 'esm', target: 'node20', alias: { '@earendil-works/pi-coding-agent': path.join(root, 'src/pi-compat.ts') }, banner: { js: 'import {createRequire} from "node:module";const require=createRequire(import.meta.url);' } });
@@ -15,6 +16,7 @@ const tree = node('@e0', 'Fixture', { canPress: false, children: [node('@e1', 'N
 const choice = (ref = '@e1', confidence = 0.99) => ({ model: j.JEV_MODEL, answers: { target: { type: 'choice', choice: ref, confidence } }, usage: { input_tokens: 100 } });
 const box = (visible = .99, confidence = .99) => ({ model: j.JEV_MODEL, answers: { visible: { type: 'noul', noul: visible }, target: { type: 'box', confidence, box: { left: .1, right: .3, top: .2, bottom: .4 } } } });
 const step = { action: 'click', target: 'Next' };
+const wheelUnits = pixels => process.platform === 'win32' ? Math.sign(pixels) : pixels;
 const image = { data: 'unused', width: 1000, height: 500, sourceWidth: 2000, sourceHeight: 1000, contentWidth: 1000, contentHeight: 500, left: 0, top: 0 };
 const ctx = { cwd: root, hasUI: false, ui: { notify() {} }, sessionManager: { getBranch: () => [] } };
 const originals = { ...j.jevRuntime };
@@ -183,14 +185,19 @@ try {
     for (const url of ['ftp://example.com', 'http://example.com', 'https://secret@example.com', 'https://example.com/?key=secret', 'bad-secret']) assert.throws(() => j.readJevConnection({ jev_api_key: 'k', jev_api_url: url }), e => !e.message.includes('secret'));
     for (const key of ['', 'bad secret', 'k'.repeat(4097)]) assert.throws(() => j.readJevConnection({ jev_api_key: key }));
   });
-  if (process.platform === 'darwin') await test('real sips resize/padding maps back to original screenshot', async () => {
-    // Valid deterministic PNG; no image-generation service or external fixtures needed.
-    const crc = b => { let c = 0xffffffff; for (const v of b) { c ^= v; for (let k=0;k<8;k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)); } return (c ^ 0xffffffff) >>> 0; };
-    const chunk = (kind, b) => { const name = Buffer.from(kind), len = Buffer.alloc(4), sum = Buffer.alloc(4); len.writeUInt32BE(b.length); sum.writeUInt32BE(crc(Buffer.concat([name,b]))); return Buffer.concat([len,name,b,sum]); };
-    const png = (w,h) => { const head=Buffer.alloc(13);head.writeUInt32BE(w);head.writeUInt32BE(h,4);head[8]=8;head[9]=2; return Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',head),chunk('IDAT',deflateSync(Buffer.alloc((w*3+1)*h,0))),chunk('IEND',Buffer.alloc(0))]).toString('base64'); };
-    for (const [width,height] of [[1600,900],[300,100]]) {
-      const p = await originals.prepare({ width,height,data:png(width,height),mimeType:'image/png' });
+  await test('real image resize and padding map back to the original screenshot', async () => {
+    for (const mimeType of ['image/png', 'image/jpeg']) for (const [width,height] of [[1600,900],[300,100]]) {
+      const source = new PNG({ width, height });
+      source.data.fill(Buffer.from([29, 169, 239, 255]));
+      const data = mimeType === 'image/png' ? PNG.sync.write(source) : encodeJpeg(source, 88).data;
+      const p = await originals.prepare({ width,height,data:data.toString('base64'),mimeType });
       assert(p.width <= 1568 && p.height <= 1568 && p.width*p.height >= 78400);
+      assert.equal(p.mimeType, mimeType);
+      const output = (mimeType === 'image/png' ? PNG.sync.read : decodeJpeg)(Buffer.from(p.data, 'base64'));
+      assert.deepEqual([output.width, output.height], [p.width, p.height]);
+      const at = (p.top + Math.floor(p.contentHeight / 2)) * p.width + p.left + Math.floor(p.contentWidth / 2);
+      assert([29, 169, 239, 255].every((channel, i) => Math.abs(output.data[at * 4 + i] - channel) <= 4));
+      if (p.top > 0) assert.deepEqual([...output.data.subarray(0, 4)], [255, 255, 255, 255]);
       const r=box();r.answers.target.box={left:p.left/p.width,right:(p.left+p.contentWidth)/p.width,top:p.top/p.height,bottom:(p.top+p.contentHeight)/p.height};
       const point=j.visionSelection(r,p,.85).point;
       assert(Math.abs(point.x-width/2)<.001 && Math.abs(point.y-height/2)<.001);
@@ -336,21 +343,21 @@ try {
     const locate = j.visionRequest(image, scrollStep);
     assert.match(locate.questions.target.instructions, /scrollable list or panel/);
   });
-  await test('scroll: three quarters of the list per wheel at its centre, until checked on every new frame', async () => {
+  await test('scroll: platform wheel increment at the list centre, until checked on every new frame', async () => {
     reset(); scrolling({ seenAt: 3 });
     let r = await run({ steps: [scrollStep, { action: 'double_click', target: 'the row titled Blue Skies', expect: 'Blue Skies is playing' }] });
     assert.equal(r.report.status, 'completed', JSON.stringify(r.report));
     const wheel = acts().filter(c => c.actions[0].action === 'scroll').map(c => c.actions[0]);
-    assert.equal(wheel.length, 3); assert.deepEqual(wheel[0], { action: 'scroll', x: 200, y: 250, scrollY: 300 });
+    assert.equal(wheel.length, 3); assert.deepEqual(wheel[0], { action: 'scroll', x: 200, y: 250, scrollY: wheelUnits(300) });
     assert.deepEqual(acts().slice(0, 3).map(c => c.stateId), ['s1', 's2', 's3'], 'each scroll goes out on the latest observation');
     assert.deepEqual([r.report.steps[0].scrolls, r.report.steps[0].stopReason, r.report.steps[0].confirmedBy], [3, 'until_seen', 'visual']);
     assert.deepEqual(calls.filter(c => typeof c === 'string' && c.startsWith('look')), ['look:1', 'look:2', 'look:2', 'look:2', 'look:2'], 'later frames are compared with the one before (the fifth is the double_click expect)');
     assert.equal(r.report.steps[1].observation, 'reused_from_previous_check');
     reset(); scrolling({ seenAt: 1 });
     r = await run({ steps: [{ ...scrollStep, direction: 'up' }] });
-    assert.equal(acts()[0].actions[0].scrollY, -300);
+    assert.equal(acts()[0].actions[0].scrollY, wheelUnits(-300));
     // A box that is only a row tall still moves a tenth of the window, so the scrolls cover real ground.
-    assert.equal(j.scrollAction({ point: { x: 1, y: 2 }, box: { top: .5, bottom: .52 } }, 500, 'down').scrollY, 50);
+    assert.equal(j.scrollAction({ point: { x: 1, y: 2 }, box: { top: .5, bottom: .52 } }, 500, 'down').scrollY, wheelUnits(50));
   });
   await test('scroll: never seen stops at maxScrolls (default 12, or what the step asks); later steps are not attempted', async () => {
     reset(); scrolling();
@@ -463,13 +470,13 @@ try {
         const top = rowTop - offset;
         return verdict(top >= 0 && top + rowHeight <= H ? .95 : .05, top < H && top + rowHeight > 0 ? .9 : .05);
       };
-      j.jevRuntime.act = async (stateId, actions) => { calls.push({ stateId, actions }); offset += actions[0].scrollY; return { content: [], details: { capture: { stateId: `after-${stateId}` }, execution: { outcome: 'unknown' } } }; };
+      j.jevRuntime.act = async (stateId, actions) => { calls.push({ stateId, actions }); offset += actions[0].scrollY * (process.platform === 'win32' ? 90 : 1); return { content: [], details: { capture: { stateId: `after-${stateId}` }, execution: { outcome: 'unknown' } } }; };
       const r = await run({ steps: [{ ...scrollStep, maxScrolls: 30 }] });
       assert.equal(r.report.steps[0].stopReason, 'until_seen', `row at ${rowTop}: ${JSON.stringify(r.report.steps[0])}`);
     }
     // Without the short wheel the row at 290 would go from clipped at the bottom (290–410) to clipped at the top (−10–110).
     const list = { point: { x: 1, y: 2 }, box: { top: .1, bottom: .9 } };
-    assert.equal(j.scrollAction(list, 500, 'down').scrollY, 300); assert.equal(j.scrollAction(list, 500, 'down', true).scrollY, 120);
+    assert.equal(j.scrollAction(list, 500, 'down').scrollY, wheelUnits(300)); assert.equal(j.scrollAction(list, 500, 'down', true).scrollY, wheelUnits(120));
     assert.equal(j.untilRequest(image, scrollStep).state.item, 'the row titled Blue Skies');
     assert.match(j.untilRequest(image, scrollStep).questions.done.instructions, /Does state.after show the result described in state.expected/, 'the fully-in-view check is the live-tested expect check');
   });

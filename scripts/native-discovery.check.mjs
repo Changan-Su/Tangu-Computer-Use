@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+if (process.platform === 'win32') await import('./windows-app-discovery.check.mjs');
 if (process.platform !== 'darwin') process.exit(0);
 const dir = mkdtempSync(path.join(tmpdir(), 'cu-native-discovery-'));
 try {

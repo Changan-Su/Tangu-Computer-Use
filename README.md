@@ -85,7 +85,7 @@ Dependabot 提 PR 升级内置版本。首个版本需按上面两条命令人�
 
 ## Tools
 
-### Jev experimental acceleration / Jev 实验加速（macOS）
+### Jev experimental acceleration / Jev 实验加速（macOS 和 Windows）
 
 **Where:** Settings → **Computer Use** (AI group, right after Browser control). Searching settings for
 "Jev" lands there too. Enable **Jev experimental acceleration** and enter the
@@ -176,6 +176,7 @@ Ask: **“Use Jev: open the daily recommendations and play the third song. Repor
 
 **Checks / 台架**
 - `npm run check:jev` — API, geometry, verification, cancellation and progress against fixture responses.
+- `node scripts/windows-jev.check.mjs` — after building the plugin, exercise the registered Windows tool with a synthetic window and a loopback endpoint.
 - `PI_COMPUTER_USE_HELPER_APP_PATH=<authorized.app> PI_CU_SOCKET_PATH=<isolated.sock> node scripts/jev-native.check.mjs`
   — real macOS capture/input against a local HTTP oracle, without replacing the installed helper.
   `JEV_SETTINGS_FILE=<Forsion config.json>` opts into the configured real API (only synthetic fixture
@@ -226,15 +227,15 @@ ASCII punctuation in its output is folded to half-width so it matches accessibil
 
 ## Seeing what the agent is doing
 
-- **Edge glow** — the window currently being acted on gets a glowing border drawn by the native helper
+- **Edge glow on macOS** — the window currently being acted on gets a glowing border drawn by the native helper
   (click-through, never takes focus, follows the window as it moves). The glow and the agent cursor sit
   on the target's window level, ordered just above the window the input lands on, so a window in front of
   the target covers them as well: background work never draws over the user's foreground app. Off switch: the *操作可视化*
   setting, same one that controls the agent cursor.
 - **Live view** — `plugin:tangu-computer-use:live` shows that window's picture, polled ~8fps from the
   helper's background capture. The plugin puts it on the **Agent Desk** itself after the first successful
-  `act_ui` / `jev_ui` of a run (`ctx.presentDesk`, once per run), so the user watches instead of guessing. macOS only for now — the Windows
-  helper is a stdio child process with no server for the desktop to talk to.
+  `act_ui` / `jev_ui` of a run (`ctx.presentDesk`, once per run). On Windows the view reads the
+  observed window through the local engine and its running helper. It stops when the run ends.
 
 ## When to use it vs. browser tools
 

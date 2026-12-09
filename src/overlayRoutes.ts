@@ -8,6 +8,7 @@
  */
 import type { ScopedPluginRouter, TanguPluginContext } from '@forsion/tangu-agent';
 import { parseOverlayStyleBody, sendOverlayTurnEnd, setOverlayStyle } from './overlayState.ts';
+import { windowsLiveFrame } from './windowsLiveView.ts';
 
 export interface RouteReply { status: number; body: Record<string, unknown> }
 
@@ -28,6 +29,12 @@ export async function handleOverlayTurn(body: unknown, send: (runId: string | un
 }
 
 export function mountOverlayRoutes(router: ScopedPluginRouter, deps: { send?: (runId: string | undefined) => Promise<boolean> } = {}): void {
+  if (process.platform === 'win32') {
+    router.post('/live-window', async (req, res) => {
+      const body = req?.body ?? {};
+      res.status(200).json(await windowsLiveFrame({ image: body.image !== false, maxDimension: body.maxDimension, sinceFrame: body.sinceFrame }));
+    });
+  }
   router.post('/overlay-style', (req, res) => {
     const reply = handleOverlayStyle(req?.body);
     res.status(reply.status).json(reply.body);

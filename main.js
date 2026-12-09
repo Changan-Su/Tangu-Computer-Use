@@ -40,7 +40,7 @@ const HIDDEN_TICK_MS = 6000
 // ⚠️加一条就两边都加:check.mjs 钉着键集一致、英文里没有汉字、{占位符} 两边逐字一致。
 const MSG = {
   zh: {
-    'err.unsupported_platform': '实时画面目前只有 macOS 支持(Windows 的 helper 是子进程,桌面端够不着)。',
+    'err.unsupported_platform': '实时画面需要支持此功能的 Windows 或 macOS 桌面客户端。',
     'err.helper_not_running': '还没有窗口正在被操控。让 agent 用 computer use 的工具动一下,画面就会出现。',
     'err.unsupported_helper': '本机的 Computer Use helper 还是旧版,不认识实时画面(边缘光效同样不会出现——两者在同一个二进制里)。让 agent 用一次 computer use 的工具,它会自动把 helper 更新到随包的版本;更新后 macOS 可能要求重新授权「辅助功能」与「屏幕录制」。',
     'err.capture_timeout': '截取窗口画面超时了,下一帧会重试。',
@@ -139,7 +139,7 @@ const MSG = {
     'tl.v.act.run': '操作', 'tl.v.act.done': '完成这些操作', 'tl.v.act.err': '完成这些操作',
   },
   en: {
-    'err.unsupported_platform': "The live view is macOS only for now (on Windows the helper is a child process the desktop app can't reach).",
+    'err.unsupported_platform': 'Live view requires a supported Windows or macOS desktop client.',
     'err.helper_not_running': 'No window is being controlled yet. The picture appears once the agent uses a computer use tool.',
     'err.unsupported_helper': "The Computer Use helper on this Mac is an older version without the live view (the edge glow won't appear either, as both live in the same binary). Have the agent use a computer use tool once and it updates the helper to the bundled version; macOS may then ask you to allow Accessibility and Screen Recording again.",
     'err.capture_timeout': 'Capturing the window timed out. The next frame will retry.',
@@ -1873,7 +1873,10 @@ ctx.registerView({
       if (stopped) return
       if (inFlight) return schedule(TICK_MS)
       if (btnPip && Date.now() - pipCheckedAt > 3000) refreshPip()
-      const api = globalThis.window && window.tangu && window.tangu.computerUseLiveView
+      const host = globalThis.window && window.tangu
+      const api = host && host.platform === 'win32' && typeof ctx.tangu?.request === 'function'
+        ? opts => ctx.tangu.request(ENGINE_ID, '/live-window', { method: 'POST', body: opts })
+        : host && host.computerUseLiveView
       if (!api) {
         showMessage(tr('msg.needDesktop'), tr('msg.needDesktopDetail'))
         dot.className = 'cu-live-dot idle'
@@ -1918,9 +1921,10 @@ ctx.registerView({
       // 换了个窗口就回到默认比例:上一个窗口的取景框套在新窗口上毫无意义(还可能停在一片空白上)
       const switchedWindow = Boolean(frame.windowId) && frame.windowId !== shownWindowId
       if (switchedWindow) { shownWindowId = frame.windowId; shownFrameSeq = null }
-      if (frame.jpegBase64) {
+      if (frame.jpegBase64 || frame.pngBase64) {
         shownFrameSeq = frame.frameSeq || null
-        showImage(`data:image/jpeg;base64,${frame.jpegBase64}`, frame.width, frame.height, switchedWindow)
+        const image = frame.pngBase64 ? `data:image/png;base64,${frame.pngBase64}` : `data:image/jpeg;base64,${frame.jpegBase64}`
+        showImage(image, frame.width, frame.height, switchedWindow)
       }
       // helper 说"和你上次看到的那一帧一样":静止的窗口本来就该长这样,保留现有画面,只刷标题与时间。
       else if (frame.unchanged) { /* 画面没变 */ }
@@ -1955,9 +1959,9 @@ ctx.registerView({
 
 // ── 侧边拼接:把一扇对话面板贴在某个 App 窗口旁边,拖动 / 移动 / 缩放都像一个窗口 ──────────────
 // 面板、跟随、读划线都在宿主(electron/appDock.ts,经本包 helper 的 dockProbe / selection 命令);这里只是入口。
-// 面板打开后先列出屏上的窗口让用户挑,所以命令本身不带目标。老宿主没有这条 IPC、或不是 macOS(跟随靠 helper 的
-// CGWindowList / AX,宿主那边直接回 unsupported_platform)→ 不注册,免得给出一个点了没反应的命令。
-const dockOpen = globalThis.window && window.tangu && window.tangu.platform === 'darwin' && window.tangu.appDockOpen
+// 面板先列候选。旧版 macOS 宿主可用原 IPC，Windows 宿主需显式声明支持。
+const dockHost = globalThis.window?.tangu
+const dockOpen = (dockHost?.appDockSupported === true || dockHost?.platform === 'darwin') && dockHost?.appDockOpen
 if (dockOpen) {
   const en = () => (ctx.getLocale ? ctx.getLocale() : 'zh') === 'en'
   ctx.registerCommand({

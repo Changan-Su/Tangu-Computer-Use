@@ -89,19 +89,19 @@ pub fn response_with_delta(mut response: Value, source: &str, delta: Vec<Value>)
     response
 }
 
-pub fn open_browser_location(url: &str) -> Result<(), ProtocolError> {
+pub fn open_browser_location(hwnd: isize, url: &str) -> Result<(), ProtocolError> {
     #[cfg(not(windows))]
     {
-        let _ = url;
+        let _ = (hwnd, url);
         Ok(())
     }
     #[cfg(windows)]
     {
-        native::open_browser_location(url)
+        native::open_browser_location(hwnd, url)
     }
 }
 
-pub fn act(args: &Value) -> Result<Value, ProtocolError> {
+pub fn act(args: &Value, hwnd: isize) -> Result<Value, ProtocolError> {
     let request = parse_act_request(args)?;
     let grounding = args
         .get("resolvedPoint")
@@ -129,7 +129,7 @@ pub fn act(args: &Value) -> Result<Value, ProtocolError> {
 
     #[cfg(windows)]
     {
-        native::act(&request, args, grounding)
+        native::act(&request, args, grounding, hwnd)
     }
 }
 
@@ -170,13 +170,14 @@ mod native {
     use std::time::{Duration, Instant};
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        GetSystemMetrics, GetWindowThreadProcessId, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
 
-    pub fn open_browser_location(url: &str) -> Result<(), ProtocolError> {
-        hotkey(&[VK_CONTROL], VK_L)?;
-        send_text(url)?;
+    pub fn open_browser_location(hwnd: isize, url: &str) -> Result<(), ProtocolError> {
+        hotkey(hwnd, &[VK_CONTROL], VK_L)?;
+        send_text(hwnd, url)?;
+        crate::window::require_foreground(hwnd)?;
         send(&[key(VK_RETURN, false), key(VK_RETURN, true)])
     }
 
@@ -184,25 +185,29 @@ mod native {
         request: &ParsedActRequest,
         args: &Value,
         grounding: &str,
+        hwnd: isize,
     ) -> Result<Value, ProtocolError> {
         let point = args.get("resolvedPoint").and_then(point_value);
         match request.action.as_str() {
             "press" | "click" => {
                 let (x, y) = point.ok_or_else(|| invalid("click requires resolvedPoint"))?;
                 click(
-                    x,
+                    hwnd, x,
                     y,
                     request
                         .params
                         .get("button")
                         .and_then(Value::as_str)
                         .unwrap_or("left"),
+                    request.params.get("clickCount").and_then(Value::as_u64).unwrap_or(1).clamp(1, 3),
                 )?;
                 ok("unknown", grounding, "hid")
             }
             "moveMouse" => {
                 let (x, y) = point.ok_or_else(|| invalid("moveMouse requires resolvedPoint"))?;
+                crate::window::require_pointer_target(hwnd, x, y)?;
                 unsafe { SetCursorPos(x, y) }.map_err(input_failed)?;
+                crate::foreground::took_foreground();
                 ok("unknown", "coordinates", "hid")
             }
             "drag" => {
@@ -214,7 +219,7 @@ mod native {
                     .iter()
                     .map(point_value_required)
                     .collect::<Result<Vec<_>, _>>()?;
-                let uncertain = drag(&points)?;
+                let uncertain = drag(hwnd, &points)?;
                 let mut response = ok("unknown", "coordinates", "hid")?;
                 if let Some(error) = uncertain {
                     response["evidence"]["reason"] = json!(error.message);
@@ -234,12 +239,13 @@ mod native {
                     .get("scrollX")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
+                crate::window::require_pointer_target(hwnd, x, y)?;
                 scroll(x, y, dx, dy)?;
                 ok("unknown", grounding, "hid")
             }
             "typeText" => {
                 send_text(
-                    request
+                    hwnd, request
                         .params
                         .get("text")
                         .and_then(Value::as_str)
@@ -249,15 +255,15 @@ mod native {
             }
             "setText" => {
                 if let Some((x, y)) = point {
-                    click(x, y, "left")?;
+                    click(hwnd, x, y, "left", 1)?;
                 }
-                hotkey(&[VK_CONTROL], VK_A)?;
+                hotkey(hwnd, &[VK_CONTROL], VK_A)?;
                 let text = request
                     .params
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                send_text(text)?;
+                send_text(hwnd, text)?;
                 Ok(
                     json!({ "outcome": "unknown", "performed": { "grounding": grounding, "delivery": "hid" }, "evidence": { "value": text } }),
                 )
@@ -268,7 +274,7 @@ mod native {
                     .get("keys")
                     .and_then(Value::as_array)
                     .ok_or_else(|| invalid("keypress requires keys"))?;
-                send_keys(keys)?;
+                send_keys(hwnd, keys)?;
                 ok("unknown", "coordinates", "hid")
             }
             other => Err(ProtocolError::new(
@@ -301,6 +307,9 @@ mod native {
 
     fn send(inputs: &[INPUT]) -> Result<(), ProtocolError> {
         let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent != 0 {
+            crate::foreground::took_foreground();
+        }
         if sent == inputs.len() as u32 {
             Ok(())
         } else {
@@ -359,17 +368,30 @@ mod native {
         }
     }
 
-    fn click(x: i32, y: i32, button: &str) -> Result<(), ProtocolError> {
+    fn click(hwnd: isize, x: i32, y: i32, button: &str, count: u64) -> Result<(), ProtocolError> {
+        crate::window::require_pointer_target(hwnd, x, y)?;
         unsafe { SetCursorPos(x, y) }.map_err(input_failed)?;
         let (down, up) = match button {
             "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
             "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         };
-        send(&[mouse(down, 0), mouse(up, 0)])
+        for index in 0..count {
+            crate::window::require_pointer_target(hwnd, x, y)?;
+            if index > 0 {
+                let mut cursor = windows::Win32::Foundation::POINT::default();
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor) }
+                    .map_err(input_failed)?;
+                if (cursor.x, cursor.y) != (x, y) {
+                    return Err(input_failed("The pointer moved during the click sequence"));
+                }
+            }
+            send(&[mouse(down, 0), mouse(up, 0)])?;
+        }
+        Ok(())
     }
 
-    fn drag(points: &[(i32, i32)]) -> Result<Option<ProtocolError>, ProtocolError> {
+    fn drag(hwnd: isize, points: &[(i32, i32)]) -> Result<Option<ProtocolError>, ProtocolError> {
         if points.len() < 2 {
             return Err(invalid("drag requires at least two points"));
         }
@@ -399,7 +421,9 @@ mod native {
                 },
             }])
         };
+        crate::window::require_pointer_target(hwnd, points[0].0, points[0].1)?;
         move_to(points[0])?;
+        crate::window::require_pointer_target(hwnd, points[0].0, points[0].1)?;
         send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
         let moved = (|| {
             std::thread::sleep(Duration::from_millis(40));
@@ -411,6 +435,7 @@ mod native {
                 if let Some(wait) = due.checked_sub(started.elapsed()) {
                     std::thread::sleep(wait);
                 }
+                crate::window::require_foreground(hwnd)?;
                 move_to(point)?;
             }
             std::thread::sleep(Duration::from_millis(40));
@@ -447,45 +472,89 @@ mod native {
         send(&inputs)
     }
 
-    fn send_text(text: &str) -> Result<(), ProtocolError> {
+    fn send_text(hwnd: isize, text: &str) -> Result<(), ProtocolError> {
         let mut inputs = Vec::new();
         for unit in text.encode_utf16() {
             inputs.push(unicode(unit, false));
             inputs.push(unicode(unit, true));
         }
+        crate::window::require_foreground(hwnd)?;
+        if inputs.is_empty() {
+            return Ok(());
+        }
         send(&inputs)
     }
 
-    fn send_keys(keys: &[Value]) -> Result<(), ProtocolError> {
-        let names = keys.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+    fn send_keys(hwnd: isize, keys: &[Value]) -> Result<(), ProtocolError> {
+        let names = keys
+            .iter()
+            .map(|value| value.as_str().ok_or_else(|| invalid("Expected a key name")))
+            .collect::<Result<Vec<_>, _>>()?;
         if names.is_empty() {
             return Err(invalid("keypress requires at least one key"));
         }
-        let vks = names
-            .iter()
-            .map(|name| vk_for(name).ok_or_else(|| invalid(format!("Unsupported key '{name}'"))))
-            .collect::<Result<Vec<_>, _>>()?;
-        for vk in &vks[..vks.len().saturating_sub(1)] {
-            send(&[key(*vk, false)])?;
+        let grouped = if names.len() > 1 && names[..names.len() - 1].iter().all(|name| modifier(name).is_some()) {
+            vec![names]
+        } else {
+            names.iter().map(|&name| {
+                if name == "+" {
+                    vec![name]
+                } else {
+                    name.split('+').map(str::trim).collect()
+                }
+            }).collect()
+        };
+
+        // Resolve the entire sequence against the target's keyboard layout before sending anything.
+        let thread = unsafe { GetWindowThreadProcessId(windows::Win32::Foundation::HWND(hwnd as *mut _), None) };
+        let layout = unsafe { GetKeyboardLayout(thread) };
+        let mut chords = Vec::new();
+        for parts in grouped {
+            let (last, names) = parts.split_last().ok_or_else(|| invalid("Missing key"))?;
+            let mut mods = names.iter()
+                .map(|name| modifier(name).ok_or_else(|| invalid(format!("Unknown modifier '{name}'"))))
+                .collect::<Result<Vec<_>, _>>()?;
+            let vk = if let Some(key) = vk_for(last) {
+                key
+            } else {
+                let mut units = last.encode_utf16();
+                let key = units.next().filter(|_| units.next().is_none())
+                    .map(|unit| unsafe { VkKeyScanExW(unit, layout) })
+                    .filter(|key| *key >= 0 && key & !0x7ff == 0)
+                    .ok_or_else(|| invalid(format!("Unsupported key '{last}'")))?;
+                for (mask, modifier) in [(0x100, VK_SHIFT), (0x200, VK_CONTROL), (0x400, VK_MENU)] {
+                    if key & mask != 0 && !mods.contains(&modifier) {
+                        mods.push(modifier);
+                    }
+                }
+                VIRTUAL_KEY((key & 0xff) as u16)
+            };
+            chords.push((mods, vk));
         }
-        if let Some(last) = vks.last() {
-            send(&[key(*last, false), key(*last, true)])?;
-        }
-        for vk in vks[..vks.len().saturating_sub(1)].iter().rev() {
-            send(&[key(*vk, true)])?;
+        for (mods, key) in chords {
+            hotkey(hwnd, &mods, key)?;
         }
         Ok(())
     }
 
-    fn hotkey(mods: &[VIRTUAL_KEY], key_vk: VIRTUAL_KEY) -> Result<(), ProtocolError> {
-        for vk in mods {
-            send(&[key(*vk, false)])?;
+    fn modifier(name: &str) -> Option<VIRTUAL_KEY> {
+        match name.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "mod" => Some(VK_CONTROL),
+            "shift" => Some(VK_SHIFT),
+            "alt" | "option" => Some(VK_MENU),
+            "cmd" | "win" | "meta" | "command" => Some(VK_LWIN),
+            _ => None,
         }
-        send(&[key(key_vk, false), key(key_vk, true)])?;
-        for vk in mods.iter().rev() {
-            send(&[key(*vk, true)])?;
-        }
-        Ok(())
+    }
+
+    fn hotkey(hwnd: isize, mods: &[VIRTUAL_KEY], key_vk: VIRTUAL_KEY) -> Result<(), ProtocolError> {
+        let mut events = Vec::with_capacity(mods.len() * 2 + 2);
+        events.extend(mods.iter().map(|&vk| key(vk, false)));
+        events.push(key(key_vk, false));
+        events.push(key(key_vk, true));
+        events.extend(mods.iter().rev().map(|&vk| key(vk, true)));
+        crate::window::require_foreground(hwnd)?;
+        send(&events)
     }
 
     fn vk_for(name: &str) -> Option<VIRTUAL_KEY> {
@@ -508,7 +577,7 @@ mod native {
             "shift" => Some(VK_SHIFT),
             "alt" | "option" => Some(VK_MENU),
             "cmd" | "win" | "meta" => Some(VK_LWIN),
-            key if key.len() == 1 => {
+            key if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() => {
                 Some(VIRTUAL_KEY(key.as_bytes()[0].to_ascii_uppercase() as u16))
             }
             key if key.starts_with('f') => key[1..]
@@ -595,9 +664,12 @@ mod tests {
                 "scroll" => json!({"scrollY":1,"scrollX":0}),
                 _ => json!({}),
             };
-            let result = act(&json!({"lookId":"look_1","action":action,"policy":"foreground","target":{"x":1,"y":1},"params":params,"resolvedPoint":{"x":1,"y":1}})).unwrap();
+            let result = act(&json!({"lookId":"look_1","action":action,"policy":"foreground","target":{"x":1,"y":1},"params":params,"resolvedPoint":{"x":1,"y":1}}), 0);
+            #[cfg(windows)]
+            assert_eq!(result.unwrap_err().code, ErrorCode::ForegroundRequired);
+            #[cfg(not(windows))]
             assert_ne!(
-                result["outcome"], "worked",
+                result.unwrap()["outcome"], "worked",
                 "{action} must not report worked without verification"
             );
         }

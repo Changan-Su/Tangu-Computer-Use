@@ -11,13 +11,14 @@ use windows_bridge::{
     Request, Response,
 };
 
+#[cfg(windows)]
+mod windows_address;
+
 #[derive(Clone, Debug)]
 struct ElementRecord {
     hwnd: isize,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
+    #[cfg(windows)]
+    pointer_offset: Option<(i32, i32)>,
     automation_id: String,
     class_name: String,
     is_secure: bool,
@@ -136,6 +137,22 @@ fn main() {
             return;
         }
         Some("serve") => std::process::exit(serve_recorder(&args)),
+        #[cfg(windows)]
+        Some("desktop-window-bridge") => {
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                let Ok(request) = serde_json::from_str::<Request>(&line) else { continue };
+                let result = if request.protocol_version == PROTOCOL_VERSION {
+                    windows_bridge::desktop_window::dispatch(&request.cmd, &request.args)
+                } else {
+                    Err(invalid("Unsupported Windows helper protocol"))
+                };
+                match result {
+                    Ok(value) => emit_response(&Response::ok(&request.id, value)),
+                    Err(error) => emit_response(&Response::err(&request.id, error)),
+                }
+            }
+            return;
+        }
         _ => {}
     }
     window::start_root_event_journal();
@@ -241,14 +258,41 @@ fn handle_request(request: &Request) -> Response {
     }
 
     // Tangu 新增:执行动作期间亮起跨进程标记,电脑历史据此给这段时间的事件打 origin:"agent"(见 agent_marker.rs)。
-    let _agent = matches!(request.cmd.as_str(), "act" | "actBatch" | "focusWindow" | "openBrowserLocation")
+    let _agent = matches!(request.cmd.as_str(), "act" | "actChromeAddress" | "actBatch" | "focusWindow" | "openBrowserLocation")
         .then(windows_bridge::agent_marker::enter);
     let result = match request.cmd.as_str() {
         "diagnostics" => Ok(diagnostics()),
+        "getFrontmost" => Ok(json!({ "pid": window::foreground_pid() })),
+        #[cfg(windows)]
+        "reportLaunchForeground" => {
+            let run = request.args["runId"].as_str().filter(|s| !s.is_empty() && s.len() <= 256);
+            let pid = request.args["pid"].as_u64().filter(|pid| *pid != 0);
+            let active = pid.is_some() && run.is_some() && pid == window::foreground_pid();
+            if let (true, Some(pid)) = (active, pid) {
+                windows_bridge::foreground::with_target(run, pid, windows_bridge::foreground::took_foreground);
+            }
+            Ok(json!({ "active": active }))
+        }
         "listRoots" | "listWindows" => handle_list_roots(&request.args),
         "look" | "screenshot" => handle_look(&request.args),
+        "liveWindowFrame" => live_window_frame(&request.args),
+        #[cfg(windows)]
+        "overlayTurn" if request.args["phase"] == "end" => {
+            windows_bridge::overlay::end(request.args["runId"].as_str());
+            Ok(json!({ "ok": true }))
+        }
         "focusWindow" => handle_focus_window(&request.args),
         "act" => handle_act(&request.args),
+        #[cfg(windows)]
+        "actChromeAddress" => {
+            let mut args = request.args.clone();
+            if let Some(values) = args.as_object_mut() {
+                values.insert("windowsAddress".to_owned(), json!(true));
+                handle_act(&args)
+            } else {
+                Err(invalid("actChromeAddress requires an argument object"))
+            }
+        }
         "actBatch" => handle_act_batch(&request.args),
         "uiaReadText" | "axReadText" => handle_read_text(&request.args),
         "uiaWaitFor" | "axWaitFor" => handle_wait_for(&request.args),
@@ -283,7 +327,7 @@ fn handle_list_roots(args: &Value) -> Result<Value, ProtocolError> {
     let mut state = helper_state()
         .lock()
         .map_err(|_| internal("helper state lock poisoned"))?;
-    let result = window::list_windows(&mut state.store, filter_pid)?;
+    let result = window::list_named_windows(&mut state.store, filter_pid, args["includeAppNames"] == true)?;
     let discovered = roots_array(&result);
     if filter_pid.is_none() {
         state.store.retain_window_refs(
@@ -313,10 +357,53 @@ fn handle_focus_window(args: &Value) -> Result<Value, ProtocolError> {
         .ok_or_else(|| invalid("focusWindow requires rootRef"))?;
     let wref = windows_bridge::refs::WindowRef::parse(root_ref)
         .ok_or_else(|| invalid(format!("Invalid root ref '{root_ref}'")))?;
-    let state = helper_state()
-        .lock()
-        .map_err(|_| internal("helper state lock poisoned"))?;
-    window::focus_window(&state.store, &wref)
+    let (hwnd, pid) = {
+        let state = helper_state().lock().map_err(|_| internal("helper state lock poisoned"))?;
+        let handle = state.store.get_window(&wref)
+            .ok_or_else(|| ProtocolError::new("The window reference expired", ErrorCode::TargetNotFound))?;
+        let hwnd = handle.raw() as isize;
+        let pid = state.roots.get(&format!("window:{hwnd}")).and_then(|root| root["pid"].as_u64())
+            .ok_or_else(|| ProtocolError::new("The window is no longer in the observed roots", ErrorCode::StaleRef))?;
+        (hwnd, pid)
+    };
+    if args.get("windowId").is_some_and(|id| id.as_i64() != Some(hwnd as i64))
+        || args.get("pid").is_some_and(|requested| requested.as_u64() != Some(pid)) {
+        return Err(ProtocolError::new("The requested window and its observed owner do not match", ErrorCode::StaleRef));
+    }
+    windows_bridge::foreground::with_target(args["runId"].as_str(), pid, || window::focus_window(hwnd, pid))
+}
+
+// A viewer can sample only the exact window of an existing observation. Its
+// polls use a separate ref store and never evict an agent's actionable look.
+fn live_window_frame(args: &Value) -> Result<Value, ProtocolError> {
+    let look_id = args["lookId"].as_str().ok_or_else(|| invalid("Missing observed look"))?;
+    let (pid, hwnd, has_image) = {
+        let state = helper_state().lock().map_err(|_| internal("helper state lock poisoned"))?;
+        let look = state.looks.get(look_id).ok_or_else(|| {
+            ProtocolError::new("The observed look expired", ErrorCode::StaleLook)
+        })?;
+        (look.pid, look.hwnd as i64, look.has_image)
+    };
+    if pid == 0 || hwnd == 0 || !has_image || args["pid"].as_u64() != Some(pid)
+        || args["windowId"].as_i64() != Some(hwnd)
+    {
+        return Err(ProtocolError::new("No matching observed image", ErrorCode::StaleLook));
+    }
+    let mut store = RefStore::new();
+    let roots = window::list_windows(&mut store, Some(pid))?;
+    let root = roots_array(&roots).into_iter().find(|r| r["windowId"].as_i64() == Some(hwnd))
+        .ok_or_else(|| ProtocolError::new("Window closed", ErrorCode::TargetNotFound))?;
+    let mut frame = json!({ "app": root["appName"], "title": root["title"] });
+    if args["image"].as_bool() != Some(false) {
+        let wref = root["rootRef"].as_str().and_then(windows_bridge::refs::WindowRef::parse)
+            .ok_or_else(|| invalid("No current window ref"))?;
+        let dim = args["maxDimension"].as_u64().unwrap_or(800).clamp(64, 2560) as u32;
+        let shot = capture::screenshot(&mut store, &wref, false, Some(dim))?;
+        frame["pngBase64"] = shot["capture"]["imageBase64"].clone();
+        frame["width"] = shot["capture"]["width"].clone();
+        frame["height"] = shot["capture"]["height"].clone();
+    }
+    Ok(frame)
 }
 
 fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
@@ -352,32 +439,24 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         return Err(invalid("look requires rootRef or windowId"));
     }
 
-    let roots_missing = helper_state()
-        .lock()
-        .map_err(|_| internal("helper state lock poisoned"))?
-        .roots
-        .is_empty();
-    if roots_missing {
-        let _ = handle_list_roots(&json!({}));
-    }
-    let (mut store, roots) = {
+    let pid = args["pid"].as_u64();
+    let lookup = || -> Result<_, ProtocolError> {
         let state = helper_state()
             .lock()
             .map_err(|_| internal("helper state lock poisoned"))?;
-        (state.store.clone(), state.roots.clone())
+        let found = state.roots.iter().find(|(_, row)| {
+            root_ref.as_deref().is_none_or(|r| row["rootRef"].as_str() == Some(r) || row["windowRef"].as_str() == Some(r))
+                && window_id.is_none_or(|id| row["windowId"].as_i64() == Some(id))
+                && pid.is_none_or(|p| row["pid"].as_u64() == Some(p))
+        });
+        Ok(found.map(|(identity, root)| (state.store.clone(), identity.clone(), root.clone())))
     };
-
-    let (identity, root) = roots
-        .iter()
-        .find(|(_, root)| {
-            root_ref.as_deref().is_some_and(|r| {
-                root.get("rootRef").and_then(Value::as_str) == Some(r)
-                    || root.get("windowRef").and_then(Value::as_str) == Some(r)
-            }) || window_id
-                .is_some_and(|id| root.get("windowId").and_then(Value::as_i64) == Some(id))
-        })
-        .map(|(id, root)| (id.clone(), root.clone()))
-        .ok_or_else(|| ProtocolError::new("Root not found", ErrorCode::TargetNotFound))?;
+    let (mut store, identity, root) = if let Some(found) = lookup()? {
+        found
+    } else {
+        handle_list_roots(&json!({ "pid": pid }))?;
+        lookup()?.ok_or_else(|| ProtocolError::new("Root not found", ErrorCode::TargetNotFound))?
+    };
 
     let root_ref = root
         .get("rootRef")
@@ -385,7 +464,10 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         .unwrap_or(&identity)
         .to_owned();
     let kind = root.get("kind").and_then(Value::as_str).unwrap_or("window");
-    let is_outline_only = kind == "menu" || !include_image;
+    let root_hwnd = root["windowId"].as_i64().unwrap_or(0) as isize;
+    let root_pid = root["pid"].as_u64().unwrap_or(0);
+    window::check_ref_target(root_hwnd, root_pid, false)?;
+    let is_outline_only = kind == "menu" || (!include_image && read_text != "always");
     let mut frame = root
         .get("framePoints")
         .cloned()
@@ -436,7 +518,7 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
     let fh = number_at(&frame, "h", number_at(&frame, "height", 1.0)).max(1.0);
     let (image_w, image_h) = captured_size.unwrap_or((fw, fh));
     let capture_ms = capture_started.elapsed().as_millis() as u64;
-    let root_hwnd = root.get("windowId").and_then(Value::as_i64).unwrap_or(0) as isize;
+    window::check_ref_target(root_hwnd, root_pid, false)?;
     let mut base_look = None;
     if let Some(scope_ref) = scope_ref.as_deref() {
         let (owning_look, scope) =
@@ -484,8 +566,29 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         element_records.extend(base.elements.clone());
     }
     let describe_ms = describe_started.elapsed().as_millis() as u64;
+    let ocr_started = Instant::now();
+    #[cfg(windows)]
+    let ocr = if read_text == "always" && scope_ref.is_none() {
+        image_payload.as_ref().and_then(|payload| payload["jpegBase64"].as_str()).map(|png| {
+            windows_bridge::ocr::picture_text(png)
+                .map(|nodes| windows_bridge::ocr::attach(&mut outline, nodes))
+                .map_err(|error| error.to_string())
+        })
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let ocr: Option<Result<(), String>> = None;
+    let read_text_ms = ocr_started.elapsed().as_millis() as u64;
+    let mut recognition = json!({ "requested": read_text, "executed": matches!(ocr, Some(Ok(()))) });
+    if let Some(Err(reason)) = ocr {
+        recognition["unavailableReason"] = json!(reason);
+    }
+    if !include_image {
+        image_payload = None;
+    }
     let record = LookRecord {
-        pid: root.get("pid").and_then(Value::as_u64).unwrap_or(0),
+        pid: root_pid,
         hwnd: root_hwnd,
         frame_x: base_look.as_ref().map(|look| look.frame_x).unwrap_or(fx),
         frame_y: base_look.as_ref().map(|look| look.frame_y).unwrap_or(fy),
@@ -521,8 +624,8 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
             "subrole": root.get("subrole").and_then(Value::as_str).unwrap_or("")
         },
         "outline": outline,
-        "timings": { "captureMs": capture_ms, "describeMs": describe_ms, "readTextMs": 0, "totalMs": started_at.elapsed().as_millis() as u64 },
-        "readText": { "requested": read_text, "executed": false }
+        "timings": { "captureMs": capture_ms, "describeMs": describe_ms, "readTextMs": read_text_ms, "totalMs": started_at.elapsed().as_millis() as u64 },
+        "readText": recognition
     });
     if let Some(metadata) = root.get("metadata") {
         response["window"]["metadata"] = metadata.clone();
@@ -579,7 +682,13 @@ fn outline_from_elements(
         let can_press = caps.get("canPress").or_else(|| caps.get("canInvoke")).and_then(Value::as_bool).unwrap_or(false);
         let can_set_value = caps.get("canSetValue").or_else(|| caps.get("canEditText")).and_then(Value::as_bool).unwrap_or(false);
         let can_scroll = caps.get("canScroll").and_then(Value::as_bool).unwrap_or(false);
-        if !reference.is_empty() { records.insert(reference.clone(), ElementRecord { hwnd, x: screen_x, y: screen_y, w: screen_w, h: screen_h, automation_id: automation_id.clone(), class_name, is_secure, can_press, can_set_value, can_scroll, runtime_id: runtime_id.clone() }); }
+        if !reference.is_empty() {
+            records.insert(reference.clone(), ElementRecord {
+                hwnd, automation_id: automation_id.clone(), class_name, is_secure, can_press, can_set_value, can_scroll, runtime_id: runtime_id.clone(),
+                #[cfg(windows)]
+                pointer_offset: bounds.is_object().then_some(((screen_x + screen_w / 2.0 - fx) as i32, (screen_y + screen_h / 2.0 - fy) as i32)),
+            });
+        }
         let node = json!({
             "ref": reference,
             "role": role,
@@ -596,6 +705,7 @@ fn outline_from_elements(
             "canIncrement": false,
             "canDecrement": false,
             "isTextInput": matches!(raw.get("role").and_then(Value::as_str), Some("edit" | "document")),
+            "isPassword": is_secure,
             "rect": rect,
             "focused": false,
             "offscreen": caps.get("isOffscreen").and_then(Value::as_bool).unwrap_or(false),
@@ -764,6 +874,9 @@ fn handle_act(args: &Value) -> Result<Value, ProtocolError> {
             )
         })?
     };
+    if parsed.pid.is_some_and(|requested| requested != record.pid) {
+        return Err(ProtocolError::new("The look belongs to a different process", ErrorCode::StaleLook));
+    }
     let target_pid = parsed
         .pid
         .or((record.pid != 0).then_some(record.pid))
@@ -779,50 +892,27 @@ fn handle_act(args: &Value) -> Result<Value, ProtocolError> {
         Some(snapshot_roots(target_pid)?)
     };
 
-    let mut response = match &parsed.target {
-        input::ActTarget::Ref(reference) => act_on_ref(args, &parsed, &record, reference)?,
-        input::ActTarget::Point { x, y } => {
-            if !record.has_image {
-                return Err(ProtocolError::new(
-                    "Coordinate targeting is unavailable for this outline-only root",
-                    ErrorCode::CoordinateUnavailableForRoot,
-                ));
-            }
-            // Reject forbidden raw input before activation or agent-input
-            // bookkeeping. Strict background must preserve the user's window
-            // even when the requested coordinate action cannot be delivered.
-            input::policy_allows_raw_input(&parsed)?;
-            let mut executable = args.clone();
-            executable["resolvedPoint"] = json!(screen_point(&record, *x, *y));
-            if parsed.action == "drag" {
-                if let Some(path) = parsed.params.get("path").and_then(Value::as_array) {
-                    executable["resolvedPath"] = Value::Array(
-                        path.iter()
-                            .filter_map(|point| {
-                                Some(json!(screen_point(
-                                    &record,
-                                    point.get("x")?.as_f64()?,
-                                    point.get("y")?.as_f64()?
-                                )))
-                            })
-                            .collect(),
-                    );
+    #[cfg(windows)]
+    let indicator = start_action_indicator(args, &parsed, &record);
+    let response = windows_bridge::foreground::with_target(
+        args["runId"].as_str(), target_pid, || {
+            #[cfg(windows)]
+            if args.get("windowsAddress").and_then(Value::as_bool) == Some(true) {
+                if let Some(receipt) = with_physical_input(|| windows_address::handle(args, &parsed, &record))? {
+                    return Ok(receipt);
                 }
             }
-            with_physical_input(|| {
-                let preserve_focus = parsed
-                    .params
-                    .get("preserveFocus")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if !preserve_focus {
-                    window::ensure_foreground(record.hwnd)?;
-                }
-                input::act(&executable)
-            })?
-        }
-    };
-
+            match &parsed.target {
+                input::ActTarget::Ref(reference) => act_on_ref(args, &parsed, &record, reference),
+                input::ActTarget::Point { x, y } => act_on_point(args, &parsed, &record, *x, *y),
+            }
+        },
+    );
+    #[cfg(windows)]
+    windows_bridge::overlay::complete(indicator, response.as_ref().is_ok_and(|r| {
+        r["performed"]["inputDispatch"] != "none" && r["outcome"] != "didnt" && r["error"].is_null()
+    }));
+    let mut response = response?;
     if let Some(before) = before {
         let (after, source, events) = await_delta_snapshot(target_pid, &before, event_cursor)?;
         response = input::response_with_delta(
@@ -832,6 +922,82 @@ fn handle_act(args: &Value) -> Result<Value, ProtocolError> {
         );
     }
     Ok(response)
+}
+
+#[cfg(windows)]
+fn start_action_indicator(args: &Value, parsed: &input::ParsedActRequest, record: &LookRecord) -> Option<Instant> {
+    let point = match parsed.target {
+        input::ActTarget::Point { x, y } if record.has_image => {
+            let end = parsed.params["path"].as_array().and_then(|p| p.last());
+            let x = end.and_then(|p| p["x"].as_f64()).unwrap_or(x);
+            let y = end.and_then(|p| p["y"].as_f64()).unwrap_or(y);
+            Some(((x * record.frame_w / record.image_w) as i32, (y * record.frame_h / record.image_h) as i32))
+        }
+        input::ActTarget::Ref(ref r) if matches!(parsed.action.as_str(), "click" | "press" | "scroll") => {
+            record.elements.get(r)?.pointer_offset
+        }
+        _ => None,
+    };
+    windows_bridge::overlay::start(args, record.hwnd, record.pid, point)
+}
+
+fn act_on_point(
+    args: &Value,
+    parsed: &input::ParsedActRequest,
+    record: &LookRecord,
+    x: f64,
+    y: f64,
+) -> Result<Value, ProtocolError> {
+    if !record.has_image {
+        return Err(ProtocolError::new(
+            "Coordinate targeting is unavailable for this outline-only root",
+            ErrorCode::CoordinateUnavailableForRoot,
+        ));
+    }
+    // Reject forbidden raw input before activation or agent-input
+    // bookkeeping. Strict background must preserve the user's window
+    // even when the requested coordinate action cannot be delivered.
+    #[cfg(windows)]
+    if windows_bridge::windows_pointer::can_attempt(parsed) {
+        return windows_bridge::windows_pointer::act(
+            parsed,
+            record.hwnd,
+            record.pid,
+            (record.frame_x, record.frame_y, record.frame_w, record.frame_h),
+            (record.image_w, record.image_h),
+        );
+    }
+    input::policy_allows_raw_input(parsed)?;
+    let mut executable = args.clone();
+    executable["resolvedPoint"] = screen_point(record, x, y)?;
+    if parsed.action == "drag" {
+        let path = parsed.params["path"].as_array().ok_or_else(|| invalid("drag requires a path"))?;
+        if path.len() < 2 {
+            return Err(invalid("drag requires at least two points"));
+        }
+        let points = path.iter().map(|point| {
+            let x = point["x"].as_f64().ok_or_else(|| invalid("Missing drag x coordinate"))?;
+            let y = point["y"].as_f64().ok_or_else(|| invalid("Missing drag y coordinate"))?;
+            screen_point(record, x, y)
+        }).collect::<Result<Vec<_>, _>>()?;
+        executable["resolvedPath"] = Value::Array(points);
+    }
+    with_physical_input(|| {
+        let preserve_focus = parsed
+            .params
+            .get("preserveFocus")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let frame = [record.frame_x, record.frame_y, record.frame_w, record.frame_h];
+        window::check_observed_frame(record.hwnd, record.pid, frame)?;
+        if preserve_focus {
+            window::require_foreground(record.hwnd)?;
+        } else {
+            window::ensure_foreground(record.hwnd)?;
+        }
+        window::check_observed_frame(record.hwnd, record.pid, frame)?;
+        input::act(&executable, record.hwnd)
+    })
 }
 
 fn handle_act_batch(args: &Value) -> Result<Value, ProtocolError> {
@@ -944,11 +1110,17 @@ fn action_may_use_physical_input(action: &Value, record: &LookRecord) -> bool {
         return false;
     };
     match parsed.action.as_str() {
-        "press" | "click" => is_web_backed(element) || !element.can_press,
+        "press" | "click" => non_primary_click(&parsed) || is_web_backed(element) || !element.can_press,
         "setText" => is_web_backed(element) || !element.can_set_value,
         "scroll" => !element.can_scroll,
         _ => true,
     }
+}
+
+fn non_primary_click(action: &input::ParsedActRequest) -> bool {
+    matches!(action.action.as_str(), "click" | "press")
+        && (action.params.get("button").and_then(Value::as_str).unwrap_or("left") != "left"
+            || action.params.get("clickCount").and_then(Value::as_u64).unwrap_or(1) > 1)
 }
 
 fn act_on_ref(
@@ -962,6 +1134,12 @@ fn act_on_ref(
         .get(reference)
         .cloned()
         .ok_or_else(|| ProtocolError::new("Element reference is stale", ErrorCode::StaleRef))?;
+    window::check_ref_target(element.hwnd, record.pid, parsed.policy == "foreground")?;
+    // UIA Invoke represents one primary activation. Context clicks and
+    // multi-clicks need the requested physical gesture, even on an invokable ref.
+    if non_primary_click(parsed) {
+        return coordinate_fallback(args, parsed, &element);
+    }
     enforce_background_web_policy(parsed, &element)?;
     if parsed.policy != "ax_only"
         && is_web_backed(&element)
@@ -1028,12 +1206,6 @@ fn act_on_ref(
                     )
                 }
                 windows_bridge::uia::SetTextResult::NoPattern => {
-                    input::policy_allows_raw_input(parsed)?;
-                    let _ = windows_bridge::uia::focus(
-                        element.hwnd,
-                        &element.runtime_id,
-                        &element.automation_id,
-                    );
                     coordinate_fallback(args, parsed, &element)
                 }
                 windows_bridge::uia::SetTextResult::Uncertain { reason } => Ok(json!({
@@ -1091,16 +1263,17 @@ fn coordinate_fallback(
     input::policy_allows_raw_input(parsed)?;
     with_physical_input(|| {
         window::ensure_foreground(element.hwnd)?;
+        if matches!(parsed.action.as_str(), "typeText" | "keypress") {
+            windows_bridge::uia::focus(element.hwnd, &element.runtime_id, &element.automation_id)
+                .map_err(|e| ProtocolError::new(e, ErrorCode::TargetNotFound))?;
+            return input::act(args, element.hwnd);
+        }
         let snapshot = windows_bridge::uia::snapshot(
             element.hwnd,
             &element.runtime_id,
             &element.automation_id,
         )
-        .map_err(stale_ref_from_uia)
-        .unwrap_or(windows_bridge::uia::ElementSnapshot {
-            rect: (element.x, element.y, element.w, element.h),
-            runtime_id: element.runtime_id.clone(),
-        });
+        .map_err(stale_ref_from_uia)?;
         let x = snapshot.rect.0 + snapshot.rect.2 / 2.0;
         let y = snapshot.rect.1 + snapshot.rect.3 / 2.0;
         let mut occlusion_unknown = false;
@@ -1134,7 +1307,7 @@ fn coordinate_fallback(
         }
         let mut executable = args.clone();
         executable["resolvedPoint"] = json!({ "x": x, "y": y });
-        let mut response = input::act(&executable)?;
+        let mut response = input::act(&executable, element.hwnd)?;
         if occlusion_unknown {
             response["outcome"] = json!("unknown");
             response["evidence"]["preflight"] = json!("unknown");
@@ -1175,16 +1348,19 @@ fn stale_ref_from_uia(message: String) -> ProtocolError {
     }
 }
 
-fn screen_point(record: &LookRecord, x: f64, y: f64) -> Value {
-    json!({
-        "x": record.frame_x + record.frame_w * (x / record.image_w.max(1.0)).clamp(0.0, 1.0),
-        "y": record.frame_y + record.frame_h * (y / record.image_h.max(1.0)).clamp(0.0, 1.0)
-    })
+fn screen_point(record: &LookRecord, x: f64, y: f64) -> Result<Value, ProtocolError> {
+    if !(0.0..record.image_w).contains(&x) || !(0.0..record.image_h).contains(&y) {
+        return Err(invalid("Coordinates fall outside the observed image"));
+    }
+    Ok(json!({
+        "x": record.frame_x + (record.frame_w * x / record.image_w).floor(),
+        "y": record.frame_y + (record.frame_h * y / record.image_h).floor()
+    }))
 }
 
 fn snapshot_roots(pid: u64) -> Result<RootSnapshot, ProtocolError> {
-    let mut store = RefStore::new();
-    let value = window::list_windows(&mut store, Some(pid))?;
+    // A ref returned for a newly opened dialog must resolve in the store used by look.
+    let value = handle_list_roots(&json!({ "pid": pid }))?;
     Ok(RootSnapshot {
         roots: roots_array(&value)
             .into_iter()
@@ -1250,9 +1426,12 @@ fn combined_root_delta(
     for event in events {
         let duplicate = delta.iter().any(|item| {
             item.get("change") == event.get("change")
-                && item.get("kind") == event.get("kind")
-                && item.get("title") == event.get("title")
                 && item.get("pid") == event.get("pid")
+                && if let (Some(a), Some(b)) = (item.get("windowId"), event.get("windowId")) {
+                    a == b
+                } else {
+                    item.get("kind") == event.get("kind") && item.get("title") == event.get("title")
+                }
         });
         if !duplicate {
             delta.push(event);
@@ -1294,6 +1473,7 @@ fn root_delta(before: &RootSnapshot, after: &RootSnapshot, target_pid: u64) -> V
 fn delta_item(change: &str, root: &Value) -> Value {
     let mut item = json!({
         "change": change,
+        "windowId": root.get("windowId"),
         "kind": root.get("kind").and_then(Value::as_str).unwrap_or("window"),
         "ref": root.get("rootRef").and_then(Value::as_str).unwrap_or(""),
         "title": root.get("title").and_then(Value::as_str).unwrap_or(""),
@@ -1501,7 +1681,7 @@ fn handle_open_browser_location(args: &Value) -> Result<Value, ProtocolError> {
             .ok_or_else(|| invalid("openBrowserLocation requires url"))?;
         with_physical_input(|| {
             window::ensure_foreground(hwnd)?;
-            input::open_browser_location(url)
+            input::open_browser_location(hwnd, url)
         })?;
         Ok(json!({ "opened": true }))
     } else {
@@ -1647,7 +1827,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidRequest);
     }
 
-    fn look_with_element(x: f64) -> LookRecord {
+    fn look_with_element(id: i32) -> LookRecord {
         LookRecord {
             pid: 1,
             hwnd: 1,
@@ -1662,17 +1842,15 @@ mod tests {
                 "same-ref".to_owned(),
                 ElementRecord {
                     hwnd: 1,
-                    x,
-                    y: 0.0,
-                    w: 1.0,
-                    h: 1.0,
+                    #[cfg(windows)]
+                    pointer_offset: None,
                     automation_id: String::new(),
                     class_name: String::new(),
                     is_secure: false,
                     can_press: true,
                     can_set_value: true,
                     can_scroll: true,
-                    runtime_id: vec![],
+                    runtime_id: vec![id],
                 },
             )]),
         }
@@ -1681,12 +1859,12 @@ mod tests {
     #[test]
     fn observation_ownership_is_explicit_and_bounded() {
         let mut state = HelperState::default();
-        state.insert_look("look-a".to_owned(), look_with_element(1.0));
-        state.insert_look("look-b".to_owned(), look_with_element(2.0));
-        assert_eq!(state.element_for_look("look-a", "same-ref").unwrap().x, 1.0);
-        assert_eq!(state.element_for_look("look-b", "same-ref").unwrap().x, 2.0);
+        state.insert_look("look-a".to_owned(), look_with_element(1));
+        state.insert_look("look-b".to_owned(), look_with_element(2));
+        assert_eq!(state.element_for_look("look-a", "same-ref").unwrap().runtime_id, vec![1]);
+        assert_eq!(state.element_for_look("look-b", "same-ref").unwrap().runtime_id, vec![2]);
         for index in 0..MAX_LOOK_RECORDS {
-            state.insert_look(format!("new-{index}"), look_with_element(index as f64));
+            state.insert_look(format!("new-{index}"), look_with_element(index as i32));
         }
         assert_eq!(state.looks.len(), MAX_LOOK_RECORDS);
         assert_eq!(
@@ -1730,7 +1908,7 @@ mod tests {
 
     #[test]
     fn batch_locking_is_capability_driven() {
-        let mut record = look_with_element(1.0);
+        let mut record = look_with_element(1);
         let native_press = json!({"lookId":"look","action":"press","policy":"default","target":{"ref":"same-ref"},"params":{}});
         assert!(!action_may_use_physical_input(&native_press, &record));
         record.elements.get_mut("same-ref").unwrap().class_name = "Chrome_WidgetWin_1".to_owned();
@@ -1746,11 +1924,12 @@ mod tests {
     #[test]
     fn rejected_coordinate_input_never_reaches_foreground_activation() {
         let look_id = "policy-before-foreground";
-        let mut record = look_with_element(1.0);
+        let mut record = look_with_element(1);
         record.has_image = true;
         record.hwnd = -1; // Invalid HWND, also distinct from a temporarily null foreground.
         helper_state().lock().unwrap().insert_look(look_id.to_owned(), record);
-        for (policy, code) in [("ax_only", ErrorCode::CoordinateBlocked), ("background", ErrorCode::ForegroundRequired)] {
+        let background_error = if cfg!(windows) { ErrorCode::StaleLook } else { ErrorCode::ForegroundRequired };
+        for (policy, code) in [("ax_only", ErrorCode::CoordinateBlocked), ("background", background_error)] {
             let error = handle_act(&json!({
                 "lookId": look_id, "action": "scroll", "policy": policy,
                 "target": { "x": 20, "y": 20 }, "params": { "scrollY": 3 },
@@ -1765,7 +1944,7 @@ mod tests {
 
     #[test]
     fn strict_background_blocks_web_activation_but_keeps_native_value_writes() {
-        let mut record = look_with_element(1.0);
+        let mut record = look_with_element(1);
         let mut request = input::parse_act_request(&json!({
             "lookId":"look", "action":"setText", "policy":"ax_only",
             "target":{"ref":"same-ref"}, "params":{"text":"fixture"}

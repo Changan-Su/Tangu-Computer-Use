@@ -800,8 +800,22 @@ mod native {
         runtime_id_target: &[i32],
         automation_id: &str,
     ) -> Result<(), String> {
-        let (_com, _uia, element) = resolve(hwnd, runtime_id_target, automation_id)?;
-        unsafe { element.SetFocus().map_err(|e| format!("SetFocus: {e}")) }
+        let (_com, uia, element) = resolve(hwnd, runtime_id_target, automation_id)?;
+        let has_focus = || unsafe {
+            let focused = uia.GetFocusedElement()?;
+            uia.CompareElements(&focused, &element).map(|result| result.as_bool())
+        };
+        if has_focus().unwrap_or(false) {
+            return Ok(());
+        }
+        unsafe { element.SetFocus().map_err(|e| format!("SetFocus: {e}"))? };
+        for _ in 0..5 {
+            if has_focus().unwrap_or(false) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        Err("The referenced control did not receive keyboard focus".to_owned())
     }
 
     pub fn scroll(
@@ -1001,6 +1015,75 @@ mod native {
         Err("Element reference is stale".to_owned())
     }
 
+    /// Read only UIA's selected ranges/items from the attached HWND. The GUI
+    /// thread may retain a native focus control after the dock receives focus.
+    pub fn dock_selection(target: HWND, focused: HWND) -> windows::core::Result<Value> {
+        let _com = ComGuard::new().map_err(|e| windows::core::Error::new(E_FAIL, e))?;
+        let uia: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+        unsafe {
+            let root = uia.ElementFromHandle(target)?;
+            let walker = uia.ControlViewWalker()?;
+            let focused = uia.ElementFromHandle(focused).unwrap_or_else(|_| root.clone());
+            if !non_password(&focused) {
+                return Ok(json!({}));
+            }
+            let mut queue = std::collections::VecDeque::from([focused, root]);
+            let mut items = Vec::new();
+            for _ in 0..160 {
+                let Some(element) = queue.pop_front() else { break };
+                if !non_password(&element) { continue; }
+                if let Ok(text) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+                    if let Ok(selection) = text.GetSelection() {
+                        for i in 0..selection.Length().unwrap_or(0).min(20) {
+                            if let Ok(range) = selection.GetElement(i) {
+                                // Verify the selected range's enclosing element and its
+                                // ancestors, so a provider cannot surface a secure edit
+                                // via a non-secure text container.
+                                if range.GetEnclosingElement().is_ok_and(|mut node| {
+                                    for _ in 0..32 {
+                                        if !non_password(&node) { return false; }
+                                        if uia.CompareElements(&element, &node).is_ok_and(|v| v.as_bool()) { return true; }
+                                        let Ok(parent) = walker.GetParentElement(&node) else { return false; };
+                                        node = parent;
+                                    }
+                                    false
+                                }) {
+                                    let selected = range.GetText(20_000).unwrap_or_default().to_string();
+                                    if !selected.trim().is_empty() {
+                                        return Ok(json!({ "text": selected }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if items.is_empty() {
+                    if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationSelectionPattern>(UIA_SelectionPatternId) {
+                        if let Ok(selection) = pattern.GetCurrentSelection() {
+                            items.extend((0..selection.Length().unwrap_or(0).min(20)).filter_map(|i| {
+                                let item = selection.GetElement(i).ok()?;
+                                if !non_password(&item) { return None; }
+                                let name = item.CurrentName().ok()?.to_string();
+                                (!name.trim().is_empty()).then_some(name)
+                            }));
+                        }
+                    }
+                }
+                let mut child = walker.GetFirstChildElement(&element);
+                while let Ok(node) = child {
+                    if queue.len() >= 160 { break; }
+                    child = walker.GetNextSiblingElement(&node);
+                    queue.push_back(node);
+                }
+            }
+            Ok(json!({ "items": items }))
+        }
+    }
+
+    fn non_password(element: &IUIAutomationElement) -> bool {
+        unsafe { element.CurrentIsPassword().is_ok_and(|value| !value.as_bool()) }
+    }
+
     fn read_text_from_element(element: &IUIAutomationElement) -> String {
         if let Ok(pattern) =
             unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
@@ -1060,7 +1143,7 @@ mod native {
 
 #[cfg(windows)]
 pub use native::{
-    focus, live_elements, occlusion_ok, press, read_live_text, scroll, set_text, snapshot,
+    dock_selection, focus, live_elements, occlusion_ok, press, read_live_text, scroll, set_text, snapshot,
     uia_extract, ElementSnapshot, PressResult, ScrollResult, SetTextResult,
 };
 

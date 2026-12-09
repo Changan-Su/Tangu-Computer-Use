@@ -10,6 +10,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { HELPER_APP_EXECUTABLE_PATH, macosHelper } from './vendor/platform/macos/helper.ts';
+import { windowsHelper } from './vendor/platform/windows/helper.ts';
+import { endWindowsView } from './windowsLiveView.ts';
 
 export interface OverlayStyle { fill: string; edge?: string }
 
@@ -61,7 +63,12 @@ export function currentOverlayRunId(): string | undefined {
 /** The native side publishes a lease only if this newly launched process really has focus. */
 export async function reportLaunchForeground(pid: number): Promise<boolean> {
   const runId = currentOverlayRunId();
-  if (process.platform !== 'darwin' || !runId || !existsSync(HELPER_APP_EXECUTABLE_PATH)) return false;
+  if (!runId) return false;
+  if (process.platform === 'win32') {
+    const reply = await windowsHelper.commandIfRunning<{ active: boolean }>('reportLaunchForeground', { pid, runId }).catch(() => undefined);
+    return reply?.active === true;
+  }
+  if (process.platform !== 'darwin' || !existsSync(HELPER_APP_EXECUTABLE_PATH)) return false;
   const result = await macosHelper.command<{ active: boolean }>('reportLaunchForeground', { pid, runId }, { timeoutMs: 800 }).catch(() => undefined);
   return result?.active === true;
 }
@@ -89,13 +96,15 @@ export function withOverlayActExtras<T extends Record<string, unknown>>(action: 
 
 /** 把一条 overlayTurn 发给 helper。只连已经在跑的 helper(daemonCommand 不会拉起它);连不上就是失败。 */
 export type OverlayTurnTransport = (args: Record<string, unknown>) => Promise<unknown>;
-const helperTransport: OverlayTurnTransport = (args) => macosHelper.daemonCommand('overlayTurn', args, 1_500);
-
-/** 发 `overlayTurn end`。helper 没在跑、是老 helper(19 回 unknown_command)、不是 macOS:一律 false,不抛。 */
-export async function sendOverlayTurnEnd(runId: string | undefined, transport: OverlayTurnTransport = helperTransport, platform: NodeJS.Platform = process.platform): Promise<boolean> {
-  if (platform !== 'darwin') return false;
+/** End the turn only on an existing helper. Opening/closing a view while idle must not start one. */
+export async function sendOverlayTurnEnd(runId: string | undefined, transport?: OverlayTurnTransport, platform: NodeJS.Platform = process.platform): Promise<boolean> {
+  if (platform !== 'darwin' && platform !== 'win32') return false;
+  if (platform === 'win32' && runId) endWindowsView(runId);
+  const args = { phase: 'end', ...(runId ? { runId } : {}) };
   try {
-    await transport({ phase: 'end', ...(runId ? { runId } : {}) });
+    if (transport) await transport(args);
+    else if (platform === 'win32') return (await windowsHelper.commandIfRunning('overlayTurn', args)) !== undefined;
+    else await macosHelper.daemonCommand('overlayTurn', args, 1_500);
     return true;
   } catch {
     return false;
@@ -120,7 +129,7 @@ export function watchRunAbort(
   platform: NodeJS.Platform = process.platform,
   options: { timeoutMs?: number; now?: () => number } = {},
 ): () => void {
-  if (platform !== 'darwin' || !runId || !signal || signal.aborted) return () => undefined;
+  if ((platform !== 'darwin' && platform !== 'win32') || !runId || !signal || signal.aborted) return () => undefined;
   const unwatch = () => {
     const entry = watchedRuns.get(runId);
     if (entry?.signal !== signal) return;

@@ -2,6 +2,11 @@ name: windows-checks
 
 on:
   workflow_dispatch:
+    inputs:
+      native_parity:
+        description: Include dedicated Windows desktop interaction tests
+        type: boolean
+        default: true
   pull_request:
     paths:
       - 'src/**'
@@ -13,6 +18,9 @@ on:
 permissions:
   contents: read
 jobs:
+  native-parity:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.native_parity }}
+    uses: ./.github/workflows/cu-parity-windows.yml
   checks:
     runs-on: windows-2022
     timeout-minutes: 15

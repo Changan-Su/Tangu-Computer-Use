@@ -86,7 +86,9 @@ export const MAX_SCROLLS = 12, MAX_SCROLLS_LIMIT = 30;
  * tall comes fully into view instead of jumping from clipped at one edge to clipped at the other. */
 export function scrollAction(selection: JevSelection, captureHeight: number, direction: JevStep['direction'], near = false): UiAction {
   const { top, bottom } = selection.box!;
-  const distance = Math.round(Math.max((near ? 0.3 : 0.75) * (bottom - top), 0.1) * captureHeight);
+  // Windows accepts wheel notches, while macOS accepts screenshot pixels.
+  // Observe after each Windows notch so an item cannot be skipped by a large delta.
+  const distance = process.platform === 'win32' ? 1 : Math.round(Math.max((near ? 0.3 : 0.75) * (bottom - top), 0.1) * captureHeight);
   return { action: 'scroll', ...selection.point!, scrollY: direction === 'up' ? -distance : distance };
 }
 

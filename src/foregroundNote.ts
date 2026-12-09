@@ -21,7 +21,8 @@ interface ExecStep {
   recoveryHint?: string;
   outcome?: string;
   error?: { code?: string; message?: string };
-  performed?: { delivery?: string; grounding?: string; verification?: string };
+  evidence?: { addressCheck?: string; confirmedWaypoints?: number; requestedWaypoints?: number };
+  performed?: { delivery?: string; grounding?: string; verification?: string; semanticAction?: string };
   accessibilityPress?: boolean;
   pressUnconfirmed?: string;
   pressConfirmed?: boolean;
@@ -50,6 +51,10 @@ export function executionSummary(details: unknown) {
     pressConfirmed: s.pressConfirmed || undefined,
     grounding: s.performed?.grounding,
     verification: s.performed?.verification,
+    semanticAction: s.performed?.semanticAction,
+    confirmedWaypoints: s.evidence?.confirmedWaypoints,
+    requestedWaypoints: s.evidence?.requestedWaypoints,
+    addressCheck: typeof s.evidence?.addressCheck === 'string' ? s.evidence.addressCheck : undefined,
     error: s.error ? { code: s.error.code, message: s.error.message?.slice(0, 384) } : undefined,
   }));
   return { outcome: exec.outcome ?? 'unknown', frameChange: exec.frameChange, strictBackground: d?.config?.headless ?? null, steps,
@@ -79,6 +84,7 @@ const navigationNotes: Record<string, string> = {
   address_mismatch: 'The address bar does not contain the expected URL. Do not submit. Select it again with Mod+L, then check the new screenshot.',
   address_waiting_for_match: 'No input sent. The exact URL suggestion is not ready. Inspect the next screenshot. If it shows the matching URL, request Return once more.',
   address_pending: 'Chrome received the URL submission. Inspect the returned screenshot. If navigation is still pending, request Return once for a read-only status check. The helper will not submit the URL again.',
+  address_dispatch_unknown: 'The helper could not confirm delivery of Return. Check the destination in the returned screenshot. Further Return requests only read status.',
   document_already_open: 'The requested URL was already open in the verified tab. Check the page contents.',
   document_changed: 'The browser document changed. Check the displayed destination or redirect before continuing.',
   document_url: 'The exact window committed the requested document URL. Inspect the page for the task result.',

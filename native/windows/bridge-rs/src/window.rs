@@ -66,10 +66,14 @@ pub fn classify_browser(process_name: &str) -> (bool, Option<&'static str>) {
 /// process are returned. When `filter_pid` is `None`, all visible windows
 /// are enumerated (used by the TypeScript `listApps` fallback).
 pub fn list_windows(store: &mut RefStore, filter_pid: Option<u64>) -> Result<Value, ProtocolError> {
+    list_named_windows(store, filter_pid, false)
+}
+
+pub fn list_named_windows(store: &mut RefStore, filter_pid: Option<u64>, include_app_names: bool) -> Result<Value, ProtocolError> {
     #[cfg(not(windows))]
     {
         let _ = store; // unused on non-Windows
-        let _ = filter_pid;
+        let _ = (filter_pid, include_app_names);
         Err(ProtocolError::new(
             "Window discovery is only supported on Windows",
             ErrorCode::UnsupportedPlatform,
@@ -78,7 +82,7 @@ pub fn list_windows(store: &mut RefStore, filter_pid: Option<u64>) -> Result<Val
 
     #[cfg(windows)]
     {
-        list_windows_impl(store, filter_pid)
+        list_windows_impl(store, filter_pid, include_app_names)
     }
 }
 
@@ -92,6 +96,8 @@ use std::{thread, time::Duration};
 use windows::core::PWSTR;
 #[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, TRUE};
+#[cfg(windows)]
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -219,9 +225,15 @@ unsafe extern "system" fn root_event_callback(
     if event != EVENT_OBJECT_DESTROY && GetAncestor(hwnd, GA_ROOT) != hwnd {
         return;
     }
+    if event == EVENT_SYSTEM_FOREGROUND && (GetForegroundWindow() != hwnd || is_cloaked(hwnd)) {
+        return;
+    }
+    if event != EVENT_OBJECT_HIDE && event != EVENT_OBJECT_DESTROY && !IsWindowVisible(hwnd).as_bool() {
+        return;
+    }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == 0 {
+    if pid == 0 || get_window_class(hwnd) == crate::overlay::WINDOW_CLASS {
         return;
     }
     let raw = hwnd.0 as isize;
@@ -235,11 +247,8 @@ unsafe extern "system" fn root_event_callback(
         _ => "appeared",
     };
     let root = if change == "closed" {
-        journal.roots.remove(&raw).unwrap_or_else(|| {
-            json!({
-                "kind": "window", "title": "", "pid": pid, "windowId": raw
-            })
-        })
+        let Some(known) = journal.roots.remove(&raw) else { return };
+        known
     } else {
         let root = event_root_payload(hwnd, pid);
         journal.roots.insert(raw, root.clone());
@@ -248,6 +257,7 @@ unsafe extern "system" fn root_event_callback(
     let sequence = event_sequence().fetch_add(1, Ordering::AcqRel) + 1;
     let payload = json!({
         "change": change,
+        "windowId": raw,
         "kind": root.get("kind").and_then(Value::as_str).unwrap_or("window"),
         "title": root.get("title").and_then(Value::as_str).unwrap_or(""),
         "pid": pid,
@@ -348,6 +358,11 @@ unsafe fn get_process_name_by_pid(pid: u32) -> String {
 }
 
 #[cfg(windows)]
+pub fn is_chrome_process(pid: u32) -> bool {
+    unsafe { get_process_name_by_pid(pid) }.eq_ignore_ascii_case("chrome.exe")
+}
+
+#[cfg(windows)]
 unsafe fn get_window_bounds_json(hwnd: HWND) -> Value {
     let mut rect = RECT::default();
     if GetWindowRect(hwnd, &mut rect).is_err() {
@@ -365,6 +380,7 @@ unsafe fn get_window_bounds_json(hwnd: HWND) -> Value {
 fn list_windows_impl(
     store: &mut RefStore,
     filter_pid: Option<u64>,
+    include_app_names: bool,
 ) -> Result<Value, ProtocolError> {
     let mut hwnds: Vec<HWND> = Vec::new();
     unsafe {
@@ -379,6 +395,7 @@ fn list_windows_impl(
 
     let foreground = unsafe { GetForegroundWindow() };
     let mut windows_info = Vec::new();
+    let mut display_names = HashMap::new();
 
     for hwnd in hwnds {
         if !unsafe { IsWindowVisible(hwnd).as_bool() } {
@@ -404,7 +421,15 @@ fn list_windows_impl(
         };
         let bounds = unsafe { get_window_bounds_json(hwnd) };
         let class_name = unsafe { get_window_class(hwnd) };
+        if class_name == crate::overlay::WINDOW_CLASS { continue; }
         let (is_browser, browser_family) = classify_browser(&process_name);
+        let mut metadata = json!({ "className": class_name, "isBrowser": is_browser, "browserFamily": browser_family });
+        if include_app_names {
+            let display = display_names.entry(pid).or_insert_with(|| {
+                crate::recorder::process_path(pid).and_then(|p| crate::recorder::file_description(&p))
+            });
+            if let Some(name) = display.as_deref() { metadata["appDisplayName"] = json!(name); }
+        }
         let wref = store.insert_window(NativeHandle::new(hwnd.0 as isize));
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let scale_factor = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
@@ -421,6 +446,7 @@ fn list_windows_impl(
         };
         let role = if kind == "menu" { "Menu" } else { "Window" };
         let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        metadata["exStyle"] = json!(ex_style);
         let is_modal = class_name == "#32770" || (ex_style & WS_EX_DLGMODALFRAME.0) != 0;
 
         windows_info.push(json!({
@@ -442,9 +468,9 @@ fn list_windows_impl(
             "isFocused": hwnd == foreground,
             "isMain": hwnd == foreground,
             "isMinimized": is_minimized,
-            "isOnscreen": !is_minimized,
+            "isOnscreen": !is_minimized && !is_cloaked(hwnd),
             "isModal": is_modal,
-            "metadata": { "className": class_name, "exStyle": ex_style, "isBrowser": is_browser, "browserFamily": browser_family },
+            "metadata": metadata,
             "isBrowser": is_browser,
             "browserFamily": browser_family,
         }));
@@ -455,6 +481,110 @@ fn list_windows_impl(
         "windows": windows_info,
         "roots": windows_info,
     }))
+}
+
+#[cfg(windows)]
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut flags = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd, DWMWA_CLOAKED, (&mut flags as *mut u32).cast(),
+            std::mem::size_of_val(&flags) as u32,
+        ).is_ok() && flags != 0
+    }
+}
+
+/// The shell is authoritative during a desktop transition, when the DWM
+/// cloaking flag can lag. Older editions can still report visibility and cloaking.
+#[cfg(windows)]
+pub(crate) fn can_raise_for_input(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() || is_cloaked(hwnd) || !unsafe { IsWindowVisible(hwnd).as_bool() }
+        || unsafe { IsIconic(hwnd).as_bool() }
+    {
+        return false;
+    }
+    on_current_virtual_desktop(hwnd).unwrap_or_else(|| !is_cloaked(hwnd))
+}
+
+#[cfg(windows)]
+pub(crate) fn on_current_virtual_desktop(hwnd: HWND) -> Option<bool> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
+
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let current = CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL)
+            .and_then(|manager| manager.IsWindowOnCurrentVirtualDesktop(hwnd));
+        if initialized.is_ok() {
+            CoUninitialize();
+        }
+        current.ok().map(|value| value.as_bool())
+    }
+}
+
+/// An accessibility provider called with foreground permission may activate its
+/// window, even if the operation does not send physical input.
+pub fn check_ref_target(hwnd: isize, pid: u64, foreground_allowed: bool) -> Result<(), ProtocolError> {
+    #[cfg(windows)]
+    {
+        let target = HWND(hwnd as *mut _);
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(target, Some(&mut owner)) };
+        if owner == 0 || u64::from(owner) != pid {
+            return Err(ProtocolError::new("The referenced window changed owners", ErrorCode::StaleLook));
+        }
+        if foreground_allowed && unsafe { GetForegroundWindow() } != target && !can_raise_for_input(target) {
+            return Err(ProtocolError::new("The referenced window is off screen", ErrorCode::ForegroundRequired));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (hwnd, pid, foreground_allowed);
+    Ok(())
+}
+
+/// Validate the exact image-bearing window before physical pointer delivery.
+/// A stale look must not bring a different window forward or use its coordinates.
+pub fn check_observed_frame(hwnd: isize, pid: u64, observed: [f64; 4]) -> Result<(), ProtocolError> {
+    #[cfg(windows)]
+    {
+        let target = HWND(hwnd as *mut _);
+        let mut owner = 0;
+        let mut rect = RECT::default();
+        unsafe { GetWindowThreadProcessId(target, Some(&mut owner)) };
+        if owner == 0 || u64::from(owner) != pid || unsafe { GetWindowRect(target, &mut rect) }.is_err() {
+            return Err(ProtocolError::new("The observed window is no longer available", ErrorCode::StaleLook));
+        }
+        if observed != [rect.left as f64, rect.top as f64, (rect.right - rect.left) as f64, (rect.bottom - rect.top) as f64] {
+            return Err(ProtocolError::new("The observed window moved or resized. Observe it again.", ErrorCode::StaleLook));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (hwnd, pid, observed);
+    Ok(())
+}
+
+pub fn require_foreground(hwnd: isize) -> Result<(), ProtocolError> {
+    #[cfg(windows)]
+    if hwnd != 0 && unsafe { GetForegroundWindow() } == HWND(hwnd as *mut _) {
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+    Err(ProtocolError::new("The exact target window lost focus; observe it again.", ErrorCode::ForegroundRequired))
+}
+
+#[cfg(windows)]
+pub fn require_pointer_target(hwnd: isize, x: i32, y: i32) -> Result<(), ProtocolError> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+    require_foreground(hwnd)?;
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    if !hit.is_invalid() && unsafe { GetAncestor(hit, GA_ROOT) } == HWND(hwnd as *mut _) {
+        return Ok(());
+    }
+    Err(ProtocolError::new("Another window covers the requested point", ErrorCode::OccludedTarget))
 }
 
 pub fn foreground_pid() -> Option<u64> {
@@ -476,14 +606,10 @@ pub fn foreground_pid() -> Option<u64> {
     }
 }
 
-pub fn focus_window(
-    store: &RefStore,
-    target_ref: &crate::refs::WindowRef,
-) -> Result<Value, ProtocolError> {
+pub fn focus_window(handle: isize, pid: u64) -> Result<Value, ProtocolError> {
     #[cfg(not(windows))]
     {
-        let _ = store;
-        let _ = target_ref;
+        let _ = (handle, pid);
         Err(ProtocolError::new(
             "Window focus is only supported on Windows",
             ErrorCode::UnsupportedPlatform,
@@ -492,15 +618,22 @@ pub fn focus_window(
 
     #[cfg(windows)]
     {
-        let native = store.get_window(target_ref).ok_or_else(|| {
-            ProtocolError::new(
-                format!("Window ref '{}' not found", target_ref),
-                ErrorCode::TargetNotFound,
-            )
-        })?;
-        let hwnd = HWND(native.raw() as *mut _);
-        let already_focused = unsafe { GetForegroundWindow() == hwnd };
-        let focused = already_focused || unsafe { SetForegroundWindow(hwnd).as_bool() };
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_RESTORE};
+        check_ref_target(handle, pid, false)?;
+        let hwnd = HWND(handle as *mut _);
+        let was_minimized = unsafe { IsIconic(hwnd).as_bool() };
+        let already_focused = !was_minimized && unsafe { GetForegroundWindow() == hwnd };
+        if was_minimized && on_current_virtual_desktop(hwnd) == Some(true) && unsafe { IsWindowVisible(hwnd).as_bool() } {
+            let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+            for _ in 0..20 {
+                if !unsafe { IsIconic(hwnd).as_bool() } { break; }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        check_ref_target(handle, pid, false)?;
+        let focused = can_raise_for_input(hwnd) && (already_focused || ensure_foreground(handle).is_ok())
+            && unsafe { GetForegroundWindow() == hwnd };
+        if focused && !already_focused { crate::foreground::took_foreground(); }
         Ok(json!({ "focused": focused, "alreadyFocused": already_focused }))
     }
 }
@@ -524,8 +657,18 @@ pub fn ensure_foreground(hwnd: isize) -> Result<(), ProtocolError> {
             if unsafe { GetForegroundWindow() == target } {
                 return Ok(());
             }
+            if !can_raise_for_input(target) {
+                return Err(ProtocolError::new(
+                    "The target window is off screen. Observe it in place or bring it back before using foreground input.",
+                    ErrorCode::ForegroundRequired,
+                ));
+            }
             let _ = unsafe { SetForegroundWindow(target) };
             thread::sleep(Duration::from_millis(20));
+            if unsafe { GetForegroundWindow() == target } {
+                crate::foreground::took_foreground();
+                return Ok(());
+            }
         }
         if unsafe { GetForegroundWindow() == target } {
             Ok(())
@@ -545,7 +688,6 @@ pub fn ensure_foreground(hwnd: isize) -> Result<(), ProtocolError> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use crate::error::ErrorCode;
 
     // -- Browser classification (cross-platform) ----------------------------
 

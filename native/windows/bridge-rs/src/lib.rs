@@ -5,7 +5,12 @@
 
 pub mod agent_marker;
 pub mod capture;
+#[cfg(windows)]
+pub mod desktop_window;
+#[cfg(windows)]
+pub mod overlay;
 pub mod error;
+pub mod foreground;
 #[cfg(windows)]
 pub mod hotkey;
 pub mod hotkey_logic;
@@ -18,6 +23,12 @@ pub mod refs;
 pub mod state;
 pub mod uia;
 pub mod window;
+#[cfg(windows)]
+pub mod windows_pointer;
+#[cfg(windows)]
+pub mod ocr;
+#[cfg(windows)]
+mod winrt;
 
 pub use error::{ErrorCode, ProtocolError};
 pub use protocol::{Request, Response};

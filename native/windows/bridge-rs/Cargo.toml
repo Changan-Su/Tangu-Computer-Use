@@ -17,6 +17,10 @@ windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",
     "Graphics_Capture",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Foundation_Collections",
+    "Storage_Streams",
     "Graphics_DirectX_Direct3D11",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -27,6 +31,7 @@ windows = { version = "0.58", features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
     "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_HiDpi",

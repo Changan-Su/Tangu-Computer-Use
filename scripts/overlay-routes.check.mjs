@@ -29,6 +29,8 @@ try {
   writeFileSync(entry, [
     `export * from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`,
     `export * from ${JSON.stringify(path.join(root, 'src/overlayRoutes.ts'))};`,
+    `export { beginWindowsView, windowsLiveFrame } from ${JSON.stringify(path.join(root, 'src/windowsLiveView.ts'))};`,
+    `export { windowsHelper } from ${JSON.stringify(path.join(root, 'src/vendor/platform/windows/helper.ts'))};`,
     `export { macosBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/macos/backend.ts'))};`,
     `export { macosHelper } from ${JSON.stringify(path.join(root, 'src/vendor/platform/macos/helper.ts'))};`,
   ].join('\n'));
@@ -117,7 +119,20 @@ const wire = [];
 assert.equal(await sendOverlayTurnEnd(fixture.helperOverlayTurn.runId, async (args) => { wire.push({ cmd: 'overlayTurn', ...args }); }, 'darwin'), true);
 assert.deepEqual(wire, [fixture.helperOverlayTurn], 'overlayTurn 命令和样例一致');
 assert.equal(await sendOverlayTurnEnd('r', async () => { throw Object.assign(new Error('Unknown command'), { code: 'unknown_command' }); }, 'darwin'), false, '老 helper(19)吞掉');
-assert.equal(await sendOverlayTurnEnd('r', async () => { throw new Error('不该发'); }, 'win32'), false, '不是 macOS 不发');
+assert.equal(await sendOverlayTurnEnd('r', async args => assert.deepEqual(args, {phase:'end', runId:'r'}), 'win32'), true);
+const originalCommandIfRunning = mod.windowsHelper.commandIfRunning;
+try {
+  mod.windowsHelper.commandIfRunning = async () => ({ app: 'Fixture', title: 'Window' });
+  mod.beginWindowsView('active-win')('look1', 31, 42, { width: 50, height: 40 });
+  await sendOverlayTurnEnd(undefined, async () => {}, 'win32');
+  await sendOverlayTurnEnd('other-run', async () => {}, 'win32');
+  assert.equal((await mod.windowsLiveFrame({ image: false })).active, true);
+  await sendOverlayTurnEnd('active-win', async () => {}, 'win32');
+  assert.equal((await mod.windowsLiveFrame({ image: false })).active, false);
+} finally {
+  mod.windowsHelper.commandIfRunning = originalCommandIfRunning;
+}
+assert.equal(await sendOverlayTurnEnd('r', async () => { throw new Error('unexpected transport'); }, 'linux'), false);
 // 默认收发:socket 不存在(= helper 没在跑)→ false,而且没去拉起 helper。
 if (process.platform === 'darwin') {
   assert.equal(await sendOverlayTurnEnd('r'), false, 'helper 没在跑 → false');
@@ -130,7 +145,8 @@ assert.equal(registerOverlayRoutes({}), false, '老引擎没有 registerScopedRo
 const routes = {};
 const router = { post: (p, h) => { routes[p] = h; }, get() {}, put() {}, patch() {}, delete() {} };
 assert.equal(registerOverlayRoutes({ registerScopedRoutes: (mount) => mount(router) }), true);
-assert.deepEqual(Object.keys(routes).sort(), ['/overlay-style', '/overlay-turn']);
+assert.deepEqual(Object.keys(routes).sort(), process.platform === 'win32'
+  ? ['/live-window', '/overlay-style', '/overlay-turn'] : ['/overlay-style', '/overlay-turn']);
 const call = async (route, body) => {
   let status = 200, json;
   await routes[route]({ body }, { status(s) { status = s; return this; }, json(b) { json = b; return this; } });
@@ -140,6 +156,9 @@ assert.deepEqual(await call('/overlay-style', fixture.overlayStyle.body), { stat
 assert.deepEqual(await call('/overlay-style', { fill: 'red' }), { status: 400, json: { ok: false, error: 'invalid_overlay_style' } });
 assert.equal((await call('/overlay-turn', { phase: 'nope' })).status, 400);
 const viaDeps = {};
+if (process.platform === 'win32') {
+  assert.deepEqual(await call('/live-window', { pid: 1, windowId: 1 }), { status: 200, json: { active: false } });
+}
 mountOverlayRoutes({ ...router, post: (p, h) => { viaDeps[p] = h; } }, { send: fakeSend });
 let turnJson;
 await viaDeps['/overlay-turn']({ body: { phase: 'end', runId: 'run_x' } }, { status() { return this; }, json(b) { turnJson = b; return this; } });
@@ -187,7 +206,11 @@ watchRunAbort('run_abort', ac.signal, (id) => ended.push(id), 'darwin');
 ac.abort();
 await new Promise((r) => setTimeout(r, 0));
 assert.deepEqual(ended, ['run_abort'], '中止时发一次 end,带 runId');
-watchRunAbort('run_win', new AbortController().signal, () => { throw new Error('不是 macOS 不挂'); }, 'win32');
+const winAbort = new AbortController();
+watchRunAbort('run_win', winAbort.signal, id => ended.push(id), 'win32');
+winAbort.abort();
+await new Promise(r => setTimeout(r, 0));
+assert.equal(ended.at(-1), 'run_win');
 watchRunAbort(undefined, new AbortController().signal, () => { throw new Error('没有 runId 不发'); }, 'darwin');
 const controllers = Array.from({ length: 24 }, () => new AbortController());
 controllers.forEach((c, i) => watchRunAbort(`run_${i}`, c.signal, (id) => ended.push(id), 'darwin'));
@@ -219,7 +242,7 @@ assert.equal(watchedRunCount(), 1, '旧调用的 unwatch 不摘新调用的监�
 second.abort();
 await new Promise((r) => setTimeout(r, 0));
 assert.equal(ended.at(-1), 'two:run_two');
-assert.equal(typeof watchRunAbort('run_win2', new AbortController().signal, () => undefined, 'win32'), 'function', '不挂的时候也回一个能调的 unwatch');
+assert.equal(typeof watchRunAbort('run_unsupported', new AbortController().signal, () => undefined, 'linux'), 'function');
 
 // 工具自己的超时也会 abort 这只 signal(引擎按 defaultTimeoutMs 给每次调用一个独立 signal),但这一轮并没结束:
 // 显式 end 会让 helper 把这一轮之后的动作都当迟到的,所以超时那下不发。

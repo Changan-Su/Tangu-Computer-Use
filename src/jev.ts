@@ -1,14 +1,17 @@
 /** TypeSafe is a separate decision endpoint, not an OpenAI chat provider. */
-import { readFile, mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import os from 'node:os';
+import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { PNG } from 'pngjs';
+import { encode } from 'jpeg-js';
+import { decodeScreenshot } from './pixelInspection.ts';
 import type { SerializedOutlineNode } from './vendor/outline.ts';
 
 export const JEV_MODEL = 'jev-1.14.0';
 export const JEV_API_URL = 'https://api.typesafe.ai/v1/systemone';
+export function supportsJev(platform = process.platform): boolean {
+  return platform === 'darwin' || platform === 'win32';
+}
 export interface JevConnection { apiUrl: string; key: string }
 export type JevMode = 'auto' | 'elements' | 'vision';
 export type JevAction = 'click' | 'double_click' | 'fill' | 'scroll' | 'type' | 'key';
@@ -154,24 +157,53 @@ export function elementSelection(result: any, nodes: SerializedOutlineNode[], th
   return { ref: answer.choice, confidence: answer.confidence, ...meta(result) };
 }
 
-const execFileP = promisify(execFile);
 /** Keep the inverse transform: Jev pixels may be resized/padded; act_ui uses the original capture. */
 export async function prepareJevImage(image: JevImage, signal?: AbortSignal): Promise<PreparedImage> {
+  signal?.throwIfAborted();
   if (!Number.isInteger(image.width) || !Number.isInteger(image.height) || image.width < 1 || image.height < 1 || image.data.length > 22_000_000) throw new Error('Invalid screenshot for Jev.');
-  const base = { ...image, sourceWidth: image.width, sourceHeight: image.height, contentWidth: image.width, contentHeight: image.height, left: 0, top: 0 };
+  const mimeType = image.mimeType ?? 'image/jpeg';
+  if (mimeType !== 'image/png' && mimeType !== 'image/jpeg') throw new Error('Jev needs a PNG or JPEG screenshot.');
+  const base = { ...image, mimeType, sourceWidth: image.width, sourceHeight: image.height, contentWidth: image.width, contentHeight: image.height, left: 0, top: 0 };
   if (image.width <= 1568 && image.height <= 1568 && image.width >= 256 && image.height >= 256 && image.width * image.height >= 78_400) return base;
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'forsion-jev-'));
-  const file = path.join(dir, image.mimeType === 'image/png' ? 'screen.png' : 'screen.jpg');
-  try {
-    await writeFile(file, Buffer.from(image.data, 'base64'), { mode: 0o600 });
-    await execFileP('/usr/bin/sips', ['-Z', '1568', file], { signal, timeout: 5000 });
-    const { stdout } = await execFileP('/usr/bin/sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', file], { signal, timeout: 5000 });
-    const w = Number(stdout.match(/pixelWidth:\s*(\d+)/)?.[1]), h = Number(stdout.match(/pixelHeight:\s*(\d+)/)?.[1]);
-    if (!(w > 0 && h > 0 && w <= 1568 && h <= 1568)) throw new Error('Could not prepare screenshot dimensions.');
-    const width = Math.max(280, w), height = Math.max(280, h);
-    if (width !== w || height !== h) await execFileP('/usr/bin/sips', ['--padToHeightWidth', String(height), String(width), '--padColor', 'FFFFFF', file], { signal, timeout: 5000 });
-    return { ...base, data: (await readFile(file)).toString('base64'), width, height, contentWidth: w, contentHeight: h, left: Math.floor((width - w) / 2), top: Math.floor((height - h) / 2) };
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  const source = decodeScreenshot({ data: image.data, mimeType });
+  if (source.width !== image.width || source.height !== image.height) throw new Error('Jev screenshot dimensions do not match its observed window.');
+  const scale = Math.min(1, 1568 / Math.max(source.width, source.height));
+  const contentWidth = Math.max(1, Math.round(source.width * scale));
+  const contentHeight = Math.max(1, Math.round(source.height * scale));
+  const width = Math.max(280, contentWidth);
+  const height = Math.max(280, contentHeight);
+  const left = Math.floor((width - contentWidth) / 2);
+  const top = Math.floor((height - contentHeight) / 2);
+  const pixels = new PNG({ width, height });
+  const rgba = pixels.data.fill(255);
+  const sourceColumns = Array.from({ length: contentWidth }, (_, x) => sampleAxis(x, contentWidth, source.width));
+  for (let y = 0; y < contentHeight; y++) {
+    const row = sampleAxis(y, contentHeight, source.height);
+    const topRow = row.before * source.width;
+    const bottomRow = row.after * source.width;
+    for (let x = 0; x < contentWidth; x++) {
+      const col = sourceColumns[x];
+      const output = ((top + y) * width + left + x) * 4;
+      for (let channel = 0; channel < 4; channel++) {
+        const a = source.data[(topRow + col.before) * 4 + channel];
+        const b = source.data[(topRow + col.after) * 4 + channel];
+        const c = source.data[(bottomRow + col.before) * 4 + channel];
+        const d = source.data[(bottomRow + col.after) * 4 + channel];
+        const upper = a + (b - a) * col.weight;
+        const lower = c + (d - c) * col.weight;
+        rgba[output + channel] = Math.round(upper + (lower - upper) * row.weight);
+      }
+    }
+  }
+  signal?.throwIfAborted();
+  const data = mimeType === 'image/png' ? PNG.sync.write(pixels) : encode(pixels, 85).data;
+  return { ...base, data: data.toString('base64'), width, height, contentWidth, contentHeight, left, top };
+}
+
+function sampleAxis(output: number, outputSize: number, sourceSize: number) {
+  const center = Math.min(sourceSize - 1, Math.max(0, (output + 0.5) * sourceSize / outputSize - 0.5));
+  const before = Math.floor(center);
+  return { before, after: Math.min(before + 1, sourceSize - 1), weight: center - before };
 }
 
 export function visionRequest(image: PreparedImage, step: JevStep): Record<string, unknown> {
