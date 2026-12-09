@@ -188,18 +188,21 @@ const COMMAND_BUDGET_MS: u64 = 12_000;
 #[cfg(any(windows, test))]
 const DEADLINE_MARGIN_MS: u64 = 1_000;
 
-static COMMAND_DEADLINE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+// A request runs start to finish on one worker thread while other workers keep
+// serving live-view frames, so each thread keeps the deadline of its own command.
+thread_local! {
+    static COMMAND_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
 
 pub fn start_command() {
-    *COMMAND_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(std::time::Instant::now() + std::time::Duration::from_millis(COMMAND_BUDGET_MS));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(COMMAND_BUDGET_MS);
+    COMMAND_DEADLINE.with(|current| current.set(Some(deadline)));
 }
 
 #[cfg(any(windows, test))]
 fn command_deadline() -> std::time::Instant {
     COMMAND_DEADLINE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .with(|current| current.get())
         .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_millis(COMMAND_BUDGET_MS))
 }
 
@@ -901,5 +904,14 @@ mod tests {
         let mut characters = text_characters("a.");
         fit_gaps(&mut characters, 0);
         assert!(characters.iter().all(|(_, gap)| *gap == 0));
+    }
+
+    #[test]
+    fn a_command_on_another_worker_does_not_move_this_deadline() {
+        start_command();
+        let deadline = command_deadline();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::spawn(start_command).join().unwrap();
+        assert_eq!(command_deadline(), deadline);
     }
 }
