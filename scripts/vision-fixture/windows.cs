@@ -111,17 +111,23 @@ public class WindowsVisionFixture : Form {
             if (!IsWindowVisible(Handle)) { ActivateForTest(this); ActiveControl = list; list.Focus(); }
             if (File.Exists(commandFile)) {
                 string command = File.ReadAllText(commandFile).Trim(); File.Delete(commandFile);
-                if (command == "cover") {
+                if (command == "cover" || command == "cover-canvas") {
+                    var overCanvas = command == "cover-canvas";
+                    cover.Location = overCanvas ? PointToScreen(new Point(310, 45)) : new Point(800, 100);
+                    cover.Size = overCanvas ? new Size(330, 410) : new Size(200, 180);
+                    cover.BackColor = overCanvas ? Color.Magenta : SystemColors.Control;
                     cover.Show(); ActivateForTest(cover);
                 }
                 if (command == "target") { ActivateForTest(this); ActiveControl = list; list.Focus(); }
                 if (command == "disable") EnableWindow(Handle, false);
                 if (command == "enable") EnableWindow(Handle, true);
-                if (command == "capture-control") {
-                    using (var image = new Bitmap(Width, Height)) {
+                if (command == "capture-control" || command == "capture-covered-control") {
+                    var controlFile = stateFile + (command == "capture-control" ? ".desktop.png" : ".covered-desktop.png");
+                    using (var image = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb)) {
                         using (var graphics = Graphics.FromImage(image)) graphics.CopyFromScreen(Left, Top, 0, 0, image.Size);
-                        image.Save(stateFile + ".desktop.png", System.Drawing.Imaging.ImageFormat.Png);
+                        image.Save(controlFile, System.Drawing.Imaging.ImageFormat.Png);
                     }
+                    if (command == "capture-covered-control") File.WriteAllText(controlFile + ".ready", "");
                 }
                 if (command == "close") { Close(); return; }
             }
