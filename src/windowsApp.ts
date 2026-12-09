@@ -3,6 +3,7 @@ import { win32 } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+const appQueryTimeoutMs = 20_000;
 const appCatalogScript = String.raw`
 $ErrorActionPreference = 'Stop'
 $folder = (New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder')
@@ -98,10 +99,16 @@ async function runWindowsAppQuery(script: string, env: Record<string, string>, s
   const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
   const powershell = win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const command = Buffer.from(script, 'utf16le').toString('base64');
-  const { stdout } = await execFileAsync(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', command], {
-    env: { ...process.env, TANGU_CU_APP_ID: '', ...env }, windowsHide: true, timeout: 8000, maxBuffer: 4 * 1024 * 1024, signal,
-  });
-  return stdout;
+  try {
+    const { stdout } = await execFileAsync(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', command], {
+      env: { ...process.env, TANGU_CU_APP_ID: '', ...env }, windowsHide: true, timeout: appQueryTimeoutMs, maxBuffer: 4 * 1024 * 1024, signal,
+    });
+    return stdout;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if ((error as { killed?: boolean }).killed) throw new Error(`Windows did not answer the installed app query within ${appQueryTimeoutMs / 1000} s.`);
+    throw error;
+  }
 }
 
 export const windowsAppCatalog = {

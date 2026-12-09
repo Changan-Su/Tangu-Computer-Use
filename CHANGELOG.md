@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.7.10 — 2026-12-09
+
+- Windows 截图不再是空白，也不会把挡在前面的别的窗口截进来。窗口自己画不出画面时改用 Windows 图形捕获；还是拿不到就明确报错，不再拿桌面上同一块区域的画面顶替。
+- Windows 上从找窗口、截图到输入，始终认准同一个进程和窗口。截图过期或窗口挪了位置，就不再按旧坐标点；一批操作中途有别的窗口抢到前台，后面的输入立即停下，不会打进别的窗口。双击、拖动后松手、先聚焦再打字都已修好。
+- Windows 上可以用 ensure_app 按名字找到已经打开的应用，不把它拉到前台；没打开的已安装应用，在允许前台访问时直接启动。其他虚拟桌面上的窗口也能截图和操作，不会切换桌面。
+- Windows 上在 Chrome 地址栏打开网址时，先聚焦地址栏、输入完整网址，核对无误后只回车一次。
+- Windows 新增本机文字识别（读出窗口画面里的字）、实时画面、目标窗口高亮和指针标记；Jev 实验加速也能在 Windows 上开启。窗口停止响应时截图会限时返回，不再一直卡住。
+- Windows 上确认送达的输入和启动会记为这一轮的前台占用，支持它的桌面版本据此在任务结束后交还窗口，并提供 App Dock。
+- Windows screenshots are no longer blank and no longer include another window covering the target. When a window cannot draw its own image, the helper uses Windows Graphics Capture; if that also fails, the call reports an error instead of returning the desktop pixels from the same area.
+- On Windows, discovery, screenshots and input stay on the same process and window. Input is refused when the screenshot is stale or the window has moved, and a batch stops as soon as another window takes the foreground, so text never lands in the wrong window. Double-click, releasing a drag and focusing a field before typing are fixed.
+- On Windows, ensure_app finds an open app by name without bringing it forward. An installed app that is not running is launched when foreground access is allowed. Windows on other virtual desktops can be captured and operated without switching desktops.
+- On Windows, opening a URL from Chrome's address bar focuses the address bar, types the full URL, checks it, and presses Return once.
+- Windows gains local text recognition for what is drawn in a window, the live view, a target-window highlight and pointer marker, and Jev experimental acceleration. Capturing a window that stops responding now returns within a time limit instead of hanging.
+- On Windows, confirmed input and launches are recorded as foreground use for the current turn. Desktop versions that support this use it to hand the window back when the task ends and to offer App Dock.
+
 ## 0.7.9 — 2026-12-03
 
 - 在 macOS 截图模式下，可以留在原窗口等页面加载。点击链接后画面没有变化时，可放大上一次点击附近的文字，帮助校正落点。
