@@ -34,6 +34,17 @@ async function window(title, x, fixture = false) {
   return win
 }
 
+async function focus(win, label) {
+  const handle = win.getNativeWindowHandle()
+  win.focus()
+  await until(() => {
+    const state = native.state(handle)
+    if (state.foreground) return true
+    if (state.current && !state.cloaked) native.activate(handle)
+    return false
+  }, label)
+}
+
 function measurePixels(bitmap) {
   const offset = bitmap.readUInt32LE(10), width = bitmap.readInt32LE(18), height = -bitmap.readInt32LE(22)
   const color = (x, y) => bitmap.readUInt32LE(offset + 4 * (y * width + x)) & 0xffffff
@@ -99,14 +110,14 @@ async function main() {
   try {
     control = await window('Forsion P4 foreground control', 390)
     const controlHandle = control.getNativeWindowHandle()
-    await until(() => native.state(controlHandle).foreground, 'Owned control never acquired foreground')
+    await focus(control, 'Owned control never acquired foreground')
     originalDesktop = native.state(controlHandle).desktop
     native.chord(controlHandle, 0x44)
     await until(() => !native.state(controlHandle).current, 'Win+Ctrl+D did not switch to a secondary desktop')
 
     anchor = await window('Forsion P4 secondary desktop control', 380)
     const anchorHandle = anchor.getNativeWindowHandle()
-    await until(() => native.state(anchorHandle).foreground, 'Secondary owned window never acquired foreground')
+    await focus(anchor, 'Secondary owned window never acquired foreground')
     otherDesktop = native.state(anchorHandle).desktop
     assert.notEqual(otherDesktop, originalDesktop)
     native.chord(anchorHandle, 0x25)
@@ -114,15 +125,14 @@ async function main() {
 
     parked = await window('Forsion P4 Electron renderer', 35, true)
     const parkedHandle = parked.getNativeWindowHandle()
-    await until(() => native.state(parkedHandle).foreground, 'The Electron fixture did not acquire foreground')
+    await focus(parked, 'The Electron fixture did not acquire foreground')
     const before = native.state(parkedHandle)
     assert.equal(before.current, 1)
     assert.equal(before.cloaked, 0)
     assert.equal(before.desktop, originalDesktop)
     report.phases.exposed = { samples: await gather(parked, 'p4', 'exposed'), post: await click(parked, parkedHandle) }
 
-    control.focus()
-    await until(() => native.state(controlHandle).foreground, 'The original desktop control must hold the foreground')
+    await focus(control, 'The original desktop control must hold the foreground')
     const moveResult = native.move(parkedHandle, otherDesktop)
     report.moveResult = moveResult
     assert.equal(moveResult, 0)
@@ -143,8 +153,7 @@ async function main() {
       const state = native.state(parkedHandle)
       return state.desktop === originalDesktop && state.current === 1 && state.cloaked === 0
     }, 'The Electron HWND did not return to its original desktop')
-    parked.focus()
-    await until(() => native.state(parkedHandle).foreground, 'Returned fixture did not regain foreground')
+    await focus(parked, 'Returned fixture did not regain foreground')
     await sleep(650)
     report.phases.returned = { samples: await gather(parked, 'p4', 'returned'), post: await click(parked, parkedHandle) }
     for (const phase of ['exposed', 'returned']) {
@@ -160,17 +169,17 @@ async function main() {
   } finally {
     try {
       if (control && anchor && originalDesktop && otherDesktop) {
-        control.focus()
         const controlHandle = control.getNativeWindowHandle()
         const anchorHandle = anchor.getNativeWindowHandle()
-        if (native.state(controlHandle).foreground) native.chord(controlHandle, 0x27)
-        if (native.state(anchorHandle).current) {
-          anchor.focus()
-          await until(() => native.state(anchorHandle).foreground, 'The secondary owned control was not available for cleanup')
-          native.chord(anchorHandle, 0x73)
-          await until(() => native.state(controlHandle).current, 'The temporary secondary desktop did not close')
-          report.closedTemporaryDesktop = true
+        if (native.state(controlHandle).current) {
+          await focus(control, 'The original owned control was not available for cleanup')
+          native.chord(controlHandle, 0x27)
         }
+        await until(() => native.state(anchorHandle).current, 'The temporary desktop was not current for cleanup')
+        await focus(anchor, 'The secondary owned control was not available for cleanup')
+        native.chord(anchorHandle, 0x73)
+        await until(() => native.state(controlHandle).current, 'The temporary secondary desktop did not close')
+        report.closedTemporaryDesktop = true
       }
     } catch (cleanup) {
       report.cleanupError = cleanup.message

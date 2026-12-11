@@ -116,6 +116,22 @@ napi_value Chord(napi_env env, napi_callback_info info) {
   return Int(env, 1);
 }
 
+napi_value ClickToActivate(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  const HWND handle = argc == 1 ? OwnedHandle(env, args[0]) : nullptr;
+  if (!DedicatedRunner() || !handle) return Fail(env, "Only the active dedicated runner may click an owned window");
+  if (GetForegroundWindow() == handle) return Int(env, 1);
+  if (!SetWindowPos(handle, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) return Int(env, 0);
+  POINT point{18,19};
+  if (!ClientToScreen(handle, &point) || GetAncestor(WindowFromPoint(point), GA_ROOT) != handle) return Int(env, 0);
+  if (!SetCursorPos(point.x, point.y) || GetAncestor(WindowFromPoint(point), GA_ROOT) != handle) return Int(env, 0);
+  mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+  mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+  return Int(env, 1);
+}
+
 BOOL CALLBACK FindChromium(HWND candidate, LPARAM data) {
   DWORD owner = 0;
   GetWindowThreadProcessId(candidate, &owner);
@@ -209,7 +225,7 @@ napi_value Print(napi_env env, napi_callback_info info) {
 
 NAPI_MODULE_INIT() {
   const napi_property_descriptor functions[] = {
-    {"state", nullptr, State}, {"move", nullptr, Move}, {"chord", nullptr, Chord},
+    {"state", nullptr, State}, {"move", nullptr, Move}, {"chord", nullptr, Chord}, {"activate", nullptr, ClickToActivate},
     {"postClick", nullptr, PostClick}, {"print", nullptr, Print}
   };
   napi_define_properties(env, exports, sizeof(functions) / sizeof(*functions), functions);
