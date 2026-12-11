@@ -24,6 +24,7 @@ static class Native
     internal static extern IntPtr CreateDesktopW(string name, IntPtr device, IntPtr mode, uint flags, uint access, IntPtr attributes);
     [DllImport("user32.dll")] internal static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll")] internal static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32.dll", SetLastError = true)] internal static extern bool SetThreadDesktop(IntPtr desktop);
     [DllImport("kernel32.dll")] internal static extern uint GetCurrentThreadId();
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     internal static extern IntPtr FindWindowW(string? cls, string title);

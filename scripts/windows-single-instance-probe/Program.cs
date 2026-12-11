@@ -89,9 +89,9 @@ static class Program
         Directory.CreateDirectory(output);
         var id = "ForsionP3" + Guid.NewGuid().ToString("N");
         var mainName = Native.Desktop();
-        var hidden = Native.CreateDesktopW(id, IntPtr.Zero, IntPtr.Zero, 0, 0x01ff, IntPtr.Zero);
-        if (hidden == IntPtr.Zero) throw new Win32Exception();
         var current = Native.GetThreadDesktop(Native.GetCurrentThreadId());
+        var hidden = Native.CreateDesktopW(id, IntPtr.Zero, IntPtr.Zero, 0, 0x0043, IntPtr.Zero);
+        if (hidden == IntPtr.Zero) throw new Win32Exception();
         var self = Environment.ProcessPath!;
         var captured = new Dictionary<string, object>
         {
@@ -103,6 +103,8 @@ static class Program
         };
         try
         {
+            if (!Native.SetThreadDesktop(current) || Native.Desktop() != mainName)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "The test controller could not restore its original desktop binding.");
             var trials = new Dictionary<string, object>();
             captured["trials"] = trials;
             foreach (var mode in new[] { "local", "global", "file" })
@@ -154,7 +156,7 @@ static class Program
         }
         finally
         {
-            Native.CloseDesktop(hidden);
+            captured["closedHiddenDesktopHandle"] = Native.CloseDesktop(hidden);
             Receipt(Path.Combine(output, "results.json"), captured);
         }
     }
