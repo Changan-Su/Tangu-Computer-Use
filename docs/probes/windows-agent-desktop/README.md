@@ -97,9 +97,12 @@ gh workflow run cu-parity-windows.yml --repo Changan-Su/Tangu-Computer-Use --ref
 
 | Session 3 内操作 | 夹具回执 |
 | --- | --- |
+| ARM64 Windows bridge | 源代码与主分支一致。`listRoots` 按自有 PID 找到 HWND，`look` 返回 320×185 图像，352 个采样像素匹配标记色 |
 | PrintWindow(2) | API 成功，352 个采样像素匹配合成标记色 |
 | UIA Invoke | 调用成功，实际按钮 Click 回调执行一次 |
 | SendInput | 先确认隔离会话有 Default 输入桌面，再确认自有窗在前台且自有编辑框有焦点。2/2 事件成功，编辑框收到 Q |
+
+最后一次复跑也确认了同样的 PrintWindow、UIA 和 SendInput 结果，两个实际工作负载会话和 PID 均已消失。[完整生产 helper 复跑](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48854759785)
 
 第一份 GUI 回执、前台 HWND 和清理结果在原始数据中。只在独享 runner 使用自建夹具和标准配置，无应用数据和真实账号。未操作主机策略或开启功能开关。[原生 GUI 及生命周期回执](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48854356574)
 
