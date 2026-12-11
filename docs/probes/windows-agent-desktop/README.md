@@ -87,3 +87,27 @@ gh workflow run cu-parity-windows.yml --repo Changan-Su/Tangu-Computer-Use --ref
 ```
 
 两份 `windows-hidden-input-*` artifact 包含每个操作的原生结果、两个夹具状态及桌面不变的回执。
+
+
+## P6 MXC 官方 IsolationSession
+
+一次性 Windows 11 Enterprise 25H2 ARM64，build 26200.9974。Runner 位于 Session 2 和 Default 输入桌面，同会话有 Explorer。微软 MXC v1.2.0 发布 ZIP 的 SHA-256 对应官方资产，ARM64 执行器的微软 Authenticode 验签有效。执行器运行 `--probe` 退出 0，报告 `probes.isolationSessionAvailable=true`。[发现回执](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48852653898) · [微软发布](https://github.com/microsoft/mxc/releases/tag/v1.2.0)
+
+用微软文档的标准 one-shot `isolation_session` 配置。第一份合成程序进入 Session 1，第二份窗体夹具进入 Session 3。两份账户 SID 的哈希均不同于 runner。退出后分别核对夹具 PID 及对应 WTS 会话均已消失。同一轮 WTS 枚举新增了两个 `WTSListen` 记录，保留在回执中。[One-shot 实现](https://github.com/microsoft/mxc/blob/v1.2.0/docs/development/architecture/backends/isolation-session/oneshot.md) · [WTS 状态定义](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ne-wtsapi32-wts_connectstate_class)
+
+| Session 3 内操作 | 夹具回执 |
+| --- | --- |
+| ARM64 Windows bridge | 源代码与主分支一致。`listRoots` 按自有 PID 找到 HWND，`look` 返回 320×185 图像，352 个采样像素匹配标记色 |
+| PrintWindow(2) | API 成功，352 个采样像素匹配合成标记色 |
+| UIA Invoke | 调用成功，实际按钮 Click 回调执行一次 |
+| SendInput | 先确认隔离会话有 Default 输入桌面，再确认自有窗在前台且自有编辑框有焦点。2/2 事件成功，编辑框收到 Q |
+
+最后一次复跑也确认了同样的 PrintWindow、UIA 和 SendInput 结果，两个实际工作负载会话和 PID 均已消失。[完整生产 helper 复跑](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48854759785)
+
+第一份 GUI 回执、前台 HWND 和清理结果在原始数据中。只在独享 runner 使用自建夹具和标准配置，无应用数据和真实账号。未操作主机策略或开启功能开关。[原生 GUI 及生命周期回执](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48854356574)
+
+```powershell
+gh workflow run cu-parity-windows.yml --repo Changan-Su/Tangu-Computer-Use --ref codex/qa-windows-agent-desktop-p6
+```
+
+运行产物 `mxc-win11-arm-discovery` 包含签名与摘要、系统和会话信息，以及两个 one-shot 的标准输出、错误输出和清理回执。
