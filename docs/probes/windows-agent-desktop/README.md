@@ -47,3 +47,22 @@ gh workflow run cu-parity-windows.yml --repo Changan-Su/Tangu-Computer-Use --ref
 打开对应运行的 `windows-printwindow-observations` artifact。代码在 `scripts/windows-printwindow-probe/`。
 
 这组测试覆盖普通、完全遮挡的同桌面窗口。Windows 11 客户端、隐藏桌面、最小化、WGC 和浏览器 GPU 开关仍待单独测量。
+
+## P3 同会话隐藏桌面的单实例
+
+Windows Server 2022 x64 独享桌面。测试程序创建了一个临时 Windows 桌面对象，通过 `STARTUPINFO.lpDesktop` 把第二进程明确启动到该对象上。两份进程的 WTS 会话编号均为 2，线程桌面名分别为 `Default` 和新建名称。过程未切换系统输入桌面，结束时关闭所有夹具和临时桌面句柄。[完整原生回执](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48847335651) · [Win32 API](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createdesktopw)
+
+| 资源 | 同一桌面上的第二进程 | 同会话隐藏桌面上的第二进程 | 隐藏桌面的独立资源对照 |
+| --- | --- | --- | --- |
+| 会话本地 `Local\\` 互斥体 | 发现已有实例，找到原 HWND，原进程收到测试通知 | 发现已有实例，找不到原 HWND，退出 | 正常打开新窗口 |
+| `Global\\` 互斥体 | 发现已有实例，找到原 HWND，原进程收到测试通知 | 发现已有实例，找不到原 HWND，退出 | 正常打开新窗口 |
+| 独占文件句柄 | Win32 共享冲突 32 | 同样的共享冲突 32 | 正常打开新窗口 |
+| Edge 158.0.4370.61，同一临时资料目录 | 启动进程退出 0，原桌面实际出现第二个本地文档 | 启动进程退出 21，观察 5.009 秒，两桌面均未出现该文档 | 新临时资料目录正常在隐藏桌面打开文档 |
+
+Edge 两轮只使用独享运行器里的临时资料目录与自建 HTML。互斥体名称、文件和窗口标记每轮唯一。测试通知只能投递给 PID 与完整窗口题名均匹配的原测试进程。首轮也测到相同的隐藏桌面结果，后一轮补了 Edge 同桌面转交对照并确认全部清理。独立交互子会话的单实例行为仍待验。[首轮回执](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48846673673)
+
+```powershell
+gh workflow run cu-parity-windows.yml --repo Changan-Su/Tangu-Computer-Use --ref codex/qa-windows-agent-desktop-p3
+```
+
+运行产物 `windows-single-instance-receipts` 包含进程分别报告的桌面、会话、锁/消息响应和 Edge 两个桌面上的窗口标题；不会上传浏览器资料目录。
