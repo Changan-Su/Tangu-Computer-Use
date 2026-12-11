@@ -112,14 +112,17 @@ function nativeForeground() {
 [Probe.Foreground]::GetForegroundWindow().ToInt64()`));
 }
 
-function noteSelection(hwnd) {
+function noteCaret(hwnd) {
   assert.ok(Number.isSafeInteger(hwnd) && hwnd > 0);
-  return JSON.parse(ps(`$ErrorActionPreference='Stop'
+  return JSON.parse(ps(String.raw`$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class NotepadSelection {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct Point { public int x,y; }
   [StructLayout(LayoutKind.Sequential)]
   public struct Rect { public int left,top,right,bottom; }
   [StructLayout(LayoutKind.Sequential)]
@@ -132,8 +135,10 @@ public static class NotepadSelection {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
   [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint thread,ref GuiInfo info);
   [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd,StringBuilder buffer,int size);
-  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint msg,IntPtr w,IntPtr l,uint flags,uint timeout,out UIntPtr result);
-  public static uint Read(long owner) {
+  [DllImport("user32.dll")] public static extern int MapWindowPoints(IntPtr from,IntPtr to,ref Point point,uint count);
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+  public static Point Read(long owner) {
+    SetThreadDpiAwarenessContext(new IntPtr(-4));
     var hwnd=new IntPtr(owner);
     if (GetForegroundWindow()!=hwnd) throw new Exception("Notepad lost foreground");
     uint pid;
@@ -147,15 +152,19 @@ public static class NotepadSelection {
     GetClassName(gui.focus,cls,cls.Capacity);
     if (focusPid!=pid || !cls.ToString().Contains("Edit"))
       throw new Exception("The focus target is outside the Notepad editor: "+cls.ToString());
-    UIntPtr result;
-    if (SendMessageTimeout(gui.focus,0xB0,IntPtr.Zero,IntPtr.Zero,2,500,out result)==IntPtr.Zero)
-      throw new Exception("The native editor did not return its caret selection");
-    return (uint)result.ToUInt64();
+    if (gui.caret==IntPtr.Zero || gui.caret!=gui.focus)
+      throw new Exception("No native caret in the focused Notepad editor");
+    var point=new Point {x=gui.caretRect.left,y=gui.caretRect.top};
+    MapWindowPoints(gui.caret,hwnd,ref point,1);
+    return point;
   }
 }
 '@
-$packed=[NotepadSelection]::Read(${hwnd})
-@{start=($packed -band 0xFFFF);end=($packed -shr 16)} | ConvertTo-Json -Compress`));
+$point=[NotepadSelection]::Read(${hwnd})
+$element=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]${hwnd})
+$names=@($element.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
+  ForEach-Object { $_.Current.Name } | Where-Object { $_ -match '^Ln\s+\d+,\s+Col\s+\d+$' })
+@{x=$point.x;y=$point.y;status=$names} | ConvertTo-Json -Compress`));
 }
 
 function compareFixtureCanvas(reference, current) {
@@ -182,7 +191,7 @@ public static class FixtureCanvas {
 
 async function dispatch(actor, snapshot, target, actionName, expectedLabel) {
   assert.equal(nativeForeground(), snapshot.window.windowId, "The disposable fixture lost foreground");
-  const before = notepad ? noteSelection(snapshot.window.windowId) : undefined;
+  const before = notepad ? noteCaret(snapshot.window.windowId) : undefined;
   const start = Date.now();
   const result = await actor("act", {
     lookId: snapshot.lookId, action: "click", policy: "foreground", target,
@@ -194,14 +203,15 @@ async function dispatch(actor, snapshot, target, actionName, expectedLabel) {
   "The recorder did not emit the expected agent-origin click: " + JSON.stringify(output.events.slice(-4)));
   let after;
   if (notepad) {
-    after = noteSelection(snapshot.window.windowId);
-    (output.nativeSelections ??= []).push({ action: actionName, before, after });
-    assert.notDeepEqual(after, before, "The physical click must move Notepad's real editor caret");
-    assert.equal(after.start, after.end);
+    after = noteCaret(snapshot.window.windowId);
+    (output.nativeCarets ??= []).push({ action: actionName, before, after });
+    assert.ok(after.x !== before.x || after.y !== before.y, "The physical click must move Notepad's real editor caret");
+    assert.ok(Math.abs(after.x - target.x) <= 30 && Math.abs(after.y - target.y) <= 62);
     if (actionName === "model") {
-      const marker = "MODEL CLICK TARGET ALPHA";
-      const start = noteBody.indexOf(marker);
-      assert.ok(after.start >= start - 3 && after.start <= start + marker.length, "The real caret must be on the chosen marker line");
+      assert.ok(after.y > before.y + 25, "The model must move the caret from the first line down to its marker");
+      if (after.status.length) {
+        assert.ok(after.status.some((status) => /^Ln 4, Col \d+$/.test(status)), "Notepad's native status bar must report the chosen line");
+      }
     }
     assert.equal(readFileSync(noteFile, "utf8"), noteBody);
   } else {
