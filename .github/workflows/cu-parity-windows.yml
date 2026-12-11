@@ -21,12 +21,12 @@ permissions:
 
 jobs:
   virtual-desktop-research:
-    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/qa-windows-agent-desktop-p4'
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/qa-windows-agent-desktop-p4-client'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        runner: [windows-2022, windows-2025]
+        runner: [windows-11-vs2026-arm]
     timeout-minutes: 14
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +65,7 @@ jobs:
           name: windows-p4-${{ matrix.runner }}
           path: outputs/windows-p4/
   build:
-    if: github.ref_name != 'codex/qa-windows-agent-desktop-p4'
+    if: github.ref_name != 'codex/qa-windows-agent-desktop-p4-client'
     runs-on: windows-2022
     timeout-minutes: 15
     strategy:
