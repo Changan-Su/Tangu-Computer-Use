@@ -20,6 +20,20 @@ permissions:
   contents: read
 
 jobs:
+  mxc-discovery:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/qa-windows-agent-desktop-p6'
+    runs-on: windows-11-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Discover Microsoft MXC availability without launching a workload
+        shell: pwsh
+        run: ./scripts/windows-mxc-discovery.ps1 -Report (Join-Path $env:RUNNER_TEMP 'mxc-p6-report')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mxc-win11-arm-discovery
+          path: ${{ runner.temp }}/mxc-p6-report/
   hidden-input-research:
     if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/qa-windows-agent-desktop-p2'
     strategy:
@@ -84,7 +98,7 @@ jobs:
             ${{ runner.temp }}/forsion-p3-report/*-*.json
             ${{ runner.temp }}/forsion-p3-report/*.forwarded
   build:
-    if: github.ref_name != 'codex/qa-windows-agent-desktop-p3' && github.ref_name != 'codex/qa-windows-agent-desktop-p2'
+    if: github.ref_name != 'codex/qa-windows-agent-desktop-p3' && github.ref_name != 'codex/qa-windows-agent-desktop-p2' && github.ref_name != 'codex/qa-windows-agent-desktop-p6'
     runs-on: windows-2022
     timeout-minutes: 15
     strategy:
