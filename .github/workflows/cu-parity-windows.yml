@@ -20,7 +20,52 @@ permissions:
   contents: read
 
 jobs:
+  virtual-desktop-research:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/qa-windows-agent-desktop-p4'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the Electron-owned virtual desktop fixture
+        shell: pwsh
+        run: |
+          $source = Join-Path $PWD 'scripts/windows-virtual-desktop-probe'
+          $staging = Join-Path $env:RUNNER_TEMP 'forsion-p4'
+          New-Item -ItemType Directory $staging | Out-Null
+          Copy-Item -Path (Join-Path $source '*') -Destination $staging
+          Set-Location $staging
+          npm install --no-audit --no-fund electron@40.10.2 node-gyp@12.1.0
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          npx --no-install node-gyp rebuild --target=40.10.2 --dist-url=https://electronjs.org/headers
+          exit $LASTEXITCODE
+      - name: Measure owned Electron on the inactive virtual desktop
+        shell: pwsh
+        run: |
+          $staging = Join-Path $env:RUNNER_TEMP 'forsion-p4'
+          $target = Join-Path $PWD 'outputs/windows-p4'
+          New-Item -ItemType Directory -Force $target | Out-Null
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' |
+            Select-Object ProductName, EditionID, DisplayVersion, CurrentBuild, UBR |
+            ConvertTo-Json | Set-Content (Join-Path $target 'windows-version.json')
+          $electron = Join-Path $staging 'node_modules/electron/dist/electron.exe'
+          $args = @((Join-Path $staging 'fixture.cjs'), (Join-Path $staging 'build/Release/desktop_probe.node'), $target)
+          $probe = Start-Process -FilePath $electron -ArgumentList $args -Wait -PassThru -RedirectStandardOutput (Join-Path $target 'stdout.txt') -RedirectStandardError (Join-Path $target 'stderr.txt')
+          Get-Content (Join-Path $target 'stdout.txt'), (Join-Path $target 'stderr.txt')
+          exit $probe.ExitCode
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-p4-${{ matrix.runner }}
+          path: outputs/windows-p4/
   build:
+    if: github.ref_name != 'codex/qa-windows-agent-desktop-p4'
     runs-on: windows-2022
     timeout-minutes: 15
     strategy:

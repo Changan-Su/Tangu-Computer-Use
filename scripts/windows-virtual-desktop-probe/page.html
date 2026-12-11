@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Forsion P4 Electron renderer</title>
+<style>
+  body { margin: 20px; background: #1a3155; color: white; font: 22px system-ui; }
+  canvas { display: block; }
+  button { margin-top: 52px; width: 300px; height: 52px; }
+</style>
+<canvas width="370" height="40"></canvas>
+<button>Owned P4 click target</button>
+<script>
+  const context = document.querySelector('canvas').getContext('2d')
+  let timers = 0, raf = 0, clicks = 0, trustedClicks = 0
+  function draw() {
+    timers++
+    const tick = Math.floor(Date.now() / 100)
+    context.fillStyle = '#fd7204'
+    context.fillRect(0, 0, 20, 40)
+    for (let i = 0; i < 16; i++) {
+      context.fillStyle = tick & (1 << i) ? '#1ff781' : '#693bee'
+      context.fillRect(20 + i * 20, 0, 20, 40)
+    }
+    context.fillStyle = '#fb1946'
+    context.fillRect(340, 0, 30, 40)
+  }
+  function next() { raf++; requestAnimationFrame(next) }
+  draw()
+  requestAnimationFrame(next)
+  setInterval(draw, 100)
+  document.querySelector('button').addEventListener('click', event => { clicks++; if (event.isTrusted) trustedClicks++ })
+  window.sample = () => ({ visibility: document.visibilityState, raf, timers, clicks, trustedClicks })
+</script>

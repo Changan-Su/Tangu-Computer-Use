@@ -47,3 +47,27 @@ gh workflow run cu-parity-windows.yml --repo Changan-Su/Tangu-Computer-Use --ref
 打开对应运行的 `windows-printwindow-observations` artifact。代码在 `scripts/windows-printwindow-probe/`。
 
 这组测试覆盖普通、完全遮挡的同桌面窗口。Windows 11 客户端、隐藏桌面、最小化、WGC 和浏览器 GPU 开关仍待单独测量。
+
+## P4 任务视图虚拟桌面
+
+两台独享 x64 运行器完成原生对照，分别为 Windows Server 2022 build 20348 和 Windows Server 2025 build 26100，Electron 40.10.2。系统允许 Electron 从拥有窗口的进程调用 `IVirtualDesktopManager::MoveWindowToDesktop`，实际桌面 ID 改变，窗口显示为非当前虚拟桌面，DWM cloaking 从 0 变成 2。两轮都把同一个 HWND 移回原桌面并关闭了临时桌面。[原生运行和原始 BMP](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48837304811) · [微软 API 说明](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ivirtualdesktopmanager-movewindowtodesktop)
+
+| 非当前桌面上的观察 | Server 2022 | Server 2025 |
+| --- | --- | --- |
+| 页面 `visibilityState` | `hidden` | `hidden` |
+| 六个采样点间的 rAF 回调增量 | 0 | 0 |
+| 原来每 100 ms 的绘制定时器回调增量 | 3 | 2 |
+| `PrintWindow(0)` | 6 张都为同一旧帧 | 6 次调用返回成功，均未读出页面标记 |
+| `PrintWindow(2)` | 6 张都为同一旧帧 | 6 张都为同一旧帧 |
+| 向顶层 HWND 投递左键按下和松开 | 真实点击送达，目标桌面被切到前台 | 真实点击送达，目标桌面被切到前台 |
+| 向 Chromium 子 HWND 投递同样的消息 | 真实点击送达，目标桌面被切到前台 | 未发现处于隐藏状态的同进程子 HWND |
+
+两个环境移回后都恢复为 `visible`，rAF 和帧计数重新前进。标志 2 的可见对照帧延迟为 0–100 毫秒，隐藏状态最后一个样本已经落后约 4.5 秒。每条消息路径都先核对原桌面的另一扇自建窗口持有前台，点击记录包含页面的 DOM `isTrusted`。切换前台的记录还由虚拟桌面 ID、原窗口与目标窗口两边的 native current/foreground 状态共同确认。
+
+Windows 11 ARM64 的两种独立镜像都编译并打开了 Electron 夹具。两种镜像的试跑都无法确认初始自建窗口真正拿到前台，未进入移动与截图步骤。客户端结果继续待验。[Windows 11 ARM64 试跑](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48836492490) · [备用 Windows 11 VS2026 ARM64 镜像](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48838126268)
+
+```powershell
+gh workflow run cu-parity-windows.yml --repo Changan-Su/Tangu-Computer-Use --ref codex/qa-windows-agent-desktop-p4
+```
+
+复跑会为两个 x64 运行器分别保存 DWM 状态、渲染计数、消息回执、快照及 Windows 版本。输入夹具只接受由同一个 Electron 进程创建的 HWND，热键和点击只在独享运行器中执行。
