@@ -51,11 +51,12 @@ internal static class Program
             .Select(folder => Path.Combine(folder, "Google", "Chrome", "Application", "chrome.exe"))
             .FirstOrDefault(File.Exists);
         foreach (var app in new[] { "Chrome", "Electron", "WebView2" })
+        foreach (var (round, flag) in new[] { (1, 0u), (1, 2u), (2, 2u), (2, 0u) })
         {
             Process? child = null;
             try
             {
-                string profileDir = Path.Combine(scratch, app);
+                string profileDir = Path.Combine(scratch, $"{app}-{round}-{flag}");
                 Directory.CreateDirectory(profileDir);
                 (child, var title, var version) = app switch
                 {
@@ -66,6 +67,7 @@ internal static class Program
                 };
                 versions[app] = version;
                 IntPtr window = WaitForWindow(child, title);
+                VerifyExposedCounter(window);
                 using var cover = new Form
                 {
                     FormBorderStyle = FormBorderStyle.None,
@@ -76,31 +78,14 @@ internal static class Program
                     Text = "Tangu A0 opaque cover",
                 };
 
-                for (int round = 1; round <= 2; round++)
-                {
-                    foreach (uint flag in round == 1 ? new uint[] { 0, 2 } : new uint[] { 2, 0 })
-                    {
-                        Raise(window);
-                        results.Add(Measure(app, round, window, cover, covered: false, flag, outputDir));
-                        Cover(window, cover);
-                        try
-                        {
-                            results.Add(Measure(app, round, window, cover, covered: true, flag, outputDir));
-                        }
-                        finally
-                        {
-                            cover.Hide();
-                            Application.DoEvents();
-                        }
-                    }
-                }
-                if (results.Any(trial => trial.App == app && !trial.Covered && trial.Flag == 2 && !trial.Updates))
-                    failures.Add(new(app, "Exposed control: flag 2 did not capture fresh frames in both rounds."));
+                results.Add(Measure(app, round, window, cover, covered: false, flag, outputDir));
+                Cover(window, cover);
+                results.Add(Measure(app, round, window, cover, covered: true, flag, outputDir));
             }
             catch (Exception error)
             {
-                failures.Add(new(app, error.ToString()));
-                Console.Error.WriteLine($"{app}: {error.Message}");
+                failures.Add(new(app, round, flag, error.ToString()));
+                Console.Error.WriteLine($"{app} round {round} flag {flag}: {error.Message}");
             }
             finally
             {
@@ -199,13 +184,23 @@ internal static class Program
         throw new InvalidOperationException($"No visible '{title}' window for owned PID {child.Id}.");
     }
 
-    private static void Raise(IntPtr window)
+    private static void VerifyExposedCounter(IntPtr window)
     {
         Native.SetForegroundWindow(window);
-        Pump(450);
         var bounds = Native.Bounds(window);
-        if (Native.GetAncestor(Native.WindowFromPoint(new Point(bounds.Left + 200, bounds.Top + 160)), 2) != window)
-            throw new InvalidOperationException("The target was not visibly exposed.");
+        var center = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+        var ticks = new HashSet<int>();
+        var timeout = Stopwatch.StartNew();
+        while (timeout.Elapsed.TotalSeconds < 10)
+        {
+            Pump(220);
+            if (Native.GetAncestor(Native.WindowFromPoint(center), 2) != window) continue;
+            using var bitmap = ScreenPixels(bounds);
+            int? counter = ReadCounter(bitmap);
+            if (counter is int tick && Age(tick, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) <= 1000 &&
+                ticks.Add(tick) && ticks.Count == 3) return;
+        }
+        throw new InvalidOperationException("The exposed screen did not show three fresh counter values.");
     }
 
     private static void Cover(IntPtr window, Form cover)
@@ -222,9 +217,7 @@ internal static class Program
         Rectangle bounds = Native.Bounds(window);
         if (!cover.Bounds.Contains(bounds))
             throw new InvalidOperationException("The opaque cover does not contain the target bounds.");
-        using var screenshot = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
-        using var graphics = Graphics.FromImage(screenshot);
-        graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
+        using var screenshot = ScreenPixels(bounds);
         foreach (int x in new[] { 8, bounds.Width / 2, bounds.Width - 9 })
         {
             foreach (int y in new[] { 8, bounds.Height / 2, bounds.Height - 9 })
@@ -234,6 +227,22 @@ internal static class Program
                     !Similar(screenshot.GetPixel(x, y), CoverColor))
                     throw new InvalidOperationException("The screen control showed something other than the opaque cover.");
             }
+        }
+    }
+
+    private static Bitmap ScreenPixels(Rectangle bounds)
+    {
+        var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
+        try
+        {
+            using var graphics = Graphics.FromImage(bitmap);
+            graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
         }
     }
 
@@ -247,7 +256,7 @@ internal static class Program
             using var bitmap = Native.Capture(window, rect.Size, flag, out bool printed, out double elapsed);
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             int? counter = printed ? ReadCounter(bitmap) : null;
-            int? age = counter is int tick ? (int)(((now / 100 - tick) & 65535) * 100 + now % 100) : null;
+            int? age = counter is int tick ? Age(tick, now) : null;
             samples.Add(new(printed, counter, age, elapsed));
             if (index == 0 || index == Frames - 1)
             {
@@ -264,6 +273,11 @@ internal static class Program
             $"{fresh.Length}/{samples.Count} fresh, median {Median(samples.Select(sample => sample.CallMs)):F2} ms");
         return new(app, round, covered, flag, updates, fresh.Length,
             Median(samples.Select(sample => sample.CallMs)), samples.Max(sample => sample.CallMs), samples);
+    }
+
+    private static int Age(int tick, long timestamp)
+    {
+        return (int)(((timestamp / 100 - tick) & 65535) * 100 + timestamp % 100);
     }
 
     private static double Median(IEnumerable<double> values)
@@ -332,7 +346,7 @@ internal static class Program
     private sealed record Sample(bool PrintWindowSucceeded, int? Counter, int? AgeMs, double CallMs);
     private sealed record Trial(string App, int Round, bool Covered, uint Flag, bool Updates, int FreshFrames,
         double MedianCallMs, double MaxCallMs, IReadOnlyList<Sample> Samples);
-    private sealed record Failure(string App, string Error);
+    private sealed record Failure(string App, int Round, uint Flag, string Error);
 
     private static class Native
     {
