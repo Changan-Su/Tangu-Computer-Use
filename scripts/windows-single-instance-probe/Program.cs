@@ -103,7 +103,9 @@ static class Program
         };
         try
         {
-            if (!Native.SetThreadDesktop(current) || Native.Desktop() != mainName)
+            var desktopAfterCreate = Native.Desktop();
+            captured["controllerDesktopAfterCreate"] = desktopAfterCreate;
+            if (desktopAfterCreate != mainName && (!Native.SetThreadDesktop(current) || Native.Desktop() != mainName))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "The test controller could not restore its original desktop binding.");
             var trials = new Dictionary<string, object>();
             captured["trials"] = trials;
