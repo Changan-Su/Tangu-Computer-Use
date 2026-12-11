@@ -63,7 +63,7 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
       - name: Compare the model action with a native recorder receipt
-        run: node scripts/probe-recorder-click-origin.mjs native/windows/bridge-rs/target/release/windows-bridge.exe click-origin
+        run: node scripts/probe-recorder-click-origin.mjs native/windows/bridge-rs/target/release/windows-bridge.exe click-origin --notepad
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -73,3 +73,4 @@ jobs:
             click-origin/fixture-events.txt
             click-origin/frame.png
             click-origin/frame.json
+            click-origin/initial-frame.png

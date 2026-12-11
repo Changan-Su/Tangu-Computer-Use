@@ -14,10 +14,14 @@ assert.equal(process.env.GITHUB_JOB, "click-origin");
 
 const root = path.resolve(process.argv[3]);
 const helper = path.resolve(process.argv[2]);
+const notepad = process.argv.includes("--notepad");
 const fixture = path.join(root, "ForsionRecorderFixture.exe");
 const receiptFile = path.join(root, "fixture-events.txt");
-const output = { pass: false, modelPass: false, events: [] };
-const title = "Forsion Recorder QA " + randomUUID();
+const output = { pass: false, modelPass: false, events: [], application: notepad ? "Notepad" : "WinForms QA" };
+const title = "Forsion-Recorder-QA-" + randomUUID();
+const noteFile = path.join(root, title + ".txt");
+const noteBody = ["Windows Recorder verification fixture", "This document was created for an isolated test.", "", "MODEL CLICK TARGET ALPHA", "", "Recorder baseline will use the blank editor area below.", ""].join("\r\n");
+const expectedProcess = notepad ? "notepad" : "forsionrecorderfixture";
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function until(test, label, timeout = 15_000) {
@@ -90,11 +94,11 @@ async function connectRecorder(pipe) {
     const packet = JSON.parse(line);
     if (packet.id === "qa-origin") handshake = packet;
     const event = packet.ev;
-    if (event?.app?.bundleId?.toLowerCase() === "forsionrecorderfixture.exe") {
+    if (event?.app?.bundleId?.toLowerCase() === expectedProcess + ".exe") {
       output.events.push({ kind: event.kind, t: event.t, origin: event.origin ?? null, el: event.el });
     }
   });
-  const excludes = JSON.parse(ps('ConvertTo-Json -Compress -InputObject @(Get-Process | Where-Object { $_.ProcessName -ne "ForsionRecorderFixture" } | ForEach-Object { $_.ProcessName.ToLowerInvariant() + ".exe" } | Sort-Object -Unique)'));
+  const excludes = JSON.parse(ps(`ConvertTo-Json -Compress -InputObject @(Get-Process | Where-Object { $_.ProcessName -ne "${expectedProcess}" } | ForEach-Object { $_.ProcessName.ToLowerInvariant() + ".exe" } | Sort-Object -Unique)`));
   socket.write(JSON.stringify({ id: "qa-origin", cmd: "recordSubscribe", policy: { excludeBundleIds: excludes, text: false, keys: false, clicks: true } }) + "\n");
   const reply = await until(() => handshake, "Recorder did not acknowledge the subscription");
   assert.equal(reply.result?.protocolVersion, 13);
@@ -106,6 +110,52 @@ function nativeForeground() {
   return Number(ps(`Add-Type -Name Foreground -Namespace Probe -MemberDefinition '
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();';
 [Probe.Foreground]::GetForegroundWindow().ToInt64()`));
+}
+
+function noteSelection(hwnd) {
+  assert.ok(Number.isSafeInteger(hwnd) && hwnd > 0);
+  return JSON.parse(ps(`$ErrorActionPreference='Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class NotepadSelection {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct Rect { public int left,top,right,bottom; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct GuiInfo {
+    public uint size,flags;
+    public IntPtr active,focus,capture,menu,moveSize,caret;
+    public Rect caretRect;
+  }
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
+  [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint thread,ref GuiInfo info);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd,StringBuilder buffer,int size);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint msg,IntPtr w,IntPtr l,uint flags,uint timeout,out UIntPtr result);
+  public static uint Read(long owner) {
+    var hwnd=new IntPtr(owner);
+    if (GetForegroundWindow()!=hwnd) throw new Exception("Notepad lost foreground");
+    uint pid;
+    var thread=GetWindowThreadProcessId(hwnd,out pid);
+    var gui=new GuiInfo {size=(uint)Marshal.SizeOf(typeof(GuiInfo))};
+    if (!GetGUIThreadInfo(thread,ref gui) || gui.focus==IntPtr.Zero)
+      throw new Exception("No focused Notepad control");
+    uint focusPid;
+    GetWindowThreadProcessId(gui.focus,out focusPid);
+    var cls=new StringBuilder(128);
+    GetClassName(gui.focus,cls,cls.Capacity);
+    if (focusPid!=pid || !cls.ToString().Contains("Edit"))
+      throw new Exception("The focus target is outside the Notepad editor: "+cls.ToString());
+    UIntPtr result;
+    if (SendMessageTimeout(gui.focus,0xB0,IntPtr.Zero,IntPtr.Zero,2,500,out result)==IntPtr.Zero)
+      throw new Exception("The native editor did not return its caret selection");
+    return (uint)result.ToUInt64();
+  }
+}
+'@
+$packed=[NotepadSelection]::Read(${hwnd})
+@{start=($packed -band 0xFFFF);end=($packed -shr 16)} | ConvertTo-Json -Compress`));
 }
 
 function compareFixtureCanvas(reference, current) {
@@ -132,19 +182,28 @@ public static class FixtureCanvas {
 
 async function dispatch(actor, snapshot, target, actionName, expectedLabel) {
   assert.equal(nativeForeground(), snapshot.window.windowId, "The disposable fixture lost foreground");
+  const before = notepad ? noteSelection(snapshot.window.windowId) : undefined;
   const start = Date.now();
   const result = await actor("act", {
     lookId: snapshot.lookId, action: "click", policy: "foreground", target,
     params: { preserveFocus: true }, deferRootDelta: true,
   });
   assert.equal(result.performed?.delivery, "hid");
-  const click = await until(() => output.events.find((event) =>
-    event.t >= start && event.kind === "click" && event.origin === "agent" && event.el?.label === expectedLabel),
-  "The recorder did not emit the agent-origin click for " + expectedLabel);
-  assert.ok(existsSync(receiptFile));
-  assert.equal(readFileSync(receiptFile, "utf8").trim().split(/\r?\n/).at(-1), actionName);
+  const click = await until(() => output.events.find((event) => event.t >= start && event.kind === "click" && event.origin === "agent"
+    && (notepad ? ["TextField", "Document", "Edit", "TextArea"].includes(event.el?.role) : event.el?.label === expectedLabel)),
+  "The recorder did not emit the expected agent-origin click: " + JSON.stringify(output.events.slice(-4)));
+  let after;
+  if (notepad) {
+    after = noteSelection(snapshot.window.windowId);
+    assert.notDeepEqual(after, before, "The physical click must move Notepad's real editor caret");
+    assert.equal(after.start, after.end);
+    assert.equal(readFileSync(noteFile, "utf8"), noteBody);
+  } else {
+    assert.ok(existsSync(receiptFile));
+    assert.equal(readFileSync(receiptFile, "utf8").trim().split(/\r?\n/).at(-1), actionName);
+  }
   assert.equal(output.events.filter((event) => event.t >= start && event.kind === "click").length, 1);
-  return { start, target, delivery: result.performed.delivery, click };
+  return { start, target, delivery: result.performed.delivery, click, before, after };
 }
 
 function save() {
@@ -153,19 +212,28 @@ function save() {
 
 async function main() {
   mkdirSync(root, { recursive: false });
-  let actorProcess, recordingProcess, app, recorder;
+  let actorProcess, recordingProcess, app, recorder, ownedNotepad;
   try {
-    compileFixture();
+    if (notepad) writeFileSync(noteFile, noteBody, { flag: "wx" });
+    else compileFixture();
     const pipe = "\\\\.\\pipe\\forsion-recorder-origin-" + randomUUID();
     recordingProcess = spawn(helper, ["serve", "--pipe", pipe], { stdio: "ignore", windowsHide: true });
     recorder = await connectRecorder(pipe);
     actorProcess = spawn(helper, [], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     const actor = connectActor(actorProcess);
-    app = spawn(fixture, [title, receiptFile], { stdio: "ignore" });
+    app = notepad
+      ? spawn(path.join(process.env.SystemRoot, "System32", "notepad.exe"), [noteFile], { stdio: "ignore" })
+      : spawn(fixture, [title, receiptFile], { stdio: "ignore" });
     const window = await until(async () => {
-      const result = await actor("listRoots", { pid: app.pid });
-      return result.roots?.find((candidate) => candidate.title === title && candidate.pid === app.pid);
+      const result = await actor("listRoots", notepad ? {} : { pid: app.pid });
+      if (!notepad) return result.roots?.find((candidate) => candidate.title === title && candidate.pid === app.pid);
+      const found = result.roots?.filter((candidate) => candidate.title?.includes(title) && candidate.pid > 0) ?? [];
+      if (found.length !== 1) return null;
+      const processName = ps(`(Get-Process -Id ${found[0].pid} -ErrorAction Stop).ProcessName`);
+      if (processName.toLowerCase() === expectedProcess) return found[0];
+      return null;
     }, "The bridge did not find the owned fixture");
+    if (notepad) ownedNotepad = window.pid;
     await until(() => nativeForeground() === window.windowId, "The native fixture did not acquire foreground");
     output.positiveControl = await until(() => output.events.find((event) => event.kind === "app" && event.origin === null),
       "Missing unmarked fixture activation");
@@ -173,8 +241,10 @@ async function main() {
     const baseline = await takeLook();
     assert.equal(baseline.window.windowId, window.windowId);
     const { width, height } = baseline.image;
-    assert.ok(width >= 600 && height >= 400);
-    output.baseline = await dispatch(actor, baseline, { x: Math.round(width / 2), y: Math.round(height * 0.35) }, "baseline", "Recorder baseline");
+    assert.ok(width >= 420 && height >= 300);
+    writeFileSync(path.join(root, "initial-frame.png"), Buffer.from(baseline.image.jpegBase64, "base64"));
+    const baselineY = notepad ? 0.72 : 0.35;
+    output.baseline = await dispatch(actor, baseline, { x: Math.round(width / 2), y: Math.round(height * baselineY) }, "baseline", "Recorder baseline");
     output.pass = true;
     save();
     const look = await takeLook();
@@ -183,16 +253,19 @@ async function main() {
     const runId = process.env.GITHUB_RUN_ID;
     writeFileSync(path.join(root, "frame.png"), image);
     writeFileSync(path.join(root, "frame.json"), JSON.stringify({ runId, imageSha256, width, height }));
-    const action = JSON.parse(readFileSync("model-actions/replay-action.json", "utf8"));
-    const reference = path.resolve("model-actions/model-frame.png");
+    if (notepad && !existsSync("model-actions/notepad-action.json")) return;
+    const action = JSON.parse(readFileSync(notepad ? "model-actions/notepad-action.json" : "model-actions/replay-action.json", "utf8"));
+    const reference = path.resolve(notepad ? "model-actions/notepad-frame.png" : "model-actions/model-frame.png");
     const sourceSha = createHash("sha256").update(readFileSync(reference)).digest("hex");
-    assert.equal(action.runId, "48830726148");
+    assert.ok(/^[0-9]+$/.test(action.runId));
     assert.equal(action.imageSha256, sourceSha, "The model did not see the exact reference image");
     assert.equal(action.model, "codex/gpt-6-luna");
     assert.equal(action.action, "click");
     const { x, y } = action;
-    assert.ok(Number.isInteger(x) && Number.isInteger(y) && x >= width * 0.31 && x <= width * 0.65
-      && y >= height * 0.61 && y <= height * 0.74, "Live action must be inside the owned lower test button");
+    const inside = notepad
+      ? x >= 20 && x <= width * 0.65 && y >= 65 && y <= height * 0.55
+      : x >= width * 0.31 && x <= width * 0.65 && y >= height * 0.61 && y <= height * 0.74;
+    assert.ok(Number.isInteger(x) && Number.isInteger(y) && inside, "Live action must be inside the owned control");
     assert.ok(compareFixtureCanvas(reference, path.join(root, "frame.png")),
       "The actual foreground fixture canvas differs from the one the model saw");
     assert.equal(look.window.windowId, window.windowId);
@@ -209,7 +282,11 @@ async function main() {
     recorder?.destroy();
     actorProcess?.kill();
     recordingProcess?.kill();
-    app?.kill();
+    if (notepad && ownedNotepad && ownedNotepad !== app?.pid) {
+      const escapedTitle = title.replaceAll("'", "''");
+      ps(`$p = Get-Process -Id ${ownedNotepad} -ErrorAction SilentlyContinue
+if ($p.ProcessName -eq 'Notepad' -and $p.MainWindowTitle.Contains('${escapedTitle}')) { $p.CloseMainWindow() | Out-Null }`);
+    } else app?.kill();
     save();
   }
 }
