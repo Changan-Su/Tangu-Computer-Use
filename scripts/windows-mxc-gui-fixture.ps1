@@ -138,7 +138,8 @@ try {
             $launch.RedirectStandardOutput = $true
             $process = [Diagnostics.Process]::Start($launch)
             $root = BridgeRequest $process @{ protocolVersion=4; id='root'; cmd='listRoots'; args=@{ pid=$PID } }
-            $owned = @($root.result | Where-Object { $_.windowId -eq $Receipt.window -or $_.title -eq $form.Text })
+            $rows = @($root.result.roots)
+            $owned = @($rows | Where-Object { $_.windowId -eq $Receipt.window -and $_.pid -eq $PID })
             if ($owned.Count -ne 1) {
                 $Receipt.bridge = @{ status='fixture window was not discoverable'; roots=$owned.Count; error=$root.error }
             } else {
