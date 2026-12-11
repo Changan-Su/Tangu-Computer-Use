@@ -167,9 +167,6 @@ static class Probe
         var window = new IntPtr(target.Window);
         var edit = new IntPtr(target.Edit);
         var button = new IntPtr(target.Button);
-        InputNative.RequireOwner(window, target.Pid);
-        InputNative.RequireOwner(edit, target.Pid);
-        InputNative.RequireOwner(button, target.Pid);
         if (mode == "send-input")
             return role == "active" ? InputNative.TypeOnlyIntoVisible(target, Native.Desktop() == target.Desktop ? 'Q' : 'Z') :
                 throw new InvalidOperationException("SendInput positive control requires the active fixture.");
@@ -177,12 +174,19 @@ static class Probe
         if (mode is "uia-invoke" or "uia-value")
         {
             var element = AutomationElement.FromHandle(mode == "uia-invoke" ? button : edit);
+            if (element is null) return new { completed = false, sourceDesktop = Native.Desktop(), reason = "UIA could not resolve the known fixture handle." };
+            if (element.Current.ProcessId != target.Pid)
+                return new { completed = false, sourceDesktop = Native.Desktop(), reason = "UIA element ownership did not match the fixture." };
             if (mode == "uia-invoke")
                 ((InvokePattern)element.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
             else
                 ((ValuePattern)element.GetCurrentPattern(ValuePattern.Pattern)).SetValue("P2 UIA value from " + Native.Desktop());
             return new { completed = true, sourceDesktop = Native.Desktop(), target = target.Desktop };
         }
+
+        InputNative.RequireOwner(window, target.Pid);
+        InputNative.RequireOwner(edit, target.Pid);
+        InputNative.RequireOwner(button, target.Pid);
 
         var result = new List<object>();
         void Post(IntPtr hwnd, uint message, int key, int flags = 1)

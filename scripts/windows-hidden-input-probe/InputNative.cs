@@ -70,9 +70,12 @@ static class InputNative
         if (IntPtr.Size != 8) throw new PlatformNotSupportedException("This fixture requires a 64-bit input layout.");
         var hwnd = new IntPtr(visible.Window);
         var edit = new IntPtr(visible.Edit);
-        RequireOwner(hwnd, visible.Pid);
-        RequireOwner(edit, visible.Pid);
-        var thread = Native.GetWindowThreadProcessId(hwnd, out _);
+        var thread = Native.GetWindowThreadProcessId(hwnd, out var topOwner);
+        var editThread = Native.GetWindowThreadProcessId(edit, out var editOwner);
+        if (thread == 0 || editThread == 0 || topOwner != visible.Pid || editOwner != visible.Pid)
+            return new { skipped = true, senderDesktop = Native.Desktop(), inputDesktop = ActiveDesktop(),
+                foreground = GetForegroundWindow().ToInt64(), expected = visible.Window, topOwner, editOwner,
+                reason = "The input fixture handles did not resolve to their known process from this desktop." };
         var info = new GuiThread { size = (uint)Marshal.SizeOf<GuiThread>() };
         var inputDesktop = ActiveDesktop();
         var foreground = GetForegroundWindow();
