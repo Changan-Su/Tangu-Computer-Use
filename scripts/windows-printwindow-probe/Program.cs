@@ -46,11 +46,18 @@ internal static class Program
         var results = new List<Trial>();
         var failures = new List<Failure>();
         var versions = new Dictionary<string, string>();
+        var applications = new[] { "Chrome", "Electron", "WebView2" };
+        string? selectedApplication = Environment.GetEnvironmentVariable("CU_PRINTWINDOW_FIXTURE");
+        if (selectedApplication is not null && selectedApplication != "all")
+        {
+            if (!applications.Contains(selectedApplication)) throw new ArgumentException("Unknown fixture selection.");
+            applications = new[] { selectedApplication };
+        }
         string? chrome = new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) }
             .Select(folder => Path.Combine(folder, "Google", "Chrome", "Application", "chrome.exe"))
             .FirstOrDefault(File.Exists);
-        foreach (var app in new[] { "Chrome", "Electron", "WebView2" })
+        foreach (var app in applications)
         foreach (var (round, flag) in new[] { (1, 0u), (1, 2u), (2, 2u), (2, 0u) })
         {
             Process? child = null;
@@ -62,8 +69,7 @@ internal static class Program
                 {
                     "Chrome" => StartChrome(chrome, page, profileDir),
                     "Electron" => StartElectron(electron, fixtureDir, page, profileDir),
-                    _ => (Start(Environment.ProcessPath!, "webview", page, profileDir), "Tangu A0 WebView2",
-                        CoreWebView2Environment.GetAvailableBrowserVersionString()),
+                    _ => StartWebViewProcess(page, profileDir),
                 };
                 versions[app] = version;
                 IntPtr window = WaitForWindow(child, title);
@@ -142,11 +148,17 @@ internal static class Program
         return Process.Start(info) ?? throw new InvalidOperationException($"Cannot launch {executable}.");
     }
 
+    private static (Process, string, string) StartWebViewProcess(string html, string profile)
+    {
+        string version = CoreWebView2Environment.GetAvailableBrowserVersionString();
+        return (Start(Environment.ProcessPath!, "webview", html, profile), "Tangu A0 WebView2", version);
+    }
+
     private static void StartWebView(string html, string profile)
     {
         using var window = new Form
         {
-            Text = "Tangu A0 WebView2", StartPosition = FormStartPosition.Manual,
+            Text = "Tangu A0 loading WebView2", StartPosition = FormStartPosition.Manual,
             Bounds = new Rectangle(40, 60, 720, 520),
         };
         using var webview = new WebView2 { Dock = DockStyle.Fill };
@@ -157,6 +169,15 @@ internal static class Program
             {
                 var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: profile);
                 await webview.EnsureCoreWebView2Async(environment);
+                webview.NavigationCompleted += (_, navigation) =>
+                {
+                    if (navigation.IsSuccess) window.Text = "Tangu A0 WebView2";
+                    else
+                    {
+                        Console.Error.WriteLine($"WebView2 navigation failed: {navigation.WebErrorStatus}");
+                        window.Close();
+                    }
+                };
                 webview.Source = new Uri(html);
             }
             catch (Exception error)
@@ -171,7 +192,7 @@ internal static class Program
     private static IntPtr WaitForWindow(Process child, string title)
     {
         var timeout = Stopwatch.StartNew();
-        while (timeout.Elapsed.TotalSeconds < 20 && !child.HasExited)
+        while (timeout.Elapsed.TotalSeconds < 30 && !child.HasExited)
         {
             var window = Native.WindowForProcess((uint)child.Id, title);
             if (window != IntPtr.Zero)
@@ -186,21 +207,25 @@ internal static class Program
 
     private static void VerifyExposedCounter(IntPtr window)
     {
+        Native.RaiseInZOrder(window);
         Native.SetForegroundWindow(window);
         var bounds = Native.Bounds(window);
         var center = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
         var ticks = new HashSet<int>();
+        int samplesWithWindowExposed = 0;
         var timeout = Stopwatch.StartNew();
-        while (timeout.Elapsed.TotalSeconds < 10)
+        while (timeout.Elapsed.TotalSeconds < 20)
         {
             Pump(220);
             if (Native.GetAncestor(Native.WindowFromPoint(center), 2) != window) continue;
+            samplesWithWindowExposed++;
             using var bitmap = ScreenPixels(bounds);
             int? counter = ReadCounter(bitmap);
             if (counter is int tick && Age(tick, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) <= 1000 &&
                 ticks.Add(tick) && ticks.Count == 3) return;
         }
-        throw new InvalidOperationException("The exposed screen did not show three fresh counter values.");
+        throw new InvalidOperationException($"The exposed screen produced {ticks.Count} fresh counter values " +
+            $"across {samplesWithWindowExposed} screen samples that showed the target HWND.");
     }
 
     private static void Cover(IntPtr window, Form cover)
@@ -360,6 +385,7 @@ internal static class Program
         [DllImport("user32")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
         [DllImport("user32")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
         [DllImport("user32")] internal static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("user32")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
         [DllImport("user32")] internal static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
         [DllImport("user32")] internal static extern IntPtr WindowFromPoint(Point position);
         [DllImport("user32")] private static extern IntPtr GetDC(IntPtr hwnd);
@@ -393,6 +419,12 @@ internal static class Program
             if (!GetWindowRect(hwnd, out Rect rect))
                 throw new InvalidOperationException("Cannot read target rectangle.");
             return Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+        }
+
+        internal static void RaiseInZOrder(IntPtr hwnd)
+        {
+            const uint showWithoutMovingOrResizing = 0x0043;
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, showWithoutMovingOrResizing);
         }
 
         internal static Bitmap Capture(IntPtr hwnd, Size size, uint flag, out bool printed, out double ms)
