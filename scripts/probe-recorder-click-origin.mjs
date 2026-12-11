@@ -163,13 +163,13 @@ function compareFixtureCanvas(reference, current) {
   return ps(`Add-Type -ReferencedAssemblies System,System.Drawing -TypeDefinition @'
 using System.Drawing;
 public static class FixtureCanvas {
-  public static bool Same(string first, string second) {
+  public static bool Same(string first, string second, bool notepad) {
     using (var a = new Bitmap(first))
     using (var b = new Bitmap(second)) {
       if (a.Width != b.Width || a.Height != b.Height) return false;
       // Restrict comparison to the opaque application canvas. The frame
       // title has a unique per-process marker and is not part of either target.
-      for (var y=64;y<a.Height-25;y++)
+      for (var y=notepad?85:64;y<a.Height-(notepad?49:25);y++)
         for (var x=20;x<a.Width-20;x++)
           if (a.GetPixel(x,y) != b.GetPixel(x,y)) return false;
       return true;
@@ -177,7 +177,7 @@ public static class FixtureCanvas {
   }
 }
 '@
-[FixtureCanvas]::Same('${first}','${second}')`) === "True";
+[FixtureCanvas]::Same('${first}','${second}',${notepad ? "$true" : "$false"})`) === "True";
 }
 
 async function dispatch(actor, snapshot, target, actionName, expectedLabel) {
@@ -195,8 +195,14 @@ async function dispatch(actor, snapshot, target, actionName, expectedLabel) {
   let after;
   if (notepad) {
     after = noteSelection(snapshot.window.windowId);
+    (output.nativeSelections ??= []).push({ action: actionName, before, after });
     assert.notDeepEqual(after, before, "The physical click must move Notepad's real editor caret");
     assert.equal(after.start, after.end);
+    if (actionName === "model") {
+      const marker = "MODEL CLICK TARGET ALPHA";
+      const start = noteBody.indexOf(marker);
+      assert.ok(after.start >= start - 3 && after.start <= start + marker.length, "The real caret must be on the chosen marker line");
+    }
     assert.equal(readFileSync(noteFile, "utf8"), noteBody);
   } else {
     assert.ok(existsSync(receiptFile));
@@ -243,8 +249,8 @@ async function main() {
     const { width, height } = baseline.image;
     assert.ok(width >= 420 && height >= 300);
     writeFileSync(path.join(root, "initial-frame.png"), Buffer.from(baseline.image.jpegBase64, "base64"));
-    const baselineY = notepad ? 0.72 : 0.35;
-    output.baseline = await dispatch(actor, baseline, { x: Math.round(width / 2), y: Math.round(height * baselineY) }, "baseline", "Recorder baseline");
+    const baselineTarget = notepad ? { x: 70, y: 59 } : { x: Math.round(width / 2), y: Math.round(height * 0.35) };
+    output.baseline = await dispatch(actor, baseline, baselineTarget, "baseline", "Recorder baseline");
     output.pass = true;
     save();
     const look = await takeLook();
@@ -263,7 +269,7 @@ async function main() {
     assert.equal(action.action, "click");
     const { x, y } = action;
     const inside = notepad
-      ? x >= 20 && x <= width * 0.65 && y >= 65 && y <= height * 0.55
+      ? x >= 20 && x <= width * 0.65 && y >= 85 && y <= height * 0.55
       : x >= width * 0.31 && x <= width * 0.65 && y >= height * 0.61 && y <= height * 0.74;
     assert.ok(Number.isInteger(x) && Number.isInteger(y) && inside, "Live action must be inside the owned control");
     assert.ok(compareFixtureCanvas(reference, path.join(root, "frame.png")),
