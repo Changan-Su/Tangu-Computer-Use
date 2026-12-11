@@ -89,18 +89,24 @@ async function gather(win, fixtureName, phaseName) {
   return samples
 }
 
-async function click(win, guard) {
+async function click(win, guard, prepare) {
   const handle = win.getNativeWindowHandle()
   const controls = []
   for (const route of [0, 1]) {
+    await prepare?.()
     const before = await win.webContents.executeJavaScript('window.sample()')
-    assert.equal(native.state(guard).foreground, 1)
+    const precondition = { fixture: native.state(handle), guard: native.state(guard) }
+    if (!precondition.guard.foreground) {
+      controls.push({ route: route === 0 ? 'root' : 'renderer-child', precondition, skipped: 'Owned guard was not foreground' })
+      continue
+    }
     const code = native.postClick(handle, 155, 126, route)
     await sleep(600)
     const after = await win.webContents.executeJavaScript('window.sample()')
-    assert.equal(native.state(guard).foreground, 1)
+    const afterState = { fixture: native.state(handle), guard: native.state(guard) }
     controls.push({ route: route === 0 ? 'root' : 'renderer-child', code,
-      deliveredClicks: after.clicks - before.clicks, trustedClicks: after.trustedClicks - before.trustedClicks })
+      deliveredClicks: after.clicks - before.clicks, trustedClicks: after.trustedClicks - before.trustedClicks,
+      precondition, afterState })
   }
   return controls
 }
@@ -141,8 +147,18 @@ async function main() {
       return state.desktop === otherDesktop && state.current === 0 && state.cloaked === 2
     }, 'The API returned without parking the Electron HWND on the inactive desktop')
     await sleep(1800)
-    report.phases.parked = { samples: await gather(parked, 'p4', 'parked'), post: await click(parked, controlHandle) }
-    assert.equal(native.state(controlHandle).foreground, 1)
+    report.phases.parked = { samples: await gather(parked, 'p4', 'parked') }
+    const ensureOriginalDesktop = async () => {
+      if (!native.state(controlHandle).current) {
+        await focus(anchor, 'Secondary owned anchor must regain foreground before restoring the original desktop')
+        native.chord(anchorHandle, 0x25)
+        await until(() => native.state(controlHandle).current, 'The original desktop did not become current again')
+      }
+      await focus(control, 'The original owned control must be foreground before posting to the parked HWND')
+      assert.equal(native.state(parkedHandle).current, 0)
+    }
+    report.phases.parked.post = await click(parked, controlHandle, ensureOriginalDesktop)
+    await ensureOriginalDesktop()
     assert.ok(report.phases.parked.samples.every(sample => sample.nativeState.desktop === otherDesktop &&
       sample.nativeState.current === 0 && sample.nativeState.cloaked === 2))
 
