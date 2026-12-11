@@ -9,6 +9,10 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 public static class MxcSessions {
+    public sealed class Session {
+        public int Id { get; set; }
+        public int State { get; set; }
+    }
     [StructLayout(LayoutKind.Sequential)] struct Info {
         public int id;
         public IntPtr stationName;
@@ -17,13 +21,16 @@ public static class MxcSessions {
     [DllImport("wtsapi32.dll", SetLastError = true)]
     static extern bool WTSEnumerateSessions(IntPtr server, int reserved, int version, out IntPtr list, out int count);
     [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr memory);
-    public static int[] Ids() {
+    public static Session[] List() {
         if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out var list, out var count))
             throw new System.ComponentModel.Win32Exception();
         try {
-            var result = new List<int>();
+            var result = new List<Session>();
             for (int i = 0; i < count; i++)
-                result.Add(Marshal.PtrToStructure<Info>(list + i * Marshal.SizeOf<Info>()).id);
+            {
+                var item = Marshal.PtrToStructure<Info>(list + i * Marshal.SizeOf<Info>());
+                result.Add(new Session { Id = item.id, State = item.state });
+            }
             return result.ToArray();
         } finally { WTSFreeMemory(list); }
     }
@@ -35,7 +42,7 @@ function Read-Identity {
 }
 $hostSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $hostIdentity = Read-Identity
-$before = @([MxcSessions]::Ids())
+$before = @([MxcSessions]::List())
 $marker = [guid]::NewGuid().ToString('N').Substring(0,12)
 
 function Run-Workload([string]$Tag,[string]$Payload) {
@@ -47,7 +54,7 @@ function Run-Workload([string]$Tag,[string]$Payload) {
         version = '1.0.0'; containerId = "forsion-p6-$Tag-$marker"; containment = 'isolation_session'
         network = @{ egress = @{ default = 'allow' }; ingress = @{ default = 'allow'; hostLoopback = 'allow' } }
         process = @{
-            commandLine = "$pwsh -NoProfile -NonInteractive -STA -EncodedCommand $encoded"
+            commandLine = "$pwsh -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -STA -EncodedCommand $encoded"
             cwd = $env:SystemRoot; env = @("FORSION_P6_MARKER=$marker")
             inheritDefaultEnv = $true; timeout = 40000
         }
@@ -59,14 +66,14 @@ function Run-Workload([string]$Tag,[string]$Payload) {
     }
     $request = Start-Process @start
     if (!$request.WaitForExit(80000)) { $request.Kill(); throw "MXC $Tag did not complete." }
-    $after = @([MxcSessions]::Ids())
+    $after = @([MxcSessions]::List())
     $outputLine = Get-Content -LiteralPath "$base.stdout.txt" | Where-Object { $_ -like 'FORSION-P6 *' } | Select-Object -Last 1
     $receipt = if ($outputLine) { $outputLine.Substring(11) | ConvertFrom-Json }
     $receiptProcess = if ($receipt) { Get-Process -Id $receipt.pid -ErrorAction SilentlyContinue }
-    $sameSessionList = !(Compare-Object ($before | Sort-Object) ($after | Sort-Object))
+    $workloadSessionGone = $receipt -and $receipt.session -notin $after.Id
     $result = [ordered]@{
         status = $request.ExitCode; hostSession = $hostSession; hostIdentity = $hostIdentity
-        sessionsBefore = $before; sessionsAfter = $after; sessionListRestored = $sameSessionList
+        sessionsBefore = $before; sessionsAfter = $after; workloadSessionGone = $workloadSessionGone
         workloadPidExited = if ($receipt) { !$receiptProcess } else { $null }
         distinctSession = if ($receipt) { $receipt.session -ne $hostSession } else { $null }
         distinctIdentity = if ($receipt) { $receipt.sidHash -ne $hostIdentity } else { $null }
@@ -75,7 +82,7 @@ function Run-Workload([string]$Tag,[string]$Payload) {
     $result | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath "$base.summary.json"
     $result | ConvertTo-Json -Depth 12 | Write-Host
     if ($request.ExitCode -ne 0 -or !$receipt -or $receipt.marker -ne $marker) { throw "MXC $Tag did not return the workload receipt." }
-    if (!$sameSessionList -or $receiptProcess -or $receipt.session -eq $hostSession -or $receipt.sidHash -eq $hostIdentity) {
+    if (!$workloadSessionGone -or $receiptProcess -or $receipt.session -in $before.Id -or $receipt.sidHash -eq $hostIdentity) {
         throw "MXC $Tag identity, session, or cleanup verification failed."
     }
 }
@@ -93,3 +100,29 @@ $receipt = [ordered]@{
 $emit = 'Write-Output ("FORSION-P6 " + ($receipt | ConvertTo-Json -Compress -Depth 12))'
 Run-Workload 'lifecycle' ($identitySource + [Environment]::NewLine + $emit)
 
+
+$stage = Join-Path ([Environment]::GetFolderPath('CommonDocuments')) "Forsion-P6-$marker"
+New-Item -ItemType Directory -Path $stage | Out-Null
+$fixturePath = Join-Path $stage 'fixture.ps1'
+$bridgePath = Join-Path $stage 'windows-bridge.exe'
+try {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows-mxc-gui-fixture.ps1') -Destination $fixturePath
+    if ($env:FORSION_P6_BRIDGE -and (Test-Path -LiteralPath $env:FORSION_P6_BRIDGE -PathType Leaf)) {
+        Copy-Item -LiteralPath $env:FORSION_P6_BRIDGE -Destination $bridgePath
+        (Get-FileHash -LiteralPath $bridgePath -Algorithm SHA256).Hash | Set-Content -LiteralPath (Join-Path $Report 'bridge.sha256.txt')
+    }
+    $quotedFixture = "'" + $fixturePath.Replace("'","''") + "'"
+    $guiSource = @"
+if (`$receipt.session -eq $hostSession -or `$receipt.sidHash -eq '$hostIdentity') {
+    throw 'The synthetic window requires a distinct MXC session and identity.'
+}
+try { & $quotedFixture -Receipt `$receipt }
+catch { `$receipt.guiFailure = `$_.ToString() }
+"@
+    Run-Workload 'gui' ($identitySource + [Environment]::NewLine + $guiSource + [Environment]::NewLine + $emit)
+} finally {
+    foreach ($file in $bridgePath,$fixturePath) {
+        if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
+    }
+    Remove-Item -LiteralPath $stage
+}

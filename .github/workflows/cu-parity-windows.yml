@@ -26,7 +26,17 @@ jobs:
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
-      - name: Discover Microsoft MXC availability without launching a workload
+      - name: Build the unchanged ARM64 Windows screenshot helper
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target aarch64-pc-windows-msvc --manifest-path native/windows/bridge-rs/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bridge = Resolve-Path -LiteralPath native/windows/bridge-rs/target/aarch64-pc-windows-msvc/release/windows-bridge.exe
+          "FORSION_P6_BRIDGE=$bridge" >> $env:GITHUB_ENV
+      - name: Probe availability and exercise the synthetic workload
         shell: pwsh
         run: ./scripts/windows-mxc-discovery.ps1 -Report (Join-Path $env:RUNNER_TEMP 'mxc-p6-report')
       - uses: actions/upload-artifact@v4
