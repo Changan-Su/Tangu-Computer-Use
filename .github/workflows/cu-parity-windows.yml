@@ -3,6 +3,12 @@ name: cu-parity-windows
 on:
   workflow_call:
   workflow_dispatch:
+    inputs:
+      fixture:
+        description: Chromium fixture to measure
+        type: choice
+        default: all
+        options: [all, Chrome, Electron, WebView2]
   pull_request:
     paths:
       - 'native/windows/bridge-rs/**'
@@ -26,6 +32,7 @@ jobs:
     timeout-minutes: 8
     env:
       CU_PRINTWINDOW_DEDICATED_DESKTOP: 'true'
+      CU_PRINTWINDOW_FIXTURE: ${{ inputs.fixture }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -46,8 +53,10 @@ jobs:
           Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' |
             Select-Object ProductName, EditionID, DisplayVersion, CurrentBuild, UBR |
             ConvertTo-Json | Set-Content (Join-Path $output 'windows-version.json')
-          npm install --prefix $electron electron@40.10.2 --no-audit --no-fund
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:CU_PRINTWINDOW_FIXTURE -in @('all', 'Electron')) {
+            npm install --prefix $electron electron@40.10.2 --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           dotnet build (Join-Path $fixture 'PrintWindowProbe.csproj') -c Release -o $build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $electronExe = Join-Path $electron 'node_modules/electron/dist/electron.exe'
