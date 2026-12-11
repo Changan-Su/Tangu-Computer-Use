@@ -42,7 +42,8 @@ public static class IsoGui {
         if (handle == IntPtr.Zero) return "error:" + Marshal.GetLastWin32Error();
         try {
             var name = new StringBuilder(256);
-            return GetUserObjectInformation(handle, 2, name, 512, out _) ? name.ToString() : "unnamed";
+            int needed;
+            return GetUserObjectInformation(handle, 2, name, 512, out needed) ? name.ToString() : "unnamed";
         } finally { CloseDesktop(handle); }
     }
 
