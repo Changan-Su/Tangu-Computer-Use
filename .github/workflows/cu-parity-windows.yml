@@ -20,7 +20,48 @@ permissions:
   contents: read
 
 jobs:
+  printwindow:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/windows-printwindow-live'
+    runs-on: windows-2022
+    timeout-minutes: 8
+    env:
+      CU_PRINTWINDOW_DEDICATED_DESKTOP: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build disposable fixtures and compare raw PrintWindow calls
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $PWD 'scripts/windows-printwindow-probe'
+          $output = Join-Path $PWD 'outputs/windows-printwindow'
+          $staging = Join-Path $env:RUNNER_TEMP 'tangu-printwindow'
+          $electron = Join-Path $staging 'electron'
+          $build = Join-Path $staging 'build'
+          New-Item -ItemType Directory -Force $output, $electron | Out-Null
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' |
+            Select-Object ProductName, EditionID, DisplayVersion, CurrentBuild, UBR |
+            ConvertTo-Json | Set-Content (Join-Path $output 'windows-version.json')
+          npm install --prefix $electron electron@40.10.2 --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build (Join-Path $fixture 'PrintWindowProbe.csproj') -c Release -o $build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $electronExe = Join-Path $electron 'node_modules/electron/dist/electron.exe'
+          & (Join-Path $build 'PrintWindowProbe.exe') $fixture $electronExe $output
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-printwindow-observations
+          path: outputs/windows-printwindow
+          if-no-files-found: error
+
   build:
+    if: github.ref_name != 'codex/windows-printwindow-live'
     runs-on: windows-2022
     timeout-minutes: 15
     strategy:
