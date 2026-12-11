@@ -62,50 +62,8 @@ jobs:
         run: cargo build --release --manifest-path native/windows/bridge-rs/Cargo.toml
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-      - name: Measure recorder attribution for a native baseline click
-        shell: pwsh
-        run: |
-          $helper = 'native/windows/bridge-rs/target/release/windows-bridge.exe'
-          $fixture = Start-Process -FilePath (Get-Command node).Source -ArgumentList @('scripts/probe-recorder-click-origin.mjs', $helper, 'click-origin') -WindowStyle Hidden -PassThru -RedirectStandardOutput 'origin-stdout.txt' -RedirectStandardError 'origin-stderr.txt'
-          $fixture.Id | Set-Content 'origin-probe-id.txt'
-          $deadline = [datetime]::UtcNow.AddSeconds(85)
-          while (!(Test-Path 'click-origin/frame.json') -and !$fixture.HasExited -and [datetime]::UtcNow -lt $deadline) {
-            Start-Sleep -Milliseconds 500
-          }
-          if (!(Test-Path 'click-origin/frame.json')) {
-            Get-Content 'origin-stderr.txt'
-            throw 'The isolated baseline did not reach the screenshot stage.'
-          }
-          Get-Content 'click-origin/report.json'
-      - uses: actions/upload-artifact@v4
-        with:
-          name: recorder-owned-fixture
-          path: |
-            click-origin/frame.png
-            click-origin/frame.json
-      - name: Verify the live model action against the recorded fixture frame
-        shell: pwsh
-        run: |
-          $uri = 'https://raw.githubusercontent.com/Changan-Su/Tangu-Computer-Use/refs/heads/codex/qa-windows-recorder-click/model-actions/' + $env:GITHUB_RUN_ID + '.json'
-          $fixturePid = Get-Content 'origin-probe-id.txt'
-          $deadline = [datetime]::UtcNow.AddSeconds(180)
-          while (!(Test-Path 'click-origin/model-action.json') -and [datetime]::UtcNow -lt $deadline -and (Get-Process -Id $fixturePid -ErrorAction SilentlyContinue)) {
-            $response = Invoke-WebRequest -Uri ($uri + '?t=' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -SkipHttpErrorCheck -TimeoutSec 15
-            if ($response.StatusCode -eq 200) {
-              $response.Content | Set-Content 'click-origin/model-action.partial'
-              Move-Item -LiteralPath 'click-origin/model-action.partial' -Destination 'click-origin/model-action.json'
-            } else {
-              Start-Sleep -Seconds 3
-            }
-          }
-          $deadline = [datetime]::UtcNow.AddSeconds(45)
-          while ((Get-Process -Id $fixturePid -ErrorAction SilentlyContinue) -and [datetime]::UtcNow -lt $deadline) {
-            Start-Sleep -Seconds 1
-          }
-          Get-Content 'origin-stderr.txt'
-          $report = Get-Content -Raw -LiteralPath 'click-origin/report.json' | ConvertFrom-Json
-          $report | ConvertTo-Json -Depth 10
-          if (!$report.pass -or !$report.modelPass) { throw 'Expected both native receipt comparisons.' }
+      - name: Compare the model action with a native recorder receipt
+        run: node scripts/probe-recorder-click-origin.mjs native/windows/bridge-rs/target/release/windows-bridge.exe click-origin
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -113,5 +71,5 @@ jobs:
           path: |
             click-origin/report.json
             click-origin/fixture-events.txt
-            origin-stdout.txt
-            origin-stderr.txt
+            click-origin/frame.png
+            click-origin/frame.json

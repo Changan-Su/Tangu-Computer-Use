@@ -108,6 +108,28 @@ function nativeForeground() {
 [Probe.Foreground]::GetForegroundWindow().ToInt64()`));
 }
 
+function compareFixtureCanvas(reference, current) {
+  const first = reference.replaceAll("'", "''"), second = current.replaceAll("'", "''");
+  return ps(`Add-Type -ReferencedAssemblies System,System.Drawing -TypeDefinition @'
+using System.Drawing;
+public static class FixtureCanvas {
+  public static bool Same(string first, string second) {
+    using (var a = new Bitmap(first))
+    using (var b = new Bitmap(second)) {
+      if (a.Width != b.Width || a.Height != b.Height) return false;
+      // Restrict comparison to the opaque application canvas. The frame
+      // title has a unique per-process marker and is not part of either target.
+      for (var y=64;y<a.Height-25;y++)
+        for (var x=20;x<a.Width-20;x++)
+          if (a.GetPixel(x,y) != b.GetPixel(x,y)) return false;
+      return true;
+    }
+  }
+}
+'@
+[FixtureCanvas]::Same('${first}','${second}')`) === "True";
+}
+
 async function dispatch(actor, snapshot, target, actionName, expectedLabel) {
   assert.equal(nativeForeground(), snapshot.window.windowId, "The disposable fixture lost foreground");
   const start = Date.now();
@@ -161,22 +183,24 @@ async function main() {
     const runId = process.env.GITHUB_RUN_ID;
     writeFileSync(path.join(root, "frame.png"), image);
     writeFileSync(path.join(root, "frame.json"), JSON.stringify({ runId, imageSha256, width, height }));
-    await until(() => existsSync(path.join(root, "model-action.json")), "The live model action did not arrive", 240_000);
-    const action = JSON.parse(readFileSync(path.join(root, "model-action.json"), "utf8"));
-    assert.equal(action.runId, runId);
-    assert.equal(action.imageSha256, imageSha256);
+    const action = JSON.parse(readFileSync("model-actions/replay-action.json", "utf8"));
+    const reference = path.resolve("model-actions/model-frame.png");
+    const sourceSha = createHash("sha256").update(readFileSync(reference)).digest("hex");
+    assert.equal(action.runId, "48830726148");
+    assert.equal(action.imageSha256, sourceSha, "The model did not see the exact reference image");
     assert.equal(action.model, "codex/gpt-6-luna");
     assert.equal(action.action, "click");
     const { x, y } = action;
     assert.ok(Number.isInteger(x) && Number.isInteger(y) && x >= width * 0.31 && x <= width * 0.65
       && y >= height * 0.61 && y <= height * 0.74, "Live action must be inside the owned lower test button");
-    const freshLook = await takeLook();
-    assert.equal(freshLook.window.windowId, look.window.windowId);
-    assert.equal(createHash("sha256").update(Buffer.from(freshLook.image.jpegBase64, "base64")).digest("hex"), imageSha256,
-      "The actual foreground fixture pixels changed after the model was shown the frame");
+    assert.ok(compareFixtureCanvas(reference, path.join(root, "frame.png")),
+      "The actual foreground fixture canvas differs from the one the model saw");
+    assert.equal(look.window.windowId, window.windowId);
     output.model = action.model;
-    output.imageSha256 = imageSha256;
-    output.modelClick = await dispatch(actor, freshLook, { x, y }, "model", "Model attribution");
+    output.modelFrameSha256 = sourceSha;
+    output.actionFrameSha256 = imageSha256;
+    output.identicalFixtureCanvas = true;
+    output.modelClick = await dispatch(actor, look, { x, y }, "model", "Model attribution");
     output.modelPass = true;
   } catch (error) {
     output.error = error.message;

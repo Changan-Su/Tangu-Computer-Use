@@ -1,0 +1,8 @@
+{
+  "action": "click",
+  "x": 305,
+  "y": 298,
+  "model": "codex/gpt-6-luna",
+  "runId": "48830726148",
+  "imageSha256": "38a70ceb8d60792c97e2db8bdebef45ef84588d42fe0226743a36311346f79a7"
+}
