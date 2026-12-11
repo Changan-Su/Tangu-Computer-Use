@@ -64,7 +64,7 @@ gh workflow run cu-parity-windows.yml --repo Changan-Su/Tangu-Computer-Use --ref
 
 两个环境移回后都恢复为 `visible`，rAF 和帧计数重新前进。标志 2 的可见对照帧延迟为 0–100 毫秒，隐藏状态最后一个样本已经落后约 4.5 秒。每条消息路径都先核对原桌面的另一扇自建窗口持有前台，点击记录包含页面的 DOM `isTrusted`。切换前台的记录还由虚拟桌面 ID、原窗口与目标窗口两边的 native current/foreground 状态共同确认。
 
-Windows 11 ARM64 的独立试跑编译并打开了 Electron 夹具。运行器的初始交互桌面无法确认自建窗口真正拿到前台，未进入移动与截图步骤。客户端结果继续待验。[Windows 11 ARM64 试跑](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48836492490)
+Windows 11 ARM64 的两种独立镜像都编译并打开了 Electron 夹具。两种镜像的试跑都无法确认初始自建窗口真正拿到前台，未进入移动与截图步骤。客户端结果继续待验。[Windows 11 ARM64 试跑](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48836492490) · [备用 Windows 11 VS2026 ARM64 镜像](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48838126268)
 
 ```powershell
 gh workflow run cu-parity-windows.yml --repo Changan-Su/Tangu-Computer-Use --ref codex/qa-windows-agent-desktop-p4
