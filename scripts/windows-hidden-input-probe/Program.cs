@@ -218,8 +218,18 @@ static class Probe
     }
 
     static FixtureState Read(string role)
-        => JsonSerializer.Deserialize<FixtureState>(File.ReadAllText(Path.Combine(Root, role + ".json"))) ??
-            throw new InvalidOperationException("Missing fixture state.");
+    {
+        var file = Path.Combine(Root, role + ".json");
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var stream = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                return JsonSerializer.Deserialize<FixtureState>(stream) ?? throw new InvalidOperationException("Missing fixture state.");
+            }
+            catch (IOException) when (attempt < 10) { Thread.Sleep(20); }
+        }
+    }
 
     static FixtureState WaitState(string role)
     {
