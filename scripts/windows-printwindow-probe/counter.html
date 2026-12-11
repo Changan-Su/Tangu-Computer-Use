@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Tangu A0 counter</title>
+<style>
+  body { margin: 24px; color: white; background: #194080; font: 24px system-ui; }
+  canvas { display: block; margin-top: 24px; }
+</style>
+<h1>PrintWindow counter fixture</h1>
+<output></output>
+<canvas width="400" height="48"></canvas>
+<script>
+  const output = document.querySelector('output')
+  const context = document.querySelector('canvas').getContext('2d')
+  function drawCounter() {
+    const tick = Math.floor(Date.now() / 100)
+    output.textContent = `${tick} (${document.visibilityState})`
+    context.fillStyle = '#fd7204'
+    context.fillRect(0, 0, 24, 48)
+    for (let bit = 0; bit < 16; bit++) {
+      context.fillStyle = tick & (1 << bit) ? '#1ff781' : '#693bee'
+      context.fillRect(24 + bit * 20, 0, 20, 48)
+    }
+    context.fillStyle = '#fb1946'
+    context.fillRect(344, 0, 24, 48)
+  }
+  drawCounter()
+  setInterval(drawCounter, 100)
+</script>
