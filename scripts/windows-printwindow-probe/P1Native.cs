@@ -6,18 +6,18 @@ using System.Text;
 
 internal static class P1Native
 {
-    [DllImport("user32", EntryPoint = "CreateDesktopW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DllImport("user32", EntryPoint = "CreateDesktopW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern IntPtr CreateDesktopW(string name, IntPtr device, IntPtr mode, uint flags, uint access, IntPtr attributes);
     [DllImport("user32", SetLastError = true)] internal static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32", SetLastError = true)] private static extern bool SetThreadDesktop(IntPtr desktop);
     [DllImport("user32", SetLastError = true)] private static extern IntPtr GetThreadDesktop(uint id);
     [DllImport("user32", SetLastError = true)] private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
-    [DllImport("user32", EntryPoint = "GetUserObjectInformationW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DllImport("user32", EntryPoint = "GetUserObjectInformationW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern bool DesktopInfo(IntPtr desktop, int index, StringBuilder name, uint length, out uint requiredLength);
     [DllImport("user32", SetLastError = true)] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("kernel32")] private static extern uint GetCurrentThreadId();
     [DllImport("kernel32")] private static extern bool CloseHandle(IntPtr handle);
-    [DllImport("kernel32", EntryPoint = "CreateProcessW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DllImport("kernel32", EntryPoint = "CreateProcessW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern bool CreateProcess(string application, StringBuilder command, IntPtr processAttributes, IntPtr threadAttributes,
         bool inherit, uint creationFlags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInfo process);
     [DllImport("user32")] private static extern IntPtr GetDC(IntPtr window);

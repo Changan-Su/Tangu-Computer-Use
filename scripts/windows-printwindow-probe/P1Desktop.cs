@@ -26,12 +26,12 @@ internal static partial class Program
         try
         {
             RunDesktop(initial, hidden: false);
-            hidden = P1Native.CreateDesktop(desktop);
             Exception? failure = null;
             var thread = new Thread(() =>
             {
                 try
                 {
+                    hidden = P1Native.CreateDesktop(desktop);
                     P1Native.AttachThread(hidden, desktop);
                     RunDesktop(desktop, hidden: true);
                 }
@@ -48,7 +48,8 @@ internal static partial class Program
         }
         finally
         {
-            if (hidden != IntPtr.Zero) P1Native.CloseDesktop(hidden);
+            if (hidden != IntPtr.Zero && !P1Native.CloseDesktop(hidden))
+                failures.Add("The inactive desktop handle did not close.");
         }
 
         string final = P1Native.InputDesktopName();
@@ -74,20 +75,45 @@ internal static partial class Program
             string fixture = Path.GetFullPath(Path.Combine(fixtureDir, "hidden-electron-fixture.cjs"));
             string page = Path.GetFullPath(Path.Combine(fixtureDir, "counter.html"));
             var modes = new List<(string App, string Switch)> { ("WinForms", "default"), ("Electron", "default") };
-            if (hidden && Environment.GetEnvironmentVariable("CU_P1_MATRIX") == "true")
+            bool matrix = Environment.GetEnvironmentVariable("CU_P1_MATRIX") == "true";
+            string? chrome = null;
+            if (matrix)
             {
-                modes.AddRange(new[] { "--disable-gpu", "--disable-gpu-compositing", "--disable-backgrounding-occluded-windows" }
-                    .Select(option => ("Electron", option)));
+                chrome = new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 }
+                    .Select(folder => Path.Combine(Environment.GetFolderPath(folder), "Google", "Chrome", "Application", "chrome.exe"))
+                    .FirstOrDefault(File.Exists) ?? throw new FileNotFoundException("The Chromium matrix needs the runner's installed Chrome.");
+                modes.Add(("Chrome", "default"));
+                modes.Add(("WebView2", "default"));
+                if (hidden)
+                {
+                    foreach (string app in new[] { "Electron", "Chrome", "WebView2" })
+                        modes.AddRange(new[] { "--disable-gpu", "--disable-gpu-compositing", "--disable-backgrounding-occluded-windows" }
+                            .Select(option => (app, option)));
+                }
             }
             foreach (var (app, option) in modes)
             {
-                string title = app == "Electron" ? P1ElectronTitle : P1WinFormsTitle;
+                string title = app switch
+                {
+                    "Electron" => P1ElectronTitle,
+                    "Chrome" => "Tangu A0 counter",
+                    "WebView2" => "Tangu A0 WebView2",
+                    _ => P1WinFormsTitle,
+                };
                 string profile = Path.Combine(scratch.FullName, $"{name}-{app}-{option}");
                 Directory.CreateDirectory(profile);
                 string ready = Path.Combine(profile, "ready.json");
-                using var child = app == "Electron"
-                    ? P1Native.Start(name, electron, fixture, page, profile, ready, option)
-                    : P1Native.Start(name, Environment.ProcessPath!, "p1-winforms");
+                using var child = app switch
+                {
+                    "Electron" => P1Native.Start(name, electron, fixture, page, profile, ready, option),
+                    "Chrome" => P1Native.Start(name, chrome!, [
+                        "--no-first-run", "--no-default-browser-check", "--disable-sync", $"--user-data-dir={profile}",
+                        "--window-size=720,520", "--window-position=40,60", $"--app={new Uri(page).AbsoluteUri}",
+                        .. option == "default" ? Array.Empty<string>() : new[] { option },
+                    ]),
+                    "WebView2" => P1Native.Start(name, Environment.ProcessPath!, "p1-webview", page, profile, option),
+                    _ => P1Native.Start(name, Environment.ProcessPath!, "p1-winforms"),
+                };
                 try
                 {
                     IntPtr window = WaitForWindow(child, title);
