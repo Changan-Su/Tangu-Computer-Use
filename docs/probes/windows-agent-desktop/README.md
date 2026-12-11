@@ -66,3 +66,24 @@ gh workflow run cu-parity-windows.yml --repo Changan-Su/Tangu-Computer-Use --ref
 ```
 
 运行产物 `windows-single-instance-receipts` 包含进程分别报告的桌面、会话、锁/消息响应和 Edge 两个桌面上的窗口标题；不会上传浏览器资料目录。
+
+## P2 同会话隐藏桌面的输入
+
+Windows Server 2022 Datacenter x64 build 20348 和 Server 2025 Datacenter x64 build 26100 各完成 22 项。两份自建 WinForms 进程分别运行在输入桌面与新建桌面。控制进程用同一个启动器选择其线程桌面，记录操作前后的两个夹具及系统输入桌面。[最终运行及两版 JSON 回执](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48850866163)
+
+| 操作 | 控制端在目标所在的隐藏桌面 | 控制端在输入桌面 |
+| --- | --- | --- |
+| Post 按下和抬起 | 两版按钮各收到一次 Click | 指向隐藏目标时，Win32 无法从发送端核验 HWND 所有者，跳过。活动按钮的同桌面正对照在最终运行仅入队，先导 Server 2025 收到 Click |
+| Post WM_CHAR | 两版文本均为「abc中文」 | 活动编辑框同样收到完整文本。向隐藏目标投递前未能核验 HWND |
+| Post Ctrl+A | 四条消息均入队，实际插入普通 a，Ctrl 标志和选区均为零 | 活动编辑框结果相同 |
+| Post Enter | 两版均触发默认按钮，编辑框没有 Enter 回执或换行 | 活动编辑框在最终运行收到 Enter 并插入 CRLF |
+| UIA Invoke 与 SetValue | 两版均执行按钮回调和编辑框赋值 | 同活动桌面成功。两个跨桌面方向的 UIA 调用均抛出 ElementNotAvailableException (0x80040201)，两个夹具均无变化 |
+| SendInput Unicode 标记 | 两版隐藏控制端均读到前台 HWND 为 0，活动夹具的 HWND 与 PID 无法从该桌面核验，因此跳过 | 两版均先确认自有活动窗口和编辑框焦点，2/2 事件入队，Q 进入活动夹具文本，隐藏夹具无变化 |
+
+隐藏桌面 SendInput 本轮没有调用，因而没有对应 API 返回码。输入桌面在全部操作期间保持 Default。两轮结束均终止自建子进程并关闭临时桌面句柄。旧运行的 Windows Server 2022 在读取实时 JSON 快照时遇到共享冲突，修正探针读取后重跑成功。本轮只覆盖 WinForms，自建的其他框架和独立子会话仍待验。[先导回执](https://github.com/Changan-Su/Tangu-Computer-Use/actions/runs/48850348303)
+
+```powershell
+gh workflow run cu-parity-windows.yml --repo Changan-Su/Tangu-Computer-Use --ref codex/qa-windows-agent-desktop-p2
+```
+
+两份 `windows-hidden-input-*` artifact 包含每个操作的原生结果、两个夹具状态及桌面不变的回执。
