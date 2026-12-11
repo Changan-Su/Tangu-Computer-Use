@@ -3,6 +3,11 @@ name: cu-parity-windows
 on:
   workflow_call:
   workflow_dispatch:
+    inputs:
+      matrix:
+        description: Include the optional Chromium flags
+        type: boolean
+        default: false
   pull_request:
     paths:
       - 'native/windows/bridge-rs/**'
@@ -20,7 +25,63 @@ permissions:
   contents: read
 
 jobs:
+  hidden-desktop:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/qa-windows-agent-desktop-p1'
+    runs-on: windows-2022
+    timeout-minutes: 14
+    env:
+      CU_PRINTWINDOW_DEDICATED_DESKTOP: 'true'
+      CU_P1_MATRIX: ${{ inputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build the synthetic hidden desktop fixtures and the isolated WGC adapter
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $PWD 'scripts/windows-printwindow-probe'
+          $output = Join-Path $PWD 'outputs/windows-hidden-desktop'
+          $staging = Join-Path $env:RUNNER_TEMP 'tangu-hidden-desktop'
+          $electron = Join-Path $staging 'electron'
+          $build = Join-Path $staging 'build'
+          New-Item -ItemType Directory -Force $output, $electron | Out-Null
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' |
+            Select-Object ProductName, EditionID, DisplayVersion, CurrentBuild, UBR |
+            ConvertTo-Json | Set-Content (Join-Path $output 'windows-version.json')
+          npm install --prefix $electron electron@40.10.2 --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build (Join-Path $fixture 'PrintWindowProbe.csproj') -c Release -o $build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $crate = Join-Path $PWD 'native/windows/bridge-rs'
+          $binDir = Join-Path $crate 'src/bin'
+          New-Item -ItemType Directory -Force $binDir | Out-Null
+          Copy-Item (Join-Path $fixture 'wgc_probe.rs') (Join-Path $binDir 'p1-wgc.rs')
+          cargo build --locked --release --bin p1-wgc --manifest-path (Join-Path $crate 'Cargo.toml')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compare owned screenshot counters on input and inactive desktops
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $PWD 'scripts/windows-printwindow-probe'
+          $output = Join-Path $PWD 'outputs/windows-hidden-desktop'
+          $staging = Join-Path $env:RUNNER_TEMP 'tangu-hidden-desktop'
+          $electron = Join-Path $staging 'electron/node_modules/electron/dist/electron.exe'
+          $probe = Join-Path $staging 'build/PrintWindowProbe.exe'
+          $wgc = Join-Path $PWD 'native/windows/bridge-rs/target/release/p1-wgc.exe'
+          & $probe p1 $fixture $electron $wgc $output
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-hidden-desktop-observations
+          path: outputs/windows-hidden-desktop
+          if-no-files-found: error
+
   build:
+    if: github.ref_name != 'codex/qa-windows-agent-desktop-p1'
     runs-on: windows-2022
     timeout-minutes: 15
     strategy:
