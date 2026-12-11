@@ -1,0 +1,3966 @@
+{
+  "probe": "virtual-display",
+  "step": 2,
+  "startedAt": "2026-12-11T13:49:37.464Z",
+  "env": {
+    "macOS": "27.0.1",
+    "arch": "arm64",
+    "electron": "40.10.2",
+    "baselineDisplays": [
+      {
+        "id": 1,
+        "main": true,
+        "builtin": true,
+        "bounds": {
+          "h": 982,
+          "w": 1512,
+          "x": 0,
+          "y": 0
+        },
+        "scale": 2
+      },
+      {
+        "id": 3,
+        "main": false,
+        "builtin": false,
+        "bounds": {
+          "h": 1080,
+          "w": 1920,
+          "x": -153,
+          "y": -1080
+        },
+        "scale": 2
+      }
+    ],
+    "samplerIntervalMs": 10,
+    "idleGateS": 60,
+    "helper": {
+      "version": "0.7.8",
+      "protocolVersion": 24,
+      "accessibility": true,
+      "screenRecording": true
+    }
+  },
+  "gates": [
+    {
+      "label": "step2-park",
+      "waitedMs": 149345,
+      "idleS": 60.167
+    },
+    {
+      "label": "step2-coverMain",
+      "waitedMs": 0,
+      "idleS": 92.536
+    },
+    {
+      "label": "step2-coverParked",
+      "waitedMs": 0,
+      "idleS": 144.146
+    }
+  ],
+  "displays": [
+    {
+      "tag": "step2-park-1",
+      "spawnedAt": 1796997127149,
+      "events": [
+        {
+          "applied": true,
+          "displayID": 8,
+          "displaysBefore": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            }
+          ],
+          "event": "created",
+          "initMs": 713.9892578125,
+          "t": 1796997128032.195
+        },
+        {
+          "display": {
+            "bounds": {
+              "h": 800,
+              "w": 1280,
+              "x": 1512,
+              "y": 982
+            },
+            "builtin": false,
+            "id": 8,
+            "main": false,
+            "mode": {
+              "h": 800,
+              "hz": 60,
+              "pixelH": 1600,
+              "pixelW": 2560,
+              "w": 1280
+            },
+            "scale": 2
+          },
+          "displayID": 8,
+          "event": "online",
+          "onlineMs": 851.798095703125,
+          "t": 1796997128033.4558
+        },
+        {
+          "bounds": {
+            "h": 800,
+            "w": 1280,
+            "x": 1512,
+            "y": 982
+          },
+          "codes": {
+            "begin": 0,
+            "complete": 0,
+            "origin": 0
+          },
+          "event": "placement",
+          "relationToMain": "corner",
+          "relationToOthers": [
+            "apart"
+          ],
+          "requested": {
+            "corner": "bottomRight",
+            "x": 1512,
+            "y": 982
+          },
+          "t": 1796997128671.0469
+        },
+        {
+          "display": {
+            "bounds": {
+              "h": 800,
+              "w": 1280,
+              "x": 1512,
+              "y": 982
+            },
+            "builtin": false,
+            "id": 8,
+            "main": false,
+            "mode": {
+              "h": 800,
+              "hz": 60,
+              "pixelH": 1600,
+              "pixelW": 2560,
+              "w": 1280
+            },
+            "scale": 2
+          },
+          "displayID": 8,
+          "displays": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 800,
+                "w": 1280,
+                "x": 1512,
+                "y": 982
+              },
+              "builtin": false,
+              "id": 8,
+              "main": false,
+              "mode": {
+                "h": 800,
+                "hz": 60,
+                "pixelH": 1600,
+                "pixelW": 2560,
+                "w": 1280
+              },
+              "scale": 2
+            }
+          ],
+          "event": "ready",
+          "t": 1796997128671.704
+        },
+        {
+          "displayID": 8,
+          "displays": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            }
+          ],
+          "event": "destroyed",
+          "gone": true,
+          "goneAfterMs": 588.057861328125,
+          "reason": "stdin_closed",
+          "t": 1796997157992.074
+        }
+      ],
+      "beforeDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        }
+      ],
+      "readyMs": 1522.7041015625,
+      "afterCreateDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        },
+        {
+          "id": 8,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 800,
+            "w": 1280,
+            "x": 1512,
+            "y": 982
+          }
+        }
+      ],
+      "diffCreate": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "app1",
+            "n": 2525,
+            "layer": 2147483628,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2476,
+            "layer": 24,
+            "b": [
+              1512,
+              982,
+              1280,
+              30
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2526,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2477,
+            "layer": -2147483602,
+            "b": [
+              1512,
+              982,
+              1280,
+              67
+            ]
+          },
+          {
+            "owner": "Finder",
+            "n": 2485,
+            "layer": -2147483603,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "WindowManager",
+            "n": 2473,
+            "layer": -2147483624,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2521,
+            "layer": -2147483626,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 2307,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      },
+      "stopMs": 610,
+      "exit": {
+        "code": 0,
+        "signal": null,
+        "at": 1796997157994
+      },
+      "afterDestroyDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        }
+      ],
+      "diffDestroyVsBefore": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "Window Server",
+            "n": 6,
+            "layer": 2147483630,
+            "b": [
+              750,
+              645,
+              28,
+              40
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2571,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2570,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 2307,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2306,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      },
+      "diffDestroyVsCreated": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "Window Server",
+            "n": 6,
+            "layer": 2147483630,
+            "b": [
+              750,
+              645,
+              28,
+              40
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2571,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2570,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 2525,
+            "layer": 2147483628,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2476,
+            "layer": 24,
+            "b": [
+              1512,
+              982,
+              1280,
+              30
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2526,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2477,
+            "layer": -2147483602,
+            "b": [
+              1512,
+              982,
+              1280,
+              67
+            ]
+          },
+          {
+            "owner": "Finder",
+            "n": 2485,
+            "layer": -2147483603,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "WindowManager",
+            "n": 2473,
+            "layer": -2147483624,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2306,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2521,
+            "layer": -2147483626,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      }
+    },
+    {
+      "tag": "step2-coverMain-1",
+      "spawnedAt": 1796997159516,
+      "events": [
+        {
+          "applied": true,
+          "displayID": 9,
+          "displaysBefore": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            }
+          ],
+          "event": "created",
+          "initMs": 582.072021484375,
+          "t": 1796997160195.0222
+        },
+        {
+          "display": {
+            "bounds": {
+              "h": 800,
+              "w": 1280,
+              "x": 1512,
+              "y": 982
+            },
+            "builtin": false,
+            "id": 9,
+            "main": false,
+            "mode": {
+              "h": 800,
+              "hz": 60,
+              "pixelH": 1600,
+              "pixelW": 2560,
+              "w": 1280
+            },
+            "scale": 2
+          },
+          "displayID": 9,
+          "event": "online",
+          "onlineMs": 656.42919921875,
+          "t": 1796997160195.926
+        },
+        {
+          "bounds": {
+            "h": 800,
+            "w": 1280,
+            "x": 1512,
+            "y": 982
+          },
+          "codes": {
+            "begin": 0,
+            "complete": 0,
+            "origin": 0
+          },
+          "event": "placement",
+          "relationToMain": "corner",
+          "relationToOthers": [
+            "apart"
+          ],
+          "requested": {
+            "corner": "bottomRight",
+            "x": 1512,
+            "y": 982
+          },
+          "t": 1796997160829.4912
+        },
+        {
+          "display": {
+            "bounds": {
+              "h": 800,
+              "w": 1280,
+              "x": 1512,
+              "y": 982
+            },
+            "builtin": false,
+            "id": 9,
+            "main": false,
+            "mode": {
+              "h": 800,
+              "hz": 60,
+              "pixelH": 1600,
+              "pixelW": 2560,
+              "w": 1280
+            },
+            "scale": 2
+          },
+          "displayID": 9,
+          "displays": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 800,
+                "w": 1280,
+                "x": 1512,
+                "y": 982
+              },
+              "builtin": false,
+              "id": 9,
+              "main": false,
+              "mode": {
+                "h": 800,
+                "hz": 60,
+                "pixelH": 1600,
+                "pixelW": 2560,
+                "w": 1280
+              },
+              "scale": 2
+            }
+          ],
+          "event": "ready",
+          "t": 1796997160834.111
+        },
+        {
+          "displayID": 9,
+          "displays": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            }
+          ],
+          "event": "destroyed",
+          "gone": true,
+          "goneAfterMs": 480.976806640625,
+          "reason": "stdin_closed",
+          "t": 1796997209600.65
+        }
+      ],
+      "beforeDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        }
+      ],
+      "readyMs": 1318.111083984375,
+      "afterCreateDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        },
+        {
+          "id": 9,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 800,
+            "w": 1280,
+            "x": 1512,
+            "y": 982
+          }
+        }
+      ],
+      "diffCreate": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "app1",
+            "n": 2627,
+            "layer": 2147483628,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2575,
+            "layer": 24,
+            "b": [
+              1512,
+              982,
+              1280,
+              30
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2628,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2576,
+            "layer": -2147483602,
+            "b": [
+              1512,
+              982,
+              1280,
+              67
+            ]
+          },
+          {
+            "owner": "Finder",
+            "n": 2589,
+            "layer": -2147483603,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "WindowManager",
+            "n": 2573,
+            "layer": -2147483624,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2624,
+            "layer": -2147483626,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 2571,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      },
+      "stopMs": 605,
+      "exit": {
+        "code": 0,
+        "signal": null,
+        "at": 1796997209602
+      },
+      "afterDestroyDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        }
+      ],
+      "diffDestroyVsBefore": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "Window Server",
+            "n": 2646,
+            "layer": 2147483630,
+            "b": [
+              1743,
+              -1079,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2645,
+            "layer": 2147483630,
+            "b": [
+              1743,
+              -1079,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2644,
+            "layer": 2147483630,
+            "b": [
+              1486,
+              1,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2643,
+            "layer": 2147483630,
+            "b": [
+              1486,
+              1,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2729,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2728,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 2571,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2570,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      },
+      "diffDestroyVsCreated": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "Window Server",
+            "n": 2646,
+            "layer": 2147483630,
+            "b": [
+              1743,
+              -1079,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2645,
+            "layer": 2147483630,
+            "b": [
+              1743,
+              -1079,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2644,
+            "layer": 2147483630,
+            "b": [
+              1486,
+              1,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2643,
+            "layer": 2147483630,
+            "b": [
+              1486,
+              1,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2729,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2728,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 2627,
+            "layer": 2147483628,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2575,
+            "layer": 24,
+            "b": [
+              1512,
+              982,
+              1280,
+              30
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2628,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2576,
+            "layer": -2147483602,
+            "b": [
+              1512,
+              982,
+              1280,
+              67
+            ]
+          },
+          {
+            "owner": "Finder",
+            "n": 2589,
+            "layer": -2147483603,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "WindowManager",
+            "n": 2573,
+            "layer": -2147483624,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2570,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2624,
+            "layer": -2147483626,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      }
+    },
+    {
+      "tag": "step2-coverParked-1",
+      "spawnedAt": 1796997211131,
+      "events": [
+        {
+          "applied": true,
+          "displayID": 10,
+          "displaysBefore": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            }
+          ],
+          "event": "created",
+          "initMs": 587.369140625,
+          "t": 1796997211840.859
+        },
+        {
+          "display": {
+            "bounds": {
+              "h": 800,
+              "w": 1280,
+              "x": 1512,
+              "y": 982
+            },
+            "builtin": false,
+            "id": 10,
+            "main": false,
+            "mode": {
+              "h": 800,
+              "hz": 60,
+              "pixelH": 1600,
+              "pixelW": 2560,
+              "w": 1280
+            },
+            "scale": 2
+          },
+          "displayID": 10,
+          "event": "online",
+          "onlineMs": 676.364990234375,
+          "t": 1796997211852.103
+        },
+        {
+          "bounds": {
+            "h": 800,
+            "w": 1280,
+            "x": 1512,
+            "y": 982
+          },
+          "codes": {
+            "begin": 0,
+            "complete": 0,
+            "origin": 0
+          },
+          "event": "placement",
+          "relationToMain": "corner",
+          "relationToOthers": [
+            "apart"
+          ],
+          "requested": {
+            "corner": "bottomRight",
+            "x": 1512,
+            "y": 982
+          },
+          "t": 1796997212484.6968
+        },
+        {
+          "display": {
+            "bounds": {
+              "h": 800,
+              "w": 1280,
+              "x": 1512,
+              "y": 982
+            },
+            "builtin": false,
+            "id": 10,
+            "main": false,
+            "mode": {
+              "h": 800,
+              "hz": 60,
+              "pixelH": 1600,
+              "pixelW": 2560,
+              "w": 1280
+            },
+            "scale": 2
+          },
+          "displayID": 10,
+          "displays": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 800,
+                "w": 1280,
+                "x": 1512,
+                "y": 982
+              },
+              "builtin": false,
+              "id": 10,
+              "main": false,
+              "mode": {
+                "h": 800,
+                "hz": 60,
+                "pixelH": 1600,
+                "pixelW": 2560,
+                "w": 1280
+              },
+              "scale": 2
+            }
+          ],
+          "event": "ready",
+          "t": 1796997212485.2659
+        },
+        {
+          "displayID": 10,
+          "displays": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            }
+          ],
+          "event": "destroyed",
+          "gone": true,
+          "goneAfterMs": 473.22900390625,
+          "reason": "stdin_closed",
+          "t": 1796997244673.0242
+        }
+      ],
+      "beforeDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        }
+      ],
+      "readyMs": 1354.265869140625,
+      "afterCreateDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        },
+        {
+          "id": 10,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 800,
+            "w": 1280,
+            "x": 1512,
+            "y": 982
+          }
+        }
+      ],
+      "diffCreate": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "app1",
+            "n": 2785,
+            "layer": 2147483628,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2733,
+            "layer": 24,
+            "b": [
+              1512,
+              982,
+              1280,
+              30
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2786,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2734,
+            "layer": -2147483602,
+            "b": [
+              1512,
+              982,
+              1280,
+              67
+            ]
+          },
+          {
+            "owner": "Finder",
+            "n": 2744,
+            "layer": -2147483603,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "WindowManager",
+            "n": 2731,
+            "layer": -2147483624,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2778,
+            "layer": -2147483626,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "Window Server",
+            "n": 2646,
+            "layer": 2147483630,
+            "b": [
+              1743,
+              -1079,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2645,
+            "layer": 2147483630,
+            "b": [
+              1743,
+              -1079,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2644,
+            "layer": 2147483630,
+            "b": [
+              1486,
+              1,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2643,
+            "layer": 2147483630,
+            "b": [
+              1486,
+              1,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2729,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      },
+      "stopMs": 600,
+      "exit": {
+        "code": 0,
+        "signal": null,
+        "at": 1796997244674
+      },
+      "afterDestroyDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        }
+      ],
+      "diffDestroyVsBefore": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "app1",
+            "n": 2899,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2898,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "Window Server",
+            "n": 2646,
+            "layer": 2147483630,
+            "b": [
+              1743,
+              -1079,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2645,
+            "layer": 2147483630,
+            "b": [
+              1743,
+              -1079,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2644,
+            "layer": 2147483630,
+            "b": [
+              1486,
+              1,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2643,
+            "layer": 2147483630,
+            "b": [
+              1486,
+              1,
+              28,
+              28
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2729,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2728,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      },
+      "diffDestroyVsCreated": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "app1",
+            "n": 2899,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2898,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 2785,
+            "layer": 2147483628,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2733,
+            "layer": 24,
+            "b": [
+              1512,
+              982,
+              1280,
+              30
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2786,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2734,
+            "layer": -2147483602,
+            "b": [
+              1512,
+              982,
+              1280,
+              67
+            ]
+          },
+          {
+            "owner": "Finder",
+            "n": 2744,
+            "layer": -2147483603,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "WindowManager",
+            "n": 2731,
+            "layer": -2147483624,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2728,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2778,
+            "layer": -2147483626,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      }
+    }
+  ],
+  "rows": [
+    {
+      "n": 1,
+      "variant": "park",
+      "loadMs": 558,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "visBeforePark": "visible",
+      "park": {
+        "callMs": 49,
+        "ok": true,
+        "positionStatus": 0,
+        "framePoints": {
+          "x": 1572,
+          "h": 320,
+          "w": 520,
+          "y": 1062
+        }
+      },
+      "parkedBounds": {
+        "x": 1572,
+        "y": 1062,
+        "w": 520,
+        "h": 320
+      },
+      "parkSettleMs": 34,
+      "parkedInside": true,
+      "sizeChangedOnPark": false,
+      "visibleAfterParkMs": 0,
+      "visBeforeContact": "visible",
+      "contactMs": 16,
+      "lookAtContact": {
+        "ms": 194,
+        "lookId": "look_1",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "x": 1572,
+          "y": 1062,
+          "w": 520,
+          "h": 320
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 102,
+        "lookId": "look_2",
+        "hasButton": true,
+        "hasWebArea": true,
+        "nodes": 23,
+        "input": {
+          "ref": "e35",
+          "rect": {
+            "x": 32,
+            "w": 536,
+            "h": 46,
+            "y": 352
+          }
+        },
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "x": 1572,
+          "h": 320,
+          "w": 520,
+          "y": 1062
+        },
+        "scale": 2
+      },
+      "firstHasButton": true,
+      "image": {
+        "ok": true,
+        "ms": 51,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29286
+      },
+      "back": {
+        "callMs": 264,
+        "ok": true,
+        "settleMs": 260,
+        "bounds": {
+          "x": 496,
+          "y": 348,
+          "w": 520,
+          "h": 320
+        },
+        "exact": true
+      },
+      "visAfterBack": "visible",
+      "vis": [
+        "508ms load=visible"
+      ],
+      "mainEvents": [
+        {
+          "dt": 1517,
+          "type": "moved",
+          "displayId": 8,
+          "scale": 2,
+          "bounds": {
+            "x": 1572,
+            "y": 1062,
+            "width": 520,
+            "height": 320
+          }
+        },
+        {
+          "dt": 4726,
+          "type": "moved",
+          "displayId": 1,
+          "scale": 2,
+          "bounds": {
+            "x": 496,
+            "y": 348,
+            "width": 520,
+            "height": 320
+          }
+        }
+      ],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-park"
+    },
+    {
+      "n": 2,
+      "variant": "park",
+      "loadMs": 358,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "visBeforePark": "visible",
+      "park": {
+        "callMs": 26,
+        "ok": true,
+        "positionStatus": 0,
+        "framePoints": {
+          "x": 1572,
+          "y": 1062,
+          "w": 520,
+          "h": 320
+        }
+      },
+      "parkedBounds": {
+        "x": 1572,
+        "y": 1062,
+        "w": 520,
+        "h": 320
+      },
+      "parkSettleMs": 34,
+      "parkedInside": true,
+      "sizeChangedOnPark": false,
+      "visibleAfterParkMs": 0,
+      "visBeforeContact": "visible",
+      "contactMs": 7,
+      "lookAtContact": {
+        "ms": 111,
+        "lookId": "look_3",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "x": 1572,
+          "y": 1062,
+          "w": 520,
+          "h": 320
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 99,
+        "lookId": "look_4",
+        "hasButton": true,
+        "hasWebArea": true,
+        "nodes": 23,
+        "input": {
+          "ref": "e71",
+          "rect": {
+            "x": 32,
+            "w": 536,
+            "h": 46,
+            "y": 352
+          }
+        },
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "w": 520,
+          "y": 1062,
+          "h": 320,
+          "x": 1572
+        },
+        "scale": 2
+      },
+      "firstHasButton": true,
+      "image": {
+        "ok": true,
+        "ms": 49,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29286
+      },
+      "back": {
+        "callMs": 267,
+        "ok": true,
+        "settleMs": 263,
+        "bounds": {
+          "x": 496,
+          "y": 348,
+          "w": 520,
+          "h": 320
+        },
+        "exact": true
+      },
+      "visAfterBack": "visible",
+      "vis": [
+        "322ms load=visible"
+      ],
+      "mainEvents": [
+        {
+          "dt": 1286,
+          "type": "moved",
+          "displayId": 8,
+          "scale": 2,
+          "bounds": {
+            "x": 1572,
+            "y": 1062,
+            "width": 520,
+            "height": 320
+          }
+        },
+        {
+          "dt": 4500,
+          "type": "moved",
+          "displayId": 1,
+          "scale": 2,
+          "bounds": {
+            "x": 496,
+            "y": 348,
+            "width": 520,
+            "height": 320
+          }
+        }
+      ],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-park"
+    },
+    {
+      "n": 3,
+      "variant": "park",
+      "loadMs": 414,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "visBeforePark": "visible",
+      "park": {
+        "callMs": 27,
+        "ok": true,
+        "positionStatus": 0,
+        "framePoints": {
+          "h": 320,
+          "x": 1572,
+          "y": 1062,
+          "w": 520
+        }
+      },
+      "parkedBounds": {
+        "x": 1572,
+        "y": 1062,
+        "w": 520,
+        "h": 320
+      },
+      "parkSettleMs": 4,
+      "parkedInside": true,
+      "sizeChangedOnPark": false,
+      "visibleAfterParkMs": 0,
+      "visBeforeContact": "visible",
+      "contactMs": 8,
+      "lookAtContact": {
+        "ms": 113,
+        "lookId": "look_5",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "h": 320,
+          "x": 1572,
+          "y": 1062,
+          "w": 520
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 103,
+        "lookId": "look_6",
+        "hasButton": true,
+        "hasWebArea": true,
+        "nodes": 23,
+        "input": {
+          "ref": "e107",
+          "rect": {
+            "w": 536,
+            "x": 32,
+            "h": 46,
+            "y": 352
+          }
+        },
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "w": 520,
+          "h": 320,
+          "x": 1572,
+          "y": 1062
+        },
+        "scale": 2
+      },
+      "firstHasButton": true,
+      "image": {
+        "ok": true,
+        "ms": 52,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29286
+      },
+      "back": {
+        "callMs": 269,
+        "ok": true,
+        "settleMs": 264,
+        "bounds": {
+          "x": 496,
+          "y": 348,
+          "w": 520,
+          "h": 320
+        },
+        "exact": true
+      },
+      "visAfterBack": "visible",
+      "vis": [
+        "400ms load=visible"
+      ],
+      "mainEvents": [
+        {
+          "dt": 1337,
+          "type": "moved",
+          "displayId": 8,
+          "scale": 2,
+          "bounds": {
+            "x": 1572,
+            "y": 1062,
+            "width": 520,
+            "height": 320
+          }
+        },
+        {
+          "dt": 4529,
+          "type": "moved",
+          "displayId": 1,
+          "scale": 2,
+          "bounds": {
+            "x": 496,
+            "y": 348,
+            "width": 520,
+            "height": 320
+          }
+        }
+      ],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-park"
+    },
+    {
+      "n": 4,
+      "variant": "park",
+      "loadMs": 355,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "visBeforePark": "visible",
+      "park": {
+        "callMs": 26,
+        "ok": true,
+        "positionStatus": 0,
+        "framePoints": {
+          "y": 1062,
+          "w": 520,
+          "h": 320,
+          "x": 1572
+        }
+      },
+      "parkedBounds": {
+        "x": 1572,
+        "y": 1062,
+        "w": 520,
+        "h": 320
+      },
+      "parkSettleMs": 26,
+      "parkedInside": true,
+      "sizeChangedOnPark": false,
+      "visibleAfterParkMs": 0,
+      "visBeforeContact": "visible",
+      "contactMs": 8,
+      "lookAtContact": {
+        "ms": 147,
+        "lookId": "look_7",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "y": 1062,
+          "h": 320,
+          "x": 1572,
+          "w": 520
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 106,
+        "lookId": "look_8",
+        "hasButton": true,
+        "hasWebArea": true,
+        "nodes": 23,
+        "input": {
+          "ref": "e143",
+          "rect": {
+            "x": 32,
+            "h": 46,
+            "w": 536,
+            "y": 352
+          }
+        },
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "y": 1062,
+          "h": 320,
+          "x": 1572,
+          "w": 520
+        },
+        "scale": 2
+      },
+      "firstHasButton": true,
+      "image": {
+        "ok": true,
+        "ms": 50,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29286
+      },
+      "back": {
+        "callMs": 276,
+        "ok": true,
+        "settleMs": 272,
+        "bounds": {
+          "x": 496,
+          "y": 348,
+          "w": 520,
+          "h": 320
+        },
+        "exact": true
+      },
+      "visAfterBack": "visible",
+      "vis": [
+        "323ms load=visible"
+      ],
+      "mainEvents": [
+        {
+          "dt": 1285,
+          "type": "moved",
+          "displayId": 8,
+          "scale": 2,
+          "bounds": {
+            "x": 1572,
+            "y": 1062,
+            "width": 520,
+            "height": 320
+          }
+        },
+        {
+          "dt": 4500,
+          "type": "moved",
+          "displayId": 1,
+          "scale": 2,
+          "bounds": {
+            "x": 496,
+            "y": 348,
+            "width": 520,
+            "height": 320
+          }
+        }
+      ],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-park"
+    },
+    {
+      "n": 5,
+      "variant": "park",
+      "loadMs": 351,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "visBeforePark": "visible",
+      "park": {
+        "callMs": 22,
+        "ok": true,
+        "positionStatus": 0,
+        "framePoints": {
+          "w": 520,
+          "h": 320,
+          "x": 1572,
+          "y": 1062
+        }
+      },
+      "parkedBounds": {
+        "x": 1572,
+        "y": 1062,
+        "w": 520,
+        "h": 320
+      },
+      "parkSettleMs": 33,
+      "parkedInside": true,
+      "sizeChangedOnPark": false,
+      "visibleAfterParkMs": 0,
+      "visBeforeContact": "visible",
+      "contactMs": 9,
+      "lookAtContact": {
+        "ms": 97,
+        "lookId": "look_9",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "w": 520,
+          "y": 1062,
+          "h": 320,
+          "x": 1572
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 97,
+        "lookId": "look_10",
+        "hasButton": true,
+        "hasWebArea": true,
+        "nodes": 23,
+        "input": {
+          "ref": "e179",
+          "rect": {
+            "y": 352,
+            "x": 32,
+            "w": 536,
+            "h": 46
+          }
+        },
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "w": 520,
+          "y": 1062,
+          "h": 320,
+          "x": 1572
+        },
+        "scale": 2
+      },
+      "firstHasButton": true,
+      "image": {
+        "ok": true,
+        "ms": 58,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29286
+      },
+      "back": {
+        "callMs": 271,
+        "ok": true,
+        "settleMs": 267,
+        "bounds": {
+          "x": 496,
+          "y": 348,
+          "w": 520,
+          "h": 320
+        },
+        "exact": true
+      },
+      "visAfterBack": "visible",
+      "vis": [
+        "329ms load=visible"
+      ],
+      "mainEvents": [
+        {
+          "dt": 1275,
+          "type": "moved",
+          "displayId": 8,
+          "scale": 2,
+          "bounds": {
+            "x": 1572,
+            "y": 1062,
+            "width": 520,
+            "height": 320
+          }
+        },
+        {
+          "dt": 4491,
+          "type": "moved",
+          "displayId": 1,
+          "scale": 2,
+          "bounds": {
+            "x": 496,
+            "y": 348,
+            "width": 520,
+            "height": 320
+          }
+        }
+      ],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-park"
+    },
+    {
+      "n": 1,
+      "variant": "coverMain",
+      "loadMs": 305,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "hiddenAfterCoverMs": 0,
+      "coverFrontInSampler": 0,
+      "visBeforePark": "hidden",
+      "visBeforeContact": "hidden",
+      "contactMs": 25,
+      "lookAtContact": {
+        "ms": 87,
+        "lookId": "look_11",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "h": 320,
+          "w": 520,
+          "y": 348,
+          "x": 496
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 113,
+        "lookId": "look_12",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 13,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "y": 348,
+          "w": 520,
+          "h": 320,
+          "x": 496
+        },
+        "scale": 2
+      },
+      "firstHasButton": false,
+      "seenLaterMs": null,
+      "image": {
+        "ok": true,
+        "ms": 53,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29976
+      },
+      "vis": [
+        "289ms load=visible",
+        "1313ms vis=hidden"
+      ],
+      "mainEvents": [],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-coverMain"
+    },
+    {
+      "n": 2,
+      "variant": "coverMain",
+      "loadMs": 355,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "hiddenAfterCoverMs": 0,
+      "coverFrontInSampler": 0,
+      "visBeforePark": "hidden",
+      "visBeforeContact": "hidden",
+      "contactMs": 27,
+      "lookAtContact": {
+        "ms": 101,
+        "lookId": "look_20",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "y": 348,
+          "w": 520,
+          "h": 320,
+          "x": 496
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 111,
+        "lookId": "look_21",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 13,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "y": 348,
+          "w": 520,
+          "h": 320,
+          "x": 496
+        },
+        "scale": 2
+      },
+      "firstHasButton": false,
+      "seenLaterMs": null,
+      "image": {
+        "ok": true,
+        "ms": 60,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29976
+      },
+      "vis": [
+        "348ms load=visible",
+        "1367ms vis=hidden"
+      ],
+      "mainEvents": [
+        {
+          "dt": 400,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 480,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 564,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 656,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 748,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 839,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 931,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 1022,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 1114,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 1206,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 1298,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 1389,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 1481,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        },
+        {
+          "dt": 1572,
+          "type": "display-metrics-changed",
+          "displayId": 1,
+          "scale": 2
+        }
+      ],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-coverMain"
+    },
+    {
+      "n": 3,
+      "variant": "coverMain",
+      "loadMs": 302,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "hiddenAfterCoverMs": 0,
+      "coverFrontInSampler": 0,
+      "visBeforePark": "hidden",
+      "visBeforeContact": "hidden",
+      "contactMs": 28,
+      "lookAtContact": {
+        "ms": 96,
+        "lookId": "look_29",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "h": 320,
+          "w": 520,
+          "y": 348,
+          "x": 496
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 129,
+        "lookId": "look_30",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 13,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "y": 348,
+          "x": 496,
+          "w": 520,
+          "h": 320
+        },
+        "scale": 2
+      },
+      "firstHasButton": false,
+      "seenLaterMs": null,
+      "image": {
+        "ok": true,
+        "ms": 53,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29976
+      },
+      "vis": [
+        "276ms load=visible",
+        "1311ms vis=hidden"
+      ],
+      "mainEvents": [],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-coverMain"
+    },
+    {
+      "n": 4,
+      "variant": "coverMain",
+      "loadMs": 302,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "hiddenAfterCoverMs": 0,
+      "coverFrontInSampler": 0,
+      "visBeforePark": "hidden",
+      "visBeforeContact": "hidden",
+      "contactMs": 37,
+      "lookAtContact": {
+        "ms": 99,
+        "lookId": "look_38",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "y": 348,
+          "w": 520,
+          "h": 320,
+          "x": 496
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 134,
+        "lookId": "look_39",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 13,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "h": 320,
+          "y": 348,
+          "x": 496,
+          "w": 520
+        },
+        "scale": 2
+      },
+      "firstHasButton": false,
+      "seenLaterMs": null,
+      "image": {
+        "ok": true,
+        "ms": 48,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29976
+      },
+      "vis": [
+        "268ms load=visible",
+        "1311ms vis=hidden"
+      ],
+      "mainEvents": [],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-coverMain"
+    },
+    {
+      "n": 5,
+      "variant": "coverMain",
+      "loadMs": 305,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "hiddenAfterCoverMs": 0,
+      "coverFrontInSampler": 0,
+      "visBeforePark": "hidden",
+      "visBeforeContact": "hidden",
+      "contactMs": 41,
+      "lookAtContact": {
+        "ms": 101,
+        "lookId": "look_47",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "x": 496,
+          "w": 520,
+          "h": 320,
+          "y": 348
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 141,
+        "lookId": "look_48",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 13,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "x": 496,
+          "h": 320,
+          "w": 520,
+          "y": 348
+        },
+        "scale": 2
+      },
+      "firstHasButton": false,
+      "seenLaterMs": null,
+      "image": {
+        "ok": true,
+        "ms": 51,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29976
+      },
+      "vis": [
+        "288ms load=visible",
+        "1323ms vis=hidden"
+      ],
+      "mainEvents": [],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-coverMain"
+    },
+    {
+      "n": 1,
+      "variant": "coverParked",
+      "loadMs": 354,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "hiddenAfterCoverMs": 0,
+      "coverFrontInSampler": 0,
+      "visBeforePark": "hidden",
+      "park": {
+        "callMs": 47,
+        "ok": true,
+        "positionStatus": 0,
+        "framePoints": {
+          "y": 1062,
+          "x": 1572,
+          "w": 520,
+          "h": 320
+        }
+      },
+      "parkedBounds": {
+        "x": 1572,
+        "y": 1062,
+        "w": 520,
+        "h": 320
+      },
+      "parkSettleMs": 3,
+      "parkedInside": true,
+      "sizeChangedOnPark": false,
+      "visibleAfterParkMs": 0,
+      "visBeforeContact": "visible",
+      "contactMs": 12,
+      "lookAtContact": {
+        "ms": 132,
+        "lookId": "look_56",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "w": 520,
+          "h": 320,
+          "x": 1572,
+          "y": 1062
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 136,
+        "lookId": "look_57",
+        "hasButton": true,
+        "hasWebArea": true,
+        "nodes": 23,
+        "input": {
+          "ref": "e800",
+          "rect": {
+            "x": 32,
+            "y": 352,
+            "w": 536,
+            "h": 46
+          }
+        },
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "x": 1572,
+          "w": 520,
+          "h": 320,
+          "y": 1062
+        },
+        "scale": 2
+      },
+      "firstHasButton": true,
+      "image": {
+        "ok": true,
+        "ms": 85,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29286
+      },
+      "back": {
+        "callMs": 268,
+        "ok": true,
+        "settleMs": 264,
+        "bounds": {
+          "x": 496,
+          "y": 348,
+          "w": 520,
+          "h": 320
+        },
+        "exact": true
+      },
+      "visAfterBack": "hidden",
+      "vis": [
+        "320ms load=visible",
+        "1367ms vis=hidden",
+        "1749ms vis=visible",
+        "4915ms vis=hidden"
+      ],
+      "mainEvents": [
+        {
+          "dt": 1849,
+          "type": "moved",
+          "displayId": 10,
+          "scale": 2,
+          "bounds": {
+            "x": 1572,
+            "y": 1062,
+            "width": 520,
+            "height": 320
+          }
+        },
+        {
+          "dt": 5108,
+          "type": "moved",
+          "displayId": 1,
+          "scale": 2,
+          "bounds": {
+            "x": 496,
+            "y": 348,
+            "width": 520,
+            "height": 320
+          }
+        }
+      ],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-coverParked"
+    },
+    {
+      "n": 2,
+      "variant": "coverParked",
+      "loadMs": 351,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "hiddenAfterCoverMs": 0,
+      "coverFrontInSampler": 0,
+      "visBeforePark": "hidden",
+      "park": {
+        "callMs": 32,
+        "ok": true,
+        "positionStatus": 0,
+        "framePoints": {
+          "x": 1572,
+          "h": 320,
+          "w": 520,
+          "y": 1062
+        }
+      },
+      "parkedBounds": {
+        "x": 1572,
+        "y": 1062,
+        "w": 520,
+        "h": 320
+      },
+      "parkSettleMs": 33,
+      "parkedInside": true,
+      "sizeChangedOnPark": false,
+      "visibleAfterParkMs": 0,
+      "visBeforeContact": "visible",
+      "contactMs": 10,
+      "lookAtContact": {
+        "ms": 125,
+        "lookId": "look_58",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "x": 1572,
+          "h": 320,
+          "w": 520,
+          "y": 1062
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 130,
+        "lookId": "look_59",
+        "hasButton": true,
+        "hasWebArea": true,
+        "nodes": 23,
+        "input": {
+          "ref": "e836",
+          "rect": {
+            "w": 536,
+            "h": 46,
+            "x": 32,
+            "y": 352
+          }
+        },
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "h": 320,
+          "w": 520,
+          "y": 1062,
+          "x": 1572
+        },
+        "scale": 2
+      },
+      "firstHasButton": true,
+      "image": {
+        "ok": true,
+        "ms": 55,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29286
+      },
+      "back": {
+        "callMs": 277,
+        "ok": true,
+        "settleMs": 268,
+        "bounds": {
+          "x": 496,
+          "y": 348,
+          "w": 520,
+          "h": 320
+        },
+        "exact": true
+      },
+      "visAfterBack": "hidden",
+      "vis": [
+        "311ms load=visible",
+        "1345ms vis=hidden",
+        "1728ms vis=visible",
+        "4877ms vis=hidden"
+      ],
+      "mainEvents": [
+        {
+          "dt": 1823,
+          "type": "moved",
+          "displayId": 10,
+          "scale": 2,
+          "bounds": {
+            "x": 1572,
+            "y": 1062,
+            "width": 520,
+            "height": 320
+          }
+        },
+        {
+          "dt": 5067,
+          "type": "moved",
+          "displayId": 1,
+          "scale": 2,
+          "bounds": {
+            "x": 496,
+            "y": 348,
+            "width": 520,
+            "height": 320
+          }
+        }
+      ],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-coverParked"
+    },
+    {
+      "n": 3,
+      "variant": "coverParked",
+      "loadMs": 353,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "hiddenAfterCoverMs": 0,
+      "coverFrontInSampler": 0,
+      "visBeforePark": "hidden",
+      "park": {
+        "callMs": 31,
+        "ok": true,
+        "positionStatus": 0,
+        "framePoints": {
+          "y": 1062,
+          "w": 520,
+          "h": 320,
+          "x": 1572
+        }
+      },
+      "parkedBounds": {
+        "x": 1572,
+        "y": 1062,
+        "w": 520,
+        "h": 320
+      },
+      "parkSettleMs": 2,
+      "parkedInside": true,
+      "sizeChangedOnPark": false,
+      "visibleAfterParkMs": 0,
+      "visBeforeContact": "visible",
+      "contactMs": 11,
+      "lookAtContact": {
+        "ms": 99,
+        "lookId": "look_60",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "y": 1062,
+          "w": 520,
+          "h": 320,
+          "x": 1572
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 141,
+        "lookId": "look_61",
+        "hasButton": true,
+        "hasWebArea": true,
+        "nodes": 23,
+        "input": {
+          "ref": "e872",
+          "rect": {
+            "y": 352,
+            "w": 536,
+            "x": 32,
+            "h": 46
+          }
+        },
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "y": 1062,
+          "x": 1572,
+          "w": 520,
+          "h": 320
+        },
+        "scale": 2
+      },
+      "firstHasButton": true,
+      "image": {
+        "ok": true,
+        "ms": 50,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29286
+      },
+      "back": {
+        "callMs": 275,
+        "ok": true,
+        "settleMs": 269,
+        "bounds": {
+          "x": 496,
+          "y": 348,
+          "w": 520,
+          "h": 320
+        },
+        "exact": true
+      },
+      "visAfterBack": "hidden",
+      "vis": [
+        "327ms load=visible",
+        "1354ms vis=hidden",
+        "1723ms vis=visible",
+        "4851ms vis=hidden"
+      ],
+      "mainEvents": [
+        {
+          "dt": 1814,
+          "type": "moved",
+          "displayId": 10,
+          "scale": 2,
+          "bounds": {
+            "x": 1572,
+            "y": 1062,
+            "width": 520,
+            "height": 320
+          }
+        },
+        {
+          "dt": 5045,
+          "type": "moved",
+          "displayId": 1,
+          "scale": 2,
+          "bounds": {
+            "x": 496,
+            "y": 348,
+            "width": 520,
+            "height": 320
+          }
+        }
+      ],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-coverParked"
+    },
+    {
+      "n": 4,
+      "variant": "coverParked",
+      "loadMs": 353,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "hiddenAfterCoverMs": 0,
+      "coverFrontInSampler": 0,
+      "visBeforePark": "hidden",
+      "park": {
+        "callMs": 41,
+        "ok": true,
+        "positionStatus": 0,
+        "framePoints": {
+          "x": 1572,
+          "y": 1062,
+          "w": 520,
+          "h": 320
+        }
+      },
+      "parkedBounds": {
+        "x": 1572,
+        "y": 1062,
+        "w": 520,
+        "h": 320
+      },
+      "parkSettleMs": 35,
+      "parkedInside": true,
+      "sizeChangedOnPark": false,
+      "visibleAfterParkMs": 0,
+      "visBeforeContact": "visible",
+      "contactMs": 10,
+      "lookAtContact": {
+        "ms": 104,
+        "lookId": "look_62",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "x": 1572,
+          "y": 1062,
+          "w": 520,
+          "h": 320
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 143,
+        "lookId": "look_63",
+        "hasButton": true,
+        "hasWebArea": true,
+        "nodes": 23,
+        "input": {
+          "ref": "e908",
+          "rect": {
+            "h": 46,
+            "y": 352,
+            "x": 32,
+            "w": 536
+          }
+        },
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "h": 320,
+          "x": 1572,
+          "y": 1062,
+          "w": 520
+        },
+        "scale": 2
+      },
+      "firstHasButton": true,
+      "image": {
+        "ok": true,
+        "ms": 51,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29286
+      },
+      "back": {
+        "callMs": 281,
+        "ok": true,
+        "settleMs": 272,
+        "bounds": {
+          "x": 496,
+          "y": 348,
+          "w": 520,
+          "h": 320
+        },
+        "exact": true
+      },
+      "visAfterBack": "hidden",
+      "vis": [
+        "321ms load=visible",
+        "1361ms vis=hidden",
+        "1745ms vis=visible",
+        "4910ms vis=hidden"
+      ],
+      "mainEvents": [
+        {
+          "dt": 1842,
+          "type": "moved",
+          "displayId": 10,
+          "scale": 2,
+          "bounds": {
+            "x": 1572,
+            "y": 1062,
+            "width": 520,
+            "height": 320
+          }
+        },
+        {
+          "dt": 5103,
+          "type": "moved",
+          "displayId": 1,
+          "scale": 2,
+          "bounds": {
+            "x": 496,
+            "y": 348,
+            "width": 520,
+            "height": 320
+          }
+        }
+      ],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-coverParked"
+    },
+    {
+      "n": 5,
+      "variant": "coverParked",
+      "loadMs": 301,
+      "loadVis": "visible",
+      "origBounds": {
+        "x": 496,
+        "y": 348,
+        "w": 520,
+        "h": 320
+      },
+      "hiddenAfterCoverMs": 0,
+      "coverFrontInSampler": 0,
+      "visBeforePark": "hidden",
+      "park": {
+        "callMs": 47,
+        "ok": true,
+        "positionStatus": 0,
+        "framePoints": {
+          "w": 520,
+          "h": 320,
+          "x": 1572,
+          "y": 1062
+        }
+      },
+      "parkedBounds": {
+        "x": 1572,
+        "y": 1062,
+        "w": 520,
+        "h": 320
+      },
+      "parkSettleMs": 34,
+      "parkedInside": true,
+      "sizeChangedOnPark": false,
+      "visibleAfterParkMs": 0,
+      "visBeforeContact": "visible",
+      "contactMs": 11,
+      "lookAtContact": {
+        "ms": 113,
+        "lookId": "look_64",
+        "hasButton": false,
+        "hasWebArea": false,
+        "nodes": 12,
+        "input": null,
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "w": 520,
+          "h": 320,
+          "x": 1572,
+          "y": 1062
+        },
+        "scale": 2
+      },
+      "lookAt2500": {
+        "ms": 96,
+        "lookId": "look_65",
+        "hasButton": true,
+        "hasWebArea": true,
+        "nodes": 23,
+        "input": {
+          "ref": "e944",
+          "rect": {
+            "x": 32,
+            "y": 352,
+            "w": 536,
+            "h": 46
+          }
+        },
+        "image": {
+          "w": 1040,
+          "h": 640
+        },
+        "frame": {
+          "y": 1062,
+          "h": 320,
+          "x": 1572,
+          "w": 520
+        },
+        "scale": 2
+      },
+      "firstHasButton": true,
+      "image": {
+        "ok": true,
+        "ms": 55,
+        "w": 800,
+        "h": 492,
+        "jpegBytes": 29286
+      },
+      "back": {
+        "callMs": 265,
+        "ok": true,
+        "settleMs": 260,
+        "bounds": {
+          "x": 496,
+          "y": 348,
+          "w": 520,
+          "h": 320
+        },
+        "exact": true
+      },
+      "visAfterBack": "hidden",
+      "vis": [
+        "287ms load=visible",
+        "1315ms vis=hidden",
+        "1689ms vis=visible",
+        "4816ms vis=hidden"
+      ],
+      "mainEvents": [
+        {
+          "dt": 1788,
+          "type": "moved",
+          "displayId": 10,
+          "scale": 2,
+          "bounds": {
+            "x": 1572,
+            "y": 1062,
+            "width": 520,
+            "height": 320
+          }
+        },
+        {
+          "dt": 4997,
+          "type": "moved",
+          "displayId": 1,
+          "scale": 2,
+          "bounds": {
+            "x": 496,
+            "y": 348,
+            "width": 520,
+            "height": 320
+          }
+        }
+      ],
+      "dpr": [
+        2
+      ],
+      "realInputMs": [],
+      "inconclusive": false,
+      "group": "step2-coverParked"
+    }
+  ],
+  "finalCheck": {
+    "displays": [
+      {
+        "id": 1,
+        "main": true,
+        "builtin": true,
+        "bounds": {
+          "h": 982,
+          "w": 1512,
+          "x": 0,
+          "y": 0
+        },
+        "scale": 2
+      },
+      {
+        "id": 3,
+        "main": false,
+        "builtin": false,
+        "bounds": {
+          "h": 1080,
+          "w": 1920,
+          "x": -153,
+          "y": -1080
+        },
+        "scale": 2
+      }
+    ],
+    "displaysBackToBaseline": true,
+    "leftover": {
+      "owner": 0,
+      "standin": 0,
+      "cover": 0,
+      "electron": 0,
+      "helperInstance": 0
+    },
+    "socketRemoved": true,
+    "pointerAtEnd": {
+      "x": 755.71484375,
+      "y": 650.38671875,
+      "sameAsBeforeCleanup": true,
+      "sameAsBaseline": false
+    }
+  },
+  "finishedAt": "2026-12-11T13:54:08.070Z"
+}

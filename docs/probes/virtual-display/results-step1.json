@@ -1,0 +1,2460 @@
+{
+  "probe": "virtual-display",
+  "step": 1,
+  "startedAt": "2026-12-11T13:46:38.234Z",
+  "env": {
+    "macOS": "27.0.1",
+    "arch": "arm64",
+    "electron": "40.10.2",
+    "baselineDisplays": [
+      {
+        "id": 1,
+        "main": true,
+        "builtin": true,
+        "bounds": {
+          "h": 982,
+          "w": 1512,
+          "x": 0,
+          "y": 0
+        },
+        "scale": 2
+      },
+      {
+        "id": 3,
+        "main": false,
+        "builtin": false,
+        "bounds": {
+          "h": 1080,
+          "w": 1920,
+          "x": -153,
+          "y": -1080
+        },
+        "scale": 2
+      }
+    ],
+    "samplerIntervalMs": 10,
+    "idleGateS": 60
+  },
+  "gates": [
+    {
+      "label": "step1",
+      "waitedMs": 0,
+      "idleS": 148.347
+    }
+  ],
+  "displays": [
+    {
+      "tag": "step1",
+      "spawnedAt": 1796996798318,
+      "events": [
+        {
+          "applied": true,
+          "displayID": 5,
+          "displaysBefore": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            }
+          ],
+          "event": "created",
+          "initMs": 601.609130859375,
+          "t": 1796996799156.344
+        },
+        {
+          "display": {
+            "bounds": {
+              "h": 800,
+              "w": 1280,
+              "x": 1512,
+              "y": 982
+            },
+            "builtin": false,
+            "id": 5,
+            "main": false,
+            "mode": {
+              "h": 800,
+              "hz": 60,
+              "pixelH": 1600,
+              "pixelW": 2560,
+              "w": 1280
+            },
+            "scale": 2
+          },
+          "displayID": 5,
+          "event": "online",
+          "onlineMs": 684.0771484375,
+          "t": 1796996799157.4211
+        },
+        {
+          "bounds": {
+            "h": 800,
+            "w": 1280,
+            "x": 1512,
+            "y": 982
+          },
+          "codes": {
+            "begin": 0,
+            "complete": 0,
+            "origin": 0
+          },
+          "event": "placement",
+          "relationToMain": "corner",
+          "relationToOthers": [
+            "apart"
+          ],
+          "requested": {
+            "corner": "bottomRight",
+            "x": 1512,
+            "y": 982
+          },
+          "t": 1796996799787.6248
+        },
+        {
+          "display": {
+            "bounds": {
+              "h": 800,
+              "w": 1280,
+              "x": 1512,
+              "y": 982
+            },
+            "builtin": false,
+            "id": 5,
+            "main": false,
+            "mode": {
+              "h": 800,
+              "hz": 60,
+              "pixelH": 1600,
+              "pixelW": 2560,
+              "w": 1280
+            },
+            "scale": 2
+          },
+          "displayID": 5,
+          "displays": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 800,
+                "w": 1280,
+                "x": 1512,
+                "y": 982
+              },
+              "builtin": false,
+              "id": 5,
+              "main": false,
+              "mode": {
+                "h": 800,
+                "hz": 60,
+                "pixelH": 1600,
+                "pixelW": 2560,
+                "w": 1280
+              },
+              "scale": 2
+            }
+          ],
+          "event": "ready",
+          "t": 1796996799788.066
+        },
+        {
+          "displayID": 5,
+          "displays": [
+            {
+              "bounds": {
+                "h": 982,
+                "w": 1512,
+                "x": 0,
+                "y": 0
+              },
+              "builtin": true,
+              "id": 1,
+              "main": true,
+              "mode": {
+                "h": 982,
+                "hz": 120,
+                "pixelH": 1964,
+                "pixelW": 3024,
+                "w": 1512
+              },
+              "scale": 2
+            },
+            {
+              "bounds": {
+                "h": 1080,
+                "w": 1920,
+                "x": -153,
+                "y": -1080
+              },
+              "builtin": false,
+              "id": 3,
+              "main": false,
+              "mode": {
+                "h": 1080,
+                "hz": 120,
+                "pixelH": 2160,
+                "pixelW": 3840,
+                "w": 1920
+              },
+              "scale": 2
+            }
+          ],
+          "event": "destroyed",
+          "gone": true,
+          "goneAfterMs": 547.162841796875,
+          "reason": "stdin_closed",
+          "t": 1796996805365.255
+        }
+      ],
+      "beforeDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        }
+      ],
+      "readyMs": 1470.06591796875,
+      "afterCreateDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        },
+        {
+          "id": 5,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 800,
+            "w": 1280,
+            "x": 1512,
+            "y": 982
+          }
+        }
+      ],
+      "diffCreate": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "app1",
+            "n": 2040,
+            "layer": 2147483628,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 1988,
+            "layer": 24,
+            "b": [
+              1512,
+              982,
+              1280,
+              30
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2041,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 1989,
+            "layer": -2147483602,
+            "b": [
+              1512,
+              982,
+              1280,
+              67
+            ]
+          },
+          {
+            "owner": "Finder",
+            "n": 2009,
+            "layer": -2147483603,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "WindowManager",
+            "n": 1986,
+            "layer": -2147483624,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2037,
+            "layer": -2147483626,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 1982,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      },
+      "stopMs": 587,
+      "exit": {
+        "code": 0,
+        "signal": null,
+        "at": 1796996805367
+      },
+      "afterDestroyDisplays": [
+        {
+          "id": 1,
+          "main": true,
+          "builtin": true,
+          "bounds": {
+            "h": 982,
+            "w": 1512,
+            "x": 0,
+            "y": 0
+          },
+          "scale": 2
+        },
+        {
+          "id": 3,
+          "main": false,
+          "builtin": false,
+          "bounds": {
+            "h": 1080,
+            "w": 1920,
+            "x": -153,
+            "y": -1080
+          },
+          "scale": 2
+        }
+      ],
+      "diffDestroyVsBefore": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "app1",
+            "n": 2044,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2043,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 1982,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 1971,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      },
+      "diffDestroyVsCreated": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "app1",
+            "n": 2044,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2043,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 2040,
+            "layer": 2147483628,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 1988,
+            "layer": 24,
+            "b": [
+              1512,
+              982,
+              1280,
+              30
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2041,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 1989,
+            "layer": -2147483602,
+            "b": [
+              1512,
+              982,
+              1280,
+              67
+            ]
+          },
+          {
+            "owner": "Finder",
+            "n": 2009,
+            "layer": -2147483603,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "WindowManager",
+            "n": 1986,
+            "layer": -2147483624,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 1971,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2037,
+            "layer": -2147483626,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      }
+    }
+  ],
+  "rows": [
+    {
+      "n": 1,
+      "created": {
+        "applied": true,
+        "displayID": 5,
+        "displaysBefore": [
+          {
+            "bounds": {
+              "h": 982,
+              "w": 1512,
+              "x": 0,
+              "y": 0
+            },
+            "builtin": true,
+            "id": 1,
+            "main": true,
+            "mode": {
+              "h": 982,
+              "hz": 120,
+              "pixelH": 1964,
+              "pixelW": 3024,
+              "w": 1512
+            },
+            "scale": 2
+          },
+          {
+            "bounds": {
+              "h": 1080,
+              "w": 1920,
+              "x": -153,
+              "y": -1080
+            },
+            "builtin": false,
+            "id": 3,
+            "main": false,
+            "mode": {
+              "h": 1080,
+              "hz": 120,
+              "pixelH": 2160,
+              "pixelW": 3840,
+              "w": 1920
+            },
+            "scale": 2
+          }
+        ],
+        "event": "created",
+        "initMs": 601.609130859375,
+        "t": 1796996799156.344
+      },
+      "online": {
+        "display": {
+          "bounds": {
+            "h": 800,
+            "w": 1280,
+            "x": 1512,
+            "y": 982
+          },
+          "builtin": false,
+          "id": 5,
+          "main": false,
+          "mode": {
+            "h": 800,
+            "hz": 60,
+            "pixelH": 1600,
+            "pixelW": 2560,
+            "w": 1280
+          },
+          "scale": 2
+        },
+        "displayID": 5,
+        "event": "online",
+        "onlineMs": 684.0771484375,
+        "t": 1796996799157.4211
+      },
+      "placement": {
+        "bounds": {
+          "h": 800,
+          "w": 1280,
+          "x": 1512,
+          "y": 982
+        },
+        "codes": {
+          "begin": 0,
+          "complete": 0,
+          "origin": 0
+        },
+        "event": "placement",
+        "relationToMain": "corner",
+        "relationToOthers": [
+          "apart"
+        ],
+        "requested": {
+          "corner": "bottomRight",
+          "x": 1512,
+          "y": 982
+        },
+        "t": 1796996799787.6248
+      },
+      "destroyed": {
+        "displayID": 5,
+        "displays": [
+          {
+            "bounds": {
+              "h": 982,
+              "w": 1512,
+              "x": 0,
+              "y": 0
+            },
+            "builtin": true,
+            "id": 1,
+            "main": true,
+            "mode": {
+              "h": 982,
+              "hz": 120,
+              "pixelH": 1964,
+              "pixelW": 3024,
+              "w": 1512
+            },
+            "scale": 2
+          },
+          {
+            "bounds": {
+              "h": 1080,
+              "w": 1920,
+              "x": -153,
+              "y": -1080
+            },
+            "builtin": false,
+            "id": 3,
+            "main": false,
+            "mode": {
+              "h": 1080,
+              "hz": 120,
+              "pixelH": 2160,
+              "pixelW": 3840,
+              "w": 1920
+            },
+            "scale": 2
+          }
+        ],
+        "event": "destroyed",
+        "gone": true,
+        "goneAfterMs": 547.162841796875,
+        "reason": "stdin_closed",
+        "t": 1796996805365.255
+      },
+      "windowsBefore": [
+        {
+          "owner": "Window Server",
+          "n": 6,
+          "layer": 2147483630,
+          "b": [
+            132,
+            520,
+            28,
+            40
+          ]
+        },
+        {
+          "owner": "app2",
+          "n": 91,
+          "layer": 2147483629,
+          "b": [
+            40,
+            954,
+            0,
+            0
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1631,
+          "layer": 24,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            30
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 12,
+          "layer": 24,
+          "b": [
+            0,
+            0,
+            1512,
+            33
+          ]
+        },
+        {
+          "owner": "app3",
+          "n": 166,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app4",
+          "n": 183,
+          "layer": 0,
+          "b": [
+            427,
+            209,
+            658,
+            598
+          ]
+        },
+        {
+          "owner": "app5",
+          "n": 168,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app6",
+          "n": 1289,
+          "layer": 0,
+          "b": [
+            156,
+            33,
+            1200,
+            820
+          ]
+        },
+        {
+          "owner": "app6",
+          "n": 1390,
+          "layer": 0,
+          "b": [
+            236,
+            67,
+            1040,
+            720
+          ]
+        },
+        {
+          "owner": "app7",
+          "n": 1240,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app8",
+          "n": 1761,
+          "layer": 0,
+          "b": [
+            744,
+            33,
+            756,
+            949
+          ]
+        },
+        {
+          "owner": "app9",
+          "n": 1252,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app10",
+          "n": 97,
+          "layer": 0,
+          "b": [
+            721,
+            91,
+            640,
+            878
+          ]
+        },
+        {
+          "owner": "app11",
+          "n": 124,
+          "layer": 0,
+          "b": [
+            156,
+            76,
+            1200,
+            780
+          ]
+        },
+        {
+          "owner": "app1",
+          "n": 1982,
+          "layer": 0,
+          "b": [
+            0,
+            981,
+            1,
+            1
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 117,
+          "layer": -2147483601,
+          "b": [
+            188,
+            84,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 116,
+          "layer": -2147483601,
+          "b": [
+            8,
+            264,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 115,
+          "layer": -2147483601,
+          "b": [
+            8,
+            84,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1632,
+          "layer": -2147483602,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            91
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 13,
+          "layer": -2147483602,
+          "b": [
+            0,
+            0,
+            1512,
+            83
+          ]
+        },
+        {
+          "owner": "Finder",
+          "n": 77,
+          "layer": -2147483603,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Finder",
+          "n": 1667,
+          "layer": -2147483603,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "WindowManager",
+          "n": 1628,
+          "layer": -2147483624,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "WindowManager",
+          "n": 14,
+          "layer": -2147483624,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Wallpaper",
+          "n": 1971,
+          "layer": -2147483625,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "Wallpaper",
+          "n": 31,
+          "layer": -2147483625,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 2,
+          "layer": -2147483626,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1680,
+          "layer": -2147483626,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        }
+      ],
+      "windowsAfterCreate": [
+        {
+          "owner": "Window Server",
+          "n": 6,
+          "layer": 2147483630,
+          "b": [
+            132,
+            520,
+            28,
+            40
+          ]
+        },
+        {
+          "owner": "app2",
+          "n": 91,
+          "layer": 2147483629,
+          "b": [
+            40,
+            954,
+            0,
+            0
+          ]
+        },
+        {
+          "owner": "app1",
+          "n": 2040,
+          "layer": 2147483628,
+          "b": [
+            1512,
+            982,
+            1280,
+            800
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1988,
+          "layer": 24,
+          "b": [
+            1512,
+            982,
+            1280,
+            30
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1631,
+          "layer": 24,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            30
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 12,
+          "layer": 24,
+          "b": [
+            0,
+            0,
+            1512,
+            33
+          ]
+        },
+        {
+          "owner": "app3",
+          "n": 166,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app4",
+          "n": 183,
+          "layer": 0,
+          "b": [
+            427,
+            209,
+            658,
+            598
+          ]
+        },
+        {
+          "owner": "app5",
+          "n": 168,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app6",
+          "n": 1289,
+          "layer": 0,
+          "b": [
+            156,
+            33,
+            1200,
+            820
+          ]
+        },
+        {
+          "owner": "app6",
+          "n": 1390,
+          "layer": 0,
+          "b": [
+            236,
+            67,
+            1040,
+            720
+          ]
+        },
+        {
+          "owner": "app7",
+          "n": 1240,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app8",
+          "n": 1761,
+          "layer": 0,
+          "b": [
+            744,
+            33,
+            756,
+            949
+          ]
+        },
+        {
+          "owner": "app9",
+          "n": 1252,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app10",
+          "n": 97,
+          "layer": 0,
+          "b": [
+            721,
+            91,
+            640,
+            878
+          ]
+        },
+        {
+          "owner": "app11",
+          "n": 124,
+          "layer": 0,
+          "b": [
+            156,
+            76,
+            1200,
+            780
+          ]
+        },
+        {
+          "owner": "app1",
+          "n": 2041,
+          "layer": 0,
+          "b": [
+            0,
+            981,
+            1,
+            1
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 117,
+          "layer": -2147483601,
+          "b": [
+            188,
+            84,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 116,
+          "layer": -2147483601,
+          "b": [
+            8,
+            264,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 115,
+          "layer": -2147483601,
+          "b": [
+            8,
+            84,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1989,
+          "layer": -2147483602,
+          "b": [
+            1512,
+            982,
+            1280,
+            67
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1632,
+          "layer": -2147483602,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            91
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 13,
+          "layer": -2147483602,
+          "b": [
+            0,
+            0,
+            1512,
+            83
+          ]
+        },
+        {
+          "owner": "Finder",
+          "n": 77,
+          "layer": -2147483603,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Finder",
+          "n": 1667,
+          "layer": -2147483603,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "Finder",
+          "n": 2009,
+          "layer": -2147483603,
+          "b": [
+            1512,
+            982,
+            1280,
+            800
+          ]
+        },
+        {
+          "owner": "WindowManager",
+          "n": 1986,
+          "layer": -2147483624,
+          "b": [
+            1512,
+            982,
+            1280,
+            800
+          ]
+        },
+        {
+          "owner": "WindowManager",
+          "n": 1628,
+          "layer": -2147483624,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "WindowManager",
+          "n": 14,
+          "layer": -2147483624,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Wallpaper",
+          "n": 1971,
+          "layer": -2147483625,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "Wallpaper",
+          "n": 31,
+          "layer": -2147483625,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 2,
+          "layer": -2147483626,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1680,
+          "layer": -2147483626,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 2037,
+          "layer": -2147483626,
+          "b": [
+            1512,
+            982,
+            1280,
+            800
+          ]
+        }
+      ],
+      "windowsAfterCreate5s": [
+        {
+          "owner": "Window Server",
+          "n": 6,
+          "layer": 2147483630,
+          "b": [
+            132,
+            520,
+            28,
+            40
+          ]
+        },
+        {
+          "owner": "app2",
+          "n": 91,
+          "layer": 2147483629,
+          "b": [
+            40,
+            954,
+            0,
+            0
+          ]
+        },
+        {
+          "owner": "app1",
+          "n": 2040,
+          "layer": 2147483628,
+          "b": [
+            1512,
+            982,
+            1280,
+            800
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1988,
+          "layer": 24,
+          "b": [
+            1512,
+            982,
+            1280,
+            30
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1631,
+          "layer": 24,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            30
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 12,
+          "layer": 24,
+          "b": [
+            0,
+            0,
+            1512,
+            33
+          ]
+        },
+        {
+          "owner": "app3",
+          "n": 166,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app4",
+          "n": 183,
+          "layer": 0,
+          "b": [
+            427,
+            209,
+            658,
+            598
+          ]
+        },
+        {
+          "owner": "app5",
+          "n": 168,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app6",
+          "n": 1289,
+          "layer": 0,
+          "b": [
+            156,
+            33,
+            1200,
+            820
+          ]
+        },
+        {
+          "owner": "app6",
+          "n": 1390,
+          "layer": 0,
+          "b": [
+            236,
+            67,
+            1040,
+            720
+          ]
+        },
+        {
+          "owner": "app7",
+          "n": 1240,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app8",
+          "n": 1761,
+          "layer": 0,
+          "b": [
+            744,
+            33,
+            756,
+            949
+          ]
+        },
+        {
+          "owner": "app9",
+          "n": 1252,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app10",
+          "n": 97,
+          "layer": 0,
+          "b": [
+            721,
+            91,
+            640,
+            878
+          ]
+        },
+        {
+          "owner": "app11",
+          "n": 124,
+          "layer": 0,
+          "b": [
+            156,
+            76,
+            1200,
+            780
+          ]
+        },
+        {
+          "owner": "app1",
+          "n": 2041,
+          "layer": 0,
+          "b": [
+            0,
+            981,
+            1,
+            1
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 117,
+          "layer": -2147483601,
+          "b": [
+            188,
+            84,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 116,
+          "layer": -2147483601,
+          "b": [
+            8,
+            264,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 115,
+          "layer": -2147483601,
+          "b": [
+            8,
+            84,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1989,
+          "layer": -2147483602,
+          "b": [
+            1512,
+            982,
+            1280,
+            67
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1632,
+          "layer": -2147483602,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            91
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 13,
+          "layer": -2147483602,
+          "b": [
+            0,
+            0,
+            1512,
+            83
+          ]
+        },
+        {
+          "owner": "Finder",
+          "n": 77,
+          "layer": -2147483603,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Finder",
+          "n": 1667,
+          "layer": -2147483603,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "Finder",
+          "n": 2009,
+          "layer": -2147483603,
+          "b": [
+            1512,
+            982,
+            1280,
+            800
+          ]
+        },
+        {
+          "owner": "WindowManager",
+          "n": 1986,
+          "layer": -2147483624,
+          "b": [
+            1512,
+            982,
+            1280,
+            800
+          ]
+        },
+        {
+          "owner": "WindowManager",
+          "n": 1628,
+          "layer": -2147483624,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "WindowManager",
+          "n": 14,
+          "layer": -2147483624,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Wallpaper",
+          "n": 1971,
+          "layer": -2147483625,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "Wallpaper",
+          "n": 31,
+          "layer": -2147483625,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 2,
+          "layer": -2147483626,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1680,
+          "layer": -2147483626,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 2037,
+          "layer": -2147483626,
+          "b": [
+            1512,
+            982,
+            1280,
+            800
+          ]
+        }
+      ],
+      "windowsAfterDestroy": [
+        {
+          "owner": "Window Server",
+          "n": 6,
+          "layer": 2147483630,
+          "b": [
+            132,
+            520,
+            28,
+            40
+          ]
+        },
+        {
+          "owner": "app2",
+          "n": 91,
+          "layer": 2147483629,
+          "b": [
+            40,
+            954,
+            0,
+            0
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1631,
+          "layer": 24,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            30
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 12,
+          "layer": 24,
+          "b": [
+            0,
+            0,
+            1512,
+            33
+          ]
+        },
+        {
+          "owner": "app3",
+          "n": 166,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app4",
+          "n": 183,
+          "layer": 0,
+          "b": [
+            427,
+            209,
+            658,
+            598
+          ]
+        },
+        {
+          "owner": "app5",
+          "n": 168,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app6",
+          "n": 1289,
+          "layer": 0,
+          "b": [
+            156,
+            33,
+            1200,
+            820
+          ]
+        },
+        {
+          "owner": "app6",
+          "n": 1390,
+          "layer": 0,
+          "b": [
+            236,
+            67,
+            1040,
+            720
+          ]
+        },
+        {
+          "owner": "app7",
+          "n": 1240,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app8",
+          "n": 1761,
+          "layer": 0,
+          "b": [
+            744,
+            33,
+            756,
+            949
+          ]
+        },
+        {
+          "owner": "app9",
+          "n": 1252,
+          "layer": 0,
+          "b": [
+            0,
+            33,
+            1512,
+            949
+          ]
+        },
+        {
+          "owner": "app10",
+          "n": 97,
+          "layer": 0,
+          "b": [
+            721,
+            91,
+            640,
+            878
+          ]
+        },
+        {
+          "owner": "app11",
+          "n": 124,
+          "layer": 0,
+          "b": [
+            156,
+            76,
+            1200,
+            780
+          ]
+        },
+        {
+          "owner": "app1",
+          "n": 2044,
+          "layer": 0,
+          "b": [
+            0,
+            981,
+            1,
+            1
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 117,
+          "layer": -2147483601,
+          "b": [
+            188,
+            84,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 116,
+          "layer": -2147483601,
+          "b": [
+            8,
+            264,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Notification Centre",
+          "n": 115,
+          "layer": -2147483601,
+          "b": [
+            8,
+            84,
+            180,
+            180
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1632,
+          "layer": -2147483602,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            91
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 13,
+          "layer": -2147483602,
+          "b": [
+            0,
+            0,
+            1512,
+            83
+          ]
+        },
+        {
+          "owner": "Finder",
+          "n": 77,
+          "layer": -2147483603,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Finder",
+          "n": 1667,
+          "layer": -2147483603,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "WindowManager",
+          "n": 1628,
+          "layer": -2147483624,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "WindowManager",
+          "n": 14,
+          "layer": -2147483624,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Wallpaper",
+          "n": 2043,
+          "layer": -2147483625,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        },
+        {
+          "owner": "Wallpaper",
+          "n": 31,
+          "layer": -2147483625,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 2,
+          "layer": -2147483626,
+          "b": [
+            0,
+            0,
+            1512,
+            982
+          ]
+        },
+        {
+          "owner": "Window Server",
+          "n": 1680,
+          "layer": -2147483626,
+          "b": [
+            -153,
+            -1080,
+            1920,
+            1080
+          ]
+        }
+      ],
+      "diffCreate": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "app1",
+            "n": 2040,
+            "layer": 2147483628,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 1988,
+            "layer": 24,
+            "b": [
+              1512,
+              982,
+              1280,
+              30
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2041,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 1989,
+            "layer": -2147483602,
+            "b": [
+              1512,
+              982,
+              1280,
+              67
+            ]
+          },
+          {
+            "owner": "Finder",
+            "n": 2009,
+            "layer": -2147483603,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "WindowManager",
+            "n": 1986,
+            "layer": -2147483624,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2037,
+            "layer": -2147483626,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 1982,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      },
+      "diffCreate5s": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "app1",
+            "n": 2040,
+            "layer": 2147483628,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 1988,
+            "layer": 24,
+            "b": [
+              1512,
+              982,
+              1280,
+              30
+            ]
+          },
+          {
+            "owner": "app1",
+            "n": 2041,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 1989,
+            "layer": -2147483602,
+            "b": [
+              1512,
+              982,
+              1280,
+              67
+            ]
+          },
+          {
+            "owner": "Finder",
+            "n": 2009,
+            "layer": -2147483603,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "WindowManager",
+            "n": 1986,
+            "layer": -2147483624,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          },
+          {
+            "owner": "Window Server",
+            "n": 2037,
+            "layer": -2147483626,
+            "b": [
+              1512,
+              982,
+              1280,
+              800
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 1982,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      },
+      "diffDestroyVsBefore": {
+        "moved": [],
+        "appeared": [
+          {
+            "owner": "app1",
+            "n": 2044,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 2043,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "disappeared": [
+          {
+            "owner": "app1",
+            "n": 1982,
+            "layer": 0,
+            "b": [
+              0,
+              981,
+              1,
+              1
+            ]
+          },
+          {
+            "owner": "Wallpaper",
+            "n": 1971,
+            "layer": -2147483625,
+            "b": [
+              -153,
+              -1080,
+              1920,
+              1080
+            ]
+          }
+        ],
+        "frontmost": "same",
+        "pointerSame": true
+      },
+      "displaysPlistChanged": false,
+      "realInputMs": [],
+      "inconclusive": false
+    }
+  ],
+  "finalCheck": {
+    "displays": [
+      {
+        "id": 1,
+        "main": true,
+        "builtin": true,
+        "bounds": {
+          "h": 982,
+          "w": 1512,
+          "x": 0,
+          "y": 0
+        },
+        "scale": 2
+      },
+      {
+        "id": 3,
+        "main": false,
+        "builtin": false,
+        "bounds": {
+          "h": 1080,
+          "w": 1920,
+          "x": -153,
+          "y": -1080
+        },
+        "scale": 2
+      }
+    ],
+    "displaysBackToBaseline": true,
+    "leftover": {
+      "owner": 0,
+      "standin": 0,
+      "cover": 0,
+      "electron": 0,
+      "helperInstance": 0
+    },
+    "socketRemoved": true,
+    "pointerAtEnd": {
+      "x": 137.96875,
+      "y": 525.67578125,
+      "sameAsBeforeCleanup": true,
+      "sameAsBaseline": true
+    }
+  },
+  "finishedAt": "2026-12-11T13:46:48.162Z"
+}
