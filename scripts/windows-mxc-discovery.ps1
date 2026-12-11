@@ -95,5 +95,9 @@ if (!$child.WaitForExit(30000)) {
 }
 $child.ExitCode | Set-Content -LiteralPath (Join-Path $Report 'exit-code.txt')
 Get-Content -LiteralPath $stdout -Raw
-exit $child.ExitCode
+if ($child.ExitCode -ne 0) { exit $child.ExitCode }
+$discovery = Get-Content -LiteralPath $stdout -Raw | ConvertFrom-Json
+if ($discovery.probes.isolationSessionAvailable -eq $true) {
+    & (Join-Path $PSScriptRoot 'windows-mxc-exercise.ps1') -Report $Report -Executor $exe
+}
 
