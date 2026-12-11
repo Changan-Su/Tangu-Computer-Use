@@ -9,12 +9,16 @@ mod wgc;
 
 use std::ffi::c_void;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 fn main() {
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
     assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"));
     assert_eq!(std::env::var("CU_PRINTWINDOW_DEDICATED_DESKTOP").as_deref(), Ok("true"));
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [hwnd, pid, width, height, pixels, reason] = arguments.as_slice() else {
         std::process::exit(2);

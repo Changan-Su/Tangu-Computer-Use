@@ -6,7 +6,7 @@ app.setPath('userData', profile)
 if (option !== 'default') app.commandLine.appendSwitch(option.slice(2))
 
 app.whenReady().then(async () => {
-  const window = new BrowserWindow({ title: 'Tangu P1 Electron counter', x: 40, y: 60, width: 720, height: 520 })
+  const window = new BrowserWindow({ title: 'Tangu P1 Electron counter', frame: false, x: 40, y: 60, width: 720, height: 520 })
   window.on('page-title-updated', event => event.preventDefault())
   await window.loadFile(page)
   writeFileSync(ready, JSON.stringify({ timestamp: Date.now() }))
