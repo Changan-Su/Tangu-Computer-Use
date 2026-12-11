@@ -6,7 +6,7 @@ using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
-internal static class Program
+internal static partial class Program
 {
     private const int Frames = 12;
     private static readonly Color CoverColor = Color.FromArgb(246, 27, 174);
@@ -27,6 +27,13 @@ internal static class Program
         }
 
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        if (args is ["p1-winforms"])
+        {
+            Application.Run(new P1CounterForm());
+            return 0;
+        }
+        if (args is ["p1", var p1Dir, var p1Electron, var wgc, var p1Output])
+            return RunHiddenDesktopProbe(p1Dir, p1Electron, wgc, p1Output);
         if (args is ["webview", var html, var profile])
         {
             StartWebView(html, profile);
