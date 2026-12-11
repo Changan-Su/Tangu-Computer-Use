@@ -34,6 +34,11 @@ internal static partial class Program
         }
         if (args is ["p1", var p1Dir, var p1Electron, var wgc, var p1Output])
             return RunHiddenDesktopProbe(p1Dir, p1Electron, wgc, p1Output);
+        if (args is ["p1-webview", var p1Html, var p1Profile, var p1Option])
+        {
+            StartWebView(p1Html, p1Profile, p1Option == "default" ? null : p1Option);
+            return 0;
+        }
         if (args is ["webview", var html, var profile])
         {
             StartWebView(html, profile);
@@ -161,7 +166,7 @@ internal static partial class Program
         return (Start(Environment.ProcessPath!, "webview", html, profile), "Tangu A0 WebView2", version);
     }
 
-    private static void StartWebView(string html, string profile)
+    private static void StartWebView(string html, string profile, string? additionalArguments = null)
     {
         using var window = new Form
         {
@@ -174,7 +179,8 @@ internal static partial class Program
         {
             try
             {
-                var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: profile);
+                var options = additionalArguments is null ? null : new CoreWebView2EnvironmentOptions(additionalArguments);
+                var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: profile, options: options);
                 await webview.EnsureCoreWebView2Async(environment);
                 webview.NavigationCompleted += (_, navigation) =>
                 {
