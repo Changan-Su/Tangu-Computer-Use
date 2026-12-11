@@ -173,9 +173,11 @@ static class Program
         var primary = Path.Combine(output, "primary.html");
         var secondary = Path.Combine(output, "secondary.html");
         var independent = Path.Combine(output, "independent.html");
+        var visibleControl = Path.Combine(output, "same-desktop-control.html");
         File.WriteAllText(primary, "<title>Forsion P3 Edge " + id + " primary</title><h1>Primary fixture</h1>");
         File.WriteAllText(secondary, "<title>Forsion P3 Edge " + id + " secondary</title><h1>Secondary fixture</h1>");
         File.WriteAllText(independent, "<title>Forsion P3 Edge " + id + " independent</title><h1>Independent fixture</h1>");
+        File.WriteAllText(visibleControl, "<title>Forsion P3 Edge " + id + " same desktop control</title><h1>Same desktop control</h1>");
         static string[] Args(string profile, string html) =>
             ["--user-data-dir=" + profile, "--no-first-run", "--disable-background-networking", "--disable-sync",
                 "--disable-extensions", "--disable-features=msEdgeSidebarV2", "--new-window", new Uri(html).AbsoluteUri];
@@ -185,17 +187,23 @@ static class Program
             using var launch = Native.Start(executable, mainName, Args(profile, primary));
             Spin(() => Native.WindowList(current, titlePrefix).Any(title => title.Contains(" primary")),
                 "The isolated Edge profile did not open its primary fixture.");
+            using var visibleRepeat = Native.Start(executable, mainName, Args(profile, visibleControl));
+            Spin(() => Native.WindowList(current, titlePrefix).Any(title => title.Contains(" same desktop control")),
+                "The same-desktop shared Edge profile did not open the control document.");
+            var measure = Stopwatch.StartNew();
             using var duplicate = Native.Start(executable, id, Args(profile, secondary));
             Spin(() => duplicate.Exited || Native.WindowList(current, titlePrefix).Any(title => title.Contains(" secondary")) ||
                 Native.WindowList(hidden, titlePrefix).Any(title => title.Contains(" secondary")), "The duplicate Edge launch did not report a disposition.");
             using var control = Native.Start(executable, id, Args(profile + "-independent", independent));
             Spin(() => Native.WindowList(hidden, titlePrefix).Any(title => title.Contains(" independent")),
                 "An independent Edge profile could not open on the hidden desktop.");
+            if (measure.ElapsedMilliseconds < 5000) Thread.Sleep((int)(5000 - measure.ElapsedMilliseconds));
             var visibleTitles = Native.WindowList(current, titlePrefix);
             var hiddenTitles = Native.WindowList(hidden, titlePrefix);
             return new { outcome = visibleTitles.Any(title => title.Contains(" secondary")) ? "forwarded_to_primary_desktop" :
                 hiddenTitles.Any(title => title.Contains(" secondary")) ? "started_in_hidden_desktop" : "exited_without_owned_window",
                 duplicateExited = duplicate.Exited, duplicateExitCode = duplicate.ExitCode, visibleTitles, hiddenTitles,
+                sameDesktopRepeatExitCode = visibleRepeat.ExitCode, observedMs = measure.ElapsedMilliseconds,
                 version = FileVersionInfo.GetVersionInfo(executable).ProductVersion };
         }
         finally
