@@ -15,6 +15,7 @@ internal static class P1Native
     [DllImport("user32", EntryPoint = "GetUserObjectInformationW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern bool DesktopInfo(IntPtr desktop, int index, StringBuilder name, uint length, out uint requiredLength);
     [DllImport("user32", SetLastError = true)] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32", SetLastError = true)] private static extern bool EnumDesktopWindows(IntPtr desktop, WindowCallback callback, IntPtr state);
     [DllImport("kernel32")] private static extern uint GetCurrentThreadId();
     [DllImport("kernel32")] private static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32", EntryPoint = "CreateProcessW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
@@ -24,6 +25,7 @@ internal static class P1Native
     [DllImport("user32")] private static extern int ReleaseDC(IntPtr window, IntPtr dc);
     [DllImport("gdi32")] private static extern bool BitBlt(IntPtr target, int x, int y, int width, int height,
         IntPtr source, int sourceX, int sourceY, uint operation);
+    private delegate bool WindowCallback(IntPtr window, IntPtr state);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct StartupInfo
@@ -66,11 +68,19 @@ internal static class P1Native
 
     internal static string ThreadDesktopName() => DesktopName(GetThreadDesktop(GetCurrentThreadId()));
 
-    internal static string WindowDesktopName(IntPtr window, int expectedPid)
+    internal static void VerifyWindowOnThreadDesktop(IntPtr window, int expectedPid)
     {
         uint thread = GetWindowThreadProcessId(window, out uint pid);
         if (thread == 0 || pid != (uint)expectedPid) throw new InvalidOperationException("The HWND no longer belongs to the owned fixture.");
-        return DesktopName(GetThreadDesktop(thread));
+        // A desktop handle belonging to another process is not queryable
+        // on all builds. Enumerate using the capture thread's local handle.
+        bool found = false;
+        EnumDesktopWindows(GetThreadDesktop(GetCurrentThreadId()), (item, _) =>
+        {
+            found = item == window;
+            return !found;
+        }, IntPtr.Zero);
+        if (!found) throw new InvalidOperationException("The owned fixture was not enumerated on the capture thread's desktop.");
     }
 
     internal static string InputDesktopName()

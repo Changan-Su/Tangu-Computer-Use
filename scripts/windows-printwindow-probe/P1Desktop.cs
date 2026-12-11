@@ -119,8 +119,7 @@ internal static partial class Program
                     IntPtr window = WaitForWindow(child, title);
                     if (app == "Electron" && !SpinWait.SpinUntil(() => File.Exists(ready), 6000))
                         throw new InvalidOperationException("Electron did not report navigation complete.");
-                    string actual = P1Native.WindowDesktopName(window, child.Id);
-                    if (actual != name) throw new InvalidOperationException("Owned fixture is on the wrong desktop.");
+                    P1Native.VerifyWindowOnThreadDesktop(window, child.Id);
                     if (!hidden) VerifyExposedCounter(window);
                     foreach (string method in new[] { "PrintWindow(0)", "PrintWindow(2)", "WGC", "BitBlt" })
                         trials.Add(ProbeSamples(name, hidden, app, option, method, window, child, initial, wgc, profile, resultDir));
@@ -149,7 +148,8 @@ internal static partial class Program
         var bounds = Native.Bounds(window);
         for (int i = 0; i < 6; i++)
         {
-            if (P1Native.WindowDesktopName(window, child.Id) != desktop || P1Native.InputDesktopName() != input)
+            P1Native.VerifyWindowOnThreadDesktop(window, child.Id);
+            if (P1Native.ThreadDesktopName() != desktop || P1Native.InputDesktopName() != input)
                 throw new InvalidOperationException("Desktop identity changed during sampling.");
             var timer = Stopwatch.StartNew();
             Bitmap? bitmap = null;
@@ -232,6 +232,7 @@ internal static partial class Program
         internal P1CounterForm()
         {
             Text = P1WinFormsTitle;
+            FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             Bounds = new Rectangle(40, 60, 720, 520);
             DoubleBuffered = true;
