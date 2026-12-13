@@ -30,7 +30,7 @@ import { getComputerUseConfig } from './vendor/config.ts';
 import { currentPlatformBackend } from './vendor/platform/index.ts';
 import { isSupportedPlatform } from './helperState.ts';
 import { autoInstallFailed, ensureHelperCurrent, guideMissingPermissions } from './onboarding.ts';
-import { executionNote, expectNote, foregroundNote, goneHint, imageNote, noRootsHint, scrollNote, selfWindowNote } from './foregroundNote.ts';
+import { executionNote, expectNote, foregroundNote, goneHint, imageNote, noRootsHint, scrollNote, selfWindowNote, staleCoordinatesNote } from './foregroundNote.ts';
 import { runJev, parseJevArgs } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
 import { inspectScreenshot } from './pixelInspection.ts';
@@ -303,7 +303,7 @@ export function render(result: AgentToolResult, tcx: ToolContext, args?: Record<
     targets.set(stateId, { app: details.target.app, bundleId: details.target.bundleId });
     if (targets.size > 64) targets.delete(targets.keys().next().value!);
   }
-  return executionNote(details) + body + imageNote(details, attached) + expectNote(details) + scrollNote(args?.actions, details?.execution) + foregroundNote(details?.execution, details?.target?.pid) + selfWindowNote(details) + noRootsHint(details);
+  return executionNote(details) + body + imageNote(details, attached) + staleCoordinatesNote(details, attached) + expectNote(details) + scrollNote(args?.actions, details?.execution) + foregroundNote(details?.execution, details?.target?.pid) + selfWindowNote(details) + noRootsHint(details);
 }
 
 /** Inspect a running app in place. Cold starts use a background launch when settings allow it. */
