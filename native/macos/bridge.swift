@@ -2606,10 +2606,11 @@ final class Bridge {
 		let delivery = !onDesktop || policy == "background" ? "pid" : ((params["delivery"] as? String) == "pid" ? "pid" : "hid")
 		// pid 投递的坐标点击 / 滚轮投完看画面:变了多少像素(-1 = 截不到图),nil = 没走这条路。
 		var pixelsChanged: Int?
-		func acquirePhysicalInputIfNeeded() {
+		func acquirePhysicalInputIfNeeded() throws {
 			if delivery == "hid" && !holdsPhysicalInput {
 				physicalInputLock.lock(); ForegroundActivity.shared.enter(targetPid: pid, runId: overlay.runId)
 				holdsPhysicalInput = true
+				try requireInputGap(delivery, beforeKey: action == "keypress")
 			}
 		}
 		defer { if holdsPhysicalInput { ForegroundActivity.shared.leave(); physicalInputLock.unlock() } }
@@ -2948,7 +2949,7 @@ final class Bridge {
 				}
 			}
 			defer { if let pixelsBefore { pixelsChanged = pixelsChangedAfterInput(windowId: record.windowId, pid: pid, before: pixelsBefore) } }
-			acquirePhysicalInputIfNeeded()
+			try acquirePhysicalInputIfNeeded()
 			try focusTargetForPhysicalInput()
 			if delivery == "hid" { try preflight(point); try requireUncovered(point) }
 			switch action {
@@ -3029,7 +3030,7 @@ final class Bridge {
 			let text = params["text"] as? String ?? ""
 			if hasAncestorRole(element, role: "AXWebArea") {
 				guard onDesktop else { throw BridgeFailure(message: "This web field needs keyboard focus.", code: "foreground_required") }
-				acquirePhysicalInputIfNeeded()
+				try acquirePhysicalInputIfNeeded()
 				try focusTargetForPhysicalInput()
 				// macOS routes pid key events to whichever window of this app holds keyboard focus, which can be
 				// another window of the same app (e.g. its chat window). Bind every pid key event to the observed window.
@@ -3154,7 +3155,7 @@ final class Bridge {
 				try validateLiteralText(text, allowTextLayout: true)
 				if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
 				if let scope = addressScope, element == nil {
-					acquirePhysicalInputIfNeeded()
+					try acquirePhysicalInputIfNeeded()
 					if let result = try typeChromeAddress(text, scope: scope, client: client) { return finish(result) }
 				}
 				let app = AXUIElementCreateApplication(pid)
@@ -3190,18 +3191,18 @@ final class Bridge {
 				// An opaque canvas can accept a literal Unicode event via its own key window.
 				// The receiver decides how to interpret it; delivery alone cannot confirm the edit.
 				try validateLiteralText(text)
-				acquirePhysicalInputIfNeeded()
+				try acquirePhysicalInputIfNeeded()
 				try postCommittedWindowText(text, pid: pid, windowId: inputWindowId, delivery: delivery, verifyFocus: verifyFocus)
 				performed["grounding"] = element == nil ? "coordinates" : "description"
 				performed["textMethod"] = "window-unicode"
 				return finish(["outcome": "unknown", "performed": performed])
 			}
 			let preserveFocus = params["preserveFocus"] as? Bool ?? false
+			try acquirePhysicalInputIfNeeded()
 			if let element {
 				let focused = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
 				if focused == .success { performed["focused"] = true }
 			}
-			acquirePhysicalInputIfNeeded()
 			if delivery == "hid" && !preserveFocus { try focusTargetForPhysicalInput() }
 			if let scope = addressScope, let result = try typeChromeAddress(text, scope: scope, client: client) { return finish(result) }
 			if !text.isEmpty { cueField(element) }
@@ -3234,6 +3235,7 @@ final class Bridge {
 			guard let keys = params["keys"] as? [String], !keys.isEmpty else {
 				throw BridgeFailure(message: "keypress requires keys", code: "invalid_args")
 			}
+			try acquirePhysicalInputIfNeeded()
 			if let element {
 				let focused = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
 				if focused == .success { performed["focused"] = true }
@@ -3251,10 +3253,15 @@ final class Bridge {
 					}
 				}
 			}
-			acquirePhysicalInputIfNeeded()
 			if delivery == "hid" && !preserveFocus { try focusTargetForPhysicalInput() }
 			if let scope = addressScope, let result = try chromeAddressKeys(keys, scope: scope, client: client) { return finish(result) }
-			try postKeyPress(keys: keys, pid: pid, delivery: delivery, windowId: keyWindow)
+			do {
+				try postKeyPress(keys: keys, pid: pid, delivery: delivery, windowId: keyWindow)
+			} catch let failure as BridgeFailure where failure.code == "user_active" && keys.count == 1 &&
+				["return", "enter"].contains(keys[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+				// A single Return has one gap check before its key pair and none after.
+				throw BridgeFailure(message: "No key sent. User activity paused foreground input. Observe again after the user stops.", code: "user_active_before_key")
+			}
 			performed["grounding"] = "coordinates"
 		} else if let element, action == "scroll" {
 			let cursorPoint = try? coordinatePoint()
@@ -4887,6 +4894,15 @@ final class Bridge {
 		optionalStringArg(request, "delivery") == "pid" ? "pid" : "hid"
 	}
 
+	private func requireInputGap(_ delivery: String, beforeKey: Bool = false) throws {
+		guard ForegroundInputGap.available(delivery: delivery) else {
+			if beforeKey {
+				throw BridgeFailure(message: "No key sent. User activity paused foreground input. Observe again after the user stops.", code: "user_active_before_key")
+			}
+			throw BridgeFailure(message: "Foreground input paused for user activity. Earlier steps may have taken effect. Observe the target before continuing. Do not repeat a submission.", code: "user_active")
+		}
+	}
+
 	/// `window`:只对 pid 投递的鼠标 / 滚轮事件有意义。没带窗口号的鼠标事件投给进程,App 的事件队列里收得到,
 	/// 但 NSEvent.window 是 nil,AppKit 直接丢掉 —— 上游记的「postToPid 对非 key 窗口会被丢掉」其实连 key 窗口也丢
 	/// (macOS 27 实测,scripts/pid-window.probe.mjs)。AppKit 认的是事件记录里的窗口号(字段 51,NSEvent 带窗口号
@@ -4926,6 +4942,7 @@ final class Bridge {
 		guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
 			throw BridgeFailure(message: "Failed to create mouse move event", code: "input_failed")
 		}
+		try requireInputGap(delivery)
 		postEvent(move, pid: pid, delivery: delivery, window: window, activateTarget: activateTarget)
 	}
 
@@ -5003,6 +5020,7 @@ final class Bridge {
 			down.setIntegerValueField(.mouseEventClickState, value: Int64(index))
 			up.setIntegerValueField(.mouseEventClickState, value: Int64(index))
 			try beforeDown?()
+			try requireInputGap(delivery)
 			postEvent(down, pid: pid, delivery: delivery, window: window, activateTarget: beforeDown == nil)
 			usleep(moveBeforeDown ? 12_000 : 30_000)
 			postEvent(up, pid: pid, delivery: delivery, window: window, activateTarget: beforeDown == nil)
@@ -5018,27 +5036,33 @@ final class Bridge {
 		guard points.count >= 2, let first = points.first else {
 			throw BridgeFailure(message: "Drag requires at least two points", code: "invalid_args")
 		}
-		try postMouseMove(to: first, pid: pid, delivery: delivery, window: window)
-		guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left) else {
-			throw BridgeFailure(message: "Failed to create mouse down event", code: "input_failed")
+		guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left),
+			let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: first, mouseButton: .left) else {
+			throw BridgeFailure(message: "Failed to create drag button events", code: "input_failed")
 		}
-		postEvent(down, pid: pid, delivery: delivery, window: window)
-		usleep(12_000)
-
-		for point in points.dropFirst() {
+		func checkDrag() throws {
+			guard delivery == "hid" else { return }
+			try requireInputGap(delivery)
+			guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+				throw BridgeFailure(message: "The target lost focus. Drag stopped. Observe the current state before continuing.", code: "user_active")
+			}
+		}
+		try checkDrag()
+		try postMouseMove(to: first, pid: pid, delivery: delivery, window: window, activateTarget: false)
+		try DragSequence.run(points: points, check: checkDrag, down: {
+			postEvent(down, pid: pid, delivery: delivery, window: window, activateTarget: false)
+			usleep(12_000)
+		}, move: { point in
 			guard let drag = CGEvent(mouseEventSource: nil, mouseType: mouseDraggedType(for: .left), mouseCursorPosition: point, mouseButton: .left) else {
 				throw BridgeFailure(message: "Failed to create mouse drag event", code: "input_failed")
 			}
-			postEvent(drag, pid: pid, delivery: delivery, window: window)
+			postEvent(drag, pid: pid, delivery: delivery, window: window, activateTarget: false)
 			usleep(8_000)
-		}
-
-		guard let last = points.last,
-			let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: last, mouseButton: .left)
-		else {
-			throw BridgeFailure(message: "Failed to create mouse up event", code: "input_failed")
-		}
-		postEvent(up, pid: pid, delivery: delivery, window: window)
+		}, release: { last, completed in
+			// During takeover, release where the pointer is now without pulling it back.
+			up.location = !completed && delivery == "hid" ? (CGEvent(source: nil)?.location ?? last) : last
+			postEvent(up, pid: pid, delivery: delivery, window: window, activateTarget: false)
+		})
 	}
 
 	private func postScrollWheel(at point: CGPoint, deltaX: Int, deltaY: Int, pid: Int32, delivery: String = "hid", window: PidWindow? = nil) throws {
@@ -5056,6 +5080,7 @@ final class Bridge {
 			throw BridgeFailure(message: "Failed to create scroll event", code: "input_failed")
 		}
 		event.location = point
+		try requireInputGap(delivery)
 		postEvent(event, pid: pid, delivery: delivery, window: window)
 	}
 
@@ -5507,6 +5532,7 @@ final class Bridge {
 			try verifyKeyboardWindow(pid: pid, windowId: windowId)
 			if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
 		}
+		try requireInputGap(delivery)
 		postEvent(down, pid: pid, delivery: delivery, activateTarget: windowId == nil)
 		postEvent(up, pid: pid, delivery: delivery, activateTarget: windowId == nil)
 	}
@@ -5651,6 +5677,7 @@ final class Bridge {
 		else { throw BridgeFailure(message: "Failed to create unicode text event", code: "input_failed") }
 		setUnicodeString(event: down, text: text)
 		setUnicodeString(event: up, text: text)
+		try requireInputGap(delivery)
 		postEvent(down, pid: pid, delivery: delivery)
 		usleep(8_000)
 		postEvent(up, pid: pid, delivery: delivery)

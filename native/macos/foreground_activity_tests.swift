@@ -13,6 +13,31 @@ import Foundation
             try JSONSerialization.jsonObject(with: Data(contentsOf: signal)) as! [String: Any]
         }
         func check(_ yes: Bool, _ name: String) { precondition(yes, name); print("PASS \(name)") }
+        check(ForegroundInputGap.available(delivery: "pid", elapsed: { _ in fatalError() }, held: { fatalError() }), "background input does not sample the user")
+        check(!ForegroundInputGap.available(delivery: "hid", elapsed: { _ in 2 }, held: { true }), "held modifier or button prevents input")
+        check(!ForegroundInputGap.available(delivery: "hid", elapsed: { $0 == .keyDown ? 0.1 : 2 }, held: { false }), "typing prevents input")
+        check(!ForegroundInputGap.available(delivery: "hid", elapsed: { $0 == .mouseMoved ? 0.1 : 2 }, held: { false }), "pointer movement prevents input")
+        check(!ForegroundInputGap.available(delivery: "hid", elapsed: { _ in .nan }, held: { false }), "invalid clock prevents input")
+        check(ForegroundInputGap.available(delivery: "hid", elapsed: { _ in 1 }, held: { false }), "quiet desktop admits input")
+        check(!ForegroundInputGap.available(delivery: "hid", elapsed: { _ in 30 }, held: {
+            ForegroundInputGap.anyKeyHeld { $0 == 0 }
+        }), "ordinary key held without repeat blocks input beyond the quiet interval")
+        check(!ForegroundInputGap.anyKeyHeld { _ in false }, "released keyboard is clear")
+        check(!ForegroundInputGap.available(delivery: "hid", elapsed: { $0 == .leftMouseDragged ? 0.01 : 1 }, held: { false }), "physical drag blocks input")
+        enum Stop: Error { case takeover }
+        for stop in 0...4 {
+            var checks = 0, events: [String] = []
+            do {
+                try DragSequence.run(points: [0, 1, 2].map { CGPoint(x: $0, y: 0) }, check: {
+                    if checks == stop { throw Stop.takeover }
+                    checks += 1
+                }, down: { events.append("down") }, move: { events.append("move-\(Int($0.x))") },
+                   release: { events.append("up-\(Int($0.x))-\($1)") })
+            } catch Stop.takeover {}
+            let expected = [[], ["down", "up-0-false"], ["down", "move-1", "up-1-false"],
+                            ["down", "move-1", "move-2", "up-2-false"], ["down", "move-1", "move-2", "up-2-true"]]
+            check(events == expected[stop], "drag boundary \(stop) stops movement and balances only an actual down")
+        }
         activity.enter(); activity.leave()
         check(try snapshot()["active"] as? Bool == false, "AX/background scope does not activate")
         check(try snapshot()["expiresAt"] as? Double == 1000, "background scope does not extend lease")

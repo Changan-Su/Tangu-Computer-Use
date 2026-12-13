@@ -1,4 +1,55 @@
 import Foundation
+import CoreGraphics
+
+// Read physical HID state only. Never collect the keys or coordinates.
+enum ForegroundInputGap {
+    // A key may stay down indefinitely with autorepeat disabled. Only return a boolean.
+    static func anyKeyHeld(_ down: (CGKeyCode) -> Bool) -> Bool {
+        (CGKeyCode(0)...CGKeyCode(127)).contains(where: down)
+    }
+
+    static func available(
+        delivery: String,
+        elapsed: (CGEventType) -> Double = { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) },
+        held: () -> Bool = {
+            let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
+            return !CGEventSource.flagsState(.hidSystemState).intersection(modifiers).isEmpty
+                || anyKeyHeld { CGEventSource.keyState(.hidSystemState, key: $0) }
+                || [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
+        }
+    ) -> Bool {
+        guard delivery == "hid" else { return true }
+        guard !held() else { return false }
+        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
+            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
+        return types.allSatisfy { type in
+            let idle = elapsed(type)
+            return idle.isFinite && idle >= 0.35
+        }
+    }
+}
+
+// Once down is posted, balance it exactly once, including on an interrupted
+// drag or event construction failure. Never advance to an unposted destination.
+enum DragSequence {
+    static func run(points: [CGPoint], check: () throws -> Void,
+                    down: () -> Void, move: (CGPoint) throws -> Void,
+                    release: (CGPoint, Bool) -> Void) throws {
+        guard var last = points.first else { return }
+        try check()
+        down()
+        var completed = false
+        defer { release(last, completed) }
+        for point in points.dropFirst() {
+            try check()
+            try move(point)
+            last = point
+        }
+        try check()
+        completed = true
+    }
+}
 
 /// A data-only signal beside the helper socket. Desktop can read it while a long input
 /// command is running; no screenshots, focus changes or helper startup are involved.
