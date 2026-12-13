@@ -112,9 +112,21 @@ export function executionNote(details: unknown): string {
       ? 'The input was attempted; its effect is UNVERIFIED. Inspect the returned state. After a send or submit, check once in place using observe_ui and report any remaining uncertainty. Keep background-only tasks in the background.'
       : 'The native executor confirmed this action; still verify the requested task result.';
   return `[execution] ${JSON.stringify(summary)}\n${meaning} Jev and act_ui use the SAME executor and foreground policy. A missing foreground transition does not mean Jev is background-only.\n`
+    + webFieldFocusHint(summary, details)
     + (summary.steps.at(-1)?.recoveryHint ? summary.steps.at(-1)!.recoveryHint + '\n' : accessibilityPressNote(summary.steps))
     + (summary.strictBackground === false ? 'When the requested result is visible, finish the turn. Desktop automatically returns to the originating conversation.\n' : '')
     + strict;
+}
+
+/** The helper's web-field setText refusal (sent before any key event): keys would reach another window of the app. */
+export const WEB_FIELD_NOT_TYPED = 'Nothing was typed. Keyboard input for this web field';
+function webFieldFocusHint(summary: NonNullable<ReturnType<typeof executionSummary>>, details: unknown): string {
+  const refused = [summary.error, ...summary.steps.map(s => s.error)].some(e => e?.code === 'foreground_required' && e.message?.startsWith(WEB_FIELD_NOT_TYPED));
+  if (!refused) return '';
+  if (summary.strictBackground) return 'Nothing was typed. This field only takes keyboard input in a focused window, and foreground input is unavailable. Report the blocked step.\n';
+  const target = (details as { target?: { app?: string; bundleId?: string; windowRef?: string } } | undefined)?.target;
+  const call = target?.windowRef ? `ensure_app(${JSON.stringify({ ...(target.bundleId ? { bundleId: target.bundleId } : { app: target.app }), foregroundRoot: target.windowRef })})` : 'ensure_app with foregroundRoot set to this root';
+  return `Nothing was typed into the field. Call ${call} now, observe the root it returns, then repeat this setText once. If it is refused again, report the blocked step.\n`;
 }
 
 function tookForeground(step: ExecStep | undefined): boolean {

@@ -1,5 +1,10 @@
 # 更新日志
 
+## Unreleased
+
+- macOS 上后台往网页输入框填字（setText），如果按键会落到同一应用的另一个窗口（比如应用自己的聊天窗口），现在一个字都不打并直接说明：先用 ensure_app 把这个窗口带到前面，再填一次。填空内容会清空输入框，不再打出一个“a”；原有文字没能全选时不再把新内容接在后面。
+- On macOS, background setText into a web field no longer types into another window of the same app (for example the app's own chat window). Nothing is typed, and the result says to bring this window forward with ensure_app and then set the text once more. Setting an empty value clears the field instead of typing "a", and new text is no longer appended when the existing text could not be selected.
+
 ## 0.7.10 — 2026-12-09
 
 - Windows 截图不再是空白，也不会把挡在前面的别的窗口截进来。窗口自己画不出画面时改用 Windows 图形捕获；还是拿不到就明确报错，不再拿桌面上同一块区域的画面顶替。

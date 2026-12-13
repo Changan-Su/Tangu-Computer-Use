@@ -195,7 +195,7 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
     if (drafts.size > 128) drafts.delete(drafts.keys().next().value!);
   }
   const rejectedBeforeInput = (code: unknown) => textFieldRefusedInput(code) || ['stale_look','stale_ref','keyboard_window_changed','keyboard_window_unavailable',
-    ...(typedAt ? ['unsafe_text_control','keyboard_field_changed','text_screenshot_changed','cancelled'] : [])].includes(String(code));
+    ...(typedAt ? ['unsafe_text_control','keyboard_field_changed','text_screenshot_changed','cancelled','foreground_required'] : [])].includes(String(code));
   const restore = () => {
     if (typedAt) { if (records.length) drafts.set(id, records); else drafts.delete(id); }
     if (candidate && latest) delete latest.attempt;

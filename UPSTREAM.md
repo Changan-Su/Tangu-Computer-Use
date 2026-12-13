@@ -384,6 +384,18 @@ events insert text. Neither path uses the system clipboard. Key combinations rem
 separate actions. Run `npm run check:helper-protocol` for negotiation and
 `npm run check:background-text` on macOS for the covered chat and native field.
 
+**Web-field `setText` (native patch, no protocol change).** `setText` on a field inside `AXWebArea` types
+with key events. With pid delivery macOS hands them to whichever window of the app holds keyboard focus,
+so a second window of the same app (e.g. its chat window) used to receive the text. The helper now checks
+that the observed window is the app's `AXFocusedWindow` and that the field (or a descendant) holds focus
+after `AXFocused`, before any key event; otherwise it throws `foreground_required` with a message starting
+`Nothing was typed. Keyboard input for this web field` (`WEB_FIELD_NOT_TYPED` in `src/foregroundNote.ts`
+turns it into a concrete `ensure_app` + `foregroundRoot` hint). Text goes out as window-bound Unicode chunks
+with the same check before each chunk; a select-all that did not take (read back from
+`AXSelectedTextRange`) falls back to a window-bound Cmd+A, and is refused if the selection still differs.
+`setText ""` deletes the selection instead of posting an empty Unicode event (which typed "a"), and a field
+that already holds the requested value gets no input. HID (foreground) delivery keeps its earlier route.
+
 Keep `native/macos/wire_protocol.swift` and `HELPER_PROTOCOL_VERSION` in
 `src/vendor/platform/macos/helper.ts` in sync when native behavior changes.
 `ensureProtocol()` checks the running daemon, repairs the installed bundle when the

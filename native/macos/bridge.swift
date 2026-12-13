@@ -3031,24 +3031,65 @@ final class Bridge {
 				guard onDesktop else { throw BridgeFailure(message: "This web field needs keyboard focus.", code: "foreground_required") }
 				acquirePhysicalInputIfNeeded()
 				try focusTargetForPhysicalInput()
+				// macOS routes pid key events to whichever window of this app holds keyboard focus, which can be
+				// another window of the same app (e.g. its chat window). Bind every key event to the observed window
+				// and send nothing unless that window and this field hold keyboard focus.
+				let boundWindow: UInt32? = delivery == "pid" ? inputWindowId : nil
+				let notTyped = BridgeFailure(message: "Nothing was typed. Keyboard input for this web field goes to the app's focused window, which is a different window or a different control.", code: "foreground_required")
+				let app = AXUIElementCreateApplication(pid)
+				func requireKeyboardTarget() throws {
+					guard delivery == "pid" else { return }
+					do { try verifyKeyboardWindow(pid: pid, windowId: inputWindowId) } catch { throw notTyped }
+					guard let focus = focusedInputElement(app), sameElement(focus, element) || isElement(focus, descendantOf: element) else { throw notTyped }
+				}
+				if delivery == "pid" {
+					do { try verifyKeyboardWindow(pid: pid, windowId: inputWindowId) } catch { throw notTyped }
+				}
 				_ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+				try requireKeyboardTarget()
 				cueField(element)
 				let currentValue = stringAttribute(element, attribute: kAXValueAttribute as CFString) ?? ""
-				var range = CFRange(location: 0, length: (currentValue as NSString).length)
-				let selected = AXValueCreate(.cfRange, &range).map {
+				performed["grounding"] = "keyboard-events"
+				performed["delivery"] = delivery
+				if currentValue == text {
+					// Already the requested value (including an empty field cleared to ""): send nothing.
+					return finish(["outcome": "worked", "performed": ["delivery": "none", "inputDispatch": "none", "grounding": "description"], "evidence": ["value": currentValue]])
+				}
+				let length = (currentValue as NSString).length
+				// nil = the field does not report its selection, so it cannot be checked.
+				func wholeValueSelected() -> Bool? {
+					guard let range = selectedTextRange(element) else { return nil }
+					return range.location == 0 && range.length == length
+				}
+				var range = CFRange(location: 0, length: length)
+				var selected = AXValueCreate(.cfRange, &range).map {
 					AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, $0) == .success
 				} ?? false
+				// An accepted range write is not proof: a field that ignored it would get the text appended.
+				if selected { selected = wholeValueSelected() != false }
 				if !selected {
-					try postKeyPress(keys: ["cmd", "a"], pid: pid, delivery: delivery)
+					try requireKeyboardTarget()
+					try postKeyPress(keys: ["cmd", "a"], pid: pid, delivery: delivery, windowId: boundWindow)
 					usleep(20_000)
+					guard wholeValueSelected() != false else {
+						throw BridgeFailure(message: "Nothing was typed. The field's existing text could not be selected for replacement. Observe the field again before editing it.", code: "keyboard_selection_changed")
+					}
 				}
-				try postAtomicUnicodeText(text, pid: pid, delivery: delivery)
+				performed["selectionGrounding"] = selected ? "ax" : "keyboard"
+				if text.isEmpty {
+					// Clear with a single Delete on the selection. A Unicode event with an empty string types "a".
+					try requireKeyboardTarget()
+					try postKey("delete", flags: [], pid: pid, delivery: delivery, windowId: boundWindow)
+					performed["textMethod"] = "delete-selection"
+				} else if let boundWindow {
+					try postCommittedWindowText(text, pid: pid, windowId: boundWindow, delivery: delivery, verifyFocus: requireKeyboardTarget)
+					performed["textMethod"] = "window-unicode"
+				} else {
+					try postAtomicUnicodeText(text, pid: pid, delivery: delivery)
+				}
 				usleep(40_000)
 				let verificationElement = refreshElement() ?? element
 				let value = stringAttribute(verificationElement, attribute: kAXValueAttribute as CFString) ?? ""
-				performed["grounding"] = "keyboard-events"
-				performed["delivery"] = delivery
-				performed["selectionGrounding"] = selected ? "ax" : "keyboard"
 				return finish(["outcome": value == text ? "worked" : "didnt", "performed": performed, "evidence": ["value": value]])
 			}
 			var targetElement = element
