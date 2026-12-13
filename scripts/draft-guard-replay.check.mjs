@@ -3,6 +3,8 @@
 // Chromium wraps the page in a pressable AXGroup and its text fields expose AXPress too, so the guard must not
 // treat the page container or the edited field as a possible submit control. Both outline shapes are replayed:
 // the click hits the outer group and the text field, or the click lands on a chip token and hits only the outer group.
+// In both, the first real submit goes out and its repeat is refused. Two more sessions keep a real send control
+// pinned: a full-width pressable Send bar, and a floating Send button overlapped by the edited field's rect.
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { PNG } from 'pngjs';
@@ -81,12 +83,11 @@ try {
   const shapes = {
     // The click hits the outer group and the pressable Chromium text field.
     'outer group and text field': {
-      guardsRepeat: true,
       editing: () => page([{ role: 'AXTextField', title: 'Platforms', ref: 'platforms', canPress: true, canFocus: true, canSetValue: true, isTextInput: true, rect: { x: 820, y: 628, w: 560, h: 46 } }]),
       scrolled: () => page([{ role: 'AXTextField', title: 'Platforms', ref: 'platforms', canPress: true, canFocus: true, canSetValue: true, isTextInput: true, rect: { x: 820, y: 228, w: 560, h: 46 } }, submit]),
     },
     // The click lands on a chip token left of the inner input, so it hits only the outer group.
-    // The chip click is still an ungrounded possible submit there, so a later submit repeat is not pinned.
+    // It is near the edited field, so it is editing and the real submit becomes the possible submission.
     'only the outer group': {
       editing: () => page([
         { role: 'AXGroup', title: 'a', ref: 'chip', rect: { x: 930, y: 640, w: 40, h: 24 } },
@@ -131,22 +132,73 @@ try {
         // A long coordinate scroll may be sent as several native steps.
         assert.deepEqual(fixture.requests.map(r => r.action).filter(a => a !== 'scroll'), ['setText', 'setText', 'click', 'keypress', 'click']);
         assert.equal(fixture.requests.at(-1).target.x, 975);
-        const sent = fixture.requests.length;
-        if (!shape.guardsRepeat) return;
         // The guard still holds a repeat of that unconfirmed submit.
-        const again = (await observe()).details.capture.stateId;
-        await assert.rejects(act(again, [{ action: 'click', x: 977, y: 951 }]), error => {
-          assert.equal(error.code, 'computer_use_recovery_exhausted');
-          assert.match(error.message, /No repeat input was sent/);
-          assert.doesNotMatch(error.message, /Observe this window|observe_ui/);
-          return true;
-        });
-        assert.equal(fixture.requests.length, sent);
+        await refusesRepeat(observe, act, 977, 951);
       });
       console.log('PASS draft replay: ' + name);
     } catch (error) {
       failures.push(error);
       console.error('FAIL draft replay: ' + name, error?.message ?? error);
+    }
+  }
+
+  async function refusesRepeat(observe, act, x, y) {
+    const sent = fixture.requests.length;
+    const again = (await observe()).details.capture.stateId;
+    await assert.rejects(act(again, [{ action: 'click', x, y }]), error => {
+      assert.equal(error.code, 'computer_use_recovery_exhausted');
+      assert.match(error.message, /No repeat input was sent/);
+      assert.doesNotMatch(error.message, /Observe this window|observe_ui/);
+      return true;
+    });
+    assert.equal(fixture.requests.length, sent, 'the repeat did not reach the helper');
+  }
+
+  // Type into a composer, click a send control once (it must go out), then click it again (it must be refused).
+  const sends = {
+    // The whole Send bar is one pressable AXGroup that does not hold the field; a repeat at its other end is the same control.
+    'full-width pressable send bar': {
+      outline: page([
+        { role: 'AXTextField', title: 'Message', ref: 'message', canPress: true, canFocus: true, canSetValue: true, isTextInput: true, rect: { x: 200, y: 880, w: 1200, h: 50 } },
+        { role: 'AXGroup', title: 'Send', ref: 'send-bar', canPress: true, rect: { x: 0, y: 1000, w: 1600, h: 80 } },
+      ]),
+      first: { x: 200, y: 1040 }, repeat: { x: 1400, y: 1040 },
+    },
+    // The edited field's AX rect is smaller than the floating Send button and reaches under it.
+    'edited field overlapping a floating send button': {
+      outline: page([
+        { role: 'AXTextField', title: 'Message', ref: 'message', canPress: true, canFocus: true, canSetValue: true, isTextInput: true, rect: { x: 1100, y: 910, w: 80, h: 20 } },
+        { role: 'AXButton', title: 'Send', ref: 'send', canPress: true, rect: { x: 1150, y: 900, w: 60, h: 40 } },
+      ]),
+      first: { x: 1165, y: 920 }, repeat: { x: 1166, y: 921 },
+    },
+  };
+  for (const [name, shape] of Object.entries(sends)) {
+    try {
+      await withOverlayRun('draft send ' + name, async () => {
+        fixture.requests.length = 0;
+        fixture.replies.length = 0;
+        fixture.outline = shape.outline;
+        const roots = await executeFind('', { bundleId: 'test.local' }, undefined, undefined, pctx);
+        const root = roots.details.windows[0].windowRef;
+        const observe = async (mode = 'pixels') => (await executeObserve('', { root, mode }, undefined, undefined, pctx));
+        const act = (stateId, actions) => executeAct('', { stateId, actions }, undefined, undefined, pctx);
+        const first = await observe('fused');
+        const field = findRef(first.details.outline.root, 'Message');
+        assert.ok(field, 'the fixture field has a ref');
+        fixture.replies.push(pidReply('worked', 'keyboard-events'));
+        await act(first.details.capture.stateId, [{ action: 'setText', ref: field, text: 'hello' }]);
+        let state = (await observe()).details.capture.stateId;
+        fixture.replies.push(pidReply('unknown', 'coordinates', 'pixels'));
+        await act(state, [{ action: 'click', ...shape.first }]);
+        assert.deepEqual(fixture.requests.map(r => r.action), ['setText', 'click']);
+        assert.equal(fixture.requests.at(-1).target.x, shape.first.x);
+        await refusesRepeat(observe, act, shape.repeat.x, shape.repeat.y);
+      });
+      console.log('PASS draft send: ' + name);
+    } catch (error) {
+      failures.push(error);
+      console.error('FAIL draft send: ' + name, error?.message ?? error);
     }
   }
   if (failures.length) { process.exitCode = 1; console.error(failures.length + ' draft replay case(s) failed'); }

@@ -55,6 +55,8 @@ export function rememberClick(window: WindowIdentity, point: Point, picture: Pic
 
 interface Draft {
   caret: Point;
+  /** The edited text input, as window fractions, when the native target exposed one. */
+  field?: OutlineRect;
   attempt?: { button?: Point; bounds?: OutlineRect; controlId?: string; acknowledged: boolean; otherField?: Point };
   expires: number;
 }
@@ -75,6 +77,14 @@ function nearButton(a: Point, b: Point): boolean { return Math.abs(a.x - b.x) <=
 
 function contains(rect: OutlineRect, point: Point): boolean {
   return point.x >= rect.x && point.x < rect.x + rect.w && point.y >= rect.y && point.y < rect.y + rect.h;
+}
+function covers(outer: OutlineRect, inner: OutlineRect): boolean {
+  return outer.x <= inner.x && outer.y <= inner.y && outer.x + outer.w >= inner.x + inner.w && outer.y + outer.h >= inner.y + inner.h;
+}
+// Chips and tokens can be drawn just outside the input's own AX rect, mostly beside it on its row.
+const fieldPadX = 0.04, fieldPadY = 0.02;
+function nearField(field: OutlineRect, point: Point): boolean {
+  return contains({x: field.x - fieldPadX, y: field.y - fieldPadY, w: field.w + 2*fieldPadX, h: field.h + 2*fieldPadY}, point);
 }
 
 function replayedClick(draft: Draft, click?: Point, controlId?: string, bounds?: OutlineRect): boolean {
@@ -120,36 +130,45 @@ export function checkDraftRecovery(window: WindowIdentity, pointer?: Point): voi
 
 // The presentation may change between fused, visual, semantic and pixels. Use the
 // native target in its own observed coordinate space and a unique AX identifier when available.
-function resolveDraftTarget(look: LookResponse, target: PlatformActRequest['target'], inspectBounds: boolean, caret?: Point) {
+function resolveDraftTarget(look: LookResponse, target: PlatformActRequest['target'], inspectBounds: boolean, draft?: Pick<Draft, 'caret' | 'field'>) {
+  type Node = NonNullable<LookResponse['parsedOutline']>['nodes'][number];
   const nodes = look.parsedOutline?.nodes ?? [];
   const raw = 'x' in target ? target : undefined;
   const ref = 'ref' in target ? target.ref : undefined;
   const byRef = ref ? nodes.find(n => n.wireRef === ref) : undefined;
   const width = look.image?.width ?? look.window.framePoints.w;
   const height = look.image?.height ?? look.window.framePoints.h;
-  const caretAt = caret && {x:caret.x*width, y:caret.y*height};
-  const hitNodes = raw && inspectBounds ? nodes.filter(n => !n.pictureOnly && !n.offscreen && n.rect && contains(n.rect,raw)) : [];
-  // Chromium exposes AXPress on a page-wide group and on its text fields. A pressable container that spans
-  // the page (as for painted controls) or holds the edited caret is not a control, and a text input never submits.
-  const controls = hitNodes.filter(n => n.canPress && !n.isTextInput && n.rect!.w <= width/2 && n.rect!.h <= height/3 &&
-    !(caretAt && contains(n.rect!,caretAt)));
-  const area = (n: typeof nodes[number]) => n.rect!.w*n.rect!.h;
-  const innermost = [...controls, ...hitNodes.filter(n => n.isTextInput)]
-    .reduce<typeof nodes[number] | undefined>((best, n) => !best || area(n) <= area(best) ? n : best, undefined);
-  const node = byRef ?? (innermost?.isTextInput ? undefined : innermost);
-  const rect = node?.rect;
+  const scaled = (r: OutlineRect) => width > 0 && height > 0 ? {x:r.x/width, y:r.y/height, w:r.w/width, h:r.h/height} : undefined;
+  const area = (n: Node) => n.rect!.w*n.rect!.h;
+  const smallest = (list: Node[]) => list.reduce<Node | undefined>((best, n) => !best || area(n) <= area(best) ? n : best, undefined);
+  const hits = raw ? nodes.filter(n => !n.pictureOnly && !n.offscreen && n.rect && contains(n.rect,raw)) : [];
+  const hitNodes = inspectBounds ? hits : [];
+  // Chromium exposes AXPress on a page-wide group and on its text fields. A pressable container that holds the
+  // edited field (or, without its rect, the caret) is not a control, and a text input never submits.
+  const holdsEdit = (n: Node) => {
+    const rect = scaled(n.rect!);
+    return !!rect && (draft?.field ? covers(rect, draft.field) : !!draft && contains(rect, draft.caret));
+  };
+  const isControl = (n: Node) => !!n.canPress && !n.isTextInput && !!n.rect && !holdsEdit(n);
+  // Any other pressable node under the click is the control, even over a text input whose rect reaches under it.
+  const control = byRef ? (isControl(byRef) ? byRef : undefined) : smallest(hitNodes.filter(isControl));
+  const rect = (byRef ?? control)?.rect;
   const xy = raw ?? (rect ? {x:rect.x+rect.w/2, y:rect.y+rect.h/2} : undefined);
   const point = xy && width > 0 && height > 0 ? {x:xy.x/width, y:xy.y/height} : undefined;
-  const controlId = node?.canPress && node.identifier &&
-    nodes.filter(other => other.role === node.role && other.identifier === node.identifier).length === 1
-    ? JSON.stringify([node.role,node.identifier]) : undefined;
-  // A click in a text field, including the one holding the caret, places the caret; it does not submit.
-  const textField = byRef ? !!byRef.isTextInput : !!innermost?.isTextInput;
-  const painted = !node && !textField && inspectBounds && raw && look.image ? paintedControlBounds(look.image,raw) : undefined;
-  const control = node?.canPress ? rect : painted;
-  let bounds = control && width > 0 && height > 0 ? {x:control.x/width,y:control.y/height,w:control.w/width,h:control.h/height} : undefined;
-  if (painted && bounds && caret && contains(bounds,caret)) bounds = undefined; // The painted editor itself.
-  return {point, controlId, bounds, textField};
+  const controlId = control?.identifier &&
+    nodes.filter(other => other.role === control.role && other.identifier === control.identifier).length === 1
+    ? JSON.stringify([control.role,control.identifier]) : undefined;
+  // Without a control, a click in or just beside the edited field, or in any text input, places the caret; it does not submit.
+  const editing = inspectBounds && !control && !!point && !!draft?.field && nearField(draft.field, point);
+  const textField = !control && (editing || (byRef ? !!byRef.isTextInput : hitNodes.some(n => n.isTextInput)));
+  const painted = !byRef && !control && !textField && inspectBounds && raw && look.image ? paintedControlBounds(look.image,raw) : undefined;
+  const box = control?.rect ?? painted;
+  let bounds = box ? scaled(box) : undefined;
+  if (painted && bounds && draft && contains(bounds,draft.caret)) bounds = undefined; // The painted editor itself.
+  // The input that receives literal text, for later clicks on its chips and tokens.
+  const fieldNode = byRef ? (byRef.isTextInput ? byRef : undefined) : smallest(hits.filter(n => n.isTextInput));
+  const field = fieldNode?.rect ? scaled(fieldNode.rect) : undefined;
+  return {point, controlId, bounds, textField, field};
 }
 
 /** Immediately before native dispatch, under the window write lock. Retain only points and receipt flags. */
@@ -162,10 +181,11 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
   let candidate: Draft['attempt'];
   let outsideEditingRow = false;
   let typedAt: Point | undefined;
+  let typedField: OutlineRect | undefined;
   let clickedAt: Point | undefined;
   for (const input of requests) {
     const click = (input.action === 'click' || input.action === 'press') && (!input.params.button || input.params.button === 'left');
-    const {point, controlId, bounds, textField} = resolveDraftTarget(look,input.target,click && !!latest,latest?.caret);
+    const {point, controlId, bounds, textField, field} = resolveDraftTarget(look,input.target,click && !!latest,latest);
     const enter = input.action === 'keypress' && input.params.keys.length === 1 && /^(return|enter)$/i.test(input.params.keys[0].trim());
     for (const draft of records) {
       if (!draft.attempt) continue;
@@ -183,7 +203,7 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
     if (click && requests.length === 1) clickedAt = point;
     // The strict native executor also batches consecutive literal edits of the same field.
     if ((input.action === 'typeText' || (input.action === 'setText' && textField)) &&
-      input.params.delivery === 'pid' && input.params.text.length && point) typedAt = point;
+      input.params.delivery === 'pid' && input.params.text.length && point) { typedAt = point; typedField = field; }
     if (requests.length !== 1) continue;
     // An opaque button above or below a composer may also submit it. Reserve its own
     // location across a lost reply. A verified focus or ordinary navigation releases it below.
@@ -201,7 +221,7 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
     const caret = typedAt;
     const others = records.filter(d => d.attempt && (!sameRow(d.caret, caret) || Math.abs(d.caret.x - caret.x) >= 0.12));
     drafts.delete(id);
-    drafts.set(id, [...others.slice(-7), {caret, expires: Date.now() + draftLifetime}]);
+    drafts.set(id, [...others.slice(-7), {caret, field: typedField, expires: Date.now() + draftLifetime}]);
     if (drafts.size > 128) drafts.delete(drafts.keys().next().value!);
   }
   const rejectedBeforeInput = (code: unknown) => textFieldRefusedInput(code) || ['stale_look','stale_ref','keyboard_window_changed','keyboard_window_unavailable',
