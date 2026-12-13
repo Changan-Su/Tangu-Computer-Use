@@ -1,5 +1,10 @@
 # 更新日志
 
+## Unreleased
+
+- 后台填网页表单后点真正的提交按钮,不再被误拦成「上一次可能的提交还没确认」:整页可按的外层分组、正在编辑的输入框本身都不再算作提交按钮。被拦下时的提示改为请用户自己查看窗口里的结果,不再要求再观察一次。
+- After filling a web form in the background, clicking the real submit button is no longer refused as an unconfirmed earlier submission: a page-wide pressable group and the field being edited no longer count as submit controls. When a repeat is refused, the message now asks the user to check the window instead of asking for another observation.
+
 ## 0.7.10 — 2026-12-09
 
 - Windows 截图不再是空白，也不会把挡在前面的别的窗口截进来。窗口自己画不出画面时改用 Windows 图形捕获；还是拿不到就明确报错，不再拿桌面上同一块区域的画面顶替。

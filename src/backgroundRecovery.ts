@@ -107,7 +107,9 @@ function duplicateDraftAttempt(draft: Draft): Error {
   const receipt = draft.attempt?.acknowledged
     ? 'The previous possible submission was dispatched and remains unconfirmed.'
     : 'The previous possible submission reached the helper and its delivery is uncertain.';
-  return recoveryExhausted(receipt + ' No repeat input was sent. Observe this window once in place and report the visible result or uncertainty.');
+  // The host ends the turn without tools after this error, so do not ask for another observation.
+  return recoveryExhausted(receipt + ' No repeat input was sent. The earlier action may or may not have submitted, so do not repeat it. ' +
+    'Tell the user what was attempted and ask them to check this window for the result, for example whether the item was sent or a confirmation appeared.');
 }
 
 export function checkDraftRecovery(window: WindowIdentity, pointer?: Point): void {
@@ -123,18 +125,26 @@ function resolveDraftTarget(look: LookResponse, target: PlatformActRequest['targ
   const raw = 'x' in target ? target : undefined;
   const ref = 'ref' in target ? target.ref : undefined;
   const byRef = ref ? nodes.find(n => n.wireRef === ref) : undefined;
-  const hitNodes = raw && inspectBounds ? nodes.filter(n => !n.pictureOnly && !n.offscreen && n.rect && contains(n.rect,raw)) : [];
-  const buttons = hitNodes.filter(n => n.canPress);
-  const node = byRef ?? (buttons.length === 1 ? buttons[0] : undefined);
-  const rect = node?.rect;
-  const xy = raw ?? (rect ? {x:rect.x+rect.w/2, y:rect.y+rect.h/2} : undefined);
   const width = look.image?.width ?? look.window.framePoints.w;
   const height = look.image?.height ?? look.window.framePoints.h;
+  const caretAt = caret && {x:caret.x*width, y:caret.y*height};
+  const hitNodes = raw && inspectBounds ? nodes.filter(n => !n.pictureOnly && !n.offscreen && n.rect && contains(n.rect,raw)) : [];
+  // Chromium exposes AXPress on a page-wide group and on its text fields. A pressable container that spans
+  // the page (as for painted controls) or holds the edited caret is not a control, and a text input never submits.
+  const controls = hitNodes.filter(n => n.canPress && !n.isTextInput && n.rect!.w <= width/2 && n.rect!.h <= height/3 &&
+    !(caretAt && contains(n.rect!,caretAt)));
+  const area = (n: typeof nodes[number]) => n.rect!.w*n.rect!.h;
+  const innermost = [...controls, ...hitNodes.filter(n => n.isTextInput)]
+    .reduce<typeof nodes[number] | undefined>((best, n) => !best || area(n) <= area(best) ? n : best, undefined);
+  const node = byRef ?? (innermost?.isTextInput ? undefined : innermost);
+  const rect = node?.rect;
+  const xy = raw ?? (rect ? {x:rect.x+rect.w/2, y:rect.y+rect.h/2} : undefined);
   const point = xy && width > 0 && height > 0 ? {x:xy.x/width, y:xy.y/height} : undefined;
   const controlId = node?.canPress && node.identifier &&
     nodes.filter(other => other.role === node.role && other.identifier === node.identifier).length === 1
     ? JSON.stringify([node.role,node.identifier]) : undefined;
-  const textField = !!node?.isTextInput || (!buttons.length && hitNodes.some(n => n.isTextInput));
+  // A click in a text field, including the one holding the caret, places the caret; it does not submit.
+  const textField = byRef ? !!byRef.isTextInput : !!innermost?.isTextInput;
   const painted = !node && !textField && inspectBounds && raw && look.image ? paintedControlBounds(look.image,raw) : undefined;
   const control = node?.canPress ? rect : painted;
   let bounds = control && width > 0 && height > 0 ? {x:control.x/width,y:control.y/height,w:control.w/width,h:control.h/height} : undefined;
