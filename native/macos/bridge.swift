@@ -3031,24 +3031,103 @@ final class Bridge {
 				guard onDesktop else { throw BridgeFailure(message: "This web field needs keyboard focus.", code: "foreground_required") }
 				acquirePhysicalInputIfNeeded()
 				try focusTargetForPhysicalInput()
-				_ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-				cueField(element)
-				let currentValue = stringAttribute(element, attribute: kAXValueAttribute as CFString) ?? ""
-				var range = CFRange(location: 0, length: (currentValue as NSString).length)
-				let selected = AXValueCreate(.cfRange, &range).map {
-					AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, $0) == .success
-				} ?? false
-				if !selected {
-					try postKeyPress(keys: ["cmd", "a"], pid: pid, delivery: delivery)
-					usleep(20_000)
+				// macOS routes pid key events to whichever window of this app holds keyboard focus, which can be
+				// another window of the same app (e.g. its chat window). Bind every pid key event to the observed window.
+				// In both deliveries, send a key only while this field (or a descendant) holds keyboard focus.
+				let boundWindow: UInt32? = delivery == "pid" ? inputWindowId : nil
+				let notTyped = BridgeFailure(message: "Nothing was typed. Keyboard input for this web field goes to the app's focused window, which is a different window or a different control.", code: "foreground_required")
+				let app = AXUIElementCreateApplication(pid)
+				func keyboardTargetHeld() -> Bool {
+					if delivery == "pid" {
+						do { try verifyKeyboardWindow(pid: pid, windowId: inputWindowId) } catch { return false }
+					}
+					guard let focus = focusedInputElement(app) else { return false }
+					return sameElement(focus, element) || isElement(focus, descendantOf: element)
 				}
-				try postAtomicUnicodeText(text, pid: pid, delivery: delivery)
-				usleep(40_000)
-				let verificationElement = refreshElement() ?? element
-				let value = stringAttribute(verificationElement, attribute: kAXValueAttribute as CFString) ?? ""
+				// Checked immediately before every key event. The AX read and the post are not atomic, so a page that
+				// moves focus inside this window in between is not covered; pid window binding still keeps keys in this window.
+				func requireKeyboardTarget() throws { guard keyboardTargetHeld() else { throw notTyped } }
+				// Web focus and selection settle asynchronously after an AX write or Cmd+A: poll for up to ~120 ms.
+				func settles(_ condition: () -> Bool) -> Bool {
+					for attempt in 0..<7 {
+						if condition() { return true }
+						if attempt < 6 { usleep(20_000) }
+					}
+					return false
+				}
+				// Setting AXFocused can make the field's window key, so it goes before the window check. Its status alone
+				// is not trusted: the field must then actually hold focus, or nothing is sent.
+				_ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+				guard settles(keyboardTargetHeld) else { throw notTyped }
+				cueField(element)
 				performed["grounding"] = "keyboard-events"
 				performed["delivery"] = delivery
-				performed["selectionGrounding"] = selected ? "ax" : "keyboard"
+				// nil = the value could not be read. That is unknown, never "empty".
+				let currentValue = stringAttribute(element, attribute: kAXValueAttribute as CFString)
+				let characterCount = (copyAttribute(element, attribute: kAXNumberOfCharactersAttribute as CFString) as? NSNumber)?.intValue
+				guard let length = currentValue.map({ ($0 as NSString).length }) ?? characterCount else {
+					throw BridgeFailure(message: "Nothing was typed. The field's existing text could not be read, so it could not be selected for replacement. Observe the field again before editing it.", code: "keyboard_selection_changed")
+				}
+				if let currentValue, currentValue == text {
+					// Already the requested value: send nothing.
+					return finish(["outcome": "worked", "performed": ["delivery": "none", "inputDispatch": "none", "grounding": "description"], "evidence": ["value": currentValue]])
+				}
+				if text.isEmpty && length == 0 {
+					return finish(["outcome": "worked", "performed": ["delivery": "none", "inputDispatch": "none", "grounding": "description"], "evidence": ["value": ""]])
+				}
+				// Only an actual readback of the whole range counts. A field that does not report its selection is refused.
+				func wholeValueSelected() -> Bool {
+					guard let range = selectedTextRange(element) else { return false }
+					return range.location == 0 && range.length == length
+				}
+				var selectionGrounding = "empty-field"
+				if length > 0 {
+					var range = CFRange(location: 0, length: length)
+					let accepted = AXValueCreate(.cfRange, &range).map {
+						AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, $0) == .success
+					} ?? false
+					// An accepted range write is not proof: a field that ignored it would get the text appended.
+					selectionGrounding = "ax"
+					if !(accepted && settles(wholeValueSelected)) {
+						try requireKeyboardTarget()
+						try postKeyPress(keys: ["cmd", "a"], pid: pid, delivery: delivery, windowId: boundWindow)
+						guard settles(wholeValueSelected) else {
+							throw BridgeFailure(message: "Nothing was typed. The field's existing text could not be selected for replacement. Observe the field again before editing it.", code: "keyboard_selection_changed")
+						}
+						selectionGrounding = "keyboard"
+					}
+				}
+				performed["selectionGrounding"] = selectionGrounding
+				// Once a chunk has replaced the selection, a later stop must not read as "nothing typed": that would be
+				// rolled back and escalated to a foreground retype. It is partial input instead.
+				let partial = BridgeFailure(message: "Part of the text was entered into this web field before keyboard focus left it. Inspect the field before editing it. Do not resend the whole text.", code: "partial_text_input")
+				if text.isEmpty {
+					// Clear with a single Delete on the selection. A Unicode event with an empty string types "a".
+					try requireKeyboardTarget()
+					try postKey("delete", flags: [], pid: pid, delivery: delivery, windowId: boundWindow)
+					performed["textMethod"] = "delete-selection"
+				} else if let boundWindow {
+					// Checks the window and the field before every chunk; a failure after the first chunk is partial_text_input.
+					do {
+						try postCommittedWindowText(text, pid: pid, windowId: boundWindow, delivery: delivery, verifyFocus: requireKeyboardTarget)
+					} catch let failure as BridgeFailure where failure.code == "partial_text_input" {
+						throw partial
+					}
+					performed["textMethod"] = "window-unicode"
+				} else {
+					try requireKeyboardTarget()
+					try postAtomicUnicodeText(text, pid: pid, delivery: delivery)
+					performed["textMethod"] = "atomic-unicode"
+				}
+				usleep(40_000)
+				let verificationElement = refreshElement() ?? element
+				var readback: String?
+				_ = settles {
+					readback = stringAttribute(verificationElement, attribute: kAXValueAttribute as CFString)
+					return readback == text
+				}
+				// An unreadable value after input is unknown, never "worked".
+				guard let value = readback else { return finish(["outcome": "unknown", "performed": performed]) }
 				return finish(["outcome": value == text ? "worked" : "didnt", "performed": performed, "evidence": ["value": value]])
 			}
 			var targetElement = element

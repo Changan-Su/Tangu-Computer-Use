@@ -5,9 +5,11 @@
 - 后台填网页表单后点真正的提交按钮,不再被误拦成「上一次可能的提交还没确认」:整页可按的外层分组、正在编辑的输入框本身(连同紧挨着它画出的标签块)都不再算作提交按钮;真正的发送控件仍防重复,包括整行宽的发送条和压在输入框上的发送键。被拦下时的提示改为请用户自己查看窗口里的结果,不再要求再观察一次。
 - 后台网页点了之后截图看着没变、但页面内容其实已经变了(比如表单已经打开),结果里改说「可能已生效」并让模型先用语义模式看一眼,不再说「看起来一样」;画面确实没变时也提醒先看一眼再按。如果那一下是发送或提交,两种情况都叫模型别再按,报告看到的结果和不确定之处。
 - 观察结果没附截图时,明说之前截图上量的坐标不适用于这个状态,避免拿另一张尺寸的图的坐标点错位置。
+- macOS 上后台往网页输入框填字（setText），如果按键会落到同一应用的另一个窗口（比如应用自己的聊天窗口），现在一个字都不打并直接说明：先用 ensure_app 把这个窗口带到前面，再填一次。填空内容会清空输入框，不再打出一个“a”；原有文字没能全选时不再把新内容接在后面。如果打到一半焦点被别的控件抢走，结果会说明已经打进了一部分，要先检查输入框，不要整段重发。
 - After filling a web form in the background, clicking the real submit button is no longer refused as an unconfirmed earlier submission: a page-wide pressable group and the field being edited (including chips drawn right beside it) no longer count as submit controls. A real send control is still guarded against a repeat, including a full-width send bar and a send button drawn over the field. When a repeat is refused, the message now asks the user to check the window instead of asking for another observation.
 - When a click into a background web page leaves the screenshot unchanged but the page content did change (for example a form opened), the result now says the input may have taken effect and asks for a semantic look, instead of "the images look similar". When the picture really is unchanged, the model is told to check before pressing the same control again. In both cases, if the input was a send or submit, the model is told not to press it again and to report what it sees and any uncertainty.
 - When an observation attaches no screenshot, the result says coordinates measured on an earlier screenshot do not apply to this state, so a click is not aimed using another image size.
+- On macOS, background setText into a web field no longer types into another window of the same app (for example the app's own chat window). Nothing is typed, and the result says to bring this window forward with ensure_app and then set the text once more. Setting an empty value clears the field instead of typing "a", and new text is no longer appended when the existing text could not be selected. If keyboard focus leaves the field partway, the result says part of the text was entered: inspect the field and do not resend the whole text.
 
 ## 0.7.10 — 2026-12-09
 
