@@ -1,5 +1,14 @@
 # 更新日志
 
+## Unreleased
+
+- 后台填网页表单后点真正的提交按钮,不再被误拦成「上一次可能的提交还没确认」:整页可按的外层分组、正在编辑的输入框本身(连同紧挨着它画出的标签块)都不再算作提交按钮;真正的发送控件仍防重复,包括整行宽的发送条和压在输入框上的发送键。被拦下时的提示改为请用户自己查看窗口里的结果,不再要求再观察一次。
+- 后台网页点了之后截图看着没变、但页面内容其实已经变了(比如表单已经打开),结果里改说「可能已生效」并让模型先用语义模式看一眼,不再说「看起来一样」;画面确实没变时也提醒先看一眼再按。如果那一下是发送或提交,两种情况都叫模型别再按,报告看到的结果和不确定之处。
+- 观察结果没附截图时,明说之前截图上量的坐标不适用于这个状态,避免拿另一张尺寸的图的坐标点错位置。
+- After filling a web form in the background, clicking the real submit button is no longer refused as an unconfirmed earlier submission: a page-wide pressable group and the field being edited (including chips drawn right beside it) no longer count as submit controls. A real send control is still guarded against a repeat, including a full-width send bar and a send button drawn over the field. When a repeat is refused, the message now asks the user to check the window instead of asking for another observation.
+- When a click into a background web page leaves the screenshot unchanged but the page content did change (for example a form opened), the result now says the input may have taken effect and asks for a semantic look, instead of "the images look similar". When the picture really is unchanged, the model is told to check before pressing the same control again. In both cases, if the input was a send or submit, the model is told not to press it again and to report what it sees and any uncertainty.
+- When an observation attaches no screenshot, the result says coordinates measured on an earlier screenshot do not apply to this state, so a click is not aimed using another image size.
+
 ## 0.7.10 — 2026-12-09
 
 - Windows 截图不再是空白，也不会把挡在前面的别的窗口截进来。窗口自己画不出画面时改用 Windows 图形捕获；还是拿不到就明确报错，不再拿桌面上同一块区域的画面顶替。

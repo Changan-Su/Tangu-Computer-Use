@@ -63,6 +63,8 @@ interface ExecutionTrace {
 	stoppedAt?: number;
 	recoveryHint?: string;
 	frameChange?: "changed" | "similar";
+	/** Forsion patch. The picture looked the same, but the page content under its AXWebArea changed after this input (a covered or unfocused page can lag behind in its picture). */
+	pageChanged?: boolean;
 	backgroundFirst?: boolean;
 	accessibilityPress?: boolean;
 	/** Forsion patch. This press showed no change in the page: "current_screenshot" after its window was brought forward, "no_screenshot" when it could not be. */
@@ -2910,6 +2912,12 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 					if (settled) break;
 				} while (Date.now() < deadline);
 				recordScreenshotFeedback(state, look, capture, executedActions[0], execution);
+				// Forsion patch, see UPSTREAM.md. A page that is not the key window can keep its old picture after an input acted;
+				// its accessibility tree still shows the change. Do not call that "similar".
+				if (execution.frameChange === "similar" && webContentChanged(baseView.outline, capture.outline, { effectOnly: true })) {
+					execution.frameChange = "changed";
+					execution.pageChanged = true;
+				}
 			}
 			// Forsion patch, see UPSTREAM.md. A covered page takes an AXPress but stops reporting and repainting. The helper asks
 			// the page before each read (webFlush), which gets the tree back without touching the window, so this read normally

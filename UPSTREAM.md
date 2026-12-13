@@ -311,6 +311,10 @@ size is what makes that work. A short-side cap of 768 was tried and removed.
 
 Not touched, and native: `backgroundPressAtPoint` still skips web content for coordinate clicks, and `setText` in web content still goes
 through key events, which do not land in the background (measured). `AXValue` writes there are unmeasured.
+- **A page change behind a similar picture is not "similar".** After a pixels-mode input, `performDesktopTransaction` in `bridge.ts` compares
+  the outlines with `webContentChanged(..., { effectOnly: true })` when the picture grid looks the same; a changed page sets
+  `frameChange: "changed"` and `pageChanged: true`. A web page that is not the key window can keep its old picture after an input acted
+  (12-13 feedback: a form had opened and the model pressed its button six more times). `npm run check:page-change-notes` pins the wording.
 
 ### Overlay fields on every act (vendor TS patch, protocol 20)
 
