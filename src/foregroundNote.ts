@@ -18,6 +18,7 @@
 
 interface ExecStep {
   frameChange?: "changed" | "similar";
+  pageChanged?: boolean;
   recoveryHint?: string;
   outcome?: string;
   error?: { code?: string; message?: string };
@@ -57,7 +58,7 @@ export function executionSummary(details: unknown) {
     addressCheck: typeof s.evidence?.addressCheck === 'string' ? s.evidence.addressCheck : undefined,
     error: s.error ? { code: s.error.code, message: s.error.message?.slice(0, 384) } : undefined,
   }));
-  return { outcome: exec.outcome ?? 'unknown', frameChange: exec.frameChange, strictBackground: d?.config?.headless ?? null, steps,
+  return { outcome: exec.outcome ?? 'unknown', frameChange: exec.frameChange, pageChanged: exec.pageChanged || undefined, strictBackground: d?.config?.headless ?? null, steps,
     earlierPressTookEffect: exec.earlierPressTookEffect || undefined,
     error: exec.error ? { code: exec.error.code, message: exec.error.message?.slice(0, 384) } : undefined };
 }
@@ -102,8 +103,13 @@ export function executionNote(details: unknown): string {
   const navigation = navigationNotes[summary.steps.at(-1)?.verification ?? ''];
   if (navigation) return `[execution] ${JSON.stringify(summary)}\n${navigation}\n` + strict;
   if ((details as { pixelsOnly?: boolean })?.pixelsOnly && summary.outcome === 'unknown' && !summary.error) {
-    const frame = summary.frameChange === 'changed' ? 'The window image changed. ' : summary.frameChange === 'similar' ? 'The window images look similar. ' : '';
     const hint = summary.steps.at(-1)?.recoveryHint;
+    // 12-13 反馈:不是 key window 的网页点了之后画面没变、无障碍树却已经变了(表单其实开了),模型以为没反应连点六七次。
+    if (summary.pageChanged) {
+      return `[execution] ${JSON.stringify(summary)}\nThe page content changed after this input (its accessibility tree changed), so it most likely took effect; the picture may lag behind the page. Before pressing the same control again, check this root with observe_ui in semantic mode. After an uncertain submission, check once for confirmation. If it remains unclear, stop and report that.\n` + (hint ? hint + '\n' : '') + strict;
+    }
+    const frame = summary.frameChange === 'changed' ? 'The window image changed. '
+      : summary.frameChange === 'similar' ? 'The window images look similar. A similar picture does not prove the input had no effect; before pressing the same control again, check this root with observe_ui in semantic mode. ' : '';
     return `[execution] ${JSON.stringify(summary)}\n${frame}Check the attached screenshot for the intended result. Continue from what is visible. After an uncertain submission, check once for confirmation. If it remains unclear, stop and report that.\n` + (hint ? hint + '\n' : '') + strict;
   }
   const meaning = summary.error || summary.outcome === 'didnt'
@@ -176,6 +182,17 @@ export function imageNote(details: unknown, attached: boolean, platform: string 
   // 滚动距离只在 macOS 上折算成截图像素(别的平台的滚轮单位不是像素,vendor 原样传),所以那半句只在 macOS 说。
   const distance = platform === 'darwin' ? '; the scrollX / scrollY distance of a coordinate scroll is in the same pixels' : '';
   return `\n[image] The attached screenshot is ${w}x${h} px and ${shows}. x / y for act_ui (click, moveMouse, scroll, drag) are pixels in this screenshot, origin top-left: x 0-${w - 1}, y 0-${h - 1}${distance}. Read positions straight off it; do not convert to screen points or to the window frame size.`;
+}
+
+/**
+ * 12-13 反馈:fused 观察存了一张 900x623 的图却没附给模型,模型拿更早那张 1600x1107 的坐标去点 —— 越界才被拒,界内会静默点错。
+ * 这次结果没附图、但这个状态的坐标空间换了:明说手里那张旧图的 x / y 不适用。imageNote 本身不动(没附图时返回空串有检查钉着)。
+ */
+export function staleCoordinatesNote(details: unknown, attached: boolean): string {
+  const d = details as { capture?: { width?: unknown; height?: unknown }; pixelsOnly?: unknown } | null | undefined;
+  const w = Number(d?.capture?.width), h = Number(d?.capture?.height);
+  if (attached || d?.pixelsOnly || !(w > 0) || !(h > 0)) return '';
+  return '\n[image] No screenshot is attached to this result, and this state has its own coordinate space: x / y read from any earlier screenshot do not apply to it. Act with @e refs, or observe this root with mode pixels or visual before clicking by coordinates.';
 }
 
 interface Verification { status?: string; text?: string; role?: string; value?: string; gone?: boolean; timeoutMs?: number }
