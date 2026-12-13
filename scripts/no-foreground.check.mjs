@@ -37,6 +37,15 @@ async function unitTests() {
     const other = executionNote({ execution: { outcome: 'didnt', error: { code: 'foreground_required', message: 'Web content requires pointer input' } } });
     assert.doesNotMatch(other, /repeat this setText/, 'other foreground_required refusals keep their own guidance');
     console.log('✓ web-field setText refusal → concrete ensure_app hint (strict: report blocked step)');
+    // 已打进一部分后焦点被抢走:是 partial_text_input,不是「Nothing was typed」,不能给 ensure_app 重打提示
+    const partial = { code: 'partial_text_input', message: 'Part of the text was entered into this web field before keyboard focus left it. Inspect the field before editing it. Do not resend the whole text.' };
+    assert.ok(!partial.message.startsWith(WEB_FIELD_NOT_TYPED), 'partial wording must not reuse the not-typed prefix');
+    const partialNote = executionNote({ config: { headless: false }, target: { app: 'Forsion', bundleId: 'com.example.app', windowRef: '@r5' },
+      execution: { outcome: 'didnt', error: partial, steps: [{ outcome: 'didnt', error: partial, performed: { delivery: 'pid', grounding: 'keyboard-events' } }] } });
+    assert.match(partialNote, /Part of the text was entered/, partialNote);
+    assert.match(partialNote, /Do not resend the whole text/, partialNote);
+    assert.doesNotMatch(partialNote, /ensure_app|repeat this setText|Nothing was typed/, partialNote);
+    console.log('✓ web-field partial setText → partial_text_input wording, no ensure_app retry hint');
   }
 
   // 无信号 → 空串
