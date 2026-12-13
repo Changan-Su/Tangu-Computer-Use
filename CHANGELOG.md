@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- macOS 上后台往网页输入框填字（setText），如果按键会落到同一应用的另一个窗口（比如应用自己的聊天窗口），现在一个字都不打并直接说明：先用 ensure_app 把这个窗口带到前面，再填一次。填空内容会清空输入框，不再打出一个“a”；原有文字没能全选时不再把新内容接在后面。
-- On macOS, background setText into a web field no longer types into another window of the same app (for example the app's own chat window). Nothing is typed, and the result says to bring this window forward with ensure_app and then set the text once more. Setting an empty value clears the field instead of typing "a", and new text is no longer appended when the existing text could not be selected.
+- macOS 上后台往网页输入框填字（setText），如果按键会落到同一应用的另一个窗口（比如应用自己的聊天窗口），现在一个字都不打并直接说明：先用 ensure_app 把这个窗口带到前面，再填一次。填空内容会清空输入框，不再打出一个“a”；原有文字没能全选时不再把新内容接在后面。如果打到一半焦点被别的控件抢走，结果会说明已经打进了一部分，要先检查输入框，不要整段重发。
+- On macOS, background setText into a web field no longer types into another window of the same app (for example the app's own chat window). Nothing is typed, and the result says to bring this window forward with ensure_app and then set the text once more. Setting an empty value clears the field instead of typing "a", and new text is no longer appended when the existing text could not be selected. If keyboard focus leaves the field partway, the result says part of the text was entered: inspect the field and do not resend the whole text.
 
 ## 0.7.10 — 2026-12-09
 
