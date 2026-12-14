@@ -5,9 +5,10 @@ import { StaleResourceStateError } from './vendor/runtime.ts';
 
 type Outcome = ComputerUseOutcome['outcome'];
 type Reason = NonNullable<ComputerUseOutcome['reason']>;
-// The v26 helper emits these only while checking the field, before a text write or key event.
-export function textFieldRefusedInput(code: unknown): boolean {
-  return code === 'protected_text_field' || code === 'unwritable_text_field' || code === 'keyboard_selection_changed';
+// Only explicit native refusals before a text write or key event qualify. Generic user_active can follow input.
+export function nativeRefusedBeforeInput(code: unknown): boolean {
+  return code === 'protected_text_field' || code === 'unwritable_text_field' || code === 'keyboard_selection_changed'
+    || code === 'user_active_before_key';
 }
 interface Call {
   count: number;
@@ -61,7 +62,7 @@ export function finishNativeStep(step: NativeStep, macBatch = false): void {
   const performed = step.performed;
   if (performed?.inputDispatch === 'none') return finishActStep('not_sent');
   if (performed?.inputDispatch === 'unknown') return finishActStep('unknown');
-  if (!performed && textFieldRefusedInput(code)) return finishActStep('not_sent');
+  if (!performed && nativeRefusedBeforeInput(code)) return finishActStep('not_sent');
   // The Mac batch helper stops at this item if its cached look or element is missing before input.
   if (macBatch && !performed && step.outcome === 'didnt' && (code === 'stale_look' || code === 'stale_ref')) return finishActStep('not_sent');
   // Empty coordinate-bound text does not dispatch input.
@@ -113,7 +114,7 @@ export async function withActOutcome<T>(name: string, context: ToolContext, exec
     if (reason) call.reason = reason;
     if (error instanceof StaleResourceStateError) call.reason = 'stale_state';
     if (code === 'partial_text_input') call.steps.push('partial');
-    if (textFieldRefusedInput(code)) call.pending = undefined;
+    if (nativeRefusedBeforeInput(code)) call.pending = undefined;
     // Exact-window text reports partial_text_input if it already posted any text.
     // These pre-dispatch guards prove zero characters only on that particular request.
     if ((call.pending === 'window_text' || call.pending === 'empty_window_text') && ['unsafe_text_control', 'text_screenshot_changed', 'keyboard_field_changed',

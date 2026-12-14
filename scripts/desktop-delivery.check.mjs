@@ -647,6 +647,28 @@ try {
     } finally { Object.assign(size, {w:100,h:100}); }
   });
 
+  await check('only a proven pre-key refusal releases the foreground Return reservation', async () => {
+    fixture.front = {pid:99,windowId:98};
+    const {root,stateId} = await observe('test.local','pixels');
+    const fresh = async () => (await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx)).details.capture.stateId;
+    const enter = {action:'keypress',keys:['Return']};
+    try {
+      await act(stateId, [{...type,x:40,y:78}]);
+      assert.equal(fixture.requests.at(-1).params.delivery,'pid');
+      fixture.front = {...fixture.target};
+      fixture.replies = [Object.assign(new Error('paused before key'), {code:'user_active_before_key'})];
+      await assert.rejects(act(await fresh(), [enter]), /paused before key/);
+      assert.equal(fixture.requests.at(-1).params.delivery,'hid');
+      fixture.replies = [Object.assign(new Error('uncertain input'), {code:'user_active'})];
+      await assert.rejects(act(await fresh(), [enter]), /uncertain input/);
+      await assert.rejects(act(await fresh(), [enter]), /No repeat input was sent/);
+      assert.deepEqual(fixture.requests.map(r => r.action), ['typeText','keypress','keypress']);
+    } finally {
+      fixture.front = {pid:99,windowId:98};
+      fixture.replies = [];
+    }
+  });
+
   await check('a hover and lost helper replies preserve the draft submission guard', async () => {
     fixture.front = {pid:99,windowId:98};
     fixture.clickOutcome = 'unknown';
@@ -797,6 +819,7 @@ try {
       ['protected_text_field','not_sent',undefined], ['unwritable_text_field','not_sent',undefined],
       ['keyboard_selection_changed','not_sent','focus_changed'],
       ['text_delivery_uncertain','unknown',undefined],
+      ['user_active_before_key','not_sent',undefined], ['user_active','unknown',undefined],
       ['transport_lost','unknown',undefined],
     ]) {
       fixture.replies = [nativeError(code)];
