@@ -76,6 +76,7 @@ try {
               },
               act: async (request) => {
                 fixture.requests.push(request);
+                fixture.receive?.(request);
                 if (fixture.replies?.length) {
                   const reply = fixture.replies.shift();
                   if (reply instanceof Error) throw reply;
@@ -647,6 +648,115 @@ try {
     } finally { Object.assign(size, {w:100,h:100}); }
   });
 
+  await check('lost focus twice across observations stops before any keyboard event', async () => {
+    fixture.front = {pid:fixture.target.pid,windowId:fixture.target.windowId + 1};
+    try {
+      const {root,stateId} = await observe('test.local','pixels');
+      await assert.rejects(act(stateId,[type]), /no focus to follow/);
+      const next = await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx);
+      await assert.rejects(act(next.details.capture.stateId,[{action:'keypress',keys:['Return']}]),
+        {code:'computer_use_recovery_exhausted'});
+      assert.deepEqual(fixture.requests,[]);
+      assert.deepEqual(fixture.activations,[]);
+    } finally { fixture.front = {pid:99,windowId:98}; }
+  });
+
+  await check('a second proven refusal ends recovery despite a fresh frame, new coordinates and a ticking clock', async () => {
+    const {root,stateId} = await observe('test.local','pixels');
+    const fresh = async () => (await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx)).details.capture.stateId;
+    const received = [];
+    fixture.replies = ['stale_ref', 'stale_ref'].map(code => Object.assign(new Error('control disappeared'), {code}));
+    const attempt = (id, x) => withActOutcome('act_ui', {reportComputerUseOutcome: r => received.push(r)},
+      () => act(id, [{...click,x}]));
+    try {
+      await assert.rejects(attempt(stateId,12), /control disappeared/);
+      fixture.frame = 111;
+      await assert.rejects(attempt(await fresh(),28), {code:'computer_use_recovery_exhausted'});
+      await assert.rejects(attempt(await fresh(),51), {code:'computer_use_recovery_exhausted'});
+      assert.equal(fixture.requests.length,2);
+      assert.deepEqual(received.slice(0,2), Array(2).fill({version:1,outcome:'not_sent',reason:'stale_state'}));
+      assert.equal(received[2].outcome,'not_sent');
+    } finally { fixture.replies = []; }
+  });
+
+  for (const mode of ['lost reply','empty reply','AX timeout']) {
+    await check('one submission without a draft despite ' + mode + ', repaint and a switch to Return', async () => {
+      fixture.front = {...fixture.target};
+      const {root,stateId} = await observe('test.local','pixels');
+      const fresh = async () => (await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx)).details.capture.stateId;
+      let accepted = 0;
+      fixture.receive = () => { accepted++; };
+      fixture.replies = [mode === 'empty reply' ? undefined :
+        Object.assign(new Error('no acknowledgement'), {code:mode === 'AX timeout' ? 'press_delivery_uncertain' : 'transport_lost'})];
+      try {
+        await assert.rejects(act(stateId,[click]), /no acknowledgement|invalid result/);
+        for (const next of [{...click,x:57}, {action:'keypress',keys:['Return']}]) {
+          fixture.frame = 255 - fixture.frame;
+          await assert.rejects(act(await fresh(),[next]), {code:'computer_use_recovery_exhausted',message:/check.*window/i});
+        }
+        assert.equal(accepted,1);
+        assert.deepEqual(fixture.activations,[]);
+      } finally { delete fixture.receive; fixture.replies = []; fixture.front = {pid:99,windowId:98}; }
+    });
+  }
+
+  await check('two requested harmless button presses both reach the receiver', async () => {
+    const {root,stateId} = await observe('test.local','pixels');
+    let count = 0;
+    fixture.receive = () => { count++; };
+    fixture.replies = Array(2).fill({outcome:'worked',performed:{delivery:'ax',grounding:'description'}});
+    try {
+      await act(stateId,[click]);
+      const next = await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx);
+      await act(next.details.capture.stateId,[click]);
+      assert.equal(count,2);
+    } finally { delete fixture.receive; fixture.replies = []; }
+  });
+
+  for (const draft of [false, true]) {
+    await check('focus loss after Return before Tab preserves the submission ' + (draft ? 'with' : 'without') + ' a draft', async () => {
+      const {root,stateId} = await observe('test.local','pixels');
+      const fresh = async () => (await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx)).details.capture.stateId;
+      let submissions = 0;
+      try {
+        if (draft) await act(stateId,[{...type,x:25,y:75}]);
+        fixture.front = {...fixture.target};
+        fixture.receive = () => { submissions++; };
+        fixture.replies = [Object.assign(new Error('focus changed before Tab'), {code:'keyboard_window_changed'})];
+        const reports = [];
+        await assert.rejects(withActOutcome('act_ui', {reportComputerUseOutcome: r => reports.push(r)},
+          async () => act(draft ? await fresh() : stateId,[{action:'keypress',keys:['Return','Tab']}])), /focus changed before Tab/);
+        assert.deepEqual(reports,[{version:1,outcome:'unknown',reason:'focus_changed'}]);
+        assert.equal(fixture.requests.at(-1).params.delivery,'hid');
+        for (const retry of [{action:'keypress',keys:['Return']}, {...click,x:82,y:75}]) {
+          await assert.rejects(act(await fresh(),[retry]), {code:'computer_use_recovery_exhausted'});
+        }
+        assert.equal(submissions,1);
+      } finally { delete fixture.receive; fixture.replies = []; fixture.front = {pid:99,windowId:98}; }
+    });
+  }
+
+  await check('a partial edit cannot be replayed as a full insertion after observing', async () => {
+    const {root,stateId} = await observe('test.local','pixels');
+    const edit = {...type,x:20,y:75};
+    fixture.replies = [Object.assign(new Error('draft interrupted'), {code:'partial_text_input'})];
+    await assert.rejects(act(stateId,[edit]), /draft interrupted/);
+    const next = await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx);
+    await assert.rejects(act(next.details.capture.stateId,[{...edit,x:36}]), {code:'computer_use_recovery_exhausted'});
+    const confirm = await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx);
+    await assert.rejects(act(confirm.details.capture.stateId,[{action:'keypress',keys:['Return'],x:20,y:75}]),
+      {code:'computer_use_recovery_exhausted'});
+    const send = await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx);
+    await assert.rejects(act(send.details.capture.stateId,[{...click,x:82,y:75}]), {code:'computer_use_recovery_exhausted'});
+    fixture.outline = {role:'AXWindow',children:[{role:'AXButton',ref:'send',canPress:true,rect:{x:2,y:4,w:12,h:10}}]};
+    try {
+      const moved = await executeObserve('', {root,mode:'fused'}, undefined, undefined, pctx);
+      await assert.rejects(act(moved.details.capture.stateId,[{action:'press',ref:moved.details.outline.root.children[0].ref}]),
+        {code:'computer_use_recovery_exhausted'});
+    } finally { delete fixture.outline; }
+    assert.equal(fixture.requests.length,1);
+  });
+
   await check('only a proven pre-key refusal releases the foreground Return reservation', async () => {
     fixture.front = {pid:99,windowId:98};
     const {root,stateId} = await observe('test.local','pixels');
@@ -685,14 +795,15 @@ try {
     await assert.rejects(act(await fresh(), [send]), /connection interrupted/);
     await assert.rejects(act(await fresh(), [enter]), /delivery is uncertain/);
     assert.deepEqual(fixture.requests.map(r => r.action), ['typeText','moveMouse','click']);
+    await assert.rejects(act(await fresh(), [edit]), /No repeat input was sent/);
     // A known pre-dispatch rejection of replacement text cannot clear the older pending submission.
     fixture.replies = [Object.assign(new Error('field changed'), {code:'keyboard_field_changed'})];
-    await assert.rejects(act(await fresh(), [edit]), /field changed/);
+    await assert.rejects(act(await fresh(), [{...edit,text:'Replacement'}]), /field changed/);
     await assert.rejects(act(await fresh(), [send]), /No repeat input was sent/);
     // An edit in a separate field, even beside the composer, leaves the original Send/Return receipt in place.
-    await act(await fresh(), [{...edit,x:12}]);
+    await act(await fresh(), [{...edit,x:12,text:'Other field'}]);
     await assert.rejects(act(await fresh(), [enter]), /No repeat input was sent/);
-    await act(await fresh(), [{...edit,y:12}]);
+    await act(await fresh(), [{...edit,y:12,text:'New field'}]);
     await assert.rejects(act(await fresh(), [send]), /No repeat input was sent/);
     // The first Return in the other field can follow native foreground focus. A missing reply preserves its guard.
     fixture.front = {...fixture.target};
@@ -792,7 +903,7 @@ try {
       [reply('worked', {performed:{delivery:'none',verification:'document_already_open'}}), 'not_sent'],
     ]) {
       fixture.replies = [result];
-      await invoke(await observed(), [key]);
+      await invoke(await observed(), [key], {runId:'result-' + expected});
       checkReceipt(expected);
     }
     for (const [input,result,expected] of [
@@ -823,7 +934,8 @@ try {
       ['transport_lost','unknown',undefined],
     ]) {
       fixture.replies = [nativeError(code)];
-      await assert.rejects(invoke(await observed(), [key]), /private helper detail/);
+      // Each row is a separate fault injection, not a retry of a partially written draft.
+      await assert.rejects(invoke(await observed(), [key], {runId:'outcome-' + code}), /private helper detail/);
       checkReceipt(outcome, reason);
     }
     fixture.replies = [reply('worked'),nativeError('keyboard_window_changed')];
@@ -850,7 +962,7 @@ try {
     const controller = new AbortController();
     const frame = await observed();
     fixture.replies = [new Promise((_, reject) => { loseReply = reject; })];
-    const inflight = invoke(frame, [key], {userConfirmedCall:true, userTurnSignal: controller.signal});
+    const inflight = invoke(frame, [key], {runId:'inflight-cancel', userConfirmedCall:true, userTurnSignal: controller.signal});
     for (let i = 0; !fixture.requests.length && i < 1000; i++) await new Promise(resolve => setTimeout(resolve, 5));
     assert.equal(fixture.requests.length, 1, 'wait for dispatch before cancelling');
     controller.abort();

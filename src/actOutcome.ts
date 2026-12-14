@@ -8,7 +8,7 @@ type Reason = NonNullable<ComputerUseOutcome['reason']>;
 // Only explicit native refusals before a text write or key event qualify. Generic user_active can follow input.
 export function nativeRefusedBeforeInput(code: unknown): boolean {
   return code === 'protected_text_field' || code === 'unwritable_text_field' || code === 'keyboard_selection_changed'
-    || code === 'user_active_before_key';
+    || code === 'user_active_before_key' || code === 'focus_lost_before_key' || code === 'stale_control';
 }
 interface Call {
   count: number;
@@ -20,8 +20,8 @@ const active = new AsyncLocalStorage<Call>();
 
 function reasonFor(code: unknown): Reason | undefined {
   switch (code) {
-    case 'keyboard_window_changed': case 'keyboard_field_changed': case 'keyboard_selection_changed': case 'foreground_required': return 'focus_changed';
-    case 'stale_look': case 'stale_ref': case 'text_screenshot_changed': return 'stale_state';
+    case 'focus_lost_before_key': case 'keyboard_window_changed': case 'keyboard_field_changed': case 'keyboard_selection_changed': case 'foreground_required': return 'focus_changed';
+    case 'stale_control': case 'stale_look': case 'stale_ref': case 'text_screenshot_changed': return 'stale_state';
     case 'unsafe_text_control': return 'unsafe_text';
     case 'cancelled': return 'cancelled';
   }
