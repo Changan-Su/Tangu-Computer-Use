@@ -1,11 +1,11 @@
 // Track the last unresolved pointer action for each run and exact window. A fresh observation can change resolution, so compare
 // window-relative coordinates. A different window has its own independent history.
 import { paintedControlBounds } from './controlBounds.ts';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import type { PictureGrid, LookImage, LookResponse, OutlineRect } from './vendor/outline.ts';
 import type { HelperActResult, PlatformActRequest } from './vendor/platform/types.ts';
 import { currentOverlayRunId } from './overlayState.ts';
-import { nativeRefusedBeforeInput } from './actOutcome.ts';
+import { actReason, finishNativeStep, nativeRefusedBeforeInput } from './actOutcome.ts';
 
 interface WindowIdentity { pid: number; windowId: number }
 interface Point { x: number; y: number }
@@ -30,6 +30,120 @@ export function sameClick(a: Point, b: Point): boolean {
 /** An already exhausted window was requested again. The host can finish this blocked turn. */
 export function recoveryExhausted(message: string): Error {
   return Object.assign(new Error(message), { code: 'computer_use_recovery_exhausted' });
+}
+
+// Retain no text or screenshots. A changed frame, new coordinates or a new
+// approval in the same run cannot establish delivery to the recipient.
+type InputStop = {
+  expires: number;
+  refusedLook?: string;
+  focusMiss?: string;
+  blocked?: boolean;
+  submission?: boolean;
+  edit?: string;
+  partial?: boolean;
+};
+const inputStops = new Map<string, InputStop>();
+const editKey = randomBytes(32);
+const editTag = (text: string) => createHmac('sha256', editKey).update(text).digest('hex');
+const blocked = 'No further input sent. The target was unavailable twice. Stop and ask the user to check the original window and restore focus.';
+const uncertain = 'No repeat input was sent. The previous input may have reached the application. Check the original window or recipient for confirmation. If still unclear, report the last confirmed step and ask the user to take over.';
+
+function inputStop(id: string) {
+  const stop = inputStops.get(id);
+  if (stop && stop.expires > Date.now()) return stop;
+  inputStops.delete(id);
+}
+
+function retainStop(id: string, stop: Omit<InputStop, 'expires'>) {
+  inputStops.delete(id);
+  inputStops.set(id, { ...stop, expires: Date.now() + draftLifetime });
+  if (inputStops.size > 128) inputStops.delete(inputStops.keys().next().value!);
+}
+
+// Missing foreground focus can be detected before dispatch. Keep the original
+// screenshot usable for a corrected background action, but bound focus retries.
+export function noteMissingFocus(window: WindowIdentity, lookId: string) {
+  actReason('focus_changed');
+  const id = receiptKey(window);
+  if (!id) return;
+  const stop = inputStop(id);
+  if (stop?.submission) throw recoveryExhausted(uncertain);
+  if (stop?.blocked || stop?.focusMiss || stop?.refusedLook) {
+    retainStop(id, { ...stop, blocked: true });
+    throw recoveryExhausted(blocked);
+  }
+  retainStop(id, { ...stop, focusMiss: lookId });
+}
+
+const enters = (r: PlatformActRequest) => r.action === 'keypress' && r.params.keys.some(k => /(?:^|[+])(return|enter)$/i.test(k.trim()));
+const maySubmit = (r: PlatformActRequest) => r.action === 'press' || r.action === 'click' || enters(r);
+const submitSequence = (r: PlatformActRequest) => r.action === 'keypress' && r.params.keys.length > 1 && enters(r);
+
+/** Called under the native window lock. Observations and hover never clear a failure. */
+export async function guardNativeRecovery(window: WindowIdentity, requests: PlatformActRequest[],
+  dispatch: () => Promise<HelperActResult>): Promise<HelperActResult> {
+  const id = receiptKey(window);
+  if (!id) return dispatch();
+  const stop = inputStop(id);
+  const mutating = requests.filter(r => r.action !== 'moveMouse' && r.action !== 'scroll');
+  if (!mutating.length) return dispatch();
+  if (stop?.blocked) throw recoveryExhausted(blocked);
+  if (stop?.submission || (stop?.partial && mutating.some(maySubmit)) || (stop?.edit && mutating.some(r => 'text' in r.params && editTag(r.params.text) === stop.edit))) {
+    throw recoveryExhausted(uncertain);
+  }
+  const request = mutating[0];
+  if (stop?.refusedLook === request.lookId || (stop?.focusMiss === request.lookId && 'focus' in request.target)) throw new Error('No input sent. Observe this window again before relocating the target once.');
+  const refuse = (code: string, thrown = false) => {
+    const exhausted = !!(stop?.refusedLook || stop?.focusMiss);
+    retainStop(id, { ...stop, refusedLook: request.lookId, blocked: exhausted });
+    if (thrown || exhausted) finishNativeStep({ outcome: 'didnt', performed: { inputDispatch: 'none' }, error: { code } });
+    if (exhausted) throw recoveryExhausted(blocked);
+  };
+  const rememberUncertain = (inputs: PlatformActRequest[], code?: string) => {
+    const edit = inputs.find(r => r.action === 'typeText' || r.action === 'setText');
+    if (edit && 'text' in edit.params && edit.params.text) retainStop(id, { ...stop, edit: editTag(edit.params.text), partial: code === 'partial_text_input' });
+    // A sequence can submit and then leave the field before the failing key.
+    // Only a single submission can rely on the draft's per-field receipt.
+    if (inputs.some(submitSequence) || (!hasLiveDraft(window) && inputs.some(maySubmit))) {
+      retainStop(id, { submission: true });
+    }
+  };
+  let result: HelperActResult;
+  try { result = await dispatch(); }
+  catch (error) {
+    const code = (error as {code?: string} | null)?.code;
+    // A multi-key sequence may already have posted a prefix when focus changes.
+    if (requests.length === 1 && code && (['stale_ref','stale_look','user_active_before_key','focus_lost_before_key','stale_control'].includes(code) ||
+      (request.action === 'typeText' && ['keyboard_field_changed','keyboard_window_changed'].includes(code)))) refuse(code, true);
+    // Windows rejects background raw keys with foreground_required before sending any key.
+    else if (!code || (code !== 'foreground_required' && mutating.some(submitSequence)) ||
+      ['transport_lost','press_delivery_uncertain','partial_text_input','text_delivery_uncertain','user_active'].includes(code)) {
+      rememberUncertain(mutating, code);
+    }
+    throw error;
+  }
+  const steps = result?.steps ?? [result];
+  for (const [index, input] of requests.entries()) {
+    const step = steps[index];
+    if (!step && result?.stoppedAt !== undefined && index > result.stoppedAt) break;
+    const code = step?.error?.code;
+    // Windows reports an already posted foreground click as unknown + hid, without inputDispatch.
+    const unverifiedHid = step?.outcome === 'unknown' && step.performed?.delivery === 'hid' && maySubmit(input);
+    if (step?.performed?.inputDispatch === 'none') {
+      if (requests.length === 1 && code) refuse(code);
+    } else if (!step || step.performed?.inputDispatch === 'unknown' || unverifiedHid ||
+      (code && submitSequence(input)) || code === 'press_delivery_uncertain' || code === 'partial_text_input' ||
+      (!step.performed && !code)) {
+      rememberUncertain([input], code);
+    } else if (requests.length === 1 && stop && !step.error && step.performed?.delivery &&
+      ['pid','ax','hid'].includes(step.performed.delivery)) {
+      const confirmed = step.outcome === 'worked' && step.performed.verification !== 'pixels' && !!step.performed.grounding;
+      if (confirmed && (!stop.edit || 'text' in input.params)) inputStops.delete(id);
+      else if (stop.focusMiss && (step.performed.grounding || step.performed.verification)) retainStop(id, { ...stop, focusMiss: undefined });
+    }
+  }
+  return result;
 }
 
 export function forgetClick(window: WindowIdentity): void {
@@ -124,6 +238,8 @@ function duplicateDraftAttempt(draft: Draft): Error {
 
 export function checkDraftRecovery(window: WindowIdentity, pointer?: Point): void {
   const id = receiptKey(window);
+  const stop = id && inputStop(id);
+  if (stop && (stop.blocked || stop.submission || stop.partial)) throw recoveryExhausted(stop.blocked ? blocked : uncertain);
   const pending = id && activeDrafts(id).find(d => d.attempt && (!pointer || replayedClick(d, pointer) || nearButton(d.caret, pointer)));
   if (pending) throw duplicateDraftAttempt(pending);
 }
@@ -186,7 +302,7 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
   for (const input of requests) {
     const click = (input.action === 'click' || input.action === 'press') && (!input.params.button || input.params.button === 'left');
     const {point, controlId, bounds, textField, field} = resolveDraftTarget(look,input.target,click && !!latest,latest);
-    const enter = input.action === 'keypress' && input.params.keys.length === 1 && /^(return|enter)$/i.test(input.params.keys[0].trim());
+    const enter = enters(input);
     for (const draft of records) {
       if (!draft.attempt) continue;
       if (click && replayedClick(draft, point, controlId, bounds)) throw duplicateDraftAttempt(draft);
@@ -239,7 +355,7 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
   const step = result?.steps ? result.steps[0] : result;
   const performed = step?.performed;
   const delivery: string | undefined = performed?.delivery;
-  if (delivery === 'none' || (!performed && rejectedBeforeInput(step?.error?.code))) restore();
+  if (performed?.inputDispatch === 'none' || (delivery === 'none' && performed?.inputDispatch !== 'unknown') || (!performed && rejectedBeforeInput(step?.error?.code))) restore();
   else if (candidate) candidate.acknowledged = (delivery === 'pid' || delivery === 'hid' || delivery === 'ax') && !!(performed?.grounding || performed?.verification);
   if (candidate && latest && !step?.error && ((!candidate.bounds && !candidate.controlId && performed?.focused) ||
     (outsideEditingRow && !candidate.bounds && step?.outcome === 'worked' && performed?.grounding === 'coordinates' &&

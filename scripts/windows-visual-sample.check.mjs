@@ -12,6 +12,8 @@ const clients = [];
 let blocked;
 let stall = false;
 let wrongPid = false;
+let actReply = { outcome: 'worked' };
+let focused = false;
 let bounds = { x: 10, y: 10, w: 90, h: 60 };
 function spawnHelper(_exe, _args, options) {
   assert.equal(options.windowsHide, true);
@@ -27,9 +29,19 @@ function spawnHelper(_exe, _args, options) {
     const { id, cmd, args, protocolVersion } = JSON.parse(chunk);
     child.requests.push({ cmd, args });
     const root = { pid: wrongPid ? 51 : 50, windowId: 12, rootRef: '@w9', appName: 'Fixture',
-      title: 'Demo', kind: 'window', framePoints: { ...bounds }, scaleFactor: 1, isOnscreen: true };
-    const result = cmd === 'listRoots' ? [root] : cmd === 'act' ? { outcome: 'worked' } : {
-      lookId: 'sample', window: root, outline: { role: 'Window' },
+      title: 'Demo', kind: 'window', framePoints: { ...bounds }, scaleFactor: 1, isOnscreen: true, isFocused: focused };
+    if (cmd === 'act' && ['setText','keypress'].includes(args.action) && args.policy === 'background') {
+      const message = 'ref' in args.target ? 'The background UIA value write was accepted but did not take effect'
+        : 'Background policy blocks global Windows coordinate/raw input grounding';
+      written();
+      queueMicrotask(() => child.stdout.write(JSON.stringify({ id, ok: false, protocolVersion,
+        error: {code:'foreground_required',message} }) + '\n'));
+      return;
+    }
+    const result = cmd === 'listRoots' ? [root] : cmd === 'act' ? actReply : {
+      lookId: 'sample', window: root, outline: { role: 'Window', children: [
+        {role:'Edit',ref:'field',canSetValue:true,rect:{x:10,y:10,w:50,h:25}},
+      ] },
       image: { jpegBase64: 'Zg==', mimeType: 'image/png', width: bounds.w, height: bounds.h },
     };
     written();
@@ -50,6 +62,7 @@ try {
       export { windowsBackend } from './src/vendor/platform/windows/backend.ts';
       export { WindowsHelperClient, windowsHelper } from './src/vendor/platform/windows/helper.ts';
       export { executeFind, executeObserve, executeWaitFor, executeAct } from './src/vendor/bridge.ts';
+      export { withOverlayRun } from './src/overlayState.ts';
       export { render } from './src/tools.ts';
     ` },
     outfile: out, platform: 'node', bundle: true, format: 'esm',
@@ -68,7 +81,7 @@ try {
     } }],
   });
   assert.ok(intercepted, 'the mock transport must replace the native helper before executing the test');
-  const { windowsBackend, WindowsHelperClient, windowsHelper, executeFind, executeObserve, executeWaitFor, executeAct, render } = await import(pathToFileURL(out).href);
+  const { windowsBackend, WindowsHelperClient, windowsHelper, executeFind, executeObserve, executeWaitFor, executeAct, render, withOverlayRun } = await import(pathToFileURL(out).href);
   WindowsHelperClient.prototype.ensureInstalled = async () => {};
   const controller = new AbortController();
   const sample = () => windowsBackend.observe({
@@ -142,6 +155,53 @@ try {
   assert.equal(main.requests.at(-1).cmd, 'diagnostics');
   await executeAct('', { stateId: freshId, actions: [{action:'click',x:5,y:5}] }, undefined, undefined, ctx);
   assert.equal(main.requests.filter(req => req.cmd === 'act').length, 1);
+  const actions = () => main.requests.filter(req => req.cmd === 'act').map(req => req.args);
+  await withOverlayRun('set-text-win', async () => {
+    const start = actions().length;
+    const text = 'Synthetic';
+    actReply = {outcome:'unknown', performed:{grounding:'coordinates',delivery:'hid'}, evidence:{value:text,textInput:'sendInput'}};
+    const refState = await executeObserve('', {root:moved.details.root.ref,mode:'fused'}, undefined, undefined, ctx);
+    const ref = refState.details.outline.root.children[0].ref;
+    await assert.rejects(executeAct('', {stateId:refState.details.capture.stateId,actions:[{action:'setText',ref,text}]},
+      undefined, undefined, ctx), {code:'foreground_required'});
+    assert.deepEqual(actions().slice(start).map(a => [a.target.ref,a.policy]), [['field','background']]);
+    console.log('PASS Windows UIA accepted setText with a failed readback is never replayed in foreground.');
+    const pointState = await executeObserve('', {root:moved.details.root.ref,mode:'fused'}, undefined, undefined, ctx);
+    await executeAct('', {stateId:pointState.details.capture.stateId,actions:[{action:'setText',x:15,y:20,text}]},
+      undefined, undefined, ctx);
+    assert.deepEqual(actions().slice(start + 1).map(a => [a.target,a.policy,a.params.text]), [
+      [{x:15,y:20},'background',text], [{x:15,y:20},'foreground',text],
+    ]);
+    console.log('PASS Windows coordinate setText gets one foreground write after a pre-input policy refusal.');
+  });
+  await withOverlayRun('sequence-win', async () => {
+    const start = actions().length;
+    const state = await observe(moved.details.root.ref);
+    actReply = {outcome:'unknown',performed:{grounding:'coordinates',delivery:'hid',deltaSource:'snapshot'}};
+    await executeAct('', {stateId:state.details.capture.stateId,actions:[{action:'keypress',keys:['Return','Tab'],x:15,y:20}]},
+      undefined, undefined, ctx);
+    assert.deepEqual(actions().slice(start).map(a => a.policy), ['background','foreground']);
+    console.log('PASS Windows pre-input policy refusal still permits one foreground key sequence.');
+  });
+  await withOverlayRun('uncertain-win', async () => {
+    const start = actions().length;
+    focused = true;
+    const click = async x => {
+      const current = await observe(moved.details.root.ref);
+      return executeAct('', {stateId:current.details.capture.stateId,actions:[{action:'click',x,y:5}]}, undefined, undefined, ctx);
+    };
+    // input.rs click returns no inputDispatch field after the HID event pair.
+    actReply = {outcome:'unknown', performed:{delivery:'hid',grounding:'coordinates',deltaSource:'snapshot'}};
+    await click(15);
+    assert.equal(actions().at(-1).policy, 'foreground');
+    assert.equal(actions().at(-1).params.preserveFocus, true);
+    await assert.rejects(click(35), {code:'computer_use_recovery_exhausted'});
+    const next = await observe(moved.details.root.ref);
+    await assert.rejects(executeAct('', {stateId:next.details.capture.stateId,actions:[{action:'keypress',keys:['Return']}]},
+      undefined, undefined, ctx), {code:'computer_use_recovery_exhausted'});
+    assert.equal(actions().length, start + 1);
+    console.log('PASS simulated Windows uncertain dispatch cannot replay after a new observation.');
+  });
   windowsHelper.dispose();
   console.log('PASS Windows wait previews, moved-window geometry, fresh-state actions and eight cancelled private readers.');
 } finally {

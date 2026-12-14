@@ -1,5 +1,5 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
-import { clickReceipt, frameFingerprint, guardDraftSubmission, hasLiveDraft, hasUnconfirmedSubmitAt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
+import { clickReceipt, frameFingerprint, guardDraftSubmission, guardNativeRecovery, noteMissingFocus, hasLiveDraft, hasUnconfirmedSubmitAt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { windowsAppName, windowsSearchNames } from "../windowsApp.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
@@ -1287,9 +1287,10 @@ function guardNativeDraft(requests: PlatformActRequest[], send: () => Promise<He
 	const state = operationState();
 	const target = state.currentTarget;
 	const look = state.currentLook;
-	if (currentPlatformBackend.name !== "macos" || !target || target.bundleId === "com.google.Chrome" ||
-		!look || !exactObservedWindow(look, target) || requests.some(r => r.pid !== target.pid || r.expectedWindowId !== target.windowId)) return send();
-	return guardDraftSubmission(target, look, requests, send);
+	if (!target || !look || requests.some(r => r.pid !== target.pid)) return send();
+	const draft = currentPlatformBackend.name === "macos" && target.bundleId !== "com.google.Chrome" &&
+		exactObservedWindow(look, target) && requests.every(r => r.expectedWindowId === target.windowId);
+	return guardNativeRecovery(target, requests, draft ? () => guardDraftSubmission(target, look, requests, send) : send);
 }
 
 function sendNativeAction(request: PlatformActRequest, options: { signal?: AbortSignal; timeoutMs?: number }): Promise<HelperActResult> {
@@ -1481,6 +1482,7 @@ async function helperAct(
 	// Focus-following input can use the already focused window without raising it.
 	// Every other macOS HID action needs the recovery receipt handled above.
 	if (macos && action.usesCurrentFocus && (headless || !await targetHoldsFocus(target, signal))) {
+		if (!headless && !signal?.aborted) noteMissingFocus(target, look.lookId);
 		throw new Error("No keyboard input sent. The exact target window does not hold focus.");
 	}
 	if ((action.usesCurrentFocus || (!macos && (action.needsForeground || repeatedPress))) && !headless) {
@@ -1500,16 +1502,15 @@ async function helperAct(
 			if (!inCall) pressedInCall?.set(pressKey!, "accessibility");
 		}
 		if (pointer) result.outcome = backgroundPointerOutcome(result, target.pid);
-		if (!macos && !point && canRetryInForeground(action, result.outcome, headless)) {
+		// A static picture or an absent value change does not prove that no input was sent.
+		if (!macos && !point && result.performed?.inputDispatch === "none" && canRetryInForeground(action, result.outcome, headless)) {
 			const retry = pointer ? await wheelAction(target, action, signal) : action;
 			const foreground = checked(await sendNativeAction(helperActRequest(target, retry, "foreground"), { signal, timeoutMs }));
 			const trace = executionTraceFromAct(foreground, "foreground");
 			trace.backgroundFirst = true;
 			trace.escalatedToForeground = true;
-			trace.escalationReason = pointer ? "no_visible_change" : "side_effect_free_didnt";
-			trace.backgroundAttempt = pointer
-				? { outcome: "didnt", reason: "Background pointer input changed nothing in the window's screenshot; retried in the foreground." }
-				: { outcome: "didnt", reason: "Background input produced no observable value change; a foreground retry was safe." };
+			trace.escalationReason = "side_effect_free_didnt";
+			trace.backgroundAttempt = { outcome: "didnt", reason: "The helper confirmed that no background input was sent." };
 			return trace;
 		}
 		const trace = executionTraceFromAct(result, "background");
@@ -1533,7 +1534,8 @@ async function helperAct(
 		return trace;
 	} catch (error) {
 		const code = (error as Error & { code?: string })?.code;
-		if (code !== "foreground_required" || headless || macos) throw error;
+		// Windows rejects coordinate setText before input. A UIA ref may already have accepted the write.
+		if (code !== "foreground_required" || headless || macos || (action.action === "setText" && !("x" in action.target))) throw error;
 		const foreground = checked(await sendNativeAction(helperActRequest(target, action, "foreground"), { signal, timeoutMs }));
 		const trace = executionTraceFromAct(foreground, "foreground");
 		trace.backgroundFirst = true;
@@ -2848,6 +2850,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 	let checkedFrontmost: boolean | undefined;
 	if (currentPlatformBackend.name === "macos" && dispatchedActions.length === 1 && followsFocus(dispatchedActions[0])) {
 		checkedFrontmost = !headless && await targetHoldsFocus(target, signal);
+		if (!checkedFrontmost && !headless && !signal?.aborted) noteMissingFocus(target, look.lookId);
 		prepareUiAction(dispatchedActions[0], { currentFocus: false, frontmost: checkedFrontmost }, look, headless);
 	}
 	const noteBefore = state.currentNote;

@@ -2689,6 +2689,9 @@ final class Bridge {
 			if cachedIsLive {
 				resolved = cached
 			} else {
+				if wireProtocol == .committedWindowText && ["press", "click", "keypress", "setText"].contains(action) {
+					throw BridgeFailure(message: "No input sent. The control is gone. Observe the window once to locate it again.", code: "stale_control")
+				}
 				if wireProtocol == .committedWindowText && action == "typeText" {
 					throw BridgeFailure(message: "No text sent. The referenced control is stale. Observe the field again.", code: "stale_ref")
 				}
@@ -2821,15 +2824,15 @@ final class Bridge {
 		/// ⚠️命中测试的根**必须是目标 App**,不能用 systemWide:目标窗口在后台时,那个屏幕坐标上压着的
 		/// 是别人的窗口,systemWide 会把别人窗口里的控件返回给我们 —— 那一下就点到别的 App 上了。
 		/// 再加一道窗口子树校验:同一个 App 开多个窗口时,同样会点错窗口。
-		func press(_ element: AXUIElement) -> AXError {
+		func press(_ element: AXUIElement) throws -> Bool {
 			let wasActive = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
 			let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
 			if !wasActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
 				ForegroundActivity.shared.tookForeground(targetPid: pid, runId: overlay.runId)
 			}
-			return result
+			return try Self.pressAccepted(result)
 		}
-		func backgroundPressAtPoint(_ point: CGPoint) -> Bool {
+		func backgroundPressAtPoint(_ point: CGPoint) throws -> Bool {
 			guard action == "press" || action == "click" else { return false }
 			// 右键/中键/双击的语义 AXPress 表达不了,老实走物理事件。
 			guard (params["button"] as? String ?? "left") == "left",
@@ -2852,9 +2855,7 @@ final class Bridge {
 			let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXTextView", "AXSearchField", "AXComboBox", "AXEditableText", "AXSecureTextField"]
 			guard (!onDesktop || !hasAncestorRole(hit, role: "AXWebArea")), !textRoles.contains(hitRole) else { return false }
 			guard supportsAction(hit, action: kAXPressAction as CFString) else { return false }
-			let pressed = press(hit)
-			// AX may time out after the application consumed the action. Never duplicate it with a PID click.
-			guard pressed == .success || pressed == .cannotComplete else { return false }
+			guard try press(hit) else { return false }
 			performed["grounding"] = "hit_test"
 			performed["delivery"] = "ax"
 			performed["hitRole"] = hitRole
@@ -2868,6 +2869,7 @@ final class Bridge {
 		let recoveredWindow = optionalIntArg(request, "recoveredWindow")
 		func focusTargetForPhysicalInput() throws {
 			guard delivery == "hid", recoveredWindow == nil else { return }
+			try requireInputGap(delivery)
 			guard appWindowIds(pid: pid).contains(inputWindowId) else { throw BridgeFailure(message: "The window left the current Space before input.", code: "foreground_required") }
 			if let app = NSRunningApplication(processIdentifier: pid), !app.isActive {
 				ForegroundActivity.shared.physicalInput()
@@ -2919,7 +2921,7 @@ final class Bridge {
 			// 纯坐标点击先试后台 AX 按压。带 element 的路径不试:那边刚判过 AXPress 支不支持,
 			// 走到这里就是已经失败过一次,再试一遍只是重复同一个失败。
 			// 走物理事件(前台)的不试:要的就是一次真实点击 —— 它让系统把目标 App 拿到前面,后面的打字才进得去(keysFollow)。
-			if element == nil, delivery != "hid", backgroundPressAtPoint(point) { return }
+			if element == nil, delivery != "hid", try backgroundPressAtPoint(point) { return }
 			performed["grounding"] = "coordinates"
 			if delivery == "pid" { performed["verification"] = "caller_required" }
 			// PID pointer events carry the window number. Protocol 24 also binds background drag to its starting window.
@@ -2956,18 +2958,22 @@ final class Bridge {
 			case "press", "click":
 				let clickCount = max(1, min(3, (params["clickCount"] as? NSNumber)?.intValue ?? 1))
 				cue(.click(count: clickCount), at: point)
-				func verifyRecoveredClick() throws {
-					guard let recoveredWindow else { return }
+				func verifyClickTarget() throws {
+					guard delivery == "hid" else { return }
+					try requireUnlockedScreen()
+					if let element, frameForElement(element)?.contains(point) != true {
+						throw BridgeFailure(message: "The control moved or disappeared. Inspect the original window before continuing.", code: "stale_recovery")
+					}
 					let displays = displayAreas(), dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier
 					let front = topWindow(at: point, candidates: onScreenWindows(), helperPid: getpid(), displays: displays, dockPid: dock)
-					guard clientConnected(client), recoveredWindow == Int(record.windowId), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+					guard clientConnected(client), recoveredWindow == nil || recoveredWindow == Int(record.windowId), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
 						let focused = copyAttribute(AXUIElementCreateApplication(pid), attribute: kAXFocusedWindowAttribute as CFString).flatMap(asAXElement),
-						exactWindowID(focused) == record.windowId, front?.pid == pid, front?.id == record.windowId,
-						front?.frame == record.windowFrame else {
-						throw BridgeFailure(message: "The recovered window moved, lost focus, or is covered. No click sent. Stop the blocked step.", code: "stale_recovery")
+						exactWindowID(focused) == inputWindowId, front?.pid == pid, front?.id == inputWindowId,
+						record.parentWindowId != nil || front?.frame == record.windowFrame else {
+						throw BridgeFailure(message: "The window moved, lost focus, or is covered. Click sequence stopped. Check the original window before continuing.", code: "stale_recovery")
 					}
 				}
-				try postMouseClick(at: point, pid: pid, button: mouseButton(params["button"] as? String ?? "left"), clickCount: clickCount, delivery: delivery, window: window, beforeDown: recoveredWindow == nil ? nil : verifyRecoveredClick)
+				try postMouseClick(at: point, pid: pid, button: mouseButton(params["button"] as? String ?? "left"), clickCount: clickCount, delivery: delivery, window: window, beforeDown: delivery == "hid" ? verifyClickTarget : nil)
 			case "moveMouse":
 				cue(.move, at: point)
 				try postMouseMove(to: point, pid: pid, delivery: delivery, window: window)
@@ -2987,7 +2993,7 @@ final class Bridge {
 					return lookPoint(record: record, x: x, y: y)
 				}
 				cue(.drag(points: points), at: points.first ?? point)
-				try postMouseDrag(points: points, pid: pid, delivery: delivery, window: window)
+				try postMouseDrag(points: points, pid: pid, delivery: delivery, window: window, inputWindowId: inputWindowId)
 			default:
 				throw BridgeFailure(message: "Action \(action) cannot use coordinate grounding", code: "invalid_args")
 			}
@@ -3012,11 +3018,7 @@ final class Bridge {
 				}
 			} else if elementPressable(element) {
 				let cursorPoint = try? coordinatePoint()
-				var status = press(element)
-				if status != .success, let refreshed = refreshElement(), supportsAction(refreshed, action: kAXPressAction as CFString) {
-					status = press(refreshed)
-				}
-				if status == .success {
+				if try press(element) {
 					performed["grounding"] = "description"
 					performed["delivery"] = "ax"
 					if let cursorPoint { cue(.click(count: 1), at: cursorPoint, viaAx: true) }
@@ -3091,7 +3093,7 @@ final class Bridge {
 					selectionGrounding = "ax"
 					if !(accepted && settles(wholeValueSelected)) {
 						try requireKeyboardTarget()
-						try postKeyPress(keys: ["cmd", "a"], pid: pid, delivery: delivery, windowId: boundWindow)
+						try postKeyPress(keys: ["cmd", "a"], pid: pid, delivery: delivery, windowId: inputWindowId)
 						guard settles(wholeValueSelected) else {
 							throw BridgeFailure(message: "Nothing was typed. The field's existing text could not be selected for replacement. Observe the field again before editing it.", code: "keyboard_selection_changed")
 						}
@@ -3105,7 +3107,7 @@ final class Bridge {
 				if text.isEmpty {
 					// Clear with a single Delete on the selection. A Unicode event with an empty string types "a".
 					try requireKeyboardTarget()
-					try postKey("delete", flags: [], pid: pid, delivery: delivery, windowId: boundWindow)
+					try postKey("delete", flags: [], pid: pid, delivery: delivery, windowId: inputWindowId)
 					performed["textMethod"] = "delete-selection"
 				} else if let boundWindow {
 					// Checks the window and the field before every chunk; a failure after the first chunk is partial_text_input.
@@ -3117,7 +3119,7 @@ final class Bridge {
 					performed["textMethod"] = "window-unicode"
 				} else {
 					try requireKeyboardTarget()
-					try postAtomicUnicodeText(text, pid: pid, delivery: delivery)
+					try postAtomicUnicodeText(text, pid: pid, delivery: delivery, windowId: inputWindowId)
 					performed["textMethod"] = "atomic-unicode"
 				}
 				usleep(40_000)
@@ -3215,7 +3217,7 @@ final class Bridge {
 				}
 				try verifyTextScreenshot(record)
 			}
-			try postUnicodeText(text, pid: pid, delivery: delivery, windowId: keyWindow, literal: literal) {
+			try postUnicodeText(text, pid: pid, delivery: delivery, windowId: delivery == "hid" ? inputWindowId : keyWindow, literal: literal) {
 				guard self.clientConnected(client) else {
 					throw BridgeFailure(message: "Caller disconnected before text delivery.", code: "cancelled")
 				}
@@ -3256,10 +3258,13 @@ final class Bridge {
 			if delivery == "hid" && !preserveFocus { try focusTargetForPhysicalInput() }
 			if let scope = addressScope, let result = try chromeAddressKeys(keys, scope: scope, client: client) { return finish(result) }
 			do {
-				try postKeyPress(keys: keys, pid: pid, delivery: delivery, windowId: keyWindow)
-			} catch let failure as BridgeFailure where failure.code == "user_active" && keys.count == 1 &&
+				try postKeyPress(keys: keys, pid: pid, delivery: delivery, windowId: delivery == "hid" ? inputWindowId : keyWindow)
+			} catch let failure as BridgeFailure where ["user_active", "keyboard_window_changed", "foreground_unavailable"].contains(failure.code) && keys.count == 1 &&
 				["return", "enter"].contains(keys[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
-				// A single Return has one gap check before its key pair and none after.
+				// A single Return has no checks after its key pair.
+				if failure.code != "user_active" {
+					throw BridgeFailure(message: "No key sent. The target lost focus. Observe the original window once.", code: "focus_lost_before_key")
+				}
 				throw BridgeFailure(message: "No key sent. User activity paused foreground input. Observe again after the user stops.", code: "user_active_before_key")
 			}
 			performed["grounding"] = "coordinates"
@@ -4894,6 +4899,19 @@ final class Bridge {
 		optionalStringArg(request, "delivery") == "pid" ? "pid" : "hid"
 	}
 
+	// AX can return cannotComplete after the receiver has already acted. Only
+	// unsupported actions may fall back to coordinates, never ambiguous failures.
+	static func pressAccepted(_ status: AXError) throws -> Bool {
+		switch status {
+		case .success: return true
+		case .actionUnsupported: return false
+		case .invalidUIElement:
+			throw BridgeFailure(message: "The control disappeared. Observe the window again before acting.", code: "stale_control")
+		default:
+			throw BridgeFailure(message: "The application did not acknowledge the press. Check the recipient or original window. Do not repeat the action.", code: "press_delivery_uncertain")
+		}
+	}
+
 	private func requireInputGap(_ delivery: String, beforeKey: Bool = false) throws {
 		guard ForegroundInputGap.available(delivery: delivery) else {
 			if beforeKey {
@@ -4908,7 +4926,7 @@ final class Bridge {
 	/// (macOS 27 实测,scripts/pid-window.probe.mjs)。AppKit 认的是事件记录里的窗口号(字段 51,NSEvent 带窗口号
 	/// 造事件时写的就是它;公开的 91 / 92 填了不认)和另一份窗口内坐标(windowLocation,左上角原点),
 	/// 后者只能用未公开的 CGEventSetWindowLocation 写。⚠️顺序:改 location 会把 windowLocation 作废成 (-1,-1)。
-	private func postEvent(_ event: CGEvent, pid: Int32, delivery: String = "hid", window: PidWindow? = nil, activateTarget: Bool = true) {
+	private func postEvent(_ event: CGEvent, pid: Int32, delivery: String = "hid", window: PidWindow? = nil) {
 		// Pointer actions have no modifier argument. CGEvent(source: nil) otherwise copies the user's live
 		// modifiers, turning a plain click into e.g. Command-click even when sent to a background window.
 		if event.type != .keyDown && event.type != .keyUp && event.type != .flagsChanged { event.flags = [] }
@@ -4921,29 +4939,18 @@ final class Bridge {
 			return
 		}
 		ForegroundActivity.shared.physicalInput()
-		// Post as a real foreground HID event. AppKit views with mouseDown handlers
-		// can ignore pid-targeted CGEvents even though postToPid reports success.
-		// Keep the target app frontmost so the HID event is delivered to the intended
-		// window, then post at the session event tap.
-		if activateTarget, let app = NSRunningApplication(processIdentifier: pid), !app.isActive {
-			if #available(macOS 14.0, *) {
-				_ = app.activate()
-			} else {
-				_ = app.activate(options: [.activateIgnoringOtherApps])
-			}
-			usleep(20_000)
-		}
+		// Focus was checked by the caller. Never reactivate between a down and its paired up.
 		event.post(tap: .cghidEventTap)
 	}
 
-	private func postMouseMove(to point: CGPoint, pid: Int32, delivery: String = "hid", window: PidWindow? = nil, activateTarget: Bool = true) throws {
+	private func postMouseMove(to point: CGPoint, pid: Int32, delivery: String = "hid", window: PidWindow? = nil) throws {
 		if delivery == "hid" { physicalInputLock.lock(); ForegroundActivity.shared.enter() }
 		defer { if delivery == "hid" { ForegroundActivity.shared.leave(); physicalInputLock.unlock() } }
 		guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
 			throw BridgeFailure(message: "Failed to create mouse move event", code: "input_failed")
 		}
 		try requireInputGap(delivery)
-		postEvent(move, pid: pid, delivery: delivery, window: window, activateTarget: activateTarget)
+		postEvent(move, pid: pid, delivery: delivery, window: window)
 	}
 
 	private func mouseButton(_ name: String) -> CGMouseButton {
@@ -5009,7 +5016,7 @@ final class Bridge {
 		}
 		if moveBeforeDown {
 			try beforeDown?()
-			try postMouseMove(to: point, pid: pid, delivery: delivery, window: window, activateTarget: beforeDown == nil)
+			try postMouseMove(to: point, pid: pid, delivery: delivery, window: window)
 		}
 		for index in 1...max(1, clickCount) {
 			guard let down = CGEvent(mouseEventSource: nil, mouseType: mouseDownType(for: button), mouseCursorPosition: point, mouseButton: button),
@@ -5021,16 +5028,16 @@ final class Bridge {
 			up.setIntegerValueField(.mouseEventClickState, value: Int64(index))
 			try beforeDown?()
 			try requireInputGap(delivery)
-			postEvent(down, pid: pid, delivery: delivery, window: window, activateTarget: beforeDown == nil)
+			postEvent(down, pid: pid, delivery: delivery, window: window)
 			usleep(moveBeforeDown ? 12_000 : 30_000)
-			postEvent(up, pid: pid, delivery: delivery, window: window, activateTarget: beforeDown == nil)
+			postEvent(up, pid: pid, delivery: delivery, window: window)
 			if index < clickCount {
 				usleep(70_000)
 			}
 		}
 	}
 
-	private func postMouseDrag(points: [CGPoint], pid: Int32, delivery: String = "hid", window: PidWindow? = nil) throws {
+	private func postMouseDrag(points: [CGPoint], pid: Int32, delivery: String, window: PidWindow?, inputWindowId: UInt32) throws {
 		if delivery == "hid" { physicalInputLock.lock(); ForegroundActivity.shared.enter() }
 		defer { if delivery == "hid" { ForegroundActivity.shared.leave(); physicalInputLock.unlock() } }
 		guard points.count >= 2, let first = points.first else {
@@ -5042,26 +5049,27 @@ final class Bridge {
 		}
 		func checkDrag() throws {
 			guard delivery == "hid" else { return }
+			try verifyKeyboardWindow(pid: pid, windowId: inputWindowId)
 			try requireInputGap(delivery)
 			guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
 				throw BridgeFailure(message: "The target lost focus. Drag stopped. Observe the current state before continuing.", code: "user_active")
 			}
 		}
 		try checkDrag()
-		try postMouseMove(to: first, pid: pid, delivery: delivery, window: window, activateTarget: false)
+		try postMouseMove(to: first, pid: pid, delivery: delivery, window: window)
 		try DragSequence.run(points: points, check: checkDrag, down: {
-			postEvent(down, pid: pid, delivery: delivery, window: window, activateTarget: false)
+			postEvent(down, pid: pid, delivery: delivery, window: window)
 			usleep(12_000)
 		}, move: { point in
 			guard let drag = CGEvent(mouseEventSource: nil, mouseType: mouseDraggedType(for: .left), mouseCursorPosition: point, mouseButton: .left) else {
 				throw BridgeFailure(message: "Failed to create mouse drag event", code: "input_failed")
 			}
-			postEvent(drag, pid: pid, delivery: delivery, window: window, activateTarget: false)
+			postEvent(drag, pid: pid, delivery: delivery, window: window)
 			usleep(8_000)
 		}, release: { last, completed in
 			// During takeover, release where the pointer is now without pulling it back.
 			up.location = !completed && delivery == "hid" ? (CGEvent(source: nil)?.location ?? last) : last
-			postEvent(up, pid: pid, delivery: delivery, window: window, activateTarget: false)
+			postEvent(up, pid: pid, delivery: delivery, window: window)
 		})
 	}
 
@@ -5529,12 +5537,15 @@ final class Bridge {
 					throw BridgeFailure(message: "Keyboard event could not be bound to the requested window.", code: "keyboard_window_unavailable")
 				}
 			}
-			try verifyKeyboardWindow(pid: pid, windowId: windowId)
-			if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
 		}
+		if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
+		try verifyKeyboardWindow(pid: pid, windowId: windowId)
 		try requireInputGap(delivery)
-		postEvent(down, pid: pid, delivery: delivery, activateTarget: windowId == nil)
-		postEvent(up, pid: pid, delivery: delivery, activateTarget: windowId == nil)
+		if delivery == "hid" && NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+			throw BridgeFailure(message: "The foreground changed before the key. Check the intended window.", code: "foreground_unavailable")
+		}
+		postEvent(down, pid: pid, delivery: delivery)
+		postEvent(up, pid: pid, delivery: delivery)
 	}
 
 	private func postKeyPress(keys: [String], pid: Int32, delivery: String = "hid", windowId: UInt32? = nil) throws {
@@ -5646,11 +5657,11 @@ final class Bridge {
 		if literal { try validateLiteralText(text) }
 		for (index, scalar) in text.unicodeScalars.enumerated() {
 			let char = String(scalar)
-			if !literal, let stroke = physicalKeyStroke(for: char) {
-				try postKey(stroke.key, flags: stroke.flags, pid: pid, delivery: delivery, windowId: windowId)
-				continue
-			}
 			do {
+				if !literal, let stroke = physicalKeyStroke(for: char) {
+					try postKey(stroke.key, flags: stroke.flags, pid: pid, delivery: delivery, windowId: windowId)
+					continue
+				}
 				guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
 					let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
 				else {
@@ -5661,14 +5672,14 @@ final class Bridge {
 				if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
 				if literal { try verifyLiteral?() }
 				try postWindowKeyPair(down, up, pid: pid, delivery: delivery, windowId: windowId)
-			} catch where literal && index > 0 {
-				throw BridgeFailure(message: "Background typing stopped after part of the text was sent. Inspect the draft before editing further. Do not resend the whole text.", code: "partial_text_input")
+			} catch where index > 0 {
+				throw BridgeFailure(message: "Typing stopped after part of the text was sent. Inspect the draft before editing further. Do not resend the whole text.", code: "partial_text_input")
 			}
 			usleep(8_000)
 		}
 	}
 
-	private func postAtomicUnicodeText(_ text: String, pid: Int32, delivery: String = "hid") throws {
+	private func postAtomicUnicodeText(_ text: String, pid: Int32, delivery: String, windowId: UInt32) throws {
 		if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
 		if delivery == "hid" { physicalInputLock.lock(); ForegroundActivity.shared.enter() }
 		defer { if delivery == "hid" { ForegroundActivity.shared.leave(); physicalInputLock.unlock() } }
@@ -5677,10 +5688,7 @@ final class Bridge {
 		else { throw BridgeFailure(message: "Failed to create unicode text event", code: "input_failed") }
 		setUnicodeString(event: down, text: text)
 		setUnicodeString(event: up, text: text)
-		try requireInputGap(delivery)
-		postEvent(down, pid: pid, delivery: delivery)
-		usleep(8_000)
-		postEvent(up, pid: pid, delivery: delivery)
+		try postWindowKeyPair(down, up, pid: pid, delivery: delivery, windowId: windowId)
 	}
 
 	/// Prefer physical key codes for characters represented by the US layout.
