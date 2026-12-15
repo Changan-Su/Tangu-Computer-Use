@@ -12,6 +12,7 @@ internal static partial class Program
     private sealed record P1Sample(int? Counter, int? AgeMs, double CallMs, string Output);
     private sealed record P1Trial(string Desktop, string App, string Switch, string Method, bool Updates,
         int Fresh, double MedianCallMs, IReadOnlyList<P1Sample> Samples);
+    private sealed record WebViewStartup(string Desktop, string Switch, IReadOnlyList<string> Stages);
 
     private static int RunHiddenDesktopProbe(string fixtureDir, string electron, string wgc, string output)
     {
@@ -21,6 +22,7 @@ internal static partial class Program
         Directory.CreateDirectory(resultDir);
         var trials = new List<P1Trial>();
         var failures = new List<string>();
+        var webViewStartup = new List<WebViewStartup>();
         var scratch = Directory.CreateTempSubdirectory("tangu-p1-");
         IntPtr hidden = IntPtr.Zero;
         try
@@ -65,6 +67,7 @@ internal static partial class Program
             Hidden = desktop,
             Trials = trials,
             Failures = failures,
+            WebViewStartup = webViewStartup,
         }, new JsonSerializerOptions { WriteIndented = true }));
         return failures.Count == 0 ? 0 : 1;
 
@@ -135,6 +138,14 @@ internal static partial class Program
                     {
                         child.Kill(entireProcessTree: true);
                         if (!child.WaitForExit(5000)) throw new TimeoutException("Owned fixture did not terminate.");
+                    }
+                    if (app == "WebView2")
+                    {
+                        string path = WebViewStartupLog(profile);
+                        string[] stages = File.Exists(path) ? File.ReadAllLines(path) : [];
+                        webViewStartup.Add(new(name, option, stages));
+                        string summary = stages.Length == 0 ? "no startup markers" : string.Join("; ", stages);
+                        Console.WriteLine($"P1 {name}/WebView2/{option} startup: {summary}");
                     }
                 }
             }
