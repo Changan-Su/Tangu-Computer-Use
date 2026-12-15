@@ -36,7 +36,7 @@ internal static partial class Program
             return RunHiddenDesktopProbe(p1Dir, p1Electron, wgc, p1Output);
         if (args is ["p1-webview", var p1Html, var p1Profile, var p1Option])
         {
-            StartWebView(p1Html, p1Profile, p1Option == "default" ? null : p1Option);
+            StartWebView(p1Html, p1Profile, p1Option == "default" ? null : p1Option, WebViewStartupLog(p1Profile));
             return 0;
         }
         if (args is ["webview", var html, var profile])
@@ -166,8 +166,17 @@ internal static partial class Program
         return (Start(Environment.ProcessPath!, "webview", html, profile), "Tangu A0 WebView2", version);
     }
 
-    private static void StartWebView(string html, string profile, string? additionalArguments = null)
+    private static string WebViewStartupLog(string profile) => profile + ".startup.log";
+
+    private static void StartWebView(string html, string profile, string? additionalArguments = null, string? startupLog = null)
     {
+        var startup = Stopwatch.StartNew();
+        void Mark(string stage)
+        {
+            if (startupLog is not null) File.AppendAllLines(startupLog, [$"{startup.ElapsedMilliseconds}ms {stage}"]);
+        }
+
+        Mark("fixture started");
         using var window = new Form
         {
             Text = "Tangu A0 loading WebView2", StartPosition = FormStartPosition.Manual,
@@ -179,26 +188,38 @@ internal static partial class Program
         {
             try
             {
+                Mark("form shown");
                 var options = additionalArguments is null ? null : new CoreWebView2EnvironmentOptions(additionalArguments);
                 var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: profile, options: options);
+                Mark($"environment created ({environment.BrowserVersionString})");
                 await webview.EnsureCoreWebView2Async(environment);
+                Mark("controller initialized");
+                webview.NavigationStarting += (_, _) => Mark("navigation started");
                 webview.NavigationCompleted += (_, navigation) =>
                 {
-                    if (navigation.IsSuccess) window.Text = "Tangu A0 WebView2";
+                    if (navigation.IsSuccess)
+                    {
+                        Mark("navigation succeeded");
+                        window.Text = "Tangu A0 WebView2";
+                    }
                     else
                     {
+                        Mark($"navigation failed ({navigation.WebErrorStatus})");
                         Console.Error.WriteLine($"WebView2 navigation failed: {navigation.WebErrorStatus}");
                         window.Close();
                     }
                 };
+                Mark("assigning local fixture page");
                 webview.Source = new Uri(html);
             }
             catch (Exception error)
             {
+                Mark($"initialization failed ({error.GetType().Name}, 0x{error.HResult:X8})");
                 Console.Error.WriteLine(error);
                 window.Close();
             }
         };
+        Mark("entering form message loop");
         Application.Run(window);
     }
 
