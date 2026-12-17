@@ -1,0 +1,439 @@
+// Freefall for Computer Use. See LICENSE.freefall and README.md for provenance.
+if (!ctx.base || !window.tangu) return
+const t = (zh, en) => ctx.getLocale() === 'en' ? en : zh
+const live = ctx.base.view('live')
+const panel = document.createElement('section')
+panel.className = 'ff-controls'
+panel.dataset.cuPanel = 'freefall'
+panel.setAttribute('aria-label', 'Freefall')
+
+function make(parent, tag, text, cls) {
+  const node = document.createElement(tag)
+  if (cls) node.className = cls
+  if (text) node.textContent = text
+  parent.append(node)
+  return node
+}
+function button(parent, label, action) {
+  const node = make(parent, 'button', label)
+  node.type = 'button'
+  if (action) node.dataset.cuAction = action
+  return node
+}
+
+const header = make(panel, 'div', null, 'ff-row')
+make(header, 'strong', 'Freefall')
+const status = make(header, 'span')
+status.setAttribute('role', 'status')
+const shortcut = button(header, t('启用 ⌃⌥空格', 'Enable ⌃⌥Space'), 'talk')
+shortcut.hidden = !/Mac/.test(navigator.platform)
+shortcut.setAttribute('aria-pressed', 'false')
+const draft = make(panel, 'textarea')
+draft.dataset.cuDraft = ''
+draft.rows = 2
+draft.maxLength = 4000
+draft.placeholder = t('说出或输入想让电脑做的事…', 'Say or type what you want to do…')
+draft.setAttribute('aria-label', t('可编辑指令', 'Editable instruction'))
+const actions = make(panel, 'div', null, 'ff-row')
+const hold = button(actions, t('按住说话', 'Hold to talk'))
+hold.className = 'ff-hold'
+hold.title = t('按住鼠标或空格录音，最多 45 秒', 'Hold mouse or Space for up to 45 seconds')
+const preview = button(actions, t('预演', 'Preview'))
+const guide = button(actions, t('指导', 'Guide'))
+const session = button(actions, t('打开任务', 'Open task'), 'session')
+const run = button(actions, t('执行…', 'Run…'), 'task')
+const stop = button(actions, t('停止', 'Stop'), 'stop')
+const output = make(panel, 'div', null, 'ff-result')
+output.setAttribute('aria-live', 'polite')
+make(panel, 'small', t('语音识别可能使用云端。松开后可编辑，确认后才执行。', 'Speech recognition may use the cloud. Release to edit, then confirm to run.'))
+const marker = document.createElement('span')
+marker.className = 'ff-marker'
+marker.hidden = true
+marker.setAttribute('aria-hidden', 'true')
+const unstyle = ctx.base.style(`
+.ff-controls {display:flex;flex-direction:column;gap:8px;padding:12px 14px;border-bottom:1px solid var(--border);font-size:var(--ui-font-sm,13px);color:var(--text)}
+.ff-controls button[hidden],.ff-marker[hidden] {display:none!important}
+.ff-controls .ff-row {display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.ff-controls .ff-row span {color:var(--text-muted);font-size:var(--ui-font-xs,12px);flex:1;min-width:6em}
+.ff-controls textarea {box-sizing:border-box;width:100%;padding:8px 10px;resize:vertical;min-height:3em;max-height:8em;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);color:inherit;font:inherit;line-height:1.45;user-select:text}
+.ff-controls button {border:1px solid var(--border);padding:5px 10px;line-height:1.4;font:inherit;font-weight:500;border-radius:var(--radius-sm);color:inherit;background:transparent;cursor:pointer}
+.ff-controls button:hover {background:var(--overlay-light)}
+.ff-controls button:disabled {opacity:.46;cursor:default}
+.ff-controls button:focus-visible,.ff-controls textarea:focus {outline:2px solid var(--accent);outline-offset:1px}
+.ff-controls .ff-hold {touch-action:none;user-select:none}
+.ff-controls button[aria-pressed="true"] {color:var(--accent);border-color:var(--accent)}
+.ff-controls button[data-cu-action="task"] {margin-left:auto;color:var(--on-accent,white);background:var(--accent);border-color:var(--accent)}
+.ff-controls button[data-cu-action="stop"] {margin-left:auto;color:var(--danger);border-color:currentColor}
+.ff-controls small {color:var(--text-muted);font-size:var(--ui-font-xs,12px)}
+.ff-controls .ff-result {white-space:pre-wrap;word-break:break-word;user-select:text;max-height:10em;overflow:auto;line-height:1.55}
+.ff-controls .ff-result:empty {display:none}
+.ff-marker {position:absolute;transform:translate(-50%,-50%);width:20px;height:20px;border:3px solid var(--accent);border-radius:50%;box-shadow:0 0 0 2px var(--bg-card);pointer-events:none}
+`)
+const undo = live.insert('[data-cu-assist-slot]', panel, { id: 'freefall' })
+const unmark = live.insert('.cu-live-viewport', marker, { id: 'freefall-point', optional: true })
+ctx.registerCommand({
+  id: 'open-freefall', title: () => t('打开 Freefall 语音操控', 'Open Freefall Voice Control'),
+  keywords: 'dictation talk 语音 电脑操作 freefall',
+  run: () => ctx.app.openLink('forsion://open?view=plugin:' + encodeURIComponent(ctx.base.id) + ':live'),
+})
+
+let disposed = false
+let recording, planning, task, armed = false, arming = false
+let markTimer, markObserver
+function render() {
+  const busy = !!(recording || planning || task)
+  if (!disposed && panel.isConnected && (busy || armed || arming || draft.value || output.textContent)) {
+    observer.observe(document.documentElement, { childList: true, subtree: true })
+  } else observer.disconnect()
+  const empty = !draft.value.trim()
+  hold.disabled = !!(arming || planning || task || recording?.released)
+  hold.setAttribute('aria-pressed', String(!!recording && !recording.released))
+  shortcut.setAttribute('aria-pressed', String(armed))
+  shortcut.disabled = arming || (!armed && busy)
+  shortcut.textContent = armed ? t('关闭 ⌃⌥空格', 'Disable ⌃⌥Space') : t('启用 ⌃⌥空格', 'Enable ⌃⌥Space')
+  draft.readOnly = busy
+  preview.disabled = guide.disabled = run.disabled = empty || busy
+  run.hidden = busy
+  stop.hidden = !busy
+  session.hidden = !['running','waiting'].includes(task)
+  status.textContent = recording ? recording.released ? t('转写中…','Transcribing…') : recording.stream ? t('正在录音…','Recording…') : t('等待麦克风…','Waiting for microphone…')
+    : planning ? t('生成中…', 'Thinking…') : task === 'waiting' ? t('请打开任务处理请求','Open task to respond')
+    : task === 'pending' ? t('等待确认','Awaiting confirmation') : task ? t('执行中…','Running…')
+    : armed ? t('按住 ⌃⌥空格说话','Hold ⌃⌥Space to talk') : t('就绪','Ready')
+}
+function hideMark() {
+  clearTimeout(markTimer)
+  markObserver?.disconnect()
+  markObserver = null
+  marker.hidden = true
+}
+function clearResult() {
+  hideMark()
+  output.textContent = ''
+}
+draft.oninput = () => { clearResult(); render() }
+
+// Freefall v1 frame-pixel grammar. The preview layer never posts native input.
+function previewLine(line) {
+  const match = /^(move|double|click|point)\s+(\d{1,6})\s+(\d{1,6})(.*)$/i.exec(line)
+  if (!match) return false
+  const verb = match[1].toLowerCase()
+  const tail = match[4].trim()
+  if (tail && !(verb === 'click' && /^(left|right|middle)( x[1-3])?$|^x[1-3]$/.test(tail))
+      && !(verb === 'point' && /^"[^"]*"$/.test(tail))) return false
+  const x = Number(match[2]), y = Number(match[3])
+  const name = { move: t('移动','Move'), double: t('双击','Double-click'), click: t('点按','Click'), point: t('指向','Point') }[verb]
+  output.textContent = t('仅预演 · ', 'Preview only · ') + name + ' (' + x + ', ' + y + ')' + (tail ? ' ' + tail : '')
+  const image = marker.parentElement?.closest('.cu-live-viewport')?.querySelector('img')
+  const box = image?.getBoundingClientRect()
+  if (!box?.width || !image.complete || !image.naturalWidth || !panel.closest('.cu-live')?.contains(image)) {
+    output.textContent += t(' · 暂无实时画面', ' · No live frame')
+  } else if (x >= image.naturalWidth || y >= image.naturalHeight) {
+    output.textContent += t(' · 坐标超出画面', ' · Outside this frame')
+  } else {
+    // Showing the result changes the stage height. Follow the base's layout,
+    // zoom and pan transforms until this short-lived point disappears.
+    const frame = image.parentElement
+    function locate() {
+      if (!frame.contains(image) || !frame.contains(marker)) return hideMark()
+      const rect = image.getBoundingClientRect()
+      const viewport = frame.getBoundingClientRect()
+      if (!viewport.width || !viewport.height || !image.naturalWidth || !image.naturalHeight) return hideMark()
+      marker.style.left = (100 * (rect.left - viewport.left + x * rect.width / image.naturalWidth) / viewport.width) + '%'
+      marker.style.top = (100 * (rect.top - viewport.top + y * rect.height / image.naturalHeight) / viewport.height) + '%'
+      marker.hidden = false
+    }
+    markObserver = new MutationObserver(locate)
+    for (const node of [frame, image]) markObserver.observe(node, { attributes: true, attributeFilter: ['style'] })
+    markTimer = setTimeout(hideMark, 3000)
+    locate()
+  }
+  return true
+}
+async function plan(explain) {
+  if (planning || recording || task) return
+  clearResult()
+  const text = draft.value.trim()
+  if (!text || previewLine(text)) return
+  const job = planning = new AbortController()
+  render()
+  try {
+    const prompt = (explain ? 'Give the user short, numbered instructions to do this manually.'
+      : 'Preview the likely steps and flag any effects that need confirmation. Be concise.') +
+      ' This is an advisory, text-only response. No tools or screenshot are available. Never claim to have taken action. Reply in ' + t('Chinese.', 'English.')
+    const result = await ctx.tangu.complete({ selection: text, prompt, signal: job.signal })
+    if (planning === job) output.textContent = t('仅文字建议 · 未操作电脑\n', 'Text only · No actions taken\n') + result.text
+  } catch {
+    if (planning === job) output.textContent = t('未能生成建议，请检查文本模型。', 'Check your text model and try again.')
+  } finally {
+    if (planning === job) { planning = null; render() }
+  }
+}
+preview.onclick = () => plan(false)
+guide.onclick = () => plan(true)
+
+// The desktop ASR slot can be streaming-only. Fall back to WAV only before a
+// stream accepts audio. A partial transcript is never a runnable instruction.
+function wav(packets) {
+  const size = packets.reduce((n, packet) => n + packet.byteLength, 0)
+  const bytes = new Uint8Array(44 + size)
+  const header = new DataView(bytes.buffer)
+  const tag = (offset, value) => bytes.set(new TextEncoder().encode(value), offset)
+  tag(0, 'RIFF')
+  header.setUint32(4, size + 36, true)
+  tag(8, 'WAVEfmt ')
+  header.setUint32(16, 16, true)
+  header.setUint16(20, 1, true)
+  header.setUint16(22, 1, true)
+  header.setUint32(24, 16000, true)
+  header.setUint32(28, 32000, true)
+  header.setUint16(32, 2, true)
+  header.setUint16(34, 16, true)
+  tag(36, 'data')
+  header.setUint32(40, size, true)
+  let offset = 44
+  for (const packet of packets) { bytes.set(new Uint8Array(packet), offset); offset += packet.byteLength }
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+  return btoa(binary)
+}
+const speechError = t('未能转写。请检查语音模型，或直接输入。', 'Transcription failed. Check the speech model or type instead.')
+function stopTracks(rec) {
+  clearTimeout(rec.limit)
+  clearTimeout(rec.keyTimer)
+  if (rec.node) { rec.node.onaudioprocess = null; rec.node.disconnect() }
+  rec.source?.disconnect()
+  rec.stream?.getTracks().forEach(track => { track.onended = null; track.stop() })
+  rec.audio?.close().catch(() => {})
+  rec.audio = rec.node = rec.source = rec.stream = null
+}
+function discard(rec, message = '') {
+  if (recording !== rec) return
+  recording = null
+  stopTracks(rec)
+  clearTimeout(rec.timer)
+  rec.packets.length = 0
+  try { rec.connection?.close() } catch {}
+  output.textContent = message
+  render()
+}
+function accept(rec, value) {
+  if (recording !== rec || !rec.released || !panel.isConnected || disposed) return
+  const text = String(value || '').trim()
+  if (!text) return discard(rec, t('没有识别到语音。', 'No speech detected.'))
+  const prefix = rec.app ? rec.app + ' · ' : ''
+  const next = [draft.value.trim(), prefix + text].filter(Boolean).join('\n')
+  discard(rec)
+  if (next.length > draft.maxLength) {
+    output.textContent = t('超出 4000 字限制，请手动合并。\n', 'Over 4,000 characters. Edit manually.\n') + text
+    return
+  }
+  draft.value = next
+  render()
+}
+async function batch(rec) {
+  if (!rec.packets.length) return discard(rec, t('请按住说完再松开。', 'Hold while speaking, then release.'))
+  try {
+    const audioBase64 = wav(rec.packets)
+    rec.packets.length = 0
+    const text = await window.tangu.transcribeAudio({ audioBase64, mime: 'audio/wav', dictation: true })
+    accept(rec, text)
+  } catch { discard(rec, speechError) }
+}
+function recoverTranscript(rec) {
+  if (recording !== rec) return
+  const text = [...rec.items.values()].filter(item => item.done && item.text).map(item => item.text).join(' ')
+  if (!text) return discard(rec, speechError)
+  rec.released = true
+  accept(rec, text)
+  output.textContent = t('转写中断，仅保留已识别的完整句子。执行前请核对。', 'Transcription interrupted. Only completed phrases were kept. Check before running.') + '\n' + output.textContent
+}
+function streamFailed(rec) {
+  if (recording !== rec || rec.batch) return
+  if (rec.sent || rec.supported || rec.items.size) return recoverTranscript(rec)
+  rec.batch = true
+  try { rec.connection?.close() } catch {}
+  rec.connection = null
+  if (rec.released) void batch(rec)
+}
+function send(rec, packet) {
+  rec.sent = true
+  rec.connection.write(packet)
+}
+function receive(rec, event) {
+  if (recording !== rec || rec.batch) return
+  try {
+    if (event.type === 'closed') return streamFailed(rec)
+    if (event.type === 'supported') { rec.supported = true; return }
+    const m = JSON.parse(event.data)
+    if (m.type === 'dictation.supported') rec.supported = true
+    if (m.type === 'session.updated' && !rec.ready) {
+      rec.ready = true
+      for (const packet of rec.packets) send(rec, packet)
+      rec.packets.length = 0
+      if (rec.released) rec.connection.finish()
+    } else if (m.type === 'session.finished' && rec.released) {
+      const final = [...rec.items.values()].filter(item => item.done).map(item => item.text)
+      accept(rec, final.join(' '))
+    } else if (m.type === 'error' || m.type === 'conversation.item.input_audio_transcription.failed') {
+      streamFailed(rec)
+    } else if (m.item_id && !rec.items.get(m.item_id)?.done) {
+      if (m.type === 'input_audio_buffer.committed' && !rec.items.has(m.item_id)) rec.items.set(m.item_id, { text: '' })
+      if (m.type === 'conversation.item.input_audio_transcription.completed') rec.items.set(m.item_id, { text: m.transcript, done: true })
+      if (m.type === 'conversation.item.input_audio_transcription.text') rec.items.set(m.item_id, { text: (m.text || '') + (m.stash || '') })
+      output.textContent = [...rec.items.values()].map(item => item.text).join(' ')
+    }
+  } catch { streamFailed(rec) }
+}
+// If the key-up message is lost, stop recording even if the request is stalled.
+function keyHeartbeat(rec) {
+  rec.lastKeyAt = Date.now()
+  clearTimeout(rec.keyTimer)
+  rec.keyTimer = setTimeout(() => discard(rec, t('快捷键连接中断。', 'Shortcut connection interrupted.')), 2200)
+}
+function release(source) {
+  const rec = recording
+  if (!rec || rec.sourceId !== source || rec.released) return
+  if (!rec.node) return discard(rec)
+  rec.released = true
+  stopTracks(rec)
+  render()
+  rec.timer = setTimeout(() => recoverTranscript(rec), 30000)
+  if (rec.batch) void batch(rec)
+  else if (rec.ready) {
+    try { rec.connection.finish() } catch { streamFailed(rec) }
+  }
+}
+// The desktop stream is exclusive per window. Leave an existing composer
+// dictation alone, including when it starts during the OS permission prompt.
+const dictating = () => !!document.querySelector('.t2c-voicebar, .t2c-mic-control.recording')
+const micBusy = t('请先结束 Tangu 听写。', 'Finish Tangu dictation first.')
+async function capture(sourceId, app = '') {
+  if (recording || planning || task || arming || !panel.isConnected || disposed) return
+  clearResult()
+  if (dictating()) { output.textContent = micBusy; return }
+  const rec = recording = { sourceId, app, items: new Map(), packets: [] }
+  render()
+  if (sourceId === 'talk') keyHeartbeat(rec)
+  rec.limit = setTimeout(() => release(sourceId), 45000)
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    if (recording !== rec || !panel.isConnected) { stream.getTracks().forEach(track => track.stop()); return }
+    rec.stream = stream
+    if (dictating()) return discard(rec, micBusy)
+    for (const track of stream.getAudioTracks()) {
+      track.onended = () => { if (recording === rec && !rec.released) recoverTranscript(rec) }
+    }
+    const audio = rec.audio = new AudioContext({ sampleRate: 16000 })
+    if (audio.sampleRate !== 16000) throw Error()
+    const input = rec.source = audio.createMediaStreamSource(stream)
+    const node = rec.node = audio.createScriptProcessor(1024, 1, 1)
+    try {
+      rec.connection = window.tangu.openVoiceInput?.(undefined, event => queueMicrotask(() => receive(rec, event)))
+    } catch {}
+    rec.batch = !rec.connection
+    node.onaudioprocess = ({ inputBuffer }) => {
+      if (rec !== recording || rec.released) return
+      if (rec.sourceId === 'talk' && Date.now() - rec.lastKeyAt > 2200) return discard(rec)
+      const samples = inputBuffer.getChannelData(0)
+      const pcm = new Int16Array(samples.length)
+      for (let i = 0; i < samples.length; i++) pcm[i] = Math.max(-32768, Math.min(32767, Math.round(samples[i] * 32767)))
+      if (rec.ready) {
+        try { send(rec, pcm.buffer) } catch { streamFailed(rec) }
+      } else if (rec.packets.length < 720) rec.packets.push(pcm.buffer)
+      else discard(rec, speechError)
+    }
+    input.connect(node)
+    node.connect(audio.destination)
+    render()
+    await audio.resume()
+  } catch { discard(rec, t('无法录音，请检查麦克风权限或直接输入。', 'Check microphone access or type instead.')) }
+}
+hold.onpointerdown = e => {
+  if (!e.isTrusted || e.button !== 0 || !e.isPrimary) return
+  hold.setPointerCapture(e.pointerId)
+  void capture(e.pointerId)
+}
+hold.onpointerup = e => release(e.pointerId)
+hold.onpointercancel = hold.onlostpointercapture = e => {
+  if (recording?.sourceId === e.pointerId && !recording.released) discard(recording)
+}
+hold.onkeydown = e => {
+  if (e.code === 'Space' && e.isTrusted && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    e.preventDefault()
+    if (!e.repeat) void capture('space')
+  }
+}
+hold.onkeyup = e => { if (e.code === 'Space') { e.preventDefault(); release('space') } }
+hold.onblur = () => { if (recording?.sourceId === 'space' && !recording.released) discard(recording) }
+function blur() {
+  if (recording && !recording.released && recording.sourceId !== 'talk') discard(recording)
+}
+function cancelLocal() {
+  if (recording) discard(recording)
+  if (planning) { planning.abort(); planning = null }
+  clearResult()
+  render()
+}
+stop.onclick = () => { if (!task) cancelLocal() }
+panel.onkeydown = e => { if (e.key === 'Escape' && !task) cancelLocal() }
+
+// Arm only in response to an explicit click followed by the base's confirmation.
+let requested = false
+shortcut.onclick = e => { if (e.isTrusted) requested = !armed }
+panel.addEventListener('cu-assist', e => {
+  if (disposed) return
+  const { kind, state, app, summary } = e.detail
+  if (kind === 'talk') {
+    if (state === 'heartbeat') {
+      if (recording?.sourceId === 'talk' && !recording.released) keyHeartbeat(recording)
+      return
+    }
+    if (state === 'down') { if (armed && requested) void capture('talk', app); return }
+    if (state === 'up') { release('talk'); return }
+    arming = state === 'pending' || state === 'closing'
+    armed = requested && state === 'ready'
+    if (!armed && state !== 'pending') {
+      requested = false
+      if (recording?.sourceId === 'talk') discard(recording)
+    }
+    if (state === 'failed' || state === 'unconfirmed') output.textContent = t('快捷键不可用，请用按住说话。', 'Shortcut unavailable. Use Hold to talk.')
+  } else {
+    if (state === 'session-error') {
+      output.textContent = t('无法打开任务。', 'Could not open task.')
+      return
+    }
+    if (!task && state === 'pending') clearResult()
+    task = ['pending', 'running', 'waiting'].includes(state) ? state : null
+    if (state === 'done') output.textContent = summary || t('已完成。','Completed.')
+    if (state === 'model') output.textContent = t('请先在 Tangu 选择模型。', 'Select a model in Tangu first.')
+    if (state === 'failed') output.textContent = t('执行中断，请检查本机引擎与任务状态。', 'Interrupted. Check the local engine and task status.')
+    if (state === 'unconfirmed') output.textContent = t('未能确认停止，请检查 Tangu 任务。', 'Stop unconfirmed. Check the Tangu task.')
+  }
+  render()
+})
+function reset() {
+  requested = armed = arming = false
+  task = null
+  cancelLocal()
+  draft.value = ''
+  render()
+}
+// Observe only during an interaction. The host reattaches the same node on redraw.
+const observer = new MutationObserver(() => {
+  if (!panel.isConnected) reset()
+  else if (recording && !recording.batch && dictating()) recoverTranscript(recording)
+})
+window.addEventListener('blur', blur)
+window.addEventListener('pagehide', reset)
+render()
+return () => {
+  disposed = true
+  observer.disconnect()
+  window.removeEventListener('blur', blur)
+  window.removeEventListener('pagehide', reset)
+  reset()
+  undo()
+  unmark()
+  unstyle()
+}

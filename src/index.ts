@@ -12,6 +12,7 @@ import { cliMain } from './setup.ts';
 import { shutdownComputerUseSession } from './vendor/bridge.ts';
 import { stopJevRuns } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
+import { guardAssistTools, installAssist } from './assist.ts';
 import { registerOverlayRoutes } from './overlayRoutes.ts';
 
 // helper 惰性启动后常驻;进程退出时收口(无 pi 的 session_shutdown 钩子)。
@@ -21,6 +22,8 @@ import { registerOverlayRoutes } from './overlayRoutes.ts';
 // 同 id 升级 import 的是新一代模块,自带一个 stop:各代只摘自己的,互不干扰。
 const EXIT_EVENTS = ['exit', 'SIGTERM', 'SIGINT'] as const;
 const stop = (): void => { stopJevRuns(); void shutdownComputerUseSession(); };
+
+let disposeAssist: ReturnType<typeof installAssist> | undefined;
 
 const plugin: TanguPlugin = {
   activate(ctx) {
@@ -33,7 +36,7 @@ const plugin: TanguPlugin = {
       defaultEnabled: false,
       scopes: ['global'],
       settings: SETTINGS,
-      toolProvider: buildToolProvider(ctx.sdk.pluginStore, ctx.sdk.validateBrowserUrl),
+      toolProvider: guardAssistTools(buildToolProvider(ctx.sdk.pluginStore, ctx.sdk.validateBrowserUrl)),
       promptSection: ({ execMode }) =>
         execMode === 'host'
           ? [
@@ -63,6 +66,8 @@ const plugin: TanguPlugin = {
 
     // 叠层配色 / 一轮结束的两条路由(插件视图调;老引擎没有 registerScopedRoutes → 不挂,helper 用缺省柔蓝)。
     registerOverlayRoutes(ctx);
+    void disposeAssist?.();
+    disposeAssist = installAssist(ctx);
 
     // CLI 子命令(老宿主无 registerCommand → 守卫降级):tangu computer-use setup/doctor/stop
     if (typeof ctx.registerCommand === 'function') {
@@ -80,8 +85,10 @@ const plugin: TanguPlugin = {
   async deactivate() {
     // 只摘本模块自己的 stop(新一代模块与宿主的监听不动),helper 照旧收口。
     for (const ev of EXIT_EVENTS) process.off(ev, stop);
+    const pending = disposeAssist?.();
+    disposeAssist = undefined;
     stopJevRuns();
-    await shutdownComputerUseSession();
+    await Promise.all([pending, shutdownComputerUseSession()]);
   },
 };
 

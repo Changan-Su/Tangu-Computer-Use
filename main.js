@@ -1315,6 +1315,127 @@ function noteFrame(frame) {
   if (count !== null) { lastCount = count; lastCountRun = runId }
 }
 
+// Optional add-on controls for the main live view. The owner of a button gets
+// status events only. No engine handles, scoped request function or run IDs
+// are exported to add-ons. Losing the inserted node releases both leases.
+function mountAssist(root, stage, doc) {
+  const win = doc.defaultView
+  if (!isMainWindow(doc) || !win?.MutationObserver || !root.insertBefore || !ctx.tangu?.request) return
+  const slot = doc.createElement('div')
+  slot.dataset.cuAssistSlot = ''
+  slot.style.cssText = 'flex:0 1 auto;min-height:0;max-height:60%;overflow:auto'
+  root.insertBefore(slot, stage)
+  const message = (zh, en) => ctx.getLocale?.() === 'en' ? en : zh
+  const leases = new Map()
+  const present = panel => slot.isConnected && slot.contains(panel)
+  const current = lease => leases.get(lease.kind) === lease && present(lease.panel)
+  function report(panel, kind, state, detail = {}) {
+    panel.dispatchEvent(new win.CustomEvent('cu-assist', { detail: { kind, state, ...detail } }))
+  }
+  async function post(body) {
+    const response = await ctx.tangu.request(ENGINE_ID, '/assist', { method: 'POST', body })
+    if (!response || response.error) throw Error(response?.error || 'unavailable')
+    return response
+  }
+  async function close(lease, state = 'idle', detail, finished = false) {
+    const { kind, panel } = lease
+    if (leases.get(kind) !== lease || lease.closing) return
+    lease.closing = true
+    win.clearTimeout(lease.timer)
+    win.clearTimeout(lease.keyTimer)
+    if (kind === 'talk') report(panel, kind, 'closing')
+    try {
+      // If open has not yet returned, begin() will close the late lease.
+      if (lease.id && !finished) await post({ op: 'close', id: lease.id })
+    } catch { state = 'unconfirmed' }
+    leases.delete(kind)
+    report(panel, kind, state, detail)
+  }
+  async function poll(lease) {
+    if (!current(lease) || lease.closing) return
+    const { id, panel, kind } = lease
+    try {
+      const r = await post({ op: 'poll', id })
+      if (!current(lease) || lease.closing) return
+      if (kind === 'talk') {
+        if (lease.ready) report(panel, kind, 'heartbeat')
+        for (const event of r.events) {
+          if (event.type === 'ready') { lease.ready = true; win.clearTimeout(lease.keyTimer) }
+          if (Math.abs(Date.now() - event.at) > 1500) return close(lease, 'failed')
+          report(panel, kind, event.type, { app: event.app })
+        }
+      } else if (r.finished) {
+        return close(lease, r.state === 'done' ? 'done' : 'failed', { summary: r.summary }, true)
+      } else {
+        report(panel, kind, r.waiting ? 'waiting' : 'running')
+      }
+      lease.timer = win.setTimeout(() => poll(lease), kind === 'talk' ? 100 : 1200)
+    } catch { void close(lease, 'failed') }
+  }
+  async function begin(panel, kind) {
+    const lease = { panel, kind }
+    leases.set(kind, lease)
+    report(panel, kind, 'pending')
+    try {
+      const draft = panel.querySelector('[data-cu-draft]')
+      const text = draft?.value?.trim()
+      const model = ctx.tangu.activeModel?.()?.id
+      const task = kind === 'task'
+      if (task && (!text || text.length > 4000 || !model)) return close(lease, model ? 'failed' : 'model')
+      const approved = await ctx.ui.confirm({
+        title: task ? message('用 Tangu 执行这条指令？', 'Run this task with Tangu?')
+          : message('启用全局按住说话？', 'Enable global push to talk?'),
+        body: task ? message('可操作电脑和使用其他工具。停用电脑操作插件前请先停止任务，否则任务可能继续。模型 ', 'Regular permissions apply, including desktop and other tools. Stop the task before disabling Computer Use or it may continue. Model ') + model + '\n\n' + text
+          : message('保持此视图打开。在任意应用按住 ⌃⌥空格时会读取应用名称并录音，语音识别可能使用云端服务。松开后可编辑。', 'While this view is open, hold ⌃⌥Space in any app to capture its name and record. Speech recognition may use a cloud service. Release to edit.'),
+        ok: task ? message('执行', 'Run') : message('启用', 'Enable'), danger: true,
+      })
+      if (!approved || !current(lease) || lease.closing || (task && draft.value.trim() !== text)) return close(lease)
+      const { id } = await post({ op: 'open', kind })
+      if (!current(lease) || lease.closing) return post({ op: 'close', id }).catch(() => {})
+      lease.id = id
+      if (!task) lease.keyTimer = win.setTimeout(() => close(lease, 'failed'), 5000)
+      if (task) {
+        const { session } = await post({ op: 'start', id, text, model })
+        if (!current(lease) || lease.closing) return
+        lease.session = session
+        report(panel, kind, 'running')
+      }
+      void poll(lease)
+    } catch { void close(lease, 'failed') }
+  }
+  function click(e) {
+    const button = e.target.closest?.('button[data-cu-action]')
+    const panel = button?.closest('[data-cu-panel]')
+    if (!e.isTrusted || !panel || button.disabled || !present(panel)) return
+    const action = button.dataset.cuAction
+    const kind = action === 'talk' ? 'talk' : 'task'
+    const lease = leases.get(kind)
+    if (lease && lease.panel !== panel) return
+    if (action === 'session' && lease?.session) {
+      Promise.resolve(ctx.tangu.openSession?.(lease.session)).catch(() => report(panel, kind, 'session-error'))
+    } else if (action === 'stop' || (action === 'talk' && lease)) {
+      if (lease) void close(lease)
+    } else if (!lease && (action === 'task' || action === 'talk')) {
+      void begin(panel, kind)
+    }
+  }
+  function releaseAll() {
+    for (const lease of leases.values()) void close(lease)
+  }
+  const observer = new win.MutationObserver(() => {
+    for (const lease of leases.values()) if (!present(lease.panel)) void close(lease)
+  })
+  observer.observe(slot, { childList: true, subtree: true })
+  slot.addEventListener('click', click)
+  win.addEventListener('pagehide', releaseAll)
+  return () => {
+    observer.disconnect()
+    slot.removeEventListener('click', click)
+    win.removeEventListener('pagehide', releaseAll)
+    releaseAll()
+  }
+}
+
 ctx.registerView({
   id: VIEW_ID,
   // Agent Desk 卡片标题也用它(插件第一次动手时自己摆上 Desk,不带名字)。
@@ -1387,6 +1508,7 @@ ctx.registerView({
     // 悬浮窗的高度随内容(宿主量根节点的高):画面放在上面,高度由宽 × 窗口比例算出来;说明一行在下面。
     if (inPip) { stage.style.height = `${PIP_STAGE_DEFAULT}px`; root.append(stage, head) } else root.append(head, stage)
     el.appendChild(root)
+    const disposeAssist = !inPip && mountAssist(root, stage, doc)
 
     // 画布:宽高比跟着被操控窗口走(见 CSS 里的 --cu-ar)。缩放/平移的取景框就是它,不是整个舞台。
     const viewport = doc.createElement('div')
@@ -1938,6 +2060,7 @@ ctx.registerView({
     void tick()
 
     return () => {
+      if (disposeAssist) disposeAssist()
       stopped = true
       if (timer) clearTimeout(timer)
       if (observer) observer.disconnect()

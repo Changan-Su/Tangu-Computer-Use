@@ -32,8 +32,14 @@ export function bundledMacosApp(root, arch = process.arch) {
     const dir = path.join(root, 'prebuilt/macos', candidate);
     const archive = path.join(dir, `${appName}.zip`);
     if (!existsSync(archive)) continue;
-    const metadata = JSON.parse(readFileSync(path.join(dir, `${appName}.json`), 'utf8'));
-    const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+    const raw = readFileSync(path.join(dir, `${appName}.json`), 'utf8');
+    const metadata = JSON.parse(raw);
+    const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+    // Private previews can reuse an unchanged signed bridge. Pin the entire
+    // upstream manifest as well as checking the archive, sealed app and team.
+    const pin = pkg.private === true && pkg.previewMacosHelper;
+    const version = pin ? pin.version : pkg.version;
+    if (pin && pin.manifests?.[candidate] !== sha256(raw)) throw new Error('Preview helper metadata is invalid.');
     if (metadata.bundleId !== bundleId || metadata.version !== version || !/^[a-f0-9]{64}$/.test(metadata.archiveSha256)
       || sealedFiles.some(file => !/^[a-f0-9]{64}$/.test(metadata.files?.[file]))) {
       throw new Error('The bundled Computer Use helper metadata is invalid. Reinstall or rebuild the plugin.');

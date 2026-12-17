@@ -46,7 +46,7 @@ trap cleanup EXIT
 rm -rf "$STAGING"
 mkdir -p "$STAGING"
 # node_modules / .git 不进 bundle(运行时零依赖,dist 是单文件)
-tar -C "$HERE" --exclude='./node_modules' --exclude='./.git' --exclude='./.idea' --exclude='.DS_Store' -cf - . | tar -C "$STAGING" -xf -
+tar -C "$HERE" --exclude='./addons' --exclude='./dist' --exclude='./node_modules' --exclude='./.git' --exclude='./.idea' --exclude='.DS_Store' -cf - . | tar -C "$STAGING" -xf -
 # 校验:关键三件缺一件就当拷贝失败,旧的原样留着
 for REQUIRED in manifest.json main.js tangu-plugins/computer-use/dist/index.js; do
   if [ ! -f "$STAGING/$REQUIRED" ]; then

@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.8.0
+
+- 「被操控的窗口」支持单独安装的 Freefall 语音操控拓展。默认不装拓展、不注册全局快捷键、不启用麦克风。可在拓展里按住说话，编辑后预演、获取文字指导或确认并发起本机 Tangu 任务。
+- Controlled window now supports the separately installed Freefall add-on. Microphone and shortcut are opt-in. Edit a voice draft, preview, ask for guidance or confirm a local Tangu task.
+
 ## 0.7.11
 
 - 后台填网页表单后点真正的提交按钮,不再被误拦成「上一次可能的提交还没确认」:整页可按的外层分组、正在编辑的输入框本身(连同紧挨着它画出的标签块)都不再算作提交按钮;真正的发送控件仍防重复,包括整行宽的发送条和压在输入框上的发送键。被拦下时的提示改为请用户自己查看窗口里的结果,不再要求再观察一次。

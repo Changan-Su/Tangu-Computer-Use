@@ -1,0 +1,11 @@
+{
+  "id": "computer-use-freefall",
+  "name": "Freefall 语音操控",
+  "nameEn": "Freefall Voice Control",
+  "version": "0.1.0",
+  "apiVersion": 2,
+  "extends": { "id": "tangu-computer-use", "minVersion": "0.8.0" },
+  "description": "在「被操控的窗口」中按住说话，松开后编辑指令、预演步骤或确认执行。macOS 支持全局快捷键。",
+  "descriptionEn": "Hold to talk in Controlled window, edit the transcript, preview the steps or confirm a task. Includes an optional global shortcut on macOS.",
+  "main": "main.js"
+}
