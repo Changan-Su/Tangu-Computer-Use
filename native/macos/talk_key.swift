@@ -3,6 +3,7 @@
 import AppKit
 import Vision
 import AVFAudio
+import AVFoundation
 import Carbon
 import ScreenCaptureKit
 
@@ -37,6 +38,14 @@ private final class Overlay: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         if let cg = event.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == 0x5443554B { return }
         super.sendEvent(event)
+    }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           event.charactersIgnoringModifiers == "v", let editor = firstResponder as? NSTextView {
+            editor.paste(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
     override func cancelOperation(_ sender: Any?) { companion.dismiss() }
 }
@@ -73,7 +82,7 @@ private struct Target: Equatable {
               win.frame == bounds else { throw CocoaError(.userCancelled) }
         let filter = SCContentFilter(desktopIndependentWindow: win)
         let cfg = SCStreamConfiguration()
-        let scale = min(1.5, 1344 / max(bounds.width, bounds.height))
+        let scale = min(1.5, 1280 / max(bounds.width, bounds.height))
         cfg.width = Int(bounds.width * scale)
         cfg.height = Int(bounds.height * scale)
         cfg.showsCursor = false
@@ -133,6 +142,23 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     let query = NSTextField()
     let confirm = NSButton()
     let liveButton = NSButton()
+    let streamButton = NSButton()
+    let keyField = NSSecureTextField()
+    var configuring = false
+    var connecting = false
+    var stream: DuplexSession?
+    private var draftBeforeStream: String?
+    #if FREEFALL_TEST
+    var fixtureTarget: Target?
+    var reachedPermissions = false
+    #endif
+    private func selectedWindow() -> Target? {
+        #if FREEFALL_TEST
+        if let fixtureTarget { return fixtureTarget }
+        #endif
+        return Target.current()
+    }
+    private var activity: NSObjectProtocol?
     let replay = NSButton()
     private lazy var voice = AVSpeechSynthesizer()
     var speaking = false
@@ -183,17 +209,24 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         status.font = .systemFont(ofSize: 12, weight: .medium)
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
-        put(status, 92, 109, 148, 20)
+        put(status, 88, 109, 122, 20)
         button(replay, "", #selector(readAnswer))
         replay.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: t("朗读", "Read aloud"))
         replay.toolTip = t("关闭连续对话并朗读回答", "End Live and read the answer aloud")
         replay.isHidden = true
-        put(replay, 247, 104, 39, 30)
-        button(liveButton, t("连续对话", "Live"), #selector(toggleLive))
-        put(liveButton, 292, 104, 94, 30)
+        put(replay, 210, 104, 35, 30)
+        button(liveButton, t("分句", "Phrases"), #selector(toggleLive))
+        put(liveButton, 248, 104, 81, 30)
+        button(streamButton, "Live", #selector(toggleStream))
+        put(streamButton, 333, 104, 74, 30)
+        streamButton.toolTip = t("实时共享声音和窗口", "Stream microphone and window")
+        keyField.placeholderString = t("Gemini API 密钥（本次连接）", "Gemini API key for this session")
+        keyField.bezelStyle = .roundedBezel
+        keyField.isHidden = true
+        put(keyField, 14, 12, 340, 28)
         let close = NSButton()
         button(close, t("停止", "Stop"), #selector(dismiss))
-        put(close, 392, 104, 74, 30)
+        put(close, 410, 104, 58, 30)
         detail.font = .systemFont(ofSize: 14)
         detail.maximumNumberOfLines = 3
         detail.lineBreakMode = .byTruncatingTail
@@ -218,16 +251,17 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     func show(_ title: String, _ text: String) {
         replay.isHidden = true
         status.stringValue = title
-        status.textColor = live || held ? .systemRed : .secondaryLabelColor
+        status.textColor = live || held || stream != nil ? .systemRed : .secondaryLabelColor
         detail.stringValue = text
         detail.toolTip = text
-        liveButton.title = live ? t("关闭麦克风", "End Live") : t("连续对话", "Live")
+        liveButton.title = live ? t("结束分句", "End") : t("分句", "Phrases")
         liveButton.state = live ? .on : .off
         confirm.title = proposal.map {
             $0.action == "click" ? t("点击标记处", "Click here") :
             $0.action == "up" ? t("向上滚动", "Scroll up") : t("向下滚动", "Scroll down")
         } ?? t("提问", "Ask")
-        confirm.isEnabled = proposal != nil || !query.stringValue.isEmpty
+        if stream != nil && proposal == nil { confirm.title = t("等待指令", "Listening") }
+        confirm.isEnabled = proposal != nil || (stream == nil && !query.stringValue.isEmpty)
         hud.orderFrontRegardless()
     }
     func position(_ avoid: CGPoint? = nil) {
@@ -255,7 +289,155 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         speaking = true
         show("Freefall", answer)
     }
+    func resetStream() {
+        stream?.stop()
+        stream = nil
+        if let activity { ProcessInfo.processInfo.endActivity(activity); self.activity = nil }
+        configuring = false
+        connecting = false
+        keyField.stringValue = ""
+        keyField.isHidden = true
+        if let draftBeforeStream {
+            query.stringValue = draftBeforeStream
+            self.draftBeforeStream = nil
+        }
+        query.isEditable = true
+        query.isSelectable = true
+        query.isHidden = false
+        liveButton.isHidden = false
+        streamButton.isHidden = false
+        streamButton.title = "Live"
+        streamButton.state = .off
+    }
+    func presentSetup() {
+        configuring = true
+        query.isHidden = true
+        keyField.isHidden = false
+        liveButton.isHidden = true
+        streamButton.title = t("返回", "Back")
+        idle = clock + 120
+        show("Gemini Live Duplex", t(
+            "开始后将持续向 Google 发送麦克风声音和当前窗口画面，可能计费。密钥只用于本次连接。切窗或按 Esc 结束。",
+            "Live shares mic audio and this window continuously with Google. Charges may apply. Key used for this session only. Esc stops."))
+        confirm.title = t("开始 Live", "Start Live")
+        confirm.isEnabled = true
+    }
+    @objc func toggleStream() {
+        if stream != nil || connecting { return pause(t("已停止共享和收音。", "Sharing and microphone stopped.")) }
+        if configuring {
+            invalidate()
+            show("Freefall", t("轻按 Live 开启实时音视频。", "Choose Live for continuous audio and video."))
+            return
+        }
+        guard let target, target == Target.current() else { return dismiss() }
+        invalidate()
+        held = false
+        live = false
+        presentSetup()
+    }
+    @objc func startStream() {
+        guard configuring, !quiet, let target, target == selectedWindow() else { return }
+        let key = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (16...256).contains(key.utf8.count), key.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            detail.stringValue = t("请输入本次连接使用的 Gemini API 密钥。", "Enter a Gemini API key for this session.")
+            return
+        }
+        #if FREEFALL_TEST
+        reachedPermissions = true
+        return
+        #else
+        guard CGPreflightScreenCaptureAccess() else {
+            _ = CGRequestScreenCaptureAccess()
+            return pause(t("请允许屏幕录制后再开启 Live。", "Allow Screen Recording before starting Live."))
+        }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { _ in }
+            }
+            return pause(t("请允许麦克风后再开启 Live。", "Allow microphone access, then start Live again."))
+        }
+        #endif
+        prepareStreamUI()
+        let session = DuplexSession(link: LiveSocket(), voice: LiveAudio(), clock: { ProcessInfo.processInfo.systemUptime },
+            current: { [weak self] in
+                guard let self, self.stream != nil, self.hud.isVisible, self.target == target else { return false }
+                return Target.current() == target
+            },
+            capture: {
+                guard Target.current() == target else { throw CocoaError(.userCancelled) }
+                let bytes = try await target.frame()
+                guard Target.current() == target else { throw CocoaError(.userCancelled) }
+                return bytes
+            },
+            notice: { [weak self] who, text in self?.caption(who, text) },
+            suggest: { [weak self] args, bytes in
+                guard let self, self.stream != nil, !self.verifying, self.proposal == nil, target == Target.current() else { return false }
+                self.generation += 1
+                self.lastImage = bytes
+                self.busy = true
+                var msg = args
+                msg["type"] = "proposal"
+                msg["frame"] = self.generation
+                msg["turn"] = self.turn
+                self.presentProposal(msg)
+                return self.proposal != nil || (msg["action"] as? String == "point" && self.marker.isVisible)
+            },
+            clear: { [weak self] in self?.bargeIn() },
+            ended: { [weak self] reason in
+                guard let self else { return }
+                switch reason {
+                case "focus", "stopped": self.dismiss()
+                case "audio": self.pause(t("麦克风连接中断，请检查音频设备。", "Check the microphone and audio output device."))
+                case "screen": self.pause(t("窗口不可用，已停止共享。", "Window unavailable. Sharing stopped."))
+                case "provider": self.pause(t("请检查 Gemini Live Duplex 权限、密钥和额度。", "Check Gemini Live Duplex access, key and quota."))
+                default: self.pause(t("Live 已断开，麦克风和共享已关闭。", "Live disconnected. Microphone and sharing off."))
+                }
+            })
+        stream = session
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: "Freefall Live")
+        show(t("连接中", "Connecting"), t("正在连接 Gemini Live Duplex…", "Connecting to Gemini Live Duplex…"))
+        session.open(key: key)
+    }
+    func prepareStreamUI() {
+        draftBeforeStream = query.stringValue
+        hud.makeFirstResponder(nil)
+        keyField.stringValue = ""
+        keyField.isHidden = true
+        configuring = false
+        connecting = true
+        step = 0
+        prior = ""
+        query.stringValue = ""
+        query.isHidden = false
+        query.isEditable = false
+        query.isSelectable = false
+        confirm.isEnabled = false
+        streamButton.title = t("断开", "End Live")
+        streamButton.state = .on
+        idle = clock + 600
+    }
+    func caption(_ who: String, _ text: String) {
+        if who == "ready" {
+            connecting = false
+            show(t("● Live · 共享中", "● Live · Sharing"), t("直接说话，随时插话。按 Esc 结束。", "Talk or interrupt anytime. Press Esc to stop."))
+        } else if who == "user" {
+            query.stringValue = String(text.suffix(110))
+        } else if who == "model", proposal == nil, !verifying {
+            detail.stringValue = String(text.suffix(125))
+            detail.toolTip = text
+        }
+    }
+    func bargeIn() {
+        generation += 1
+        proposal = nil
+        lastImage = nil
+        verifying = false
+        busy = false
+        marker.orderOut(nil)
+        show(t("● Live · 共享中", "● Live · Sharing"), t("正在听…", "Listening…"))
+    }
     func invalidate() {
+        resetStream()
         if speaking { voice.stopSpeaking(at: .immediate); speaking = false }
         verifying = false
         awaitingVoice = false
@@ -281,15 +463,15 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         invalidate()
         live = false
         held = false
-        idle = clock + 8
+        idle = clock + (query.stringValue.isEmpty ? 8 : 120)
         show(t("已暂停", "Paused"), reason)
     }
     func down() {
         guard !held else { return }
         let next = Target.current()
+        invalidate()
         if next != target { prior = ""; query.stringValue = "" }
         target = next
-        invalidate()
         position()
         guard target != nil else { return pause(t("请先打开目标窗口。", "Open the window you want help with.")) }
         live = false
@@ -309,7 +491,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         idle = clock + 90
         if !sentDown {
             invalidate()
-            show(t("就绪", "Ready"), t("输入问题，或开启连续对话。按 Esc 停止。", "Type a question or start Live. Press Esc to stop."))
+            show(t("就绪", "Ready"), t("点 Live 实时共享语音和画面，或直接输入问题。按 Esc 停止。", "Choose Live for continuous screen and audio sharing. Esc to stop."))
             return
         }
         awaitingVoice = true
@@ -324,7 +506,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         held = false
         idle = clock + 90
         event("live")
-        show(t("● 连续对话", "● Live"), t("正在聆听。停顿后发送语音和当前窗口，按 Esc 结束。", "Listening. A pause sends speech and this window. Esc to end."))
+        show(t("● 分句", "● Phrases"), t("正在聆听。停顿后发送语音和当前窗口，按 Esc 结束。", "Listening. A pause sends speech and this window. Esc to end."))
     }
     func controlTextDidChange(_ obj: Notification) {
         if proposal != nil || busy || live || held || awaitingVoice || verifying || marker.isVisible || speaking {
@@ -336,6 +518,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         confirm.isEnabled = !query.stringValue.isEmpty
     }
     @objc func ask() {
+        guard !configuring, stream == nil else { return }
         let text = query.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         invalidate()
@@ -365,7 +548,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         mouse = NSEvent.mouseLocation
         generation += 1
         let token = generation
-        show(live ? t("● 连续对话 · 查看中", "● Live · Looking") : t("查看中", "Looking"), query.stringValue)
+        show(live ? t("● 分句 · 查看中", "● Looking") : t("查看中", "Looking"), query.stringValue)
         Task { @MainActor in
             let bytes = try? await target.frame()
             guard generation == token else { return }
@@ -386,7 +569,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         }
     }
     func receive(_ msg: Message) {
-        guard msg["turn"] as? Int == turn, hud.isVisible else { return }
+        guard !configuring, stream == nil, msg["turn"] as? Int == turn, hud.isVisible else { return }
         if let frame = msg["frame"] as? Int, frame != generation { return }
         let text = msg["text"] as? String ?? ""
         switch msg["type"] as? String {
@@ -408,33 +591,45 @@ private final class Companion: NSObject, NSTextFieldDelegate {
             if ["stop","cancel","停止","停","取消"].contains(text.lowercased().trimmingCharacters(in: .punctuationCharacters)) { dismiss(); return }
             begin(text)
         case "proposal" where busy && msg["frame"] as? Int == generation:
-            guard let target, target == Target.current(), let bytes = lastImage else { return dismiss() }
-            busy = false
-            deadline = .infinity
-            lastImage = nil
-            let action = msg["action"] as? String ?? "answer"
-            prior = String((query.stringValue + " → " + text).prefix(600))
-            if ["click","point","up","down"].contains(action),
-               let x = msg["x"] as? Double, let y = msg["y"] as? Double,
-               (0..<1000).contains(x), (0..<1000).contains(y) {
-                let point = CGPoint(x: target.bounds.minX + x * target.bounds.width / 1000,
-                                    y: target.bounds.minY + y * target.bounds.height / 1000)
-                let screenPoint = CGPoint(x: point.x, y: (NSScreen.screens.first?.frame.height ?? 0) - point.y)
-                position(screenPoint)
-                marker.setFrameOrigin(CGPoint(x: screenPoint.x - 19, y: screenPoint.y - 19))
-                marker.orderFrontRegardless()
-                if action != "point" && step < 5 {
-                    proposal = Proposal(action: action, point: point, target: target, image: bytes)
-                }
-            }
-            show(live ? t("● 连续对话", "● Live") : t("当前窗口", "Current window"), text)
-            replay.isHidden = false
+            presentProposal(msg)
         default: break
         }
     }
+    func presentProposal(_ msg: Message) {
+        let text = msg["text"] as? String ?? ""
+        guard let target, target == Target.current(), let bytes = lastImage else { return dismiss() }
+        busy = false
+        deadline = .infinity
+        lastImage = nil
+        let action = msg["action"] as? String ?? "answer"
+        prior = String((query.stringValue + " → " + text).prefix(600))
+        if ["click","point","up","down"].contains(action),
+           let x = msg["x"] as? Double, let y = msg["y"] as? Double,
+           (0..<1000).contains(x), (0..<1000).contains(y) {
+            let point = CGPoint(x: target.bounds.minX + x * target.bounds.width / 1000,
+                                y: target.bounds.minY + y * target.bounds.height / 1000)
+            let screenPoint = CGPoint(x: point.x, y: (NSScreen.screens.first?.frame.height ?? 0) - point.y)
+            position(screenPoint)
+            marker.setFrameOrigin(CGPoint(x: screenPoint.x - 19, y: screenPoint.y - 19))
+            marker.orderFrontRegardless()
+            if action != "point" && (stream != nil || step < 5) {
+                proposal = Proposal(action: action, point: point, target: target, image: bytes)
+            }
+        }
+        if stream != nil {
+            show(t("● Live · 共享中", "● Live · Sharing"), text)
+            return
+        }
+        show(live ? t("● 分句", "● Phrases") : t("当前窗口", "Current window"), text)
+        replay.isHidden = false
+    }
     @objc func apply() {
+        if configuring { startStream(); return }
+        if stream != nil && proposal == nil { return }
         guard !verifying else { return }
         guard let p = proposal else { return ask() }
+        // Account for local speech even if the remote transcript hasn't arrived.
+        guard !held && !awaitingVoice else { return }
         guard AXIsProcessTrusted() else {
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
@@ -446,7 +641,15 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         confirm.isEnabled = false
         marker.orderOut(nil)
         let token = generation
+        let confirmedAt = clock
         Task { @MainActor in
+            // Let microphone frames captured around the confirmation reach
+            // the tap, then re-check its onset latch just before posting.
+            if let stream {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard generation == token else { return }
+                guard stream.canSendInput(confirmedAt: confirmedAt) else { return stream.cancelStep() }
+            }
             let current = try? await p.target.frame()
             guard generation == token else { return }
             guard current == p.image, clock - p.at < 25, Target.current(at: p.point) == p.target,
@@ -463,16 +666,26 @@ private final class Companion: NSObject, NSTextFieldDelegate {
                 events = [wheel]
             }
             guard events.allSatisfy({ $0 != nil }) else { return pause(stale) }
+            if let stream, !stream.canSendInput(confirmedAt: confirmedAt) {
+                if generation == token { stream.cancelStep() }
+                return
+            }
             for event in events {
                 event?.setIntegerValueField(.eventSourceUserData, value: 0x5443554B)
                 event?.postToPid(p.target.pid)
+            }
+            if let stream {
+                verifying = false
+                stream.complete("sent")
+                if self.stream != nil { show(t("● Live · 共享中", "● Live · Sharing"), t("已发送操作，正在看下一帧。", "Input sent. Checking the next frame.")) }
+                return
             }
             step += 1
             prior = "Previous action sent (verify result): " + p.action + ". " + prior
             try? await Task.sleep(nanoseconds: 550_000_000)
             if generation == token {
                 verifying = false
-                if localizedStep { show(live ? t("● 连续对话", "● Live") : "Freefall", t("已发送操作，请检查结果。", "Input sent. Check the result.")) }
+                if localizedStep { show(live ? t("● 分句", "● Phrases") : "Freefall", t("已发送操作，请检查结果。", "Input sent. Check the result.")) }
                 else { capture() }
             }
         }
@@ -481,7 +694,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     func tick() {
         let now = clock
         defer { lastTick = now }
-        guard hud.isVisible else { return }
+        guard hud.isVisible else { if stream != nil { dismiss() }; return }
         let esc = CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_Escape))
         defer { escWasDown = esc }
         if (esc && !escWasDown) || now > idle || now - lastTick > 3 { return dismiss() }
@@ -495,14 +708,21 @@ private final class Companion: NSObject, NSTextFieldDelegate {
                 guard Target.current() == target else { return dismiss() }
             }
         }
+        stream?.tick()
         if held && now - hotKeyAt > 44 { return up() }
-        if !held && (busy || proposal != nil || live || marker.isVisible || awaitingVoice || verifying) && !hud.frame.contains(NSEvent.mouseLocation) {
+        if !held && (busy || proposal != nil || live || marker.isVisible || awaitingVoice || verifying || stream != nil) && !hud.frame.contains(NSEvent.mouseLocation) {
             let elapsed = min(0.18, now - lastTick)
             let moved = hypot(mouse.x - NSEvent.mouseLocation.x, mouse.y - NSEvent.mouseLocation.y) > 12
             let input = [CGEventType.leftMouseDown, .rightMouseDown, .scrollWheel, .keyDown].contains {
                 CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) < elapsed
             }
-            if input || ((busy || verifying) && moved) { pause(t("已将控制交还给你。", "You’re in control.")) }
+            if input || ((busy || verifying) && moved) {
+                if let stream {
+                    // Direct manipulation in the shared window takes priority,
+                    // but does not hang up a conversation.
+                    stream.cancelStep()
+                } else { pause(t("已将控制交还给你。", "You’re in control.")) }
+            }
         }
         mouse = NSEvent.mouseLocation
     }

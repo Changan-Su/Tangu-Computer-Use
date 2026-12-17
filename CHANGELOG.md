@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.10.0
+
+- 独立拓展 Freefall 0.3.0 加入 Gemini Live Duplex 全双工模式，支持持续发送语音和当前窗口、实时播放、插话打断、指向与逐次确认。原模式保留为「分句」。
+- Freefall 0.3.0 adds full-duplex microphone and window streaming, live playback, interruption, pointing and confirmed steps via Gemini Live Duplex. The previous mode remains available as Phrases.
+
 ## 0.9.0
 
 - 通过独立的 Freefall 0.2.0 拓展启用 macOS 桌面浮层。支持看屏问答、本地文字定位、连续语音追问、朗读、逐步确认和打断。

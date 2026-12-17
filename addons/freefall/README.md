@@ -1,28 +1,26 @@
 # Freefall · 语音操控 / Voice Control
 
-## 安装
+## 试用
 
-需要本机桌面版、已开启「插件拓展」和一份电脑操作 0.9.0 或以上版本。打开拓展开关后如有提示请重启。退出应用，解压拓展 ZIP 到 `~/.forsion/plugins/computer-use-freefall/`（开发版用 `~/.forsion-dev/plugins/`），和父插件同级。确认根目录有 manifest.json。在设置 → 插件 → 电脑操作 → 拓展启用 Freefall，关闭「只跑原版」。
+需要本机桌面版、已开启「插件拓展」和电脑操作 0.10.0 或以上版本。退出应用，把拓展 ZIP 解压到 `~/.forsion/plugins/computer-use-freefall/`（开发版用 `~/.forsion-dev/plugins/`），与父插件同级。在设置 → 插件 → 电脑操作 → 拓展启用 Freefall，关闭「只跑原版」。
 
-## 桌面助手（macOS 14+）
+1. macOS 14+ 在「被操控的窗口」点「启用桌面助手」，保留标签页，切到目标应用。轻按 ⌃⌥空格，点 **Live**。第一次使用要允许麦克风和屏幕录制，授权后重新打开浮层。
+2. 在原生浮层中输入自己的 Gemini API 密钥，点「开始 Live」。需要有 Gemini Live Duplex 1 使用权限。密钥只用于本次连接。语音和当前窗口 JPEG 会持续发给 Google，可产生费用，请避开私密窗口。此连接独立于 Forsion 模型设置和额度。
+3. 直接说话。模型可以边听边回应。试试「帮我指出保存按钮」，再插话纠正目标。蓝圈显示建议位置，点击与滚动需点浮层按钮逐次确认。画面变化会使确认失效。插话清除待播音频和待确认建议。自己在共享窗口打字或滚动时，旧建议会撤销，对话继续。已发出的操作无法撤回。
+4. 点「停止」、按 Esc 或切窗结束。连接中断、麦克风或取景失败时停止共享。每次连接最多十分钟。关闭标签页、停用或卸载拓展会释放助手。模型主要针对英语优化，中文识别和对话表现可能不同。
 
-在「被操控的窗口」点「启用桌面助手」，确认后保留此标签页。切到其他应用，轻按 ⌃⌥空格打开浮层输入问题，按住说话，松开后提问。点「连续对话」后每次停顿约 0.8 秒提交一句，转写完成再听下一句。按快捷键重新说、按 Esc 或点「停止」能打断。朗读按钮结束连续对话并播放回答。等待建议时移动鼠标、点击、滚动、输入或切走窗口会暂停或取消。已完成的操作不会撤销。
+「分句」沿用 Forsion 听写服务和图像识别模型，停顿后逐句处理。按住快捷键可以单次提问。输入「指出保存」「点击取消」「向下滚动」走 Mac 本地文字定位和滚动预演。没有唯一匹配不会点击。面板中的「执行」仍是独立 Tangu 任务，使用常规工具权限。关闭父插件前请先停止该任务。
 
-- 试试「指出保存」「点击取消」「向下滚动」。完整按钮文字匹配和滚动在 Mac 上处理。没有唯一匹配不会点击。蓝圈标记建议位置。点击和滚动都要在浮层确认，25 秒过期，执行前再次检查焦点和画面。画面有变化时请重新提问。
-- 第一次看屏需要屏幕录制权限，执行操作还需要辅助功能权限。缺少权限时可以在系统设置里授权，然后关掉并重新启用桌面助手。按住说话和连续对话需要麦克风与可用的语音识别服务。转写、模型请求可能使用云端。请避开含隐私的窗口。
-- 开放式问题会把当时的前台窗口截图、问题与上一轮简短上下文交给本机引擎的「辅助模型 → 图像识别」。确认操作后可更新画面再建议下一步，最多五步。返回纯文字时只显示回答。每次提问取景，未开启持续视频流。静默约 45 秒停止收音。
-- 面板内手动录音仍会生成草稿。预演 `point 640 360` 等仅在面板内按画面像素标记。其他预演和指导使用文字模型。「执行」另行确认后启动普通 Tangu 任务，沿用本机权限，可使用其他工具。请先停止任务再停用父插件。关标签页、禁用或卸载拓展会结束桌面助手，并尝试停止本次面板任务。任务记录保留。
+## Try it
 
-## English
+Requires local Forsion Desktop with Plugin add-ons enabled and Computer Use 0.10.0 or newer. Quit and extract the separate ZIP to `~/.forsion/plugins/computer-use-freefall/` (dev uses `~/.forsion-dev/plugins/`). Enable under Settings → Plugins → Computer Use → Add-ons, with Original only off.
 
-Requires local Forsion Desktop with Plugin add-ons enabled and Computer Use 0.9.0 or newer. Quit and extract the independent ZIP to `~/.forsion/plugins/computer-use-freefall/` (dev uses `~/.forsion-dev/plugins/`). Enable it under Settings → Plugins → Computer Use → Add-ons with Original only off.
+On macOS 14+, enable the companion in Controlled window. Leave the tab open, switch apps, tap ⌃⌥Space and select **Live**. Grant microphone and Screen Recording access and reopen if prompted. Enter your own Gemini API key in the native overlay and choose Start Live. The key is used for this connection only. Requires Gemini Live Duplex 1 access, independent of your Forsion subscription. Microphone audio and images of this window stream continuously to Google. Charges may apply. Avoid sensitive windows.
 
-On macOS 14+, enable the companion in Controlled window and keep the tab open. Switch apps. Tap ⌃⌥Space to type or hold to speak. Live submits phrases after a pause and listens again after transcription. Silence ends capture after about 45 seconds. Interrupt with another hold, Esc or Stop. Read aloud ends Live. User input during planning or switching apps can cancel the suggestion.
+Talk and interrupt while the model speaks. Ask it to point out a control. Clicks and scrolls require Accessibility and individual confirmation. Interrupting clears queued audio and pending suggestions. Typing or scrolling in the shared window dismisses pending suggestions while keeping the conversation open. Completed input cannot be undone. Esc, Stop, switching windows, connection or media failure, closing the view and disabling or removing the add-on end sharing. Each session lasts up to ten minutes. The model is optimized for English.
 
-Try “point to Save”, “click Cancel” or “scroll down”. These commands use local recognition. Check the blue marker and confirm each click or scroll within 25 seconds. A changed frame or focus invalidates the action. Screen Recording is required to see the window, Accessibility to act. Restart the companion after granting access. Voice requires microphone access and a working speech service. Speech may go to the cloud. Open questions share a snapshot of the foreground window, text and short prior context with the configured image recognition model. Avoid sensitive windows. Confirmed actions can refresh the snapshot for the next suggestion, up to five steps. Text responses are displayed without actions. This is turn-based, without a continuous video stream.
-
-Manual panel dictation creates an editable draft. Panel preview uses frame pixels for coordinates and a text model for other questions. Run starts a separate ordinary Tangu task after confirmation. Stop it before disabling the parent. Closing the tab or disabling or removing the add-on releases the companion and requests cancellation of its panel task. Task history remains.
+Phrases uses Forsion dictation and vision after pauses. Hold ⌃⌥Space for a single request. Typed “point to Save”, “click Cancel” and “scroll down” work locally. Run in the panel starts a regular Tangu task with its usual permissions. Stop that task before disabling the parent.
 
 ## Source / 来源
 
-Adapted the companion, window capture, input takeover and push-to-talk patterns from [Freefall](https://github.com/walidboulanouar/freefall/tree/278430a88c15b3fb8279f67ef3a7539a5ffc8fe2/app/Sources/FreefallClient) (UI/Overlay.swift, Capture.swift, InputTap.swift, ClientSession.swift) and the v1 coordinate grammar. Uses the Forsion local engine. The upstream Python service is not required. [MIT license](LICENSE.freefall).
+Adapted from [Freefall Live](https://github.com/walidboulanouar/freefall/tree/278430a88c15b3fb8279f67ef3a7539a5ffc8fe2/src/freefall/live) (interactions.py and agent.py), its macOS client (UI/Overlay.swift, Capture.swift, InputTap.swift and ClientSession.swift) and v1 coordinate grammar. [MIT license](LICENSE.freefall). The native helper uses [Gemini Live Interactions](https://aistudio.google.com/docs/live-api/live-interactions) directly with 16 kHz PCM input, 24 kHz playback and up to one numbered JPEG per second. The Python service is unnecessary.

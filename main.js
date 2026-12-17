@@ -1449,7 +1449,7 @@ function mountAssist(root, stage, doc) {
         title: task ? message('用 Tangu 执行这条指令？', 'Run this task with Tangu?')
           : message('启用 Freefall 桌面助手？', 'Enable the Freefall desktop companion?'),
         body: task ? message('可操作电脑和使用其他工具。停用电脑操作插件前请先停止任务，否则任务可能继续。模型 ', 'Regular permissions apply, including desktop and other tools. Stop the task before disabling Computer Use or it may continue. Model ') + model + '\n\n' + text
-          : message('启用后，轻按 ⌃⌥空格打开桌面浮层，按住说话。提问会把当前窗口图像和文字交给图像识别模型，语音和画面可能发送到云端。「连续对话」会一直听到你停止或超时，每次停顿后单独发送。点击和滚动需在浮层确认。请避开敏感窗口，按 Esc 结束。', 'Tap ⌃⌥Space to open the overlay or hold to speak. Questions share the current window and text with your vision model. Speech and images may go to the cloud. Live keeps listening until stopped or timed out and sends each utterance after a pause. Confirm each click or scroll on the overlay. Avoid sensitive windows. Esc ends the session.'),
+          : message('启用后，轻按 ⌃⌥空格打开桌面浮层，按住说话。提问会把当前窗口图像和文字交给图像识别模型，语音和画面可能发送到云端。「分句」按停顿发送。「Live」需单独连接 Gemini，会持续发送麦克风和当前窗口画面，可能计费。点击和滚动需在浮层确认。请避开敏感窗口，按 Esc 结束。', 'Tap ⌃⌥Space to open the overlay or hold to speak. Questions share the current window and text with your vision model. Speech and images may go to the cloud. Phrases sends each utterance after a pause. Live requires a separate Gemini connection and streams your microphone and window continuously. Charges may apply. Confirm each click or scroll on the overlay. Avoid sensitive windows. Esc ends the session.'),
         ok: task ? message('执行', 'Run') : message('启用', 'Enable'), danger: true,
       })
       if (!approved || !current(lease) || lease.closing || (task && draft.value.trim() !== text)) return close(lease)

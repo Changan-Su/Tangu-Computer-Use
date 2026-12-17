@@ -46,3 +46,26 @@ precondition(!companion.busy && companion.query.stringValue == oversized)
 companion.dismiss()
 precondition(!hud.isVisible && !companion.marker.isVisible)
 print("PASS local vision, geometry, inactive companion, dismissal")
+companion.fixtureTarget = Target(pid: 1, id: 23, bounds: CGRect(x: 0, y: 0, width: 400, height: 400))
+companion.target = companion.fixtureTarget
+companion.query.stringValue = "unsent"
+companion.presentSetup()
+precondition(companion.keyField.isHidden == false && companion.query.isHidden)
+precondition(companion.confirm.isEnabled && companion.stream == nil)
+companion.keyField.stringValue = "synthetic-test-only"
+companion.startStream()
+precondition(!companion.reachedPermissions && companion.stream == nil) // even a valid-looking key cannot connect in quiet mode
+companion.keyField.stringValue = ""
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.18))
+let setup = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+view.cacheDisplay(in: view.bounds, to: setup)
+try! setup.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + "-setup.png"))
+companion.prepareStreamUI()
+precondition(companion.query.stringValue.isEmpty)
+companion.pause("No network")
+precondition(companion.query.stringValue == "unsent")
+companion.presentSetup()
+companion.keyField.stringValue = "fixture"
+companion.dismiss()
+precondition(companion.keyField.stringValue.isEmpty && companion.keyField.isHidden && !NSApp.isActive)
+print("PASS native Live setup, no silent connection, secret cleared")
