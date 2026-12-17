@@ -60,10 +60,22 @@ if (process.platform === 'darwin') {
     `#!/bin/sh
 echo '{"type":"ready"}'
 sleep 0.4
-echo '{"type":"down","app":"Sample"}'
+echo '{"type":"down","turn":2,"app":"Sample"}'
 sleep 0.8
-echo '{"type":"up"}'
-cat >/dev/null
+echo '{"type":"up","turn":2}'
+n=0
+while IFS= read -r line; do
+  echo "$line" >> '${p.join(d, "hud.ndjson")}'
+  case "$line" in
+    *transcript*)
+      n=$((n+1))
+      if [ "$n" = 1 ]; then echo '{"type":"scene","turn":2,"frame":18,"text":"Locate Save","prior":"","step":0,"image":"dGVzdA=="}'; fi
+      if [ "$n" = 3 ]; then sleep 0.25; echo '{"type":"cancel","turn":4}'; fi ;;
+    *proposal*)
+      echo '{"type":"cancel","turn":3}'
+      echo '{"type":"live","turn":3}' ;;
+  esac
+done
 `,
     { mode: 0o755 },
   )
@@ -82,7 +94,10 @@ async function __fakeMic() {
   await audio.resume()
   const dest = audio.createMediaStreamDestination()
   const tone = audio.createOscillator()
-  tone.connect(dest)
+  const gain=audio.createGain()
+  tone.connect(gain)
+  gain.connect(dest)
+  if(window.__clips) gain.gain.setValueAtTime(0,audio.currentTime + 0.52)
   tone.start()
   window.__tracks.push(dest.stream.getTracks()[0])
   const track=window.__tracks.at(-1)
@@ -143,7 +158,8 @@ const mock = require('node:http').createServer(async (req, res) => {
   const data = JSON.parse(body)
   console.log('local model', req.url, !!data.stream)
   if (hang) return
-  const content = 'Freefall local test ok'
+  const vision = body.includes('Locate Save') && body.includes('dGVzdA==')
+  const content = vision ? JSON.stringify({action:'point', text:'Save', x:325, y:490}) : 'Freefall local test ok'
   if (!data.stream)
     return res
       .writeHead(200, { 'Content-Type': 'application/json' })
@@ -165,7 +181,7 @@ async function run() {
       apiKey: 'test',
     },
   ]
-  cfg.models = { chat: 'mock/local-test', background: 'mock/local-test', inline: 'mock/local-test' }
+  cfg.models = { vision: 'mock/local-test', chat: 'mock/local-test', background: 'mock/local-test', inline: 'mock/local-test' }
   write(p.join(home, 'config.json'), cfg)
   env.TANGU_MODEL = 'mock/local-test'
 
@@ -174,6 +190,11 @@ async function run() {
     cwd: root,
     env,
     timeout: 60000,
+  })
+  if (process.platform === 'darwin') await app.evaluate(({ app, BrowserWindow }) => {
+    const lower = (w) => w.setAlwaysOnTop(true, 'normal', -1)
+    BrowserWindow.getAllWindows().forEach(lower)
+    app.on('browser-window-created', (_, w) => lower(w))
   })
   win = await app.firstWindow()
   win.setDefaultTimeout(12000)
@@ -342,15 +363,24 @@ async function run() {
   } finally {
     db.close()
   }
+  hang = false
   const key = inView.locator('[data-cu-action=talk]')
   if (process.platform === 'darwin') {
+    await win.evaluate(() => { window.__clips = true })
     await key.click()
     await win.getByRole('button', { name: /^(启用|Enable)$/ }).click()
-    await win.waitForFunction(
-      () => document.querySelector('.ff-controls textarea')?.value === 'Sample · click 640 360',
-      null,
-      { timeout: 6500 },
-    )
+    const messages = () => {
+      const file = p.join(d, 'hud.ndjson')
+      return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []
+    }
+    for (let i=0; i<90 && messages().filter(m => m.type === 'transcript').length < 3; i++) await win.waitForTimeout(120)
+    log('companion',messages())
+    assert(messages().some(m => m.type==='transcript' && m.text==='click 640 360'))
+    assert(messages().some(m => m.type==='proposal' && m.frame===18 && m.action==='point' && m.x===325 && m.y===490))
+    assert.equal(messages().filter(m => m.type === 'transcript' && m.turn === 3).length,2)
+    assert(messages().filter(m => m.type === 'speech' && m.turn === 3).length >= 2)
+    await win.waitForFunction(() => window.__tracks.every(t => t.readyState === 'ended'))
+    await win.evaluate(() => { window.__clips = false })
     await key.click()
     await win.waitForFunction(
       () => document.querySelector('[data-cu-action=talk][aria-pressed="false"]:enabled') !== null,
@@ -420,7 +450,7 @@ async function run() {
   log('syntheticAudioTracksAfterEachRelease', await trackState())
   assert.deepEqual(
     rows.syntheticAudioTracksAfterEachRelease,
-    Array(process.platform === 'darwin' ? 8 : 7).fill('ended'),
+    Array(process.platform === 'darwin' ? 11 : 7).fill('ended'),
   )
   assert(!fs.existsSync(p.join(pl, addon)))
   assert(fs.existsSync(p.join(pl, base, 'main.js')))

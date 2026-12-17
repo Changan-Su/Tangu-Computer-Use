@@ -23,11 +23,14 @@ function button(parent, label, action) {
 
 const header = make(panel, 'div', null, 'ff-row')
 make(header, 'strong', 'Freefall')
+const mac = /Mac/.test(navigator.platform)
 const status = make(header, 'span')
 status.setAttribute('role', 'status')
 const shortcut = button(header, t('启用 ⌃⌥空格', 'Enable ⌃⌥Space'), 'talk')
-shortcut.hidden = !/Mac/.test(navigator.platform)
+shortcut.hidden = !mac
 shortcut.setAttribute('aria-pressed', 'false')
+const help = make(panel, 'div', null, 'ff-help')
+help.hidden = !mac
 const draft = make(panel, 'textarea')
 draft.dataset.cuDraft = ''
 draft.rows = 2
@@ -60,6 +63,8 @@ const unstyle = ctx.base.style(`
 .ff-controls button:hover {background:var(--overlay-light)}
 .ff-controls button:disabled {opacity:.46;cursor:default}
 .ff-controls button:focus-visible,.ff-controls textarea:focus {outline:2px solid var(--accent);outline-offset:1px}
+.ff-controls .ff-help {font-size:var(--ui-font-sm,13px);line-height:1.5;color:var(--text-muted)}
+.ff-controls button[data-cu-action="talk"][aria-pressed="false"] {background:var(--accent);color:var(--on-accent,white);border-color:var(--accent)}
 .ff-controls .ff-hold {touch-action:none;user-select:none}
 .ff-controls button[aria-pressed="true"] {color:var(--accent);border-color:var(--accent)}
 .ff-controls button[data-cu-action="task"] {margin-left:auto;color:var(--on-accent,white);background:var(--accent);border-color:var(--accent)}
@@ -90,7 +95,9 @@ function render() {
   hold.setAttribute('aria-pressed', String(!!recording && !recording.released))
   shortcut.setAttribute('aria-pressed', String(armed))
   shortcut.disabled = arming || (!armed && busy)
-  shortcut.textContent = armed ? t('关闭 ⌃⌥空格', 'Disable ⌃⌥Space') : t('启用 ⌃⌥空格', 'Enable ⌃⌥Space')
+  shortcut.textContent = armed ? t('关闭桌面助手', 'Disable companion') : t('启用桌面助手', 'Enable companion')
+  help.textContent = armed ? t('切到目标窗口。轻按 ⌃⌥空格打开浮层，按住说话。点「连续对话」可接着说，按 Esc 停止。', 'Switch to your app. Tap ⌃⌥Space to type or hold to speak. Choose Live to keep talking. Esc stops.')
+    : t('在任意应用按 ⌃⌥空格看屏提问、标出位置或确认下一步。请保持此标签页打开。', 'Use ⌃⌥Space in another app to ask about its window, point to a control or confirm a step. Keep this tab open.')
   draft.readOnly = busy
   preview.disabled = guide.disabled = run.disabled = empty || busy
   run.hidden = busy
@@ -99,7 +106,7 @@ function render() {
   status.textContent = recording ? recording.released ? t('转写中…','Transcribing…') : recording.stream ? t('正在录音…','Recording…') : t('等待麦克风…','Waiting for microphone…')
     : planning ? t('生成中…', 'Thinking…') : task === 'waiting' ? t('请打开任务处理请求','Open task to respond')
     : task === 'pending' ? t('等待确认','Awaiting confirmation') : task ? t('执行中…','Running…')
-    : armed ? t('按住 ⌃⌥空格说话','Hold ⌃⌥Space to talk') : t('就绪','Ready')
+    : armed ? t('桌面助手已启用','Companion on') : t('就绪','Ready')
 }
 function hideMark() {
   clearTimeout(markTimer)
@@ -207,8 +214,15 @@ function stopTracks(rec) {
   rec.audio?.close().catch(() => {})
   rec.audio = rec.node = rec.source = rec.stream = null
 }
+function hud(type, text = '', turn = activeTurn) {
+  if (!disposed && armed && Number.isInteger(turn)) panel.dispatchEvent(new CustomEvent('cu-companion', {
+    bubbles: true, detail: { type, text, turn },
+  }))
+}
+let activeTurn = null
 function discard(rec, message = '') {
   if (recording !== rec) return
+  if (rec.sourceId === 'talk' && message) hud('failure', message, rec.turn)
   recording = null
   stopTracks(rec)
   clearTimeout(rec.timer)
@@ -221,6 +235,14 @@ function accept(rec, value) {
   if (recording !== rec || !rec.released || !panel.isConnected || disposed) return
   const text = String(value || '').trim()
   if (!text) return discard(rec, t('没有识别到语音。', 'No speech detected.'))
+  if (rec.sourceId === 'talk') {
+    discard(rec)
+    if (rec.turn !== activeTurn || !armed) return
+    if (text.length > 800) return hud('failure', t('指令过长，请分段。', 'Please split this into shorter requests.'))
+    hud('transcript', text, rec.turn)
+    if (rec.live && requested) void capture('talk', '', true)
+    return
+  }
   const prefix = rec.app ? rec.app + ' · ' : ''
   const next = [draft.value.trim(), prefix + text].filter(Boolean).join('\n')
   discard(rec)
@@ -241,6 +263,7 @@ async function batch(rec) {
   } catch { discard(rec, speechError) }
 }
 function recoverTranscript(rec) {
+  if (rec.sourceId === 'talk') return discard(rec, speechError)
   if (recording !== rec) return
   const text = [...rec.items.values()].filter(item => item.done && item.text).map(item => item.text).join(' ')
   if (!text) return discard(rec, speechError)
@@ -282,6 +305,10 @@ function receive(rec, event) {
       if (m.type === 'conversation.item.input_audio_transcription.completed') rec.items.set(m.item_id, { text: m.transcript, done: true })
       if (m.type === 'conversation.item.input_audio_transcription.text') rec.items.set(m.item_id, { text: (m.text || '') + (m.stash || '') })
       output.textContent = [...rec.items.values()].map(item => item.text).join(' ')
+      if (rec.sourceId === 'talk' && !rec.released && Date.now() - (rec.lastPartial || 0) > 180) {
+        rec.lastPartial = Date.now()
+        hud('partial', output.textContent, rec.turn)
+      }
     }
   } catch { streamFailed(rec) }
 }
@@ -294,7 +321,7 @@ function keyHeartbeat(rec) {
 function release(source) {
   const rec = recording
   if (!rec || rec.sourceId !== source || rec.released) return
-  if (!rec.node) return discard(rec)
+  if (!rec.node) return discard(rec, t('麦克风还未就绪，请重新按住说话。', 'Microphone not ready. Hold again to talk.'))
   rec.released = true
   stopTracks(rec)
   render()
@@ -308,14 +335,15 @@ function release(source) {
 // dictation alone, including when it starts during the OS permission prompt.
 const dictating = () => !!document.querySelector('.t2c-voicebar, .t2c-mic-control.recording')
 const micBusy = t('请先结束 Tangu 听写。', 'Finish Tangu dictation first.')
-async function capture(sourceId, app = '') {
+async function capture(sourceId, app = '', live = false) {
   if (recording || planning || task || arming || !panel.isConnected || disposed) return
   clearResult()
-  if (dictating()) { output.textContent = micBusy; return }
-  const rec = recording = { sourceId, app, items: new Map(), packets: [] }
+  if (dictating()) { output.textContent = micBusy; if (sourceId === 'talk') hud('failure', micBusy); return }
+  const rec = recording = { sourceId, app, live, turn: activeTurn, items: new Map(), packets: [] }
   render()
   if (sourceId === 'talk') keyHeartbeat(rec)
-  rec.limit = setTimeout(() => release(sourceId), 45000)
+  rec.limit = setTimeout(() => live && !rec.voiced
+    ? discard(rec, t('长时间没有说话，已关闭麦克风。', 'Idle. Microphone off.')) : release(sourceId), 45000)
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
     if (recording !== rec || !panel.isConnected) { stream.getTracks().forEach(track => track.stop()); return }
@@ -328,16 +356,36 @@ async function capture(sourceId, app = '') {
     if (audio.sampleRate !== 16000) throw Error()
     const input = rec.source = audio.createMediaStreamSource(stream)
     const node = rec.node = audio.createScriptProcessor(1024, 1, 1)
-    try {
-      rec.connection = window.tangu.openVoiceInput?.(undefined, event => queueMicrotask(() => receive(rec, event)))
-    } catch {}
-    rec.batch = !rec.connection
+    function connectSpeech() {
+      try {
+        rec.connection = window.tangu.openVoiceInput?.(undefined, event => queueMicrotask(() => receive(rec, event)))
+      } catch {}
+      rec.batch = !rec.connection
+    }
+    if (!live) connectSpeech()
     node.onaudioprocess = ({ inputBuffer }) => {
       if (rec !== recording || rec.released) return
       if (rec.sourceId === 'talk' && Date.now() - rec.lastKeyAt > 2200) return discard(rec)
       const samples = inputBuffer.getChannelData(0)
       const pcm = new Int16Array(samples.length)
       for (let i = 0; i < samples.length; i++) pcm[i] = Math.max(-32768, Math.min(32767, Math.round(samples[i] * 32767)))
+      if (live) {
+        // Keep a short local pre-roll. Never open a cloud stream for idle silence.
+        let power = 0
+        for (const value of samples) power += value * value
+        const loud = power / samples.length > 0.00018
+        rec.streak = loud ? (rec.streak || 0) + 1 : 0
+        if (!rec.voiced && rec.streak >= 2) {
+          rec.voiced = true
+          hud('speech', t('正在聆听…', 'Listening…'), rec.turn)
+          connectSpeech()
+        }
+        if (!rec.voiced && rec.packets.length >= 5) rec.packets.shift()
+        if (rec.voiced) {
+          rec.quiet = loud ? 0 : (rec.quiet || 0) + 1
+          if (rec.quiet >= 12) return release(sourceId)
+        }
+      }
       if (rec.ready) {
         try { send(rec, pcm.buffer) } catch { streamFailed(rec) }
       } else if (rec.packets.length < 720) rec.packets.push(pcm.buffer)
@@ -370,7 +418,7 @@ function blur() {
   if (recording && !recording.released && recording.sourceId !== 'talk') discard(recording)
 }
 function cancelLocal() {
-  if (recording) discard(recording)
+  if (recording) discard(recording, recording.sourceId === 'talk' ? t('已停止。','Stopped.') : '')
   if (planning) { planning.abort(); planning = null }
   clearResult()
   render()
@@ -389,8 +437,20 @@ panel.addEventListener('cu-assist', e => {
       if (recording?.sourceId === 'talk' && !recording.released) keyHeartbeat(recording)
       return
     }
-    if (state === 'down') { if (armed && requested) void capture('talk', app); return }
-    if (state === 'up') { release('talk'); return }
+    if (state === 'cancel') {
+      activeTurn = null
+      if (recording?.sourceId === 'talk') discard(recording)
+      return
+    }
+    if (state === 'down' || state === 'live') {
+      activeTurn = e.detail.turn
+      if (armed && requested) {
+        if (task || planning || recording) hud('failure', t('请先结束面板任务。', 'Finish the panel task first.'))
+        else void capture('talk', app, state === 'live')
+      }
+      return
+    }
+    if (state === 'up') { if (activeTurn === e.detail.turn) release('talk'); return }
     arming = state === 'pending' || state === 'closing'
     armed = requested && state === 'ready'
     if (!armed && state !== 'pending') {
@@ -413,6 +473,7 @@ panel.addEventListener('cu-assist', e => {
   render()
 })
 function reset() {
+  activeTurn = null
   requested = armed = arming = false
   task = null
   cancelLocal()

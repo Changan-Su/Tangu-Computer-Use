@@ -7,14 +7,20 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { TanguPluginContext, ToolProvider } from '@forsion/tangu-agent';
 
-type KeyEvent = { type: 'ready' | 'up' | 'lost' } | { type: 'down'; app: string };
-type StartKey = (send: (event: KeyEvent) => void) => () => void;
+type KeyEvent = {
+  type: 'ready' | 'up' | 'lost' | 'down' | 'cancel' | 'live' | 'scene';
+  turn?: number; frame?: number; app?: string; text?: string; prior?: string; image?: string; step?: number;
+};
+type KeyHandle = (() => void) & { send?: (data: Record<string, unknown>) => void };
+type StartKey = (send: (event: KeyEvent) => void, zh: boolean) => KeyHandle;
 
 function macKey(dir: string): StartKey {
-  return send => {
+  return (send, zh) => {
     if (process.platform !== 'darwin' || !['arm64', 'x64'].includes(process.arch)) throw Error('unsupported');
     const exe = path.resolve(dir, '../../prebuilt/macos', process.arch, 'talk-key');
-    const child = spawn(exe, [], { stdio: ['pipe', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin' } });
+    const child = spawn(exe, zh ? ['--zh'] : [], { stdio: ['pipe', 'pipe', 'ignore'], env: {
+      PATH: '/usr/bin:/bin', TANGU_HARNESS_QUIET: process.env.TANGU_HARNESS_QUIET === '1' ? '1' : '0',
+    } });
     const lines = createInterface({ input: child.stdout });
     let closed = false;
     const close = () => {
@@ -32,11 +38,23 @@ function macKey(dir: string): StartKey {
       if (closed) return;
       try {
         const ev = JSON.parse(line);
-        if (ev.type === 'ready' || ev.type === 'up') send({ type: ev.type });
-        else if (ev.type === 'down') send({ type: 'down', app: String(ev.app || '').slice(0, 100) });
+        if (ev.type === 'ready') return send({ type: 'ready' });
+        if (!Number.isSafeInteger(ev.turn)) return lost();
+        const turn = ev.turn as number;
+        if (['cancel', 'live', 'up'].includes(ev.type)) send({ type: ev.type, turn });
+        else if (ev.type === 'down') send({ type: 'down', turn, app: String(ev.app || '').slice(0, 100) });
+        else if (ev.type === 'scene' && Number.isSafeInteger(ev.frame) && typeof ev.image === 'string' && ev.image.length <= 2_000_000) {
+          send({ type: 'scene', turn, frame: ev.frame, text: String(ev.text).slice(0, 800), step: Number(ev.step),
+            prior: String(ev.prior || '').slice(0, 600), image: ev.image });
+        } else lost();
       } catch { lost(); }
     });
-    return close;
+    return Object.assign(close, {
+      send(data: Record<string, unknown>) {
+        if (closed || child.stdin.writableLength > 32768) throw Error('disconnected');
+        child.stdin.write(JSON.stringify(data) + '\n');
+      },
+    });
   };
 }
 
@@ -46,7 +64,9 @@ interface Lease {
   kind: 'talk' | 'task';
   expires: number;
   queued: Array<KeyEvent & { at: number }>;
-  release?: () => void;
+  release?: KeyHandle;
+  turn?: number;
+  frame?: number;
   starting?: Promise<{ runId: string; sessionId: string }>;
   closing?: Promise<void>;
 }
@@ -129,9 +149,12 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
           if (kind === 'talk') {
             item.release = keys(event => {
               if (item.closing) return;
+              if (event.type === 'cancel') item.queued = item.queued.filter(e => e.type === 'ready');
+              if (event.type === 'cancel' || event.type === 'scene') item.frame = event.frame;
+              if (event.turn != null) item.turn = event.turn;
               if (item.queued.length >= 8) { expire(item); return; }
               item.queued.push({ ...event, at: now() });
-            });
+            }, req.body.locale === 'zh');
           }
           active.set(item.id, item);
           watch();
@@ -155,6 +178,20 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
           })();
           const run = await item.starting;
           return res.json({ session: run.sessionId });
+        }
+        // Only a native event can start capture or approve an action.
+        // Renderer messages can update a current suggestion, never post input.
+        if (op === 'companion' && item.kind === 'talk') {
+          const { type, turn, frame, x, y, action } = req.body;
+          if (!item.release?.send || turn !== item.turn || !Number.isSafeInteger(turn)) return fail('expired');
+          if (!['speech', 'partial', 'transcript', 'proposal', 'failure'].includes(type)
+              || typeof text !== 'string' || text.length > 1000) return fail('invalid');
+          if ((type === 'proposal' || frame != null) && (!Number.isSafeInteger(frame) || frame !== item.frame)) return fail('expired');
+          if (type === 'speech') item.frame = undefined;
+          const point = Number.isFinite(x) && Number.isFinite(y) && x >= 0 && x < 1000 && y >= 0 && y < 1000;
+          item.release.send({ type, text, turn, frame, ...(type === 'proposal' && point &&
+            ['point', 'click', 'up', 'down'].includes(action) ? { action, x, y } : {}) });
+          return res.json({ sent: true });
         }
         if (op !== 'poll') return fail('invalid');
         item.expires = now() + leaseMs;

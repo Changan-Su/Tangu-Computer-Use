@@ -10,7 +10,7 @@ const addon = JSON.parse(readFileSync('addons/freefall/manifest.json', 'utf8'))
 const base = JSON.parse(readFileSync('manifest.json', 'utf8'))
 assert.equal(addon.apiVersion, 2)
 assert.equal(addon.extends.id, base.id)
-assert.equal(addon.extends.minVersion, '0.8.0')
+assert.equal(addon.extends.minVersion, '0.9.0')
 assert.notEqual(addon.id, base.id)
 assert(!existsSync('addons/freefall/tangu-plugins'))
 new Function('ctx', readFileSync('addons/freefall/main.js', 'utf8'))
@@ -49,6 +49,7 @@ try {
       stops.push([id, user])
     },
   }
+  const hud = []
   const dispose = installAssist(
     {
       sdk: { runs },
@@ -65,9 +66,7 @@ try {
     (emit) => {
       press = emit
       emit({ type: 'ready' })
-      return () => {
-        releases++
-      }
+      return Object.assign(() => { releases++ }, { send: (msg) => hud.push(msg) })
     },
     () => clock,
   )
@@ -118,6 +117,22 @@ try {
     ['ready', 'down', 'up'],
   )
   assert.equal((await post('poll', talk)).events.length, 0)
+  press({ type: 'scene', turn: 7, image: 'fixture' })
+  press({ type: 'cancel', turn: 8 })
+  assert.deepEqual((await post('poll', talk)).events.map(e => e.type), ['cancel'])
+  press({ type: 'scene', turn: 8, frame: 1, image: 'a' })
+  press({ type: 'scene', turn: 8, frame: 2, image: 'b' })
+  const suggestion = { ...talk, type: 'proposal', frame: 2, turn: 8, action: 'click', text: 'Click Save', x: 100, y: 200 }
+  assert.equal((await post('companion', { ...suggestion, turn: 7 })).error, 'expired')
+  assert.equal((await post('companion', suggestion, 'b')).error, 'expired')
+  assert.equal((await post('companion', { ...suggestion, type: 'execute' })).error, 'invalid')
+  assert.equal((await post('companion', { ...suggestion, frame: 1 })).error, 'expired')
+  assert.equal(hud.length, 0)
+  assert((await post('companion', { ...suggestion, x: -12 })).sent)
+  assert.equal(hud[0].action, undefined)
+  assert((await post('companion', suggestion)).sent)
+  assert.equal(hud[1].action, 'click')
+  console.log('PASS native cancellation purges frames, no execute route or stale suggestions')
   press({ type: 'down' })
   clock += 2000
   assert.equal((await post('poll', talk)).error, 'shortcut')

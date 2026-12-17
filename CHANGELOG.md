@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.9.0
+
+- 通过独立的 Freefall 0.2.0 拓展启用 macOS 桌面浮层。支持看屏问答、本地文字定位、连续语音追问、朗读、逐步确认和打断。
+- Freefall 0.2.0 adds an optional macOS overlay with window questions, local text recognition, voice follow-ups, read-aloud, step confirmation and interruption.
+
 ## 0.8.0
 
 - 「被操控的窗口」支持单独安装的 Freefall 语音操控拓展。默认不装拓展、不注册全局快捷键、不启用麦克风。可在拓展里按住说话，编辑后预演、获取文字指导或确认并发起本机 Tangu 任务。

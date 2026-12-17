@@ -1,22 +1,28 @@
 # Freefall · 语音操控 / Voice Control
 
-电脑操作的可选拓展，要求 **Tangu Computer Use ≥ 0.8.0** 和已开启「插件拓展」的 Forsion 桌面本机引擎。先在设置的高级实验选项中开启插件拓展，按提示重启。没有该开关的旧宿主不能加载此包。
+## 安装
 
-1. 退出 Forsion，先确认已有兼容版本的父插件。不要同时安装两份同 ID 的电脑操作。正式环境插件目录是 `~/.forsion/plugins/`，开发版是 `~/.forsion-dev/plugins/`。
-2. 将 Freefall ZIP 内容解压至插件目录下独立的 `computer-use-freefall/`，确保该目录直接含 `manifest.json`、`main.js`。不要放进父插件。启动 Forsion，在设置 → 插件 → 电脑操作 → 拓展中启用 Freefall，关闭「只跑原版」。
-3. 在命令面板搜索 Freefall，或打开「被操控的窗口」。按住按钮或聚焦按钮后按住空格，最长 45 秒，松开后检查和修改指令。可直接打字。语音使用当前桌面语音识别服务，可能上传给所选云端服务。允许麦克风后首次按键若已松开，请重新按住。
-4. 预演 `click 640 360`、`double X Y`、`move X Y`、`point X Y "说明"` 只在本地解析截图像素，有实时画面时短暂标记。其他预演和指导仅把文字发给内联模型，不看屏幕、不操作。执行会再次确认模型和原文，创建常规本机 Tangu 任务，可用桌面及其他工具，沿用任务权限和审批。打开任务处理审批。停止仅针对这次任务，不会撤销已完成的操作。
-5. macOS 14+ 可单独启用 ⌃⌥空格。保持视图打开，按住快捷键时读取前台应用名并录音，名称显示在可编辑草稿里。若快捷键被占用或不可用，使用面板按钮。视图关闭、停用、切换「只跑原版」或卸载会丢弃草稿、释放录音和快捷键并请求停止本次任务。强退、引擎断连或同时停用父插件时，请在 Tangu 确认任务状态。卸载不会删除任务记录，也不会卸载父插件。
+需要本机桌面版、已开启「插件拓展」和一份电脑操作 0.9.0 或以上版本。打开拓展开关后如有提示请重启。退出应用，解压拓展 ZIP 到 `~/.forsion/plugins/computer-use-freefall/`（开发版用 `~/.forsion-dev/plugins/`），和父插件同级。确认根目录有 manifest.json。在设置 → 插件 → 电脑操作 → 拓展启用 Freefall，关闭「只跑原版」。
+
+## 桌面助手（macOS 14+）
+
+在「被操控的窗口」点「启用桌面助手」，确认后保留此标签页。切到其他应用，轻按 ⌃⌥空格打开浮层输入问题，按住说话，松开后提问。点「连续对话」后每次停顿约 0.8 秒提交一句，转写完成再听下一句。按快捷键重新说、按 Esc 或点「停止」能打断。朗读按钮结束连续对话并播放回答。等待建议时移动鼠标、点击、滚动、输入或切走窗口会暂停或取消。已完成的操作不会撤销。
+
+- 试试「指出保存」「点击取消」「向下滚动」。完整按钮文字匹配和滚动在 Mac 上处理。没有唯一匹配不会点击。蓝圈标记建议位置。点击和滚动都要在浮层确认，25 秒过期，执行前再次检查焦点和画面。画面有变化时请重新提问。
+- 第一次看屏需要屏幕录制权限，执行操作还需要辅助功能权限。缺少权限时可以在系统设置里授权，然后关掉并重新启用桌面助手。按住说话和连续对话需要麦克风与可用的语音识别服务。转写、模型请求可能使用云端。请避开含隐私的窗口。
+- 开放式问题会把当时的前台窗口截图、问题与上一轮简短上下文交给本机引擎的「辅助模型 → 图像识别」。确认操作后可更新画面再建议下一步，最多五步。返回纯文字时只显示回答。每次提问取景，未开启持续视频流。静默约 45 秒停止收音。
+- 面板内手动录音仍会生成草稿。预演 `point 640 360` 等仅在面板内按画面像素标记。其他预演和指导使用文字模型。「执行」另行确认后启动普通 Tangu 任务，沿用本机权限，可使用其他工具。请先停止任务再停用父插件。关标签页、禁用或卸载拓展会结束桌面助手，并尝试停止本次面板任务。任务记录保留。
 
 ## English
 
-Requires local Forsion Desktop with experimental Plugin add-ons enabled (restart if prompted) and one copy of Computer Use 0.8.0 or newer. Quit the app. Extract the ZIP directly into `~/.forsion/plugins/computer-use-freefall/` (`~/.forsion-dev/plugins/` for dev), next to the parent. Enable it under Settings → Plugins → Computer Use → Add-ons and turn off Original only. Search the command palette for Freefall or open Controlled window.
+Requires local Forsion Desktop with Plugin add-ons enabled and Computer Use 0.9.0 or newer. Quit and extract the independent ZIP to `~/.forsion/plugins/computer-use-freefall/` (dev uses `~/.forsion-dev/plugins/`). Enable it under Settings → Plugins → Computer Use → Add-ons with Original only off.
 
-Hold the button or focus it and hold Space for up to 45 seconds. Release to edit. Speech uses the desktop ASR slot, which may be cloud-based. On macOS 14+, optionally enable ⌃⌥Space while this view stays open. It includes the foreground app name in the draft. Typing and the local button work without the shortcut.
+On macOS 14+, enable the companion in Controlled window and keep the tab open. Switch apps. Tap ⌃⌥Space to type or hold to speak. Live submits phrases after a pause and listens again after transcription. Silence ends capture after about 45 seconds. Interrupt with another hold, Esc or Stop. Read aloud ends Live. User input during planning or switching apps can cancel the suggestion.
 
-Preview parses the coordinate examples above locally, in frame pixels. Other previews and guides send text only to the inline model. Run confirms the exact text and model before starting a normal local Tangu task with regular permissions, desktop and other tools. Open task for approvals. Stop targets this task only and cannot undo previous actions. Closing the view or disabling/removing Freefall drops the draft, releases recording and the shortcut and requests cancellation. Check Tangu after a forced quit, disconnect or parent shutdown. Task history and the parent persist.
+Try “point to Save”, “click Cancel” or “scroll down”. These commands use local recognition. Check the blue marker and confirm each click or scroll within 25 seconds. A changed frame or focus invalidates the action. Screen Recording is required to see the window, Accessibility to act. Restart the companion after granting access. Voice requires microphone access and a working speech service. Speech may go to the cloud. Open questions share a snapshot of the foreground window, text and short prior context with the configured image recognition model. Avoid sensitive windows. Confirmed actions can refresh the snapshot for the next suggestion, up to five steps. Text responses are displayed without actions. This is turn-based, without a continuous video stream.
 
-## 来源 / Provenance
+Manual panel dictation creates an editable draft. Panel preview uses frame pixels for coordinates and a text model for other questions. Run starts a separate ordinary Tangu task after confirmation. Stop it before disabling the parent. Closing the tab or disabling or removing the add-on releases the companion and requests cancellation of its panel task. Task history remains.
 
-基于 [Freefall](https://github.com/walidboulanouar/freefall/tree/278430a88c15b3fb8279f67ef3a7539a5ffc8fe2) 的交互与指令格式移植。独立打包，不启动原版 Python 服务。
-Adapted the push-to-talk flow, dry-run and guide modes and a subset of the frame-coordinate grammar from Freefall v1 (`src/freefall/commands.py`, `src/freefall/audio/voice.py` and the protocol schema). Uses Forsion ASR and Tangu tasks. No upstream Python brain, full wire compatibility or always-on voice session. See [MIT attribution](LICENSE.freefall).
+## Source / 来源
+
+Adapted the companion, window capture, input takeover and push-to-talk patterns from [Freefall](https://github.com/walidboulanouar/freefall/tree/278430a88c15b3fb8279f67ef3a7539a5ffc8fe2/app/Sources/FreefallClient) (UI/Overlay.swift, Capture.swift, InputTap.swift, ClientSession.swift) and the v1 coordinate grammar. Uses the Forsion local engine. The upstream Python service is not required. [MIT license](LICENSE.freefall).

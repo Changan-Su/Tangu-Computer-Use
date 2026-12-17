@@ -3,8 +3,8 @@
 ### Freefall · 可选拓展 / Optional add-on
 
 [独立安装与使用 / Install and use](addons/freefall/README.md) · `npm run pack:freefall` (Python 3).
-父插件不包含拓展。Freefall 在本机桌面端的「被操控的窗口」中提供按住说话、预演和确认执行。
-Freefall installs separately and adds push-to-talk, preview and confirmed tasks in Controlled window.
+macOS 14+ 可启用桌面浮层，按 ⌃⌥空格看屏提问或确认操作。Freefall 在本机桌面端的「被操控的窗口」中提供按住说话、预演和确认执行。
+On macOS 14+, enable the desktop companion for window guidance with ⌃⌥Space. Freefall installs separately and adds push-to-talk, preview and confirmed tasks in Controlled window.
 
 
 Let a Forsion agent **observe and control desktop apps** on macOS, Windows and Linux — see the screen,
