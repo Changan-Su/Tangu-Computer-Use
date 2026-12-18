@@ -183,6 +183,7 @@ try {
   await riskChecks()
   await preauthChecks()
   await browserFieldChecks()
+  await sparseWindowChecks()
   await addonSpeechChecks()
 } finally {
   rmSync(temp, { recursive: true, force: true })
@@ -1131,6 +1132,118 @@ async function browserFieldChecks() {
   assert(!G.voiceGateJudging())
   console.log('PASS review #1 browser fields carry their type only in judged voice tasks (password by type, unreadable asks); #8 approved browser steps re-checked by page nodes and address')
   rmSync(dir, { recursive: true, force: true })
+}
+
+// A window with no title whose accessibility tree is only the window itself (fake observations, neutral names):
+// a coordinate click is judged by the node under it (same coordinates as the screenshot), else by the text read
+// at that point, else it does not ask; an approved step on an untitled window passes the live re-check (whose
+// rects are window points, not screenshot pixels); typing where focus cannot be told asks only under secure input.
+async function sparseWindowChecks() {
+  const dir = mkdtempSync(join(tmpdir(), 'cu-sparse-'))
+  const entry = join(dir, 'entry.mjs'), outfile = join(dir, 'bundle.mjs')
+  writeFileSync(entry, `export * as G from ${JSON.stringify(join(process.cwd(), 'src/freefallGate.ts'))}\n`)
+  await build({ entryPoints: [entry], outfile, bundle: true, platform: 'node', format: 'esm' })
+  const { G } = await import(pathToFileURL(outfile))
+  const Rc = (x, y, w, h) => ({ x, y, w, h })
+  const node = (ref, role, title, rect, extra = {}) => ({ ref, role, subrole: '', title, description: '', focused: false, rect, children: [], text: [], ...extra })
+  const win = (rect, children = [], extra = {}) => node('e1', 'AXWindow', '', rect, { subrole: 'AXStandardWindow', children, ...extra })
+  const player = { appName: 'Player', bundleId: 'com.example.player', pid: 61, windowId: 31, windowTitle: '(untitled)' }
+  const chat = { appName: 'Chatter', bundleId: 'com.example.chatter', pid: 62, windowId: 32, windowTitle: 'Team' }
+  const shot = Rc(0, 0, 900, 637)
+  // Text read off the screenshot lands on the deepest node under it: here the window itself.
+  const said = (string, rect) => ({ string, confidence: 0.9, rect })
+  const states = new Map([
+    ['w1', { kind: 'desktop', target: player, outline: { root: win(shot) } }],
+    ['w2', { kind: 'desktop', target: player, outline: { root: win(shot, [], { text: [said('删除', Rc(70, 300, 40, 24))] }) } }],
+    ['w3', { kind: 'desktop', target: player, outline: { root: win(shot, [node('pic_1', 'AXImage', 'Delete', Rc(70, 300, 40, 24), { pictureOnly: true })]) } }],
+    ['w4', { kind: 'desktop', target: { ...player, windowTitle: 'Queue' }, outline: { root: win(shot, [node('e2', 'AXButton', '删除', Rc(80, 300, 40, 30))]) } }],
+    ['w5', { kind: 'desktop', target: chat, outline: { root: win(shot) } }],
+    ['w6', { kind: 'desktop', target: chat, outline: { root: win(shot, [node('e2', 'AXButton', '', Rc(80, 300, 40, 30))]) } }],
+    ['w7', { kind: 'desktop', target: { ...player, windowTitle: 'Delete library?' }, outline: { root: win(shot) } }],
+  ])
+  const lookup = (id) => states.get(id)
+  // The live re-read carries no text from the picture and, without a screenshot, gives rects in window points.
+  const points = (n, k) => ({ ...n, text: [], rect: n.rect && Rc(n.rect.x * k, n.rect.y * k, n.rect.w * k, n.rect.h * k), children: n.children.filter((c) => !c.pictureOnly).map((c) => points(c, k)) })
+  const reread = (id, k = 1, title = '') => { const s = states.get(id); return { ...s, target: { ...s.target, windowTitle: title }, outline: { root: points(s.outline.root, k) } } }
+  let liveView = (id) => reread(id)
+  const live = async (id) => liveView(id)
+  const act = (stateId, ...actions) => ({ stateId, actions })
+  const reason = (tool, args) => G.confirmReason(tool, args, lookup, { runId: 'run-s', sessionId: 's', preauthorized: true })
+  let n = 0
+  const approve = (text) => { const id = 's' + ++n; G.bindCard('run-s', id, text); G.markAnswered('run-s', id, true) }
+  const failures = []
+  const check = async (label, fn) => { try { await fn() } catch (e) { failures.push(`${label}: ${'actual' in e ? 'got ' + JSON.stringify(e.actual) : e.message.split('\n')[0]}`); G.closeVoiceGate('run-s'); G.openVoiceGate('run-s') } }
+  const setSecure = (on) => G.setSecureInput?.(on)
+  G.openVoiceGate('run-s')
+  await check('a coordinate click on an untitled one-node window', () =>
+    assert.equal(reason('act_ui', act('w1', { action: 'click', x: 86, y: 312 })), null))
+  await check('text read at the point says 删除', () =>
+    assert.match(String(reason('act_ui', act('w2', { action: 'click', x: 86, y: 312 }))), /^Delete/))
+  await check('text read elsewhere does not count', () =>
+    assert.equal(reason('act_ui', act('w2', { action: 'click', x: 400, y: 100 })), null))
+  await check('a picture-only text node under the point says Delete', () =>
+    assert.match(String(reason('act_ui', act('w3', { action: 'click', x: 86, y: 312 }))), /^Delete/))
+  await check('the node under the point is judged (screenshot pixels)', () =>
+    assert.match(String(reason('act_ui', act('w4', { action: 'click', x: 90, y: 310 }))), /^Delete/))
+  await check('an unnamed button in a messaging app asks as send', () =>
+    assert.match(String(reason('act_ui', act('w6', { action: 'click', x: 90, y: 310 }))), /^Send/))
+  await check('a coordinate click with nothing under it and no text, even in a messaging app: no card', () =>
+    assert.equal(reason('act_ui', act('w5', { action: 'click', x: 90, y: 310 })), null))
+  await check('a window title with a delete word asks', () =>
+    assert.match(String(reason('act_ui', act('w7', { action: 'click', x: 90, y: 310 }))), /^Delete/))
+  await check('an untitled window passes the re-check after approval', async () => {
+    const text = reason('act_ui', act('w2', { action: 'click', x: 86, y: 312 }))
+    assert(text, 'the step asks')
+    approve(text)
+    liveView = (id) => reread(id, 1, '')
+    G.finishCall(await G.beginCall('act_ui', act('w2', { action: 'click', x: 86, y: 312 }), lookup, live, { runId: 'run-s', userConfirmedCall: true }), true)
+  })
+  await check('the re-check reads points: a window read in points still matches the screenshot pixels', async () => {
+    const step = act('w4', { action: 'click', x: 90, y: 310 })
+    const text = reason('act_ui', step)
+    assert(text, 'the step asks')
+    approve(text)
+    liveView = (id) => reread(id, 2 / 3, 'Queue')
+    G.finishCall(await G.beginCall('act_ui', step, lookup, live, { runId: 'run-s', userConfirmedCall: true }), true)
+  })
+  await check('the re-check still refuses another control under the point', async () => {
+    const step = act('w4', { action: 'click', x: 90, y: 310 })
+    approve(reason('act_ui', step))
+    liveView = (id) => { const v = reread(id, 2 / 3, 'Queue'); v.outline.root.children[0].title = '支付'; return v }
+    await assert.rejects(G.beginCall('act_ui', step, lookup, live, { runId: 'run-s', userConfirmedCall: true }), /window changed/)
+  })
+  await check('secure input never reported: typing where focus cannot be told asks', () => {
+    setSecure(undefined)
+    assert.match(String(reason('act_ui', act('w1', { action: 'typeText', text: 'x' }))), /cannot tell/)
+  })
+  await check('focus moved earlier in the same call: typing is still refused, secure input off or not', async () => {
+    setSecure(false)
+    for (const first of [{ action: 'click', x: 86, y: 312 }, { action: 'keypress', keys: ['tab'] }]) {
+      const batch = act('w1', first, { action: 'typeText', text: 'x' })
+      assert.equal(reason('act_ui', batch), null, 'no card for a batch')
+      await assert.rejects(G.beginCall('act_ui', batch, lookup, live, { runId: 'run-s' }), /alone/)
+    }
+  })
+  await check('typing where focus cannot be told, secure input on: asks as a password', () => {
+    setSecure(true)
+    assert.match(String(reason('act_ui', act('w1', { action: 'typeText', text: 'x' }))), /password/)
+  })
+  await check('typing where focus cannot be told, secure input off: no card', () => {
+    setSecure(false)
+    assert.equal(reason('act_ui', act('w1', { action: 'typeText', text: 'x' })), null)
+  })
+  await check('Return where focus cannot be told: plain no card, command-Return and a messaging app ask as send', () => {
+    setSecure(false)
+    assert.equal(reason('act_ui', act('w1', { action: 'keypress', keys: ['return'] })), null)
+    assert.match(String(reason('act_ui', act('w1', { action: 'keypress', keys: ['cmd', 'return'] }))), /^Send/)
+    assert.match(String(reason('act_ui', act('w5', { action: 'keypress', keys: ['return'] }))), /^Send/)
+  })
+  await check('Delete where focus cannot be told still asks', () =>
+    assert.match(String(reason('act_ui', act('w1', { action: 'keypress', keys: ['delete'] }))), /cannot tell|^Delete/))
+  G.closeVoiceGate('run-s')
+  rmSync(dir, { recursive: true, force: true })
+  if (failures.length) throw new Error(`sparse window: ${failures.length} failed\n  - ` + failures.join('\n  - '))
+  console.log('PASS untitled one-node window: coordinate clicks judged by the node or text under the point, else no card; approved steps pass the re-check (titles and points normalized); typing asks only under secure input')
 }
 
 // The add-on's talk-key speech, run against a stub page (no microphone, no real stream): the host's stream shows
