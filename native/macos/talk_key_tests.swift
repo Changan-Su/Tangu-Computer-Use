@@ -57,6 +57,11 @@ companion.startStream()
 precondition(!companion.reachedPermissions && companion.stream == nil) // even a valid-looking key cannot connect in quiet mode
 companion.keyField.stringValue = ""
 RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.18))
+let disclosure = companion.detail
+precondition(disclosure.lineBreakMode == .byWordWrapping)
+precondition(disclosure.stringValue.contains("Esc") && disclosure.stringValue.contains(t("计费", "Charges")))
+let height = disclosure.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: disclosure.bounds.width, height: 500)).height
+precondition(height > 22 && height <= disclosure.bounds.height + 1, "Disclosure height: \(height)")
 let setup = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
 view.cacheDisplay(in: view.bounds, to: setup)
 try! setup.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + "-setup.png"))

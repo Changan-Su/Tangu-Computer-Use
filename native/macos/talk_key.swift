@@ -229,7 +229,8 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         put(close, 410, 104, 58, 30)
         detail.font = .systemFont(ofSize: 14)
         detail.maximumNumberOfLines = 3
-        detail.lineBreakMode = .byTruncatingTail
+        detail.lineBreakMode = .byWordWrapping
+        detail.preferredMaxLayoutWidth = 444
         put(detail, 18, 47, 444, 53)
         query.placeholderString = t("输入问题，或按住 ⌃⌥空格说话", "Ask about this window or hold ⌃⌥Space")
         query.bezelStyle = .roundedBezel
@@ -317,8 +318,8 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         streamButton.title = t("返回", "Back")
         idle = clock + 120
         show("Gemini Live Duplex", t(
-            "开始后将持续向 Google 发送麦克风声音和当前窗口画面，可能计费。密钥只用于本次连接。切窗或按 Esc 结束。",
-            "Live shares mic audio and this window continuously with Google. Charges may apply. Key used for this session only. Esc stops."))
+            "持续向 Google 发送麦克风声音和当前窗口画面，可能计费。\n密钥只用于本次连接。切窗或按 Esc 结束。",
+            "Live streams your mic and this window to Google. Charges may apply.\nThe key is for this session only. Press Esc to stop."))
         confirm.title = t("开始 Live", "Start Live")
         confirm.isEnabled = true
     }
