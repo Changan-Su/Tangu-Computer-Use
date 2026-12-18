@@ -28,6 +28,7 @@ import { ResourceScheduler } from "./runtime.ts";
 import { scoreWindow, shouldPreferForegroundModalWindow } from "./root-selection.ts";
 import { SavedStates, type CurrentCapture, type CurrentTarget, type OperationState } from "./state.ts";
 import { changesBetween, pictureChangedNear, renderChanges, stabilizeRefs, webContentChanged } from "./view.ts";
+import { voiceGateJudging } from "../freefallGate.ts";
 export type { ActParams, EvaluateBrowserParams, ExpandUiParams, ImageMode, InspectUiParams, LaunchBrowserParams, FindParams, MouseButtonName, NavigateBrowserParams, ObserveParams, ObserveTargetParams, ReadTextParams, RootSelector, SearchUiParams, StateTargetParams, UiAction, WaitForParams } from "./contract.ts";
 
 interface ActivationFlags {
@@ -325,6 +326,8 @@ const ACTION_SETTLE_MS = 280;
 
 const BROWSER_CONTEXT_PREFIX = "browser:";
 const AUTO_IMAGE_MAX_DIMENSION = 900;
+/** Forsion patch: a window whose accessibility tree has at most this many nodes is read for text in judged voice tasks. */
+const SPARSE_TREE_NODES = 4;
 /** Forsion patch, see UPSTREAM.md. How long a covered page takes to paint again once activated: 0.9-1.3 s measured on macOS 27. */
 const COVERED_PAGE_REPAINT_MS = 2_000;
 const EXPLICIT_IMAGE_MAX_DIMENSION = 1_600;
@@ -1067,6 +1070,9 @@ async function performLook(target: ResolvedTarget, options: { readText: "auto" |
 		target: nativeWindowRequest(target),
 		baseLookId: options.baseLookId,
 		readText: options.readText,
+		// Forsion patch: in a judged voice task a click by coordinates is judged by the text under it, so a window
+		// with almost no accessibility tree also gets its text read (src/freefallGate.ts).
+		...(options.readText === "auto" && options.includeImage !== false && voiceGateJudging() ? { readTextIfSparse: SPARSE_TREE_NODES } : {}),
 		scopeRef: options.scopeRef,
 		maxDimension: options.maxDimension,
 		includeImage: options.includeImage,

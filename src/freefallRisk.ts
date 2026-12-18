@@ -119,7 +119,7 @@ function isTextEntry(target: RiskTarget): boolean {
     .includes(lower(target.role));
 }
 /** Keys into a focus the observation did not show (its window and app are known). */
-function focusOnly(target: RiskTarget | null | undefined): target is RiskTarget {
+function focusOnly(target: RiskTarget | null | undefined): boolean {
   return !!target && target.unresolved === 'focus';
 }
 function isMessaging(target: RiskTarget): boolean {
@@ -166,7 +166,7 @@ function keyRisk(keys: string[], target: RiskTarget | null | undefined): RiskVer
     // A character or a paste goes to the focused control: unknown focus (or a field of unknown type) asks;
     // a focus the observation did not show asks only under secure input (unknown state asks).
     if (makesText(mods, key) && !moved && focusOnly(target)) {
-      if (target.secureInput !== false) return { ask: true, reason: target.secureInput ? 'secret' : 'unknown' };
+      if (target!.secureInput !== false) return { ask: true, reason: target!.secureInput ? 'secret' : 'unknown' };
       continue;
     }
     if (makesText(mods, key) && (!known(target) || isUnreadable(target))) return { ask: true, reason: 'unknown' };
@@ -187,8 +187,8 @@ function keyRisk(keys: string[], target: RiskTarget | null | undefined): RiskVer
       if (mods.has('cmd') || mods.has('ctrl')) return { ask: true, reason: 'send' };
       // A focus the observation did not show: a messaging app sends, a password field submits; else it is not asked.
       if (focusOnly(target)) {
-        if (isMessaging(target)) return { ask: true, reason: 'send' };
-        if (target.secureInput === true) return { ask: true, reason: 'secret' };
+        if (isMessaging(target!)) return { ask: true, reason: 'send' };
+        if (target!.secureInput === true) return { ask: true, reason: 'secret' };
         moved = true;
         continue;
       }
@@ -225,9 +225,9 @@ export function assessStep(step: RiskStep): RiskVerdict {
   if (INPUT_KINDS.has(kind)) {
     if (focusOnly(target)) {
       // Where the focus is cannot be told: only the system's secure input says a password field has it.
-      if (target.secureInput !== false) return { ask: true, reason: target.secureInput ? 'secret' : 'unknown' };
+      if (target!.secureInput !== false) return { ask: true, reason: target!.secureInput ? 'secret' : 'unknown' };
       if ((kind === 'typetext' || kind === 'type') && /\t[\s\S]/.test(step.text ?? '')) return { ask: true, reason: 'unknown' };
-      if (/[\r\n]/.test(step.text ?? '') && isMessaging(target)) return { ask: true, reason: 'send' };
+      if (/[\r\n]/.test(step.text ?? '') && isMessaging(target!)) return { ask: true, reason: 'send' };
       return step.keys?.length ? keyRisk(step.keys, target) : { ask: false };
     }
     if (!known(target)) return { ask: true, reason: 'unknown' };
