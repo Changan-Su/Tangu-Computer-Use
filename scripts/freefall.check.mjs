@@ -184,6 +184,7 @@ try {
   await preauthChecks()
   await browserFieldChecks()
   await sparseWindowChecks()
+  await approvalLevelChecks()
   await addonSpeechChecks()
 } finally {
   rmSync(temp, { recursive: true, force: true })
@@ -1293,6 +1294,267 @@ async function sparseWindowChecks() {
 // The add-on's talk-key speech, run against a stub page (no microphone, no real stream): the host's stream shows
 // the words while the key is held, its final words start the turn, and a stream that never opens, drops or stalls
 // falls back to one whole-utterance transcription of the same audio. A stream-only model has no fallback.
+// Approval levels (freefall_approval): never set = risky; unreadable / unknown = every. "every" asks each step that
+// changes something with a short line of what it does; "none" passes only what the engine let through while the
+// all-level consent reads as on record, and is judged as "risky" otherwise (old engines, no consent, run not 'all').
+async function approvalLevelChecks() {
+  const dir = mkdtempSync(join(tmpdir(), 'cu-levels-'))
+  const entry = join(dir, 'entry.mjs'), outfile = join(dir, 'bundle.mjs')
+  writeFileSync(entry, `export * from ${JSON.stringify(join(process.cwd(), 'src/assist.ts'))}\nexport * as G from ${JSON.stringify(join(process.cwd(), 'src/freefallGate.ts'))}\n`)
+  await build({ entryPoints: [entry], outfile, bundle: true, platform: 'node', format: 'esm' })
+  const A = await import(pathToFileURL(outfile))
+  const G = A.G
+  const failures = []
+  const check = async (label, fn) => { try { await fn() } catch (error) { failures.push(`${label}: ${String(error?.message ?? error).replace(/\s*\n\s*/g, ' | ').slice(0, 500)}`) } }
+  const until = async (fn, label, ms = 3000) => {
+    const t0 = Date.now()
+    while (!fn()) {
+      if (Date.now() - t0 > ms) throw new Error('timeout: ' + label)
+      await new Promise((r) => setTimeout(r, 5))
+    }
+  }
+
+  await check('the setting is read strictly', () => {
+    const read = (v) => G.approvalLevel(() => v)
+    assert.equal(G.approvalLevel(undefined), 'risky', 'no settings accessor: never set')
+    assert.equal(read({}), 'risky', 'never set')
+    assert.equal(read({ freefall_preauth: true }), 'risky')
+    for (const level of ['every', 'risky', 'none']) assert.equal(read({ freefall_approval: level }), level)
+    for (const bad of ['bogus', null, 1, 'NONE', '']) assert.equal(read({ freefall_approval: bad }), 'every', `unknown value ${JSON.stringify(bad)}`)
+    assert.equal(G.approvalLevel(() => { throw new Error('io') }), 'every', 'read failure')
+    assert.equal(read(null), 'every')
+    assert.equal(read('none'), 'every')
+  })
+
+  const Rc = (x, y, w = 40, h = 20) => ({ x, y, w, h })
+  const node = (ref, role, title, rect, extra = {}) => ({ ref, role, subrole: '', title, description: '', focused: false, rect, children: [], ...extra })
+  const outline = { root: { ...node('e0', 'AXWindow', 'Groceries', Rc(0, 0, 800, 600)), children: [
+    node('e1', 'AXButton', 'Bold', Rc(10, 10)), node('e2', 'AXButton', '发送', Rc(60, 10)),
+    node('e3', 'AXTextField', '', Rc(10, 40, 200, 20), { subrole: 'AXSecureTextField' }), node('e4', 'AXTextArea', 'Body', Rc(10, 80, 400, 300)),
+  ] } }
+  const notes = { appName: 'Notes', bundleId: 'com.example.notes', pid: 42, windowId: 7, windowTitle: 'Groceries' }
+  const states = new Map([['s1', { kind: 'desktop', target: notes, outline }]])
+  const lookup = (id) => states.get(id)
+  const live = async (id) => states.get(id)
+  const act = (stateId, ...actions) => ({ stateId, actions })
+  const reason = (runId, tool, args) => G.confirmReason(tool, args, lookup, { runId, sessionId: 's', preauthorized: true })
+  const begin = (runId, tool, args, extra = {}) => G.beginCall(tool, args, lookup, live, { runId, ...extra })
+  const bold = act('s1', { action: 'press', ref: 'e1' })
+  const send = act('s1', { action: 'press', ref: 'e2' })
+  const mixed = act('s1', { action: 'press', ref: 'e1' }, { action: 'press', ref: 'e2' })
+
+  await check('"every": each step that changes something asks with what it does', async () => {
+    G.openVoiceGate('run-e', true, { level: 'every' })
+    assert.equal(G.voiceGateLevel(), 'every')
+    assert.equal(reason('run-e', 'ensure_app', { bundleId: 'com.example.notes' }), null, 'opening an app does not change anything')
+    assert.equal(reason('run-e', 'act_ui', act('s1', { action: 'scroll', ref: 'e4' })), null, 'scrolling does not change anything')
+    const click = reason('run-e', 'act_ui', bold)
+    assert.equal(click, 'Click “Bold” · Groceries (Notes)')
+    assert.deepEqual(G.confirmText(click, true), { summary: '点击 「Bold」 · Groceries (Notes)', label: '允许', deny: '不允许' })
+    assert.equal(reason('run-e', 'act_ui', act('s1', { action: 'typeText', ref: 'e4', text: 'milk  and\neggs' })), 'Type “milk and eggs” into “Body” · Groceries (Notes)')
+    assert.equal(reason('run-e', 'act_ui', act('s1', { action: 'click', x: 300, y: 500 })), 'Click a spot in the window · Groceries (Notes)')
+    assert.equal(reason('run-e', 'navigate_browser', { url: 'https://example.com/a?b=1' }), 'Open the web page example.com')
+    assert.match(reason('run-e', 'act_ui', send), /^Send/, 'the risky kinds keep their own card')
+    assert.match(reason('run-e', 'act_ui', act('s1', { action: 'typeText', ref: 'e3', text: 'hunter2' })), /password/, 'a password field keeps its card and never shows the text')
+    G.closeVoiceGate('run-e')
+    G.openVoiceGate('run-e', true, { level: 'every' })
+    assert.equal(reason('run-e', 'act_ui', act('s1', { action: 'press', ref: 'e1' }, { action: 'typeText', ref: 'e4', text: 'x' })), null, 'a batch: no card')
+    await assert.rejects(begin('run-e', 'act_ui', act('s1', { action: 'press', ref: 'e1' }, { action: 'typeText', ref: 'e4', text: 'x' })), /every step that changes something/)
+    await assert.rejects(begin('run-e', 'act_ui', bold), /needs the user's confirmation/, 'no card answered: not sent')
+    // Asked, answered on the bar, re-checked live, then sent.
+    const text = reason('run-e', 'act_ui', bold)
+    G.bindCard('run-e', 'card-e', text)
+    G.markAnswered('run-e', 'card-e', true)
+    const ticket = await begin('run-e', 'act_ui', bold, { userConfirmedCall: true })
+    assert(ticket, 'approved step runs')
+    G.finishCall(ticket, true)
+    G.closeVoiceGate('run-e')
+  })
+
+  // The invariant: "none" (or the setting changed by the model or the renderer) without an all-level record still asks.
+  for (const consent of ['granted', 'none', 'unknown', 'throw', 'hang']) {
+    await check(`"none" without all-level consent (${consent}) still asks`, async () => {
+      const read = async () => { if (consent === 'throw') throw new Error('io'); if (consent === 'hang') return new Promise(() => {}); return consent }
+      G.openVoiceGate('run-n', true, { level: 'none', allNow: async () => (await read()) === 'granted-all' })
+      if (consent === 'hang') {
+        // A read that never answers: the run's stop ends the wait and nothing is sent (five seconds otherwise).
+        assert.match(reason('run-n', 'act_ui', send), /^Send/)
+        const stopRun = new AbortController()
+        setTimeout(() => stopRun.abort(new Error('stopped')), 20)
+        await assert.rejects(begin('run-n', 'act_ui', send, { signal: stopRun.signal }), /confirm/)
+        G.closeVoiceGate('run-n')
+        return
+      }
+      assert.match(reason('run-n', 'act_ui', send), /^Send/, 'the reason still goes to the engine')
+      await assert.rejects(begin('run-n', 'act_ui', send), /confirm/, 'run without a card: refused')
+      G.closeVoiceGate('run-n')
+      G.openVoiceGate('run-n', true, { level: 'none', allNow: async () => (await read()) === 'granted-all' })
+      await assert.rejects(begin('run-n', 'act_ui', send), /no approval for it was recorded/, 'no record at all: refused')
+      await assert.rejects(begin('run-n', 'act_ui', mixed), /alone/, 'a mixed batch is still refused')
+      await assert.rejects(begin('run-n', 'evaluate_browser', { script: '1' }), /confirm/, 'page scripts still ask')
+      G.closeVoiceGate('run-n')
+    })
+  }
+  await check('"none" with all-level consent asks nothing', async () => {
+    G.openVoiceGate('run-n', true, { level: 'none', allNow: async () => true })
+    assert.equal(G.voiceGateLevel(), 'none')
+    assert.match(reason('run-n', 'act_ui', send), /^Send/, 'the engine decides to skip the card')
+    const t1 = await begin('run-n', 'act_ui', send)
+    assert(t1 && !G.confirmShowing('run-n'), 'sent; its record no longer holds the run')
+    G.finishCall(t1, true)
+    const t2 = await begin('run-n', 'act_ui', mixed)
+    G.finishCall(t2, true)
+    const t3 = await begin('run-n', 'evaluate_browser', { script: '1' })
+    G.finishCall(t3, true)
+    const t4 = await begin('run-n', 'act_ui', act('gone', { action: 'press', ref: 'e1' }))
+    G.finishCall(t4, true)
+    // Taking over still stops it.
+    assert(G.holdForUser('run-n'))
+    let waited = false
+    const held = begin('run-n', 'act_ui', send).then((t) => { waited = true; G.finishCall(t, true) })
+    await new Promise((r) => setTimeout(r, 20))
+    assert(!waited, 'held while the user works')
+    G.resumeUser('run-n')
+    await held
+    // Leaving "none" while running: stricter at once, the all level no longer passes anything.
+    G.tightenVoiceGate('run-n', 'risky')
+    assert.equal(G.voiceGateLevel(), 'risky')
+    await assert.rejects(begin('run-n', 'act_ui', send), /confirm/)
+    G.tightenVoiceGate('run-n', 'none')
+    assert.equal(G.voiceGateLevel(), 'risky', 'never looser while running')
+    G.closeVoiceGate('run-n')
+  })
+  await check('all-level consent on record but the run is not an "all" run: still asks', async () => {
+    G.openVoiceGate('run-r', true, { level: 'risky', allNow: async () => true })
+    await assert.rejects(begin('run-r', 'act_ui', send), /confirm/)
+    G.closeVoiceGate('run-r')
+    G.openVoiceGate('run-r', true, { level: 'none' })
+    assert.equal(G.voiceGateLevel(), 'risky', '"none" without a consent reader is "risky"')
+    await assert.rejects(begin('run-r', 'act_ui', send), /confirm/)
+    G.closeVoiceGate('run-r')
+  })
+
+  await check('engine levels are told by the revoke option only', () => {
+    const base = { async preauthConsent() { return 'none' }, async approvals() { return [] }, async answerApproval() { return true } }
+    assert.equal(A.engineHasLevels({ ...base, async revokePreauthConsent(_u) { return { persisted: true } } }), false, 'old engine')
+    assert.equal(A.engineHasLevels({ ...base, async revokePreauthConsent(_u, _o) { return { persisted: true } } }), true)
+    assert.equal(A.engineHasLevels({ ...base, revokePreauthConsent: (...a) => a }), false, 'a wrapper that hides its parameters reads as old')
+    assert.equal(A.engineHasLevels({ async revokePreauthConsent(_u, _o) {} }), false, 'no pre-authorization at all')
+    assert(A.voicePrompt('x', undefined, false, true).includes('send one such step per act_ui call'))
+    assert(!A.voicePrompt('x', undefined, false, false).includes('one such step'))
+  })
+
+  // Through the assist: what is requested, what is revoked, which consent text the bar gets.
+  let consent = 'granted', settings = () => ({ freefall_approval: 'none' })
+  const starts = [], revokes = [], native = []
+  const pending = new Map(), runState = new Map()
+  const levelRevoke = async function revokePreauthConsent(_u, opts) { revokes.push(opts ?? null); if (opts?.level === 'all' && consent === 'granted-all') consent = 'granted'; return { persisted: true } }
+  const oldRevoke = async function revokePreauthConsent(_u) { revokes.push('old'); return { persisted: true } }
+  const runs = {
+    async start(input) { starts.push(input); runState.set(input.requestId, { status: 'running', events: [], seq: 0 }); return { runId: input.requestId, sessionId: input.sessionId } },
+    async status(id) { const s = runState.get(id); return { status: s.status, summary: '', waiting: [], approvals: (pending.get(id) ?? []).length } },
+    async events(id, _u, cursor) { return runState.get(id).events.filter((e) => e.seq >= cursor) },
+    async stop(id) { runState.get(id).status = 'cancelled' },
+    async approvals(id) { return pending.get(id) ?? [] },
+    async answerApproval() { return true },
+    async preauthConsent() { return consent },
+    revokePreauthConsent: levelRevoke,
+  }
+  let route, press
+  const ctx = { sdk: { runs }, paths: { dataDir: dir, pluginDir: dir }, log() {}, registerScopedRoutes: (fn) => fn({ post(_p, h) { route = h } }) }
+  const dispose = A.installAssist(ctx, (emit) => { press = emit; emit({ type: 'ready' }); return Object.assign(() => {}, { send: (m) => native.push(m) }) },
+    Date.now, { pollMs: 10, settings: () => settings(), addonInstalled: async () => true })
+  await route({ user: { userId: 'u' }, body: { op: 'open', kind: 'talk', locale: 'zh' } }, { json: (r) => r })
+  const front = { name: 'Notes', bundle: 'com.example.notes', pid: 42, title: 'Groceries' }
+  let turn = 0
+  const run = async (label) => {
+    press({ type: 'submit', turn: ++turn, text: label, mode: 'act', front })
+    await until(() => starts.length === turn, label)
+    return starts[turn - 1]
+  }
+  const stop = async (input) => {
+    press({ type: 'stop', turn })
+    await until(() => runState.get(input.requestId).status === 'cancelled' && !G.voiceGateActive(), 'stop ' + turn)
+  }
+  await check('"none" requests the all level and shows the all-level consent text', async () => {
+    const input = await run('none, standard consent')
+    assert.equal(input.preauthorizeOwnTools, 'all')
+    assert.equal(G.voiceGateLevel(), 'none')
+    pending.set(input.requestId, [{ approvalId: 'c-all', tool: 'act_ui', preview: 'x', previewI18n: { key: 'approval.preview.pluginPreauthConsentAll' }, reason: { kind: 'consent' }, canApprove: false, canReject: true }])
+    const s = runState.get(input.requestId)
+    s.events.push({ seq: ++s.seq, type: 'approval_request', payload: {} })
+    await until(() => native.some((m) => m.type === 'consent'), 'native consent')
+    assert.equal(native.find((m) => m.type === 'consent').level, 'all')
+    pending.set(input.requestId, [])
+    // Switched away while running: stricter at once and the all level is withdrawn (only that level).
+    consent = 'granted-all'
+    settings = () => ({ freefall_approval: 'every' })
+    await until(() => revokes.length === 1, 'revoke the all level')
+    assert.deepEqual(revokes[0], { level: 'all' })
+    assert.equal(G.voiceGateLevel(), 'every')
+    await stop(input)
+  })
+  await check('a standard consent card keeps the standard text', async () => {
+    settings = () => ({ freefall_approval: 'none' })
+    native.length = 0
+    const input = await run('standard card')
+    pending.set(input.requestId, [{ approvalId: 'c-std', tool: 'act_ui', preview: 'x', previewI18n: { key: 'approval.preview.pluginPreauthConsent' }, reason: { kind: 'consent' }, canApprove: false, canReject: true }])
+    const s = runState.get(input.requestId)
+    s.events.push({ seq: ++s.seq, type: 'approval_request', payload: {} })
+    await until(() => native.some((m) => m.type === 'consent'), 'native consent')
+    assert.equal(native.find((m) => m.type === 'consent').level, undefined)
+    pending.set(input.requestId, [])
+    await stop(input)
+  })
+  await check('leaving "none" withdraws the all level at the next task; all-level consent still counts as granted', async () => {
+    consent = 'granted-all'
+    settings = () => ({})
+    native.length = 0
+    revokes.length = 0
+    const input = await run('risky after none')
+    assert.deepEqual(revokes, [{ level: 'all' }])
+    assert.equal(input.preauthorizeOwnTools, true)
+    assert.equal(G.voiceGateLevel(), 'risky')
+    await until(() => native.some((m) => m.state === 'starting'), 'starting')
+    assert.equal(native.find((m) => m.state === 'starting').preauth, true, 'pre-authorized, not off')
+    await stop(input)
+  })
+  await check('an unreadable setting is "every"; switched off wins', async () => {
+    consent = 'granted'
+    revokes.length = 0
+    settings = () => { throw new Error('io') }
+    const every = await run('unreadable')
+    assert.equal(every.preauthorizeOwnTools, true)
+    assert.equal(G.voiceGateLevel(), 'every')
+    assert(every.prompt.includes('send one such step per act_ui call'))
+    await stop(every)
+    settings = () => ({ freefall_approval: 'none', freefall_preauth: false })
+    const off = await run('off')
+    assert.equal(off.preauthorizeOwnTools, undefined)
+    assert.deepEqual(revokes, [null], 'switched off: the whole consent, never an all request')
+    await stop(off)
+  })
+  await check('an engine without levels: "none" is judged as "risky", nothing level-specific is sent', async () => {
+    runs.revokePreauthConsent = oldRevoke
+    consent = 'granted'
+    revokes.length = 0
+    settings = () => ({ freefall_approval: 'none' })
+    const input = await run('old engine')
+    assert.equal(input.preauthorizeOwnTools, true)
+    assert.equal(G.voiceGateLevel(), 'risky')
+    await stop(input)
+    settings = () => ({ freefall_approval: 'risky' })
+    const again = await run('old engine, risky')
+    assert.deepEqual(revokes, [], 'no level revoke to an engine that would withdraw everything')
+    await stop(again)
+  })
+  runs.stop = async () => {}
+  await dispose()
+  rmSync(dir, { recursive: true, force: true })
+  if (failures.length) throw new Error(`approval levels: ${failures.length} failed\n  ` + failures.join('\n  '))
+  console.log('PASS approval levels: never set = risky, unreadable / unknown = every; every asks each changing step with what it does (batches one step per call); none passes only with the all-level consent read now (granted / none / unknown / error / old engine / not an all run / changed setting still ask); leaving none withdraws only the all level; all-level consent card has its own text')
+}
+
 async function addonSpeechChecks() {
   const made = []
   const events = (o) => {

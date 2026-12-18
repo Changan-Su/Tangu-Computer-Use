@@ -3,7 +3,7 @@
 // Pre-authorization covers the whole screen: any app, only the high-risk steps and unknown targets ask.
 // Inactive (every check answers "no", nothing is recorded) unless a voice run that requested
 // pre-authorization is live, so Computer Use without the add-on behaves exactly as before.
-import { assessCall, assessStep, riskSummary, type RiskReason, type RiskStep, type RiskTarget } from './freefallRisk.ts';
+import { assessCall, assessStep, changesSomething, riskSummary, stepChanges, stepSummary, type RiskReason, type RiskStep, type RiskTarget } from './freefallRisk.ts';
 
 interface Rect { x: number; y: number; w: number; h: number }
 interface OutlineNodeView {
@@ -51,8 +51,23 @@ function secureFor(pid: number | undefined): boolean | undefined {
   if (secure.on) return true;
   return pid !== undefined && secure.front === pid ? false : undefined;
 }
+/** `freefall_approval`: every = each step that changes something asks; risky = only the four kinds and unknown
+ * targets; none = nothing asks, but only once the user's all-level consent is on record (until then: risky). */
+export type ApprovalLevel = 'every' | 'risky' | 'none';
+const STRICTNESS: Record<ApprovalLevel, number> = { none: 0, risky: 1, every: 2 };
+/** The setting as read now. Never set = 'risky' (the default is not written); unreadable or an unknown value = 'every'. */
+export function approvalLevel(read: (() => unknown) | undefined): ApprovalLevel {
+  let settings: unknown;
+  try { settings = read ? read() : {}; } catch { return 'every'; }
+  if (!settings || typeof settings !== 'object') return 'every';
+  const value = (settings as Record<string, unknown>).freefall_approval;
+  if (value === undefined) return 'risky';
+  return value === 'every' || value === 'risky' || value === 'none' ? value : 'every';
+}
+/** 'step' = asked only because the level is "every step" (not one of the risky kinds). */
+type AskReason = RiskReason | 'step';
 interface Ask {
-  reason: RiskReason; en: string; zh: string;
+  reason: AskReason; en: string; zh: string;
   /** act_ui on a saved frame: re-read live before input. */
   stateId?: string; screen: boolean;
   /** evaluate_browser: the page must still be the one it was judged on. */
@@ -74,6 +89,11 @@ interface Gate {
   runId: string;
   /** Pre-authorization requested: calls are judged and recorded. Otherwise only the user-input hold applies. */
   judge: boolean;
+  /** Fixed when the run starts; a later change of the setting can only make it stricter. 'none' only for a run that
+   * requested the 'all' level from an engine that has it. */
+  level: ApprovalLevel;
+  /** 'none': the user's all-level consent is on record right now (read from the engine every time it matters). */
+  allNow?: () => Promise<boolean>;
   entries: Entry[]; texts: Map<string, Ask>; seq: number;
   /** The user is using the mouse or keyboard: calls wait, running ones are stopped. */
   userHold?: { release: Promise<void>; resolve: () => void };
@@ -89,10 +109,20 @@ export function isVoiceRun(runId: unknown): boolean { return typeof runId === 's
 
 /** A voice run begins. With pre-authorization requested (`judge`) every acting call is judged,
  * in any app on the screen; otherwise only the user-input hold applies. */
-export function openVoiceGate(runId: string, judge = true): void {
+export function openVoiceGate(runId: string, judge = true, opts: { level?: ApprovalLevel; allNow?: () => Promise<boolean> } = {}): void {
   closeAll();
-  gate = { runId, judge, entries: [], texts: new Map(), seq: 0, inflight: new Set() };
+  // "Never ask" without a way to read the all-level consent is judged as "risky".
+  const level = opts.level === 'none' && !opts.allNow ? 'risky' : opts.level ?? 'risky';
+  gate = { runId, judge, level, ...(level === 'none' ? { allNow: opts.allNow } : {}), entries: [], texts: new Map(), seq: 0, inflight: new Set() };
 }
+/** The setting changed while the run is going: only a stricter level takes effect. */
+export function tightenVoiceGate(runId: string, level: ApprovalLevel): void {
+  if (gate?.runId !== runId || STRICTNESS[level] <= STRICTNESS[gate.level]) return;
+  gate.level = level;
+  if (level !== 'none') gate.allNow = undefined;
+}
+/** The live gate's level (checks). */
+export function voiceGateLevel(): ApprovalLevel | undefined { return gate?.level; }
 function closeAll() {
   if (!gate) return;
   const g = gate;
@@ -119,10 +149,10 @@ export function confirmText(detail: string, zh: boolean): { summary: string; lab
   const ask = gate?.texts.get(detail);
   if (!ask) return undefined;
   // [yes zh, yes en, no zh, no en]: the "no" key names the action it skips.
-  const labels: Record<RiskReason, [string, string, string, string]> = {
+  const labels: Record<AskReason, [string, string, string, string]> = {
     send: ['发送', 'Send', '不发', 'Don’t send'], delete: ['删除', 'Delete', '不删', 'Don’t delete'],
     pay: ['付款', 'Pay', '不付', 'Don’t pay'], secret: ['输入', 'Type', '不输入', 'Don’t type'],
-    unknown: ['允许', 'Allow', '不允许', 'Don’t allow'],
+    unknown: ['允许', 'Allow', '不允许', 'Don’t allow'], step: ['允许', 'Allow', '不允许', 'Don’t allow'],
   };
   const [yz, ye, nz, ne] = labels[ask.reason];
   return { summary: zh ? ask.zh : ask.en, label: zh ? yz : ye, deny: zh ? nz : ne };
@@ -271,27 +301,37 @@ function callId(context: unknown): string | undefined {
   const id = (context as { toolCallId?: unknown } | undefined)?.toolCallId;
   return typeof id === 'string' && id ? 'id:' + id : undefined;
 }
-/** A call with several steps where one needs a person: that step must be sent alone. */
-function splitNeeded(r: Resolved): RiskReason | undefined {
+/** A call with several steps where one needs a person: that step must be sent alone ("every step": each step
+ * that changes something). */
+function splitNeeded(r: Resolved, level: ApprovalLevel): AskReason | undefined {
   if (r.steps.length < 2) return undefined;
   for (const step of r.steps) {
     const v = assessStep(step);
     if (v.ask) return v.reason ?? 'unknown';
   }
+  if (level === 'every' && r.steps.filter(stepChanges).length > 0) return 'step';
   return undefined;
 }
 
 /** The verdict for one call: the card text when a person must confirm it, or the reason a batch must be split. */
-function judge(tool: string, args: unknown, lookup: ObservationLookup): { ask: Ask | null; split?: RiskReason } {
+function judge(tool: string, args: unknown, lookup: ObservationLookup, level: ApprovalLevel): { ask: Ask | null; split?: AskReason } {
   let r: Resolved | undefined;
   try { r = resolve(tool, args, lookup); } catch { r = undefined; }
   if (!r) return { ask: { reason: 'unknown', en: riskSummary('unknown', false), zh: riskSummary('unknown', true), screen: tool === 'act_ui', page: false, expects: [] } };
-  const split = splitNeeded(r);
+  const split = splitNeeded(r, level);
   if (split) return { ask: null, split };
   let verdict = assessCall(tool, r.steps);
   let about: RiskTarget | null = r.steps.find(s => assessStep(s).ask)?.target ?? null;
   // Any app on the screen is covered; a call whose app cannot be told still asks.
   if (!verdict.ask && !r.appKnown) { verdict = { ask: true, reason: 'unknown' }; about = null; }
+  // "Every step": a call that changes something asks with a short line of what it does.
+  if (!verdict.ask && level === 'every' && changesSomething(tool, r.steps)) {
+    const step = r.steps.find(stepChanges);
+    const a = args && typeof args === 'object' ? args as Record<string, unknown> : {};
+    const page = tool === 'navigate_browser' ? { url: typeof a.url === 'string' ? a.url : undefined } : undefined;
+    return { ask: { reason: 'step', en: stepSummary(step, false, page), zh: stepSummary(step, true, page),
+      stateId: r.stateId, screen: r.screen, page: r.page, window: r.window, frame: r.frame, browser: r.browser, expects: r.expects } };
+  }
   if (!verdict.ask) return { ask: null };
   const reason = verdict.reason ?? 'unknown';
   return { ask: { reason, en: riskSummary(reason, false, about), zh: riskSummary(reason, true, about),
@@ -312,7 +352,8 @@ export function confirmReason(tool: string, args: unknown, lookup: ObservationLo
   const g = gate;
   contextless = typeof call?.runId !== 'string';
   if (!g || !g.judge || (!contextless && call!.runId !== g.runId)) return null;
-  const { ask, split } = judge(tool, args, lookup);
+  // "Never ask" is judged as "risky": the engine itself skips the card only while the all-level consent is on record.
+  const { ask, split } = judge(tool, args, lookup, g.level);
   // A batch with a step to confirm is refused before it runs (see beginCall): no card for it.
   if (split) return null;
   const id = callId(call);
@@ -416,10 +457,7 @@ export async function beginCall(tool: string, args: unknown, lookup: Observation
   }
   // Judged again now: a call that needs a person runs only on its own approved record (fail closed when the
   // engine skipped the check or the call id does not match).
-  const verdict = judge(tool, args, lookup);
-  if (verdict.split) {
-    throw new Error(`This call has several steps and one of them needs the user's confirmation (${verdict.split}). Nothing was sent. Send that step alone in its own call, after the other steps.`);
-  }
+  const verdict = judge(tool, args, lookup, g.level);
   const id = callId(context);
   const key = argsKey(tool, args);
   const matches = g.entries.filter(e => e.state !== 'running' && (id && e.byId ? e.key === id : !e.byId && e.key === key));
@@ -427,6 +465,24 @@ export async function beginCall(tool: string, args: unknown, lookup: Observation
   const entry = context.userConfirmedCall
     ? matches.find(e => e.ask && e.state === 'approved') ?? matches.find(e => !e.ask)
     : matches.find(e => !e.ask) ?? matches.find(e => e.ask);
+  // "Never ask": a call the engine let through without a card runs only while the user's all-level consent is on
+  // record, read now (unreadable, an error or any other answer = refused below, as at the "risky" level).
+  if (!context.userConfirmedCall && g.level === 'none' && g.allNow && (verdict.split || verdict.ask || entry?.ask)) {
+    if (await allGranted(g.allNow, context.signal)) {
+      if (gate !== g) throw new Error('The voice task ended. Nothing was sent.');
+      // Its own record and asks never shown (the engine skips them at this level) no longer hold the run.
+      for (const e of [...g.entries]) if (e === entry || (e.ask && e.state === 'pending' && !e.card && !e.seen)) g.entries.splice(g.entries.indexOf(e), 1);
+      if (g.userHold) throw new Error(TAKEN_OVER);
+      const free: Ticket = { controller: new AbortController(), runId: g.runId };
+      g.inflight.add(free.controller);
+      return free;
+    }
+  }
+  if (verdict.split) {
+    throw new Error(verdict.split === 'step'
+      ? 'In this task every step that changes something needs the user\'s confirmation, so nothing was sent. Send one such step per call.'
+      : `This call has several steps and one of them needs the user's confirmation (${verdict.split}). Nothing was sent. Send that step alone in its own call, after the other steps.`);
+  }
   if (context.userConfirmedCall) {
     // Approved on a card: its own verdict must be here. Missing = we cannot tell what was approved.
     if (!entry) throw new Error('This confirmed step could not be matched to what the user approved, so nothing was sent. Observe the window again and retry.');
@@ -448,6 +504,17 @@ export async function beginCall(tool: string, args: unknown, lookup: Observation
   if (g.userHold) { finishCall(ticket, false); throw new Error(TAKEN_OVER); }
   g.inflight.add(ticket.controller);
   return ticket;
+}
+/** The all-level consent read for one call: true only for a yes within five seconds. */
+async function allGranted(read: () => Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([read().then(v => v === true, () => false), new Promise<boolean>(resolve => {
+      timer = setTimeout(() => resolve(false), 5_000);
+      if (signal?.aborted) resolve(false);
+      signal?.addEventListener('abort', () => resolve(false), { once: true });
+    })]);
+  } catch { return false; } finally { clearTimeout(timer); }
 }
 const NO_RECORD = 'This step needs the user\'s confirmation and no approval for it was recorded, so nothing was sent. Observe again and retry; it will ask the user.';
 const TAKEN_OVER = 'The user started using the mouse or keyboard, so this step was not sent. Wait for the user before acting again.';

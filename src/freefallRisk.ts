@@ -276,6 +276,47 @@ export function assessCall(tool: string, steps: RiskStep[]): RiskVerdict {
   return { ask: false };
 }
 
+/** The "every step" level: does this call change anything? Reading, opening an app or the browser, scrolling and
+ * moving the pointer do not; page scripts, page loads and any other step do. */
+export function changesSomething(tool: string, steps: RiskStep[]): boolean {
+  if (READ_ONLY.has(tool) || tool === 'ensure_app' || tool === 'launch_browser') return false;
+  if (!steps.length) return true;
+  return steps.some(step => stepChanges(step));
+}
+export function stepChanges(step: RiskStep): boolean { return !SAFE_KINDS.has(lower(step.kind)); }
+
+/** The "every step" card: what this step does (where it clicks, what it types), never the raw arguments. */
+export function stepSummary(step: RiskStep | undefined, zh: boolean, page?: { url?: string; script?: boolean }): string {
+  const t = (cn: string, en: string) => zh ? cn : en;
+  const q = (s: string) => zh ? `「${s}」` : `“${s}”`;
+  const cut = (s: string, n: number) => s.length > n ? s.slice(0, n) + '…' : s;
+  const kind = lower(step?.kind);
+  const target = step?.target;
+  // The window itself under the point is "a spot in the window", not a control named after it.
+  const name = /window/.test(lower(target?.role)) ? '' : cut((target?.name ?? '').replace(/\s+/g, ' ').trim(), 40);
+  let head: string;
+  if (page?.script) head = t('在网页里运行一段脚本', 'Run a script in the web page');
+  else if (page) {
+    let host = '';
+    try { host = page.url ? new URL(page.url).host : ''; } catch { host = ''; }
+    head = t('打开网页', 'Open the web page') + (host ? ' ' + host : '');
+  } else if (!step) head = t('做下一步操作', 'Take the next step');
+  else if (INPUT_KINDS.has(kind)) {
+    // A field that may be a password one never shows what is typed.
+    const text = target && isSecure(target) ? '' : cut((step.text ?? '').replace(/\s+/g, ' ').trim(), 40);
+    head = t('输入', 'Type') + (text ? ' ' + q(text) : '') + (name ? t(` 到${q(name)}`, ` into ${q(name)}`) : '');
+  } else if (KEY_KINDS.has(kind)) head = t('按', 'Press') + ' ' + cut((step.keys ?? []).join(' '), 30);
+  else if (kind === 'drag') head = t('拖动', 'Drag') + (name ? ' ' + q(name) : '');
+  else {
+    const verb = kind === 'double_click' ? t('双击', 'Double-click') : t('点击', 'Click');
+    head = verb + ' ' + (name ? q(name) : t('窗口里的一处', 'a spot in the window'));
+  }
+  const where = (target?.window ?? '').trim().slice(0, 60);
+  const app = (target?.app ?? '').trim().slice(0, 40);
+  const tail = [where && where !== name && `· ${where}`, app && `(${app})`].filter(Boolean).join(' ');
+  return head + (tail ? ' ' + tail : '');
+}
+
 /** Short human summary for the native confirmation bar (Chinese / English). */
 export function riskSummary(reason: RiskReason, zh: boolean, target?: RiskTarget | null): string {
   const what = (target?.name ?? '').trim().slice(0, 60);

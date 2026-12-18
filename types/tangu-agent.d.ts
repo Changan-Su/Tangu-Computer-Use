@@ -216,8 +216,10 @@ export interface PluginRunStart {
    *  host card the plugin cannot approve; if saving the consent fails, the run continues as not consented). Ignored
    *  for read-only and external-engine runs; never stored in the session, so later runs do not inherit it. When the
    *  plugin is disabled, the engine stops its pre-authorized runs. Older engines ignore it (every call follows the
-   *  user's approval setting). */
-  preauthorizeOwnTools?: boolean;
+   *  user's approval setting). 'all' also skips those tools' confirmRequired asks, only with the user's separate
+   *  all-level consent (its own host card); without it the run gets the standard level. Engines without levels treat
+   *  'all' as no request at all. */
+  preauthorizeOwnTools?: boolean | 'all';
 }
 /** Second argument of `capabilities.confirmRequired` (frozen snapshot, taken when the call is checked). */
 export interface ConfirmCallContext {
@@ -230,8 +232,9 @@ export interface ConfirmCallContext {
    *  the person's consent is on record. The same test the engine uses to skip the per-call card. */
   readonly preauthorized: boolean;
 }
-/** Consent for task pre-authorization. 'unknown' = the record could not be read; treat it as not granted. */
-export type PluginPreauthConsent = 'granted' | 'none' | 'unknown';
+/** Consent for task pre-authorization. 'granted-all' = the 'all' level (includes the standard one).
+ *  'unknown' = the record could not be read; treat it as not granted. */
+export type PluginPreauthConsent = 'granted' | 'granted-all' | 'none' | 'unknown';
 /** A pending approval in one of this plugin's task runs. */
 export interface PluginRunApproval {
   approvalId: string;
@@ -306,9 +309,10 @@ export interface TanguSdk {
     answerApproval?(runId: string, userId: string, approvalId: string, decision: 'approve' | 'reject', opts?: PluginApprovalAnswerOptions): Promise<boolean>;
     /** This user's consent for this plugin's task pre-authorization. Newer engines only. */
     preauthConsent?(userId: string): Promise<PluginPreauthConsent>;
-    /** Withdraw this user's consent. Always safe; running tasks ask per call from their next tool call, and an open
+    /** Withdraw this user's consent (`{ level: 'all' }`: only the 'all' level; the standard consent stays; engines
+     *  without levels ignore the option and withdraw all of it). Always safe; running tasks ask per call from their next tool call, and an open
      *  consent card for this plugin is closed as declined. `persisted: false` = the record on disk could not be updated (it may come back after an engine restart). Newer engines only. */
-    revokePreauthConsent?(userId: string): Promise<{ persisted: boolean }>;
+    revokePreauthConsent?(userId: string, opts?: { level?: 'all' }): Promise<{ persisted: boolean }>;
   };
   engines: { list(): Array<{ id: string; name: string; available: boolean; reason?: string }> };
   pluginStore: PluginStore;

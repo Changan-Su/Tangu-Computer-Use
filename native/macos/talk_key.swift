@@ -286,6 +286,8 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     var userMonitor: Any?
     /// The secure-input state last sent to Forsion (see secureTick).
     var reportedSecure: (on: Bool, front: Int32)?
+    /// The consent card shown is the all-level one ("never ask"): it says what will no longer ask.
+    var consentAll = false
     #if FREEFALL_TEST
     var published: [Message] = []
     var fixtureFront: Message?
@@ -1009,7 +1011,8 @@ extension Companion {
         var pillHeight: CGFloat = strip ? 34 : confirm || paused ? 44 : 48
         var bodyHeight: CGFloat = 0
         if consent {
-            consentTitle.stringValue = t("让 Forsion 替你动手？", "Let Forsion click and type for you?")
+            consentTitle.stringValue = consentAll ? t("让 Forsion 全程不再问你？", "Let Forsion act without asking at all?")
+                : t("让 Forsion 替你动手？", "Let Forsion click and type for you?")
             bodyHeight = ceil(consentText.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width - 2 * inset, height: 400)).height ?? 40)
             pillHeight = 18 + 20 + 6 + bodyHeight + 8 + 18 + 12 + 30 + 14
         }
@@ -1196,14 +1199,17 @@ extension Companion {
         confirmShownAt = clock
         barHideAt = .infinity
         // Only Forsion's own card can record the consent; this bar explains it, brings Forsion forward and can decline.
-        consentText.stringValue = t("Forsion 会在你的电脑上自己点击和输入。发送、删除、付款、输入密码之前会先问你。",
-            "Forsion will click and type by itself on your computer. It asks you before sending, deleting, paying or entering a password.")
+        consentText.stringValue = consentAll
+            ? t("Forsion 会在你的电脑上自己点击和输入，发送消息、删除、付款、往密码框输入也不会先问你。按两下 Esc 或动鼠标键盘就能让它停。",
+                "Forsion will click and type by itself on your computer, and will send messages, delete, pay and type into password fields without asking you first. Press Esc twice or use the mouse or keyboard to stop it.")
+            : t("Forsion 会在你的电脑上自己点击和输入。发送、删除、付款、输入密码之前会先问你。",
+                "Forsion will click and type by itself on your computer. It asks you before sending, deleting, paying or entering a password.")
         consentHint.stringValue = t("在 Forsion 里点「允许」就开始。", "Allow it in Forsion to begin.")
         statusLabel.stringValue = ""
         layoutBar()
     }
     func showAsk(_ msg: Message) {
-        if msg["type"] as? String == "consent" { shownAsk = msg; return presentConsent() }
+        if msg["type"] as? String == "consent" { shownAsk = msg; consentAll = msg["level"] as? String == "all"; return presentConsent() }
         guard let id = msg["id"] as? String, let summary = msg["summary"] as? String else { return }
         shownAsk = msg
         presentConfirm(id, summary, msg["label"] as? String, deny: msg["deny"] as? String)
