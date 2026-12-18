@@ -1449,11 +1449,14 @@ function mountAssist(root, stage, doc) {
         title: task ? message('用 Tangu 执行这条指令？', 'Run this task with Tangu?')
           : message('启用 Freefall 桌面助手？', 'Enable the Freefall desktop companion?'),
         body: task ? message('可操作电脑和使用其他工具。停用电脑操作插件前请先停止任务，否则任务可能继续。模型 ', 'Regular permissions apply, including desktop and other tools. Stop the task before disabling Computer Use or it may continue. Model ') + model + '\n\n' + text
-          : message('启用后，轻按 ⌃⌥空格打开桌面浮层，按住说话。提问会把当前窗口图像和文字交给图像识别模型，语音和画面可能发送到云端。「分句」按停顿发送。「Live」需单独连接 Gemini，会持续发送麦克风和当前窗口画面，可能计费。点击和滚动需在浮层确认。请避开敏感窗口，按 Esc 结束。', 'Tap ⌃⌥Space to open the overlay or hold to speak. Questions share the current window and text with your vision model. Speech and images may go to the cloud. Phrases sends each utterance after a pause. Live requires a separate Gemini connection and streams your microphone and window continuously. Charges may apply. Confirm each click or scroll on the overlay. Avoid sensitive windows. Esc ends the session.'),
+          : message('Forsion 会在你说话时最前面的那个应用里自己点击和输入。发送、删除、付款、输入密码之前会先问你。\n\n轻按 ⌃⌥空格输入，按住说话，按两下 Esc 全停。语音会转写，屏幕内容只发给你在 Forsion 里用的模型。', 'Forsion will click and type by itself in the app that is in front while you speak. It asks you before sending, deleting, paying or entering a password.\n\nTap ⌃⌥Space to type, hold to speak, press Esc twice to stop everything. Speech is transcribed; screen content goes only to the models you use in Forsion.'),
         ok: task ? message('执行', 'Run') : message('启用', 'Enable'), danger: true,
       })
       if (!approved || !current(lease) || lease.closing || (task && draft.value.trim() !== text)) return close(lease)
-      const { id } = await post({ op: 'open', kind, locale: message('zh', 'en') })
+      // Model ids only, for the voice task default. Unreadable = unknown.
+      let models
+      try { models = task ? undefined : ctx.tangu.models?.()?.map(m => m?.id).filter(id => typeof id === 'string') } catch {}
+      const { id } = await post({ op: 'open', kind, locale: message('zh', 'en'), ...(models?.length ? { models } : {}) })
       if (!current(lease) || lease.closing) return post({ op: 'close', id }).catch(() => {})
       lease.id = id
       if (!task) lease.keyTimer = win.setTimeout(() => close(lease, 'failed'), 5000)

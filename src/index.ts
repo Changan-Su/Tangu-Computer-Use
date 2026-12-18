@@ -14,6 +14,7 @@ import { stopJevRuns } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
 import { guardAssistTools, installAssist } from './assist.ts';
 import { registerOverlayRoutes } from './overlayRoutes.ts';
+import { currentOverlayFill } from './overlayState.ts';
 
 // helper 惰性启动后常驻;进程退出时收口(无 pi 的 session_shutdown 钩子)。
 // stop 放模块级、引用唯一:宿主热插拔时会在同一个模块对象上反复 activate / deactivate(启动时每个插件先 activate、
@@ -27,6 +28,7 @@ let disposeAssist: ReturnType<typeof installAssist> | undefined;
 
 const plugin: TanguPlugin = {
   activate(ctx) {
+    const provider = guardAssistTools(buildToolProvider(ctx.sdk.pluginStore, ctx.sdk.validateBrowserUrl));
     ctx.registerPlugin({
       id: PLUGIN_ID,
       name: '电脑操作',
@@ -36,7 +38,7 @@ const plugin: TanguPlugin = {
       defaultEnabled: false,
       scopes: ['global'],
       settings: SETTINGS,
-      toolProvider: guardAssistTools(buildToolProvider(ctx.sdk.pluginStore, ctx.sdk.validateBrowserUrl)),
+      toolProvider: provider,
       promptSection: ({ execMode }) =>
         execMode === 'host'
           ? [
@@ -67,7 +69,12 @@ const plugin: TanguPlugin = {
     // 叠层配色 / 一轮结束的两条路由(插件视图调;老引擎没有 registerScopedRoutes → 不挂,helper 用缺省柔蓝)。
     registerOverlayRoutes(ctx);
     void disposeAssist?.();
-    disposeAssist = installAssist(ctx);
+    // Lazy: tool names and settings are read only when a voice task starts.
+    disposeAssist = installAssist(ctx, undefined, Date.now, {
+      toolNames: () => provider.tools().map(tool => tool.name),
+      settings: () => ctx.sdk.pluginStore.getScopeSettings(PLUGIN_ID, 'global'),
+      accent: currentOverlayFill,
+    });
 
     // CLI 子命令(老宿主无 registerCommand → 守卫降级):tangu computer-use setup/doctor/stop
     if (typeof ctx.registerCommand === 'function') {

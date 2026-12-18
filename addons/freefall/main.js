@@ -96,8 +96,8 @@ function render() {
   shortcut.setAttribute('aria-pressed', String(armed))
   shortcut.disabled = arming || (!armed && busy)
   shortcut.textContent = armed ? t('关闭桌面助手', 'Disable companion') : t('启用桌面助手', 'Enable companion')
-  help.textContent = armed ? t('切到目标窗口，轻按 ⌃⌥空格，点 Live 开启实时语音和画面共享（需 Gemini API 密钥）。随时插话或按 Esc 结束。', 'Switch apps, tap ⌃⌥Space and choose Live for continuous audio and video (Gemini API key required). Interrupt anytime. Esc stops.')
-    : t('轻按 ⌃⌥空格打开浮层，选 Live 实时对话，按住可单次提问。请保持此标签页打开。', 'Tap ⌃⌥Space in another app for Live, or hold to ask once. Keep this tab open.')
+  help.textContent = armed ? t('切到要操作的应用，轻按 ⌃⌥空格输入，或按住说话，说完就开始做。浮层上可切到「只指导」。按两下 Esc 全停。', 'Switch to an app, tap ⌃⌥Space to type or hold it to speak. It starts as soon as you finish. Switch to Guide only on the bar. Press Esc twice to stop.')
+    : t('启用后，在任意应用里轻按 ⌃⌥空格输入或按住说话，Forsion 直接在那个应用里动手。请保持此标签页打开。', 'Once enabled, tap ⌃⌥Space in any app to type or hold it to speak, and Forsion works in that app. Keep this tab open.')
   draft.readOnly = busy
   preview.disabled = guide.disabled = run.disabled = empty || busy
   run.hidden = busy
