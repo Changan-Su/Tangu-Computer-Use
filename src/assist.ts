@@ -8,7 +8,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ConfirmCallContext, TanguPluginContext, ToolProvider } from '@forsion/tangu-agent';
 import { approvedRunning, beginCall, bindCard, closeVoiceGate, confirmReason, confirmShowing, confirmText, engineLacksCallContext, finishCall, holdForUser, isVoiceRun, markAnswered, markVoiceRun,
-  approvalLevel, openVoiceGate, reconcileCards, resumeUser, setSecureInput, tightenVoiceGate, type ApprovalLevel, type LiveLookup, type ObservationLookup } from './freefallGate.ts';
+  approvalChoice, approvalLevel, openVoiceGate, reconcileCards, resumeUser, setSecureInput, tightenVoiceGate, type ApprovalLevel, type LiveLookup, type ObservationLookup } from './freefallGate.ts';
 
 /** The app that was frontmost when the user pressed the shortcut, read by the
  * native helper. The display name is for people and the prompt only. */
@@ -456,7 +456,9 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     }
     const levels = engineHasLevels(runs);
     let consent: string = await runs.preauthConsent!(item.user).catch(() => 'unknown');
-    if (level !== 'none' && levels && consent === 'granted-all') {
+    // Only a setting read as another level withdraws it; an unreadable one is judged as "every" and writes nothing.
+    const chosen = approvalChoice(options.settings);
+    if (chosen !== undefined && chosen !== 'none' && levels && consent === 'granted-all') {
       await runs.revokePreauthConsent!(item.user, { level: 'all' }).catch(() => undefined);
       consent = 'granted';
     }
@@ -596,7 +598,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       if (v.preauth !== 'off') {
         const level = approvalLevel(options.settings);
         tightenVoiceGate(v.runId, level);
-        if (v.wantAll && level !== 'none') {
+        const chosen = approvalChoice(options.settings);
+        if (v.wantAll && chosen !== undefined && chosen !== 'none') {
           v.wantAll = false;
           void runs.revokePreauthConsent?.(item.user, { level: 'all' }).catch(() => undefined);
         }

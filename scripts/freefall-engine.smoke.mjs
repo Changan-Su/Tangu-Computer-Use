@@ -34,7 +34,7 @@ const until = async (fn, label, ms = 10_000) => {
 try {
   // This plugin's code, one bundle (the gate state is shared by assist and the tool wrapper).
   const entry = path.join(temp, 'entry.ts'), outfile = path.join(temp, 'cu.mjs')
-  writeFileSync(entry, `export { installAssist, guardAssistTools } from ${JSON.stringify(path.join(root, 'src/assist.ts'))}
+  writeFileSync(entry, `export { installAssist, guardAssistTools, engineHasLevels } from ${JSON.stringify(path.join(root, 'src/assist.ts'))}
 export { buildToolProvider } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}
 export * as G from ${JSON.stringify(path.join(root, 'src/freefallGate.ts'))}
 `)
@@ -108,12 +108,12 @@ export * as G from ${JSON.stringify(path.join(root, 'src/freefallGate.ts'))}
   const engineRuns = createPluginRuns('computer-use', () => true, () => {}, () => names)
   const starts = []
   const runs = { ...engineRuns, start: async (input) => { const r = await engineRuns.start(input); starts.push({ ...input, ...r }); return r } }
-  let route, press
+  let route, press, settingsNow = {}
   const told = []
   const dispose = CU.installAssist({ sdk: { runs }, paths: { dataDir: path.join(temp, 'data'), pluginDir: path.join(temp, 'plugin') }, log() {},
     registerScopedRoutes: (fn) => fn({ post(_p, h) { route = h } }) },
   (emit) => { press = emit; return Object.assign(() => {}, { send: (m) => told.push(m) }) },
-  Date.now, { toolNames: () => names, settings: () => ({}), pollMs: 30, addonInstalled: async () => true })
+  Date.now, { toolNames: () => names, settings: () => settingsNow, pollMs: 30, addonInstalled: async () => true })
   const post = (body) => route({ user: { userId: USER }, body }, { json: (r) => r })
   const lease = await post({ op: 'open', kind: 'talk', locale: 'en' })
   assert(lease.id, 'assist open')
@@ -184,6 +184,36 @@ export * as G from ${JSON.stringify(path.join(root, 'src/freefallGate.ts'))}
   await runs.answerApproval(R2, USER, plain.approvalId, 'reject')
   await until(async () => ['done', 'failed'].includes((await runs.status(R2, USER)).status), 'plain run ended')
   console.log('PASS (e) another run in the same session without the request is not pre-authorized')
+
+  // (f) "Never ask" on an engine with consent levels: the run requests 'all'; its first must-confirm call brings the
+  // all-level consent card (its own text on the bar); agreed in Forsion, that call runs with no card of its own.
+  // Switching away withdraws only the all level at the next task.
+  assert(CU.engineHasLevels(runs), '(f) the runs API this plugin gets has consent levels')
+  settingsNow = { freefall_approval: 'none' }
+  script.push({ step: tool(5, { stateId: 's1', actions: [{ action: 'press', ref: 'e2' }] }) })
+  const ranBefore = ran.length
+  press({ type: 'submit', turn: 2, text: 'send it', mode: 'act', front })
+  const allRun = await until(() => starts[1], 'never-ask run started')
+  assert.equal(allRun.preauthorizeOwnTools, 'all', '(f) requests the all level')
+  const allCard = await until(async () => (await runs.approvals(allRun.runId, USER)).find((a) => a.reason?.kind === 'consent'), 'all-level consent card')
+  assert.match(String(allCard.previewI18n?.key), /ConsentAll$/, '(f) the all-level card')
+  await until(() => told.find((m) => m.type === 'consent' && m.level === 'all'), 'bar shows the all-level text')
+  assert.equal(ran.length, ranBefore, '(f) nothing sent before the consent')
+  const before = ran.length
+  resolveApproval(allCard.approvalId, { action: 'approve' }, allRun.runId) // the person agrees on the card in Forsion
+  await until(() => readPreauthConsent(USER, 'computer-use') === 'granted-all', 'all level recorded')
+  const sentAll = await until(() => ran.slice(before).find((r) => !e1(r)), 'send ran at the all level')
+  assert.equal(sentAll.userConfirmedCall, false, '(f) no card of its own')
+  await until(async () => (await runs.status(allRun.runId, USER)).status === 'done', 'never-ask run done')
+  const allAsks = (await query("SELECT payload FROM agent_run_events WHERE run_id = ? AND type = 'approval_request'", [allRun.runId])).length
+  assert.equal(allAsks, 1, '(f) the consent card was the only card')
+  settingsNow = {}
+  press({ type: 'submit', turn: 3, text: 'look', mode: 'act', front })
+  const after = await until(() => starts[2], 'next run started')
+  assert.equal(after.preauthorizeOwnTools, true, '(f) back to the standard request')
+  assert.equal(readPreauthConsent(USER, 'computer-use'), 'granted', '(f) only the all level was withdrawn')
+  await until(async () => (await runs.status(after.runId, USER)).status === 'done', 'next run done')
+  console.log('PASS (f) never ask: requested the all level, all-level consent card with its own bar text, the agreed call ran without a card; switching away withdrew only the all level')
 
   clearInterval(keepAlive)
   await dispose()

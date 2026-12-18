@@ -57,12 +57,17 @@ export type ApprovalLevel = 'every' | 'risky' | 'none';
 const STRICTNESS: Record<ApprovalLevel, number> = { none: 0, risky: 1, every: 2 };
 /** The setting as read now. Never set = 'risky' (the default is not written); unreadable or an unknown value = 'every'. */
 export function approvalLevel(read: (() => unknown) | undefined): ApprovalLevel {
+  return approvalChoice(read) ?? 'every';
+}
+/** What the user chose, or undefined when it cannot be told (unreadable store, unknown value): never a reason to
+ * write anything back, such as withdrawing a consent. */
+export function approvalChoice(read: (() => unknown) | undefined): ApprovalLevel | undefined {
   let settings: unknown;
-  try { settings = read ? read() : {}; } catch { return 'every'; }
-  if (!settings || typeof settings !== 'object') return 'every';
+  try { settings = read ? read() : {}; } catch { return undefined; }
+  if (!settings || typeof settings !== 'object') return undefined;
   const value = (settings as Record<string, unknown>).freefall_approval;
   if (value === undefined) return 'risky';
-  return value === 'every' || value === 'risky' || value === 'none' ? value : 'every';
+  return value === 'every' || value === 'risky' || value === 'none' ? value : undefined;
 }
 /** 'step' = asked only because the level is "every step" (not one of the risky kinds). */
 type AskReason = RiskReason | 'step';
@@ -357,6 +362,8 @@ export function confirmReason(tool: string, args: unknown, lookup: ObservationLo
   // A batch with a step to confirm is refused before it runs (see beginCall): no card for it.
   if (split) return null;
   const id = callId(call);
+  // The engine judges a call again after its consent card: the newer verdict replaces the one not yet on a card.
+  if (id) for (const e of [...g.entries]) if (e.byId && e.key === id && !e.card && (e.state === 'pending' || e.state === 'free')) g.entries.splice(g.entries.indexOf(e), 1);
   g.entries.push({ seq: ++g.seq, key: id ?? argsKey(tool, args), byId: !!id, ask, state: ask ? 'pending' : 'free', seen: false, at: Date.now() });
   // Old verdicts that never ran: only answered ("free") ones are dropped first; a pending ask is never dropped silently.
   while (g.entries.length > RECORDS) {

@@ -1324,6 +1324,10 @@ async function approvalLevelChecks() {
     assert.equal(G.approvalLevel(() => { throw new Error('io') }), 'every', 'read failure')
     assert.equal(read(null), 'every')
     assert.equal(read('none'), 'every')
+    // What the user chose: unknown when it cannot be told (never a reason to withdraw anything).
+    assert.equal(G.approvalChoice(() => { throw new Error('io') }), undefined)
+    assert.equal(G.approvalChoice(() => ({ freefall_approval: 'bogus' })), undefined)
+    assert.equal(G.approvalChoice(() => ({})), 'risky')
   })
 
   const Rc = (x, y, w = 40, h = 20) => ({ x, y, w, h })
@@ -1424,6 +1428,19 @@ async function approvalLevelChecks() {
     assert.equal(G.voiceGateLevel(), 'risky', 'never looser while running')
     G.closeVoiceGate('run-n')
   })
+  await check('a call judged again after the consent card keeps one record', async () => {
+    G.openVoiceGate('run-d', true, { level: 'risky' })
+    const ctxOf = { runId: 'run-d', sessionId: 's', preauthorized: true, toolCallId: 'call-1' }
+    const first = G.confirmReason('act_ui', send, lookup, ctxOf)
+    const again = G.confirmReason('act_ui', send, lookup, ctxOf)
+    assert.equal(first, again)
+    G.bindCard('run-d', 'card-d', again)
+    G.markAnswered('run-d', 'card-d', true)
+    const ticket = await G.beginCall('act_ui', send, lookup, live, { runId: 'run-d', toolCallId: 'call-1', userConfirmedCall: true })
+    G.finishCall(ticket, true)
+    assert(!G.confirmShowing('run-d'), 'no second record left holding the run')
+    G.closeVoiceGate('run-d')
+  })
   await check('all-level consent on record but the run is not an "all" run: still asks', async () => {
     G.openVoiceGate('run-r', true, { level: 'risky', allNow: async () => true })
     await assert.rejects(begin('run-r', 'act_ui', send), /confirm/)
@@ -1520,14 +1537,21 @@ async function approvalLevelChecks() {
     await stop(input)
   })
   await check('an unreadable setting is "every"; switched off wins', async () => {
-    consent = 'granted'
+    consent = 'granted-all'
     revokes.length = 0
     settings = () => { throw new Error('io') }
     const every = await run('unreadable')
     assert.equal(every.preauthorizeOwnTools, true)
     assert.equal(G.voiceGateLevel(), 'every')
     assert(every.prompt.includes('send one such step per act_ui call'))
+    await new Promise((r) => setTimeout(r, 40))
     await stop(every)
+    settings = () => ({ freefall_approval: 'bogus' })
+    const bogus = await run('unknown value')
+    assert.equal(G.voiceGateLevel(), 'every')
+    await stop(bogus)
+    assert.deepEqual(revokes, [], 'an unreadable or unknown setting withdraws nothing')
+    consent = 'granted'
     settings = () => ({ freefall_approval: 'none', freefall_preauth: false })
     const off = await run('off')
     assert.equal(off.preauthorizeOwnTools, undefined)
