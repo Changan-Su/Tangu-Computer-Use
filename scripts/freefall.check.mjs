@@ -568,7 +568,31 @@ async function riskChecks() {
   assert.deepEqual(ask({ kind: 'click', target: btn('Bold') }), { ask: false })
   assert.deepEqual(ask({ kind: 'press', target: btn('Sender name column') }), { ask: false }, 'whole words only')
   assert.equal(ask({ kind: 'click', target: null }).reason, 'unknown')
-  assert.equal(ask({ kind: 'click', target: { role: 'AXButton', name: '' } }).reason, 'unknown', 'icon-only button')
+  // An unnamed control: its window title is judged; in a messaging or mail app a pressable one asks as send; else no card.
+  assert.deepEqual(ask({ kind: 'click', target: { role: 'AXButton', name: '' } }), { ask: false }, 'icon-only button')
+  assert.equal(ask({ kind: 'click', target: { role: 'AXButton', name: '', window: 'Delete 3 items?' } }).reason, 'delete', 'icon-only button, delete window')
+  assert.equal(ask({ kind: 'click', target: { role: 'AXButton', name: '', app: 'Mail', bundleId: 'com.apple.mail' } }).reason, 'send', 'icon-only button in a mail app')
+  // A point with no control under it: the text read there, else the window title; nothing to judge, no card.
+  const spot = (name, extra = {}) => ({ role: '', name, unresolved: 'point', app: 'Player', bundleId: 'com.example.player', window: '', ...extra })
+  assert.deepEqual(ask({ kind: 'click', target: spot('') }), { ask: false })
+  assert.equal(ask({ kind: 'click', target: spot('删除') }).reason, 'delete')
+  assert.equal(ask({ kind: 'double_click', target: spot('', { window: 'Delete library?' }) }).reason, 'delete')
+  // Keys into a focus the observation did not show: secure input decides typing; Return asks only to send; Delete asks.
+  const blind = (secureInput, extra = {}) => ({ role: '', name: '', unresolved: 'focus', secureInput, app: 'Player', bundleId: 'com.example.player', ...extra })
+  assert.equal(ask({ kind: 'typeText', text: 'x', target: blind(true) }).reason, 'secret')
+  assert.equal(ask({ kind: 'typeText', text: 'x', target: blind(undefined) }).reason, 'unknown', 'secure input not known')
+  assert.deepEqual(ask({ kind: 'typeText', text: 'x', target: blind(false) }), { ask: false })
+  assert.equal(ask({ kind: 'typeText', text: 'me\thunter2', target: blind(false) }).reason, 'unknown', 'text after a Tab')
+  assert.equal(ask({ kind: 'keypress', keys: ['cmd+v'], target: blind(true) }).reason, 'secret')
+  assert.deepEqual(ask({ kind: 'keypress', keys: ['a'], target: blind(false) }), { ask: false })
+  assert.deepEqual(ask({ kind: 'keypress', keys: ['return'], target: blind(false) }), { ask: false })
+  assert.equal(ask({ kind: 'keypress', keys: ['return'], target: blind(true) }).reason, 'secret', 'Return under secure input submits a password')
+  assert.equal(ask({ kind: 'keypress', keys: ['cmd', 'return'], target: blind(false) }).reason, 'send')
+  assert.equal(ask({ kind: 'keypress', keys: ['return'], target: blind(false, { app: 'Mail', bundleId: 'com.apple.mail' }) }).reason, 'send')
+  assert.equal(ask({ kind: 'typeText', text: 'hi\n', target: blind(false, { app: 'Mail', bundleId: 'com.apple.mail' }) }).reason, 'send')
+  assert.equal(ask({ kind: 'keypress', keys: ['delete'], target: blind(false) }).reason, 'unknown', 'Delete with unknown focus still asks')
+  assert.equal(ask({ kind: 'keypress', keys: ['space'], target: blind(false) }).reason, 'unknown', 'Space with unknown focus still asks')
+  assert.equal(ask({ kind: 'keypress', keys: ['return', 'a'], target: blind(false) }).reason, 'unknown', 'a character after Return')
   assert.deepEqual(ask({ kind: 'click', target: { role: 'AXTextField', name: '' } }), { ask: false }, 'focusing a field')
   assert.equal(ask({ kind: 'right_click', target: btn('Bold') }).reason, 'unknown', 'unknown action kinds ask')
   // Password fields, by role or name, in both languages.
@@ -694,7 +718,10 @@ async function preauthChecks() {
   assert.equal(reason('act_ui', act('s1', { action: 'press', ref: 'e1' })), null)
   assert.equal(reason('act_ui', act('s1', { action: 'typeText', ref: 'e4', text: 'milk' })), null)
   assert.match(reason('act_ui', act('s1', { action: 'typeText', text: 'hunter2' })), /password/, 'focused secure field')
-  assert.match(reason('act_ui', act('s1', { action: 'click', x: 10, y: 10 })), /cannot tell/, 'coordinates: target unknown')
+  // Coordinates are judged by the control under them; off the window they cannot be told.
+  assert.equal(reason('act_ui', act('s1', { action: 'click', x: 10, y: 10 })), null, 'coordinates on Bold')
+  assert.match(reason('act_ui', act('s1', { action: 'click', x: 70, y: 15 })), /^Send/, 'coordinates on 发送')
+  assert.match(reason('act_ui', act('s1', { action: 'click', x: 900, y: 900 })), /cannot tell/, 'coordinates off the window')
   assert.match(reason('act_ui', act('gone', { action: 'press', ref: 'e1' })), /cannot tell/, 'expired state asks')
   const sendText = reason('act_ui', act('s1', { action: 'press', ref: 'e2' }))
   assert.equal(sendText, 'Send “发送” · Groceries (Notes)', '#15 summary names the window')
@@ -1148,7 +1175,7 @@ async function sparseWindowChecks() {
   const node = (ref, role, title, rect, extra = {}) => ({ ref, role, subrole: '', title, description: '', focused: false, rect, children: [], text: [], ...extra })
   const win = (rect, children = [], extra = {}) => node('e1', 'AXWindow', '', rect, { subrole: 'AXStandardWindow', children, ...extra })
   const player = { appName: 'Player', bundleId: 'com.example.player', pid: 61, windowId: 31, windowTitle: '(untitled)' }
-  const chat = { appName: 'Chatter', bundleId: 'com.example.chatter', pid: 62, windowId: 32, windowTitle: 'Team' }
+  const chat = { appName: 'Chat', bundleId: 'com.example.chat', pid: 62, windowId: 32, windowTitle: 'Team' }
   const shot = Rc(0, 0, 900, 637)
   // Text read off the screenshot lands on the deepest node under it: here the window itself.
   const said = (string, rect) => ({ string, confidence: 0.9, rect })
@@ -1173,7 +1200,7 @@ async function sparseWindowChecks() {
   const approve = (text) => { const id = 's' + ++n; G.bindCard('run-s', id, text); G.markAnswered('run-s', id, true) }
   const failures = []
   const check = async (label, fn) => { try { await fn() } catch (e) { failures.push(`${label}: ${'actual' in e ? 'got ' + JSON.stringify(e.actual) : e.message.split('\n')[0]}`); G.closeVoiceGate('run-s'); G.openVoiceGate('run-s') } }
-  const setSecure = (on) => G.setSecureInput?.(on)
+  const setSecure = (on, front = 61) => G.setSecureInput?.(on, front)
   G.openVoiceGate('run-s')
   await check('a coordinate click on an untitled one-node window', () =>
     assert.equal(reason('act_ui', act('w1', { action: 'click', x: 86, y: 312 })), null))
@@ -1231,6 +1258,14 @@ async function sparseWindowChecks() {
   await check('typing where focus cannot be told, secure input off: no card', () => {
     setSecure(false)
     assert.equal(reason('act_ui', act('w1', { action: 'typeText', text: 'x' })), null)
+  })
+  await check('secure input off but another app in front (it may have turned its own off): typing asks', () => {
+    setSecure(false, 99)
+    assert.match(String(reason('act_ui', act('w1', { action: 'typeText', text: 'x' }))), /cannot tell/)
+  })
+  await check('secure input on while another app is in front: typing still asks as a password', () => {
+    setSecure(true, 99)
+    assert.match(String(reason('act_ui', act('w1', { action: 'typeText', text: 'x' }))), /password/)
   })
   await check('Return where focus cannot be told: plain no card, command-Return and a messaging app ask as send', () => {
     setSecure(false)

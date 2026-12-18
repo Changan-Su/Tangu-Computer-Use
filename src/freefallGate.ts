@@ -9,6 +9,9 @@ interface Rect { x: number; y: number; w: number; h: number }
 interface OutlineNodeView {
   ref: string; role: string; subrole: string; title: string; description: string; focused: boolean;
   rect?: Rect; children: OutlineNodeView[];
+  /** Text read off the screenshot (when the observation read text): on the deepest node under it, or a
+   * picture-only node of its own. The live re-read never has it. */
+  text?: { string: string; rect?: Rect }[]; pictureOnly?: boolean;
 }
 export interface ObservationView {
   kind: 'desktop' | 'browser';
@@ -32,6 +35,20 @@ export const UNSEEN_MS = 10_000;
 
 type Lite = { role: string; subrole: string; name: string; secure?: boolean };
 interface Expect { ref?: string; point?: { x: number; y: number }; focused?: boolean; node?: Lite; hit?: Lite }
+/** The system's secure keyboard input and the app in front, as the native helper last reported them. */
+let secure: { on: boolean; front?: number } | undefined;
+/** The native helper reports the system's secure keyboard input and the frontmost app's pid
+ * (undefined: the helper is gone, nothing is known). */
+export function setSecureInput(on: boolean | undefined, front?: number): void {
+  secure = typeof on === 'boolean' ? { on, front: Number.isSafeInteger(front) ? front : undefined } : undefined;
+}
+/** Secure input for keys sent to this app: on anywhere = a password field may have them; off counts only for the
+ * app in front (an app in the background turns its secure input off); else not known. */
+function secureFor(pid: number | undefined): boolean | undefined {
+  if (!secure) return undefined;
+  if (secure.on) return true;
+  return pid !== undefined && secure.front === pid ? false : undefined;
+}
 interface Ask {
   reason: RiskReason; en: string; zh: string;
   /** act_ui on a saved frame: re-read live before input. */
@@ -39,6 +56,9 @@ interface Ask {
   /** evaluate_browser: the page must still be the one it was judged on. */
   page: boolean;
   window?: { pid?: number; windowId?: number; title: string };
+  /** The saved frame's root rect: points are mapped onto the live root (the live re-read has no screenshot,
+   * so its rects are window points while the saved frame's are screenshot pixels). */
+  frame?: Rect;
   /** Managed-browser frame: the page address it was judged on. */
   browser?: { url: string };
   expects: Expect[];
@@ -115,9 +135,9 @@ function find(node: OutlineNodeView | undefined, test: (n: OutlineNodeView) => b
   }
   return undefined;
 }
-/** Deepest node under a point; a later sibling is drawn on top. */
+/** Deepest accessibility node under a point (text read off the picture is not one); a later sibling is drawn on top. */
 function hitAt(node: OutlineNodeView | undefined, p: { x: number; y: number }, depth = 0): OutlineNodeView | undefined {
-  if (!node || depth > 64) return undefined;
+  if (!node || depth > 64 || node.pictureOnly) return undefined;
   const r = node.rect;
   const inside = !!r && p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h;
   for (const child of [...(node.children ?? [])].reverse()) {
@@ -125,6 +145,36 @@ function hitAt(node: OutlineNodeView | undefined, p: { x: number; y: number }, d
     if (deeper) return deeper;
   }
   return inside ? node : undefined;
+}
+function inside(r: Rect | undefined, p: { x: number; y: number }, pad = 0): boolean {
+  return !!r && p.x >= r.x - pad && p.y >= r.y - pad && p.x < r.x + r.w + pad && p.y < r.y + r.h + pad;
+}
+/** Text read off the screenshot at a point (boxes on any node, picture-only nodes), in reading order. */
+function textAt(root: OutlineNodeView | undefined, p: { x: number; y: number }): string {
+  const out: string[] = [];
+  const walk = (n: OutlineNodeView | undefined, depth: number) => {
+    if (!n || depth > 64) return;
+    for (const t of n.text ?? []) if (typeof t?.string === 'string' && inside(t.rect, p, 4)) out.push(t.string);
+    if (n.pictureOnly && inside(n.rect, p, 4)) out.push(n.title || n.description || '');
+    for (const c of n.children ?? []) walk(c, depth + 1);
+  };
+  walk(root, 0);
+  return out.filter(Boolean).join(' ').slice(0, 200);
+}
+/** Text read off the screenshot on the node itself. */
+function ownText(node: OutlineNodeView): string {
+  return (node.text ?? []).map(t => t?.string).filter((t): t is string => typeof t === 'string' && !!t).join(' ').slice(0, 200);
+}
+// Nodes that only hold other controls: a click on one is judged by what is drawn at the point.
+const HOLDERS = new Set(['axwindow', 'axsheet', 'axdrawer', 'axgroup', 'axscrollarea', 'axsplitgroup', 'axlayoutarea', 'axlayoutitem',
+  'axunknown', 'axtoolbar', 'axtabgroup', 'axlist', 'axoutline', 'axtable', 'axbrowser', 'axwebarea', 'axapplication']);
+function holder(node: OutlineNodeView): boolean {
+  return HOLDERS.has((node.role ?? '').toLowerCase()) && !(node.title || node.description);
+}
+/** Window titles: the saved frame writes "(untitled)" where the live list has "". */
+function sameTitle(a: string | undefined, b: string | undefined): boolean {
+  const norm = (t: string | undefined) => { const v = (t ?? '').trim(); return v === '(untitled)' ? '' : v; };
+  return norm(a) === norm(b);
 }
 function lite(node: OutlineNodeView | undefined): Lite | undefined {
   if (!node) return undefined;
@@ -137,8 +187,13 @@ function same(a: Lite | undefined, b: Lite | undefined): boolean {
 }
 function toTarget(node: OutlineNodeView, obs: ObservationView): RiskTarget {
   const secure = node.role === 'AXSecureTextField' || node.subrole === 'AXSecureTextField';
-  return { role: node.role, subrole: node.subrole, name: (node.title || node.description || '').slice(0, 200), secure,
-    window: obs.target?.windowTitle, app: obs.kind === 'browser' ? 'Browser' : obs.target?.appName, bundleId: obs.kind === 'browser' ? BROWSER : obs.target?.bundleId };
+  // An unnamed control is named by the text read off the screenshot on it, when there is some.
+  return { role: node.role, subrole: node.subrole, name: (node.title || node.description || ownText(node)).slice(0, 200), secure, ...where(obs) };
+}
+function where(obs: ObservationView): Pick<RiskTarget, 'window' | 'app' | 'bundleId'> {
+  const title = obs.target?.windowTitle;
+  return { window: title === '(untitled)' ? '' : title, app: obs.kind === 'browser' ? 'Browser' : obs.target?.appName,
+    bundleId: obs.kind === 'browser' ? BROWSER : obs.target?.bundleId };
 }
 /** Keys that can move focus to another control. */
 function movesFocus(kind: string, step: any): boolean {
@@ -147,7 +202,7 @@ function movesFocus(kind: string, step: any): boolean {
 }
 
 interface Resolved { steps: RiskStep[]; /** The app (or browser page) the call acts in can be told. */ appKnown: boolean;
-  stateId?: string; screen: boolean; page: boolean; window?: Ask['window']; browser?: Ask['browser']; expects: Expect[] }
+  stateId?: string; screen: boolean; page: boolean; window?: Ask['window']; frame?: Rect; browser?: Ask['browser']; expects: Expect[] }
 function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
   const a = args && typeof args === 'object' ? args : {};
   if (tool === 'ensure_app') {
@@ -173,6 +228,7 @@ function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
   for (const step of actions) {
     const kind = String(step?.action ?? step?.kind ?? '').toLowerCase();
     let node: OutlineNodeView | undefined;
+    let target: RiskTarget | null = null;
     const ref = typeof step?.ref === 'string' ? step.ref.replace(/^@/, '') : '';
     const byPoint = Number.isFinite(step?.x) && Number.isFinite(step?.y);
     if (root && ref) {
@@ -182,18 +238,27 @@ function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
       const center = r && r.w > 0 && r.h > 0 ? { x: r.x + r.w / 2, y: r.y + r.h / 2 } : undefined;
       expects.push({ ref, node: lite(node), ...(center ? { point: center, hit: lite(hitAt(root, center)) } : {}) });
     } else if (root && byPoint) {
+      // Coordinates are screenshot pixels, the same as the saved frame's rects.
       const point = { x: Number(step.x), y: Number(step.y) };
-      expects.push({ point, hit: lite(hitAt(root, point)) });
+      const under = hitAt(root, point);
+      expects.push({ point, hit: lite(under) });
+      // The control under the point is judged; a holder (the window, an unnamed group) by the text read there.
+      // Outside every node (off the window): cannot be told.
+      if (under && !holder(under)) node = under;
+      else if (under && obs) target = { role: '', name: textAt(root, point), unresolved: 'point', ...where(obs) };
     } else if (root && KEYBOARD.has(kind)) {
       // Keys follow the live focus: after a click, Tab or Return earlier in this call it is unknown.
       if (!focusMoved) node = find(root, n => n.focused);
       expects.push({ focused: true, node: lite(node) });
+      // No focus in the frame (and none moved in this call): judged by its window, app and the system's secure input.
+      if (!node && !focusMoved && obs?.kind === 'desktop') target = { role: '', name: '', unresolved: 'focus', secureInput: secureFor(obs.target?.pid), ...where(obs) };
     }
     if (movesFocus(kind, step)) focusMoved = true;
     steps.push({ kind, text: typeof step?.text === 'string' ? step.text : undefined,
-      keys: Array.isArray(step?.keys) ? step.keys.map(String) : undefined, target: node && obs ? toTarget(node, obs) : null });
+      keys: Array.isArray(step?.keys) ? step.keys.map(String) : undefined, target: node && obs ? toTarget(node, obs) : target });
   }
   return { steps, appKnown: !!obs && (obs.kind === 'browser' || !!obs.target?.bundleId), stateId, screen: tool === 'act_ui', page: false, expects,
+    frame: obs?.kind === 'desktop' ? root?.rect : undefined,
     window: obs?.kind === 'desktop' && obs.target ? { pid: obs.target.pid, windowId: obs.target.windowId, title: obs.target.windowTitle } : undefined,
     browser: obs?.kind === 'browser' && typeof obs.url === 'string' ? { url: obs.url } : undefined };
 }
@@ -228,7 +293,7 @@ function judge(tool: string, args: unknown, lookup: ObservationLookup): { ask: A
   if (!verdict.ask) return { ask: null };
   const reason = verdict.reason ?? 'unknown';
   return { ask: { reason, en: riskSummary(reason, false, about), zh: riskSummary(reason, true, about),
-    stateId: r.stateId, screen: r.screen, page: r.page, window: r.window, browser: r.browser, expects: r.expects } };
+    stateId: r.stateId, screen: r.screen, page: r.page, window: r.window, frame: r.frame, browser: r.browser, expects: r.expects } };
 }
 
 let contextless = false;
@@ -418,12 +483,19 @@ async function recheck(ask: Ask, live: LiveLookup, signal?: AbortSignal): Promis
       throw new Error('Could not read the window again before sending, so nothing was sent. Observe the window again and retry.');
     }
     const w = ask.window;
-    if (now.target.pid !== w.pid || (w.windowId && now.target.windowId && now.target.windowId !== w.windowId) || now.target.windowTitle !== w.title) throw new Error(changed);
+    if (now.target.pid !== w.pid || (w.windowId && now.target.windowId && now.target.windowId !== w.windowId) || !sameTitle(now.target.windowTitle, w.title)) throw new Error(changed);
   }
   const root = now.outline.root;
+  // A point of the saved frame, placed on the live root (same window, possibly another unit or size).
+  const onLive = (p: { x: number; y: number }): { x: number; y: number } => {
+    const a = ask.frame, b = root.rect;
+    if (!a) return p;
+    if (!b || !(a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0)) throw new Error(changed);
+    return { x: b.x + (p.x - a.x) * b.w / a.w, y: b.y + (p.y - a.y) * b.h / a.h };
+  };
   for (const x of ask.expects) {
     if (x.ref !== undefined && !same(x.node, lite(find(root, n => n.ref === x.ref || n.ref === '@' + x.ref)))) throw new Error(changed);
-    if (x.point && !same(x.hit, lite(hitAt(root, x.point)))) throw new Error(changed);
+    if (x.point && !same(x.hit, lite(hitAt(root, onLive(x.point))))) throw new Error(changed);
     if (x.focused && !same(x.node, lite(find(root, n => n.focused)))) throw new Error(changed);
   }
 }

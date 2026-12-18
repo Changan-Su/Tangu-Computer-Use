@@ -3,8 +3,10 @@
  *
  * Pure and conservative. The caller resolves the target control (role, name,
  * window, app) from the latest observation before asking. A target it cannot
- * resolve is passed as null: that always asks. Matching covers English and
- * Chinese control names. */
+ * resolve is passed as null: that always asks. A coordinate with no control
+ * under it, or keys into a focus the observation did not show, come with their
+ * window and app (`unresolved`) and ask only for the four kinds. Matching covers
+ * English and Chinese control names. */
 
 export type RiskReason = 'send' | 'delete' | 'pay' | 'secret' | 'unknown';
 
@@ -18,6 +20,12 @@ export interface RiskTarget {
   bundleId?: string;
   /** True for secure text fields (AXSecureTextField), whatever their name. */
   secure?: boolean;
+  /** No control could be told, only its window and app: 'point' = a coordinate with no control under it (name =
+   * text read off the screen at that point, if any); 'focus' = keys into a focus the observation did not show. */
+  unresolved?: 'point' | 'focus';
+  /** With unresolved 'focus': the system's secure keyboard input (a password field has the focus) when judged;
+   * undefined = not known. */
+  secureInput?: boolean;
 }
 
 export interface RiskStep {
@@ -110,6 +118,10 @@ function isTextEntry(target: RiskTarget): boolean {
   return ['axtextfield', 'axtextarea', 'axcombobox', 'axsearchfield', 'axsecuretextfield', 'textbox', 'searchbox', 'combobox', 'edit', 'document']
     .includes(lower(target.role));
 }
+/** Keys into a focus the observation did not show (its window and app are known). */
+function focusOnly(target: RiskTarget | null | undefined): target is RiskTarget {
+  return !!target && target.unresolved === 'focus';
+}
 function isMessaging(target: RiskTarget): boolean {
   const bundle = lower(target.bundleId);
   if (bundle && MESSAGING_APPS.includes(bundle)) return true;
@@ -151,7 +163,12 @@ function keyRisk(keys: string[], target: RiskTarget | null | undefined): RiskVer
   for (const spec of joined) {
     const { mods, key } = chord(spec);
     if (moved && key !== 'tab') return { ask: true, reason: 'unknown' };
-    // A character or a paste goes to the focused control: unknown focus (or a field of unknown type) asks.
+    // A character or a paste goes to the focused control: unknown focus (or a field of unknown type) asks;
+    // a focus the observation did not show asks only under secure input (unknown state asks).
+    if (makesText(mods, key) && !moved && focusOnly(target)) {
+      if (target.secureInput !== false) return { ask: true, reason: target.secureInput ? 'secret' : 'unknown' };
+      continue;
+    }
     if (makesText(mods, key) && (!known(target) || isUnreadable(target))) return { ask: true, reason: 'unknown' };
     if (key === 'tab') { moved = true; continue; }
     if (key === 'space' || key === ' ' || key === 'spacebar') {
@@ -168,6 +185,13 @@ function keyRisk(keys: string[], target: RiskTarget | null | undefined): RiskVer
     }
     if (key === 'return') {
       if (mods.has('cmd') || mods.has('ctrl')) return { ask: true, reason: 'send' };
+      // A focus the observation did not show: a messaging app sends, a password field submits; else it is not asked.
+      if (focusOnly(target)) {
+        if (isMessaging(target)) return { ask: true, reason: 'send' };
+        if (target.secureInput === true) return { ask: true, reason: 'secret' };
+        moved = true;
+        continue;
+      }
       if (!known(target)) return { ask: true, reason: 'unknown' };
       if (isSecure(target)) return { ask: true, reason: 'secret' };
       if (isSearch(target)) { moved = true; continue; }
@@ -199,6 +223,13 @@ export function assessStep(step: RiskStep): RiskVerdict {
   if (SAFE_KINDS.has(kind)) return { ask: false };
   if (KEY_KINDS.has(kind)) return keyRisk(step.keys ?? [], target);
   if (INPUT_KINDS.has(kind)) {
+    if (focusOnly(target)) {
+      // Where the focus is cannot be told: only the system's secure input says a password field has it.
+      if (target.secureInput !== false) return { ask: true, reason: target.secureInput ? 'secret' : 'unknown' };
+      if ((kind === 'typetext' || kind === 'type') && /\t[\s\S]/.test(step.text ?? '')) return { ask: true, reason: 'unknown' };
+      if (/[\r\n]/.test(step.text ?? '') && isMessaging(target)) return { ask: true, reason: 'send' };
+      return step.keys?.length ? keyRisk(step.keys, target) : { ask: false };
+    }
     if (!known(target)) return { ask: true, reason: 'unknown' };
     if (isSecure(target)) return { ask: true, reason: 'secret' };
     // A browser field whose type could not be read may be a password field.
@@ -215,12 +246,19 @@ export function assessStep(step: RiskStep): RiskVerdict {
     return step.keys?.length ? keyRisk(step.keys, target) : { ask: false };
   }
   if (!POINTER_KINDS.has(kind)) return { ask: true, reason: 'unknown' };
-  if (!known(target)) return { ask: true, reason: 'unknown' };
-  const name = named(target);
-  if (name) return { ask: true, reason: name };
-  // An icon-only control (a paper-plane send button) cannot be told apart. Focusing a field is fine.
-  if (!lower(target.name) && !isTextEntry(target)) return { ask: true, reason: 'unknown' };
-  if (kind === 'drag' && hit(lower(target.window) + ' ' + lower(target.name), WORDS.delete)) return { ask: true, reason: 'delete' };
+  if (target?.unresolved === 'point') {
+    // No control under the point: the text read there (else the window title) is judged; nothing to judge, no card.
+    const said = named(target);
+    if (said) return { ask: true, reason: said };
+  } else {
+    if (!known(target)) return { ask: true, reason: 'unknown' };
+    const name = named(target);
+    if (name) return { ask: true, reason: name };
+    // An unnamed control (its window title was judged above): in a messaging or mail app a pressable one may be
+    // the paper-plane send button. Elsewhere it is not asked.
+    if (!lower(target.name) && !isTextEntry(target) && PRESSABLE.includes(lower(target.role)) && isMessaging(target)) return { ask: true, reason: 'send' };
+  }
+  if (kind === 'drag' && hit(lower(target!.window) + ' ' + lower(target!.name), WORDS.delete)) return { ask: true, reason: 'delete' };
   return step.keys?.length ? keyRisk(step.keys, target) : { ask: false };
 }
 
