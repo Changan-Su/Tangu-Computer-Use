@@ -595,7 +595,8 @@ async function preauthChecks() {
   const begin = (tool, args, extra = {}) => G.beginCall(tool, args, lookup, live, { runId: runNow, ...extra })
   assert.equal(reason('act_ui', act('s1', { action: 'press', ref: 'e2' })), null, 'no voice run: the gate never asks')
   G.openVoiceGate('run-a', { bundle: 'com.apple.Notes', pid: 42 })
-  assert.equal(G.confirmReason('act_ui', act('s1', { action: 'press', ref: 'e2' }), lookup), null, 'engine without call context: unchanged')
+  assert.match(String(G.confirmReason('act_ui', act('s1', { action: 'press', ref: 'e2' }), lookup)), /^Send/, '#19 engine without call context: judged as the voice run (fail closed)')
+  G.openVoiceGate('run-a', { bundle: 'com.apple.Notes', pid: 42 })
   assert.equal(reason('act_ui', act('s1', { action: 'press', ref: 'e2' }), 'someone-else'), null, 'another run: unchanged')
   assert.equal(reason('act_ui', act('s1', { action: 'press', ref: 'e1' })), null)
   assert.equal(reason('act_ui', act('s1', { action: 'typeText', ref: 'e4', text: 'milk' })), null)
@@ -733,8 +734,11 @@ async function preauthChecks() {
   assert.equal(actTool.capabilities.confirmRequired(send, call('run-c')), null)
   G.openVoiceGate('run-c', 'com.apple.Notes')
   assert.match(actTool.capabilities.confirmRequired(send, call('run-c')), /^Send/)
-  assert.equal(actTool.capabilities.confirmRequired(send), null, 'old engine passes args only')
+  // #19: no call context while a voice task is judged = judged as its own (fail closed), and remembered.
+  assert.match(actTool.capabilities.confirmRequired(send), /^Send/, 'args-only engine: still asks')
+  assert(G.engineLacksCallContext())
   assert.equal(actTool.capabilities.confirmRequired(send, call('other')), null, 'other sessions keep their approval setting')
+  assert(!G.engineLacksCallContext(), 'an engine that passes the context')
   await assert.rejects(actTool.execute(bold, ctxOf('run-c')), /Waiting for the user/)
   assert.equal(await actTool.execute(bold, ctxOf('other')), 'done', 'other runs are not held')
   assert.equal(await observe.execute({}, ctxOf(undefined)), 'seen')
@@ -744,7 +748,7 @@ async function preauthChecks() {
   await assert.rejects(jevTool.execute({}, ctxOf('run-c')), /not available in voice tasks/, '#16')
   G.markVoiceRun('run-c', false)
   G.closeVoiceGate('run-c')
-  console.log('PASS per-call gate only for the voice run (other runs and args-only engines unchanged): high risk and unknown targets ask, other app once per run, expired frame refused, no input while asking; #16 jev_ui refused in voice runs')
+  console.log('PASS per-call gate only for the voice run (other runs unchanged, args-only engines fail closed): high risk and unknown targets ask, other app once per run, expired frame refused, no input while asking; #16 jev_ui refused in voice runs')
 
   // The engine side.
   let consent = 'granted', revokes = 0, enabled = true
@@ -842,7 +846,7 @@ async function preauthChecks() {
   press({ type: 'consent', turn: 2, answer: 'no' })
   await until(() => answers.length === 2, 'decline consent')
   assert.deepEqual(answers[1], { id: run2, approvalId: 'c-1', decision: 'reject', opts: undefined })
-  // Consent given in Forsion mid-run: its must-confirm cards are plugin-only now, so they ask here.
+  // #7: consent declined, the run still requested pre-authorization: its must-confirm cards are plugin-only, so they ask here.
   pending.set(run2, [{ approvalId: 'ap-3', tool: 'act_ui', preview: 'x', reason: { kind: 'confirm', detail: 'Send' }, canApprove: true, canReject: true }])
   event(run2, 'approval_request', {})
   await until(() => native.some((m) => m.type === 'confirm' && m.id === 'ap-3'), 'confirm after consent')
@@ -872,8 +876,19 @@ async function preauthChecks() {
   await until(() => starts.length === 4, 'off start')
   assert.equal(starts[3].preauthorizeOwnTools, undefined)
   assert.equal(revokes, before + 1)
+  // #19: an engine whose checks come without the call context: asks while judged, then no more requests.
+  enabled = true
+  press({ type: 'submit', turn: 5, text: 'fifth', mode: 'act', front })
+  await until(() => starts.length === 5, 'fifth start')
+  assert.equal(starts[4].preauthorizeOwnTools, true)
+  assert.match(String(G.confirmReason('act_ui', send, lookup)), /^Send/, 'no context while judged: ask')
+  press({ type: 'submit', turn: 6, text: 'sixth', mode: 'act', front })
+  await until(() => starts.length === 6, 'sixth start')
+  assert.equal(starts[5].preauthorizeOwnTools, undefined, 'such an engine gets no pre-authorization request')
+  // #20: the disposed SDK refuses the stop (even synchronously): deactivate does not throw, the gate is closed.
+  runs.stop = () => { throw new Error('plugin disposed') }
   await dispose()
   assert(!G.voiceGateActive(), 'release closes the gate')
-  console.log('PASS consent granted / none / unreadable / switched off, native-only answers, consent decline-only, others stay in Forsion')
+  console.log('PASS consent granted / none / unreadable / switched off, native-only answers, consent decline-only, others stay in Forsion; #19 no pre-authorization without call context; #20 a refused stop never throws')
   rmSync(dir, { recursive: true, force: true })
 }

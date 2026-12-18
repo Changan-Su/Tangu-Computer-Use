@@ -6,7 +6,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ConfirmCallContext, TanguPluginContext, ToolProvider } from '@forsion/tangu-agent';
-import { beginCall, closeVoiceGate, confirmReason, confirmText, finishCall, holdForUser, isVoiceRun, markAnswered, markVoiceRun,
+import { beginCall, closeVoiceGate, confirmReason, confirmText, engineLacksCallContext, finishCall, holdForUser, isVoiceRun, markAnswered, markVoiceRun,
   openVoiceGate, reconcileCards, resumeUser, type LiveLookup, type ObservationLookup } from './freefallGate.ts';
 
 /** The app that was frontmost when the user pressed the shortcut, read by the
@@ -320,11 +320,14 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     const voice = item.voice;
     voice?.scope.abort.abort();
     item.closing = Promise.resolve().then(async () => {
-      if (voice && !(await stopVoice(item, voice))) throw Error('unconfirmed');
-      if (!scope) return;
-      const run = await item.starting?.catch(() => null);
-      if (completed || !run) owned.delete(item.id);
-      else await stopOwned(run.runId, scope);
+      // The companion's own run is stopped even when the voice task's stop is unconfirmed.
+      const voiceStopped = !voice || await stopVoice(item, voice);
+      if (scope) {
+        const run = await item.starting?.catch(() => null);
+        if (completed || !run) owned.delete(item.id);
+        else await stopOwned(run.runId, scope);
+      }
+      if (!voiceStopped) throw Error('unconfirmed');
     }).finally(() => {
       active.delete(item.id);
       if (!active.size) { clearInterval(watchdog); watchdog = undefined; }
@@ -365,6 +368,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     return { id, replace: save };
   }
   async function stopVoice(item: Lease, v: Voice): Promise<boolean> {
+    // Never rejects: a refused or failing stop (e.g. a disposed SDK) is "unconfirmed".
     const attempt = v.stopping ??= (async () => {
       v.scope.abort.abort();
       clearInterval(v.watch);
@@ -383,7 +387,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
         await new Promise(resolve => setTimeout(resolve, 100));
       }
       return false;
-    })();
+    })().catch(() => false);
     const ok = await attempt;
     // Unconfirmed: its tools stay revoked (aborted scope); a later stop retries.
     if (!ok && v.stopping === attempt) v.stopping = undefined;
@@ -391,7 +395,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
   }
   /** Off in settings = withdraw the consent. Unreadable = not granted. */
   async function preauthFor(item: Lease): Promise<'granted' | 'ask' | 'off'> {
-    if (!probePreauth(runs)) return 'off';
+    // An engine whose checks come without the call context cannot keep the risk gate per run: never request.
+    if (!probePreauth(runs) || engineLacksCallContext()) return 'off';
     if (options.settings?.()?.freefall_preauth === false) {
       await runs.revokePreauthConsent?.(item.user).catch(() => undefined);
       return 'off';
@@ -560,8 +565,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       v.askingConsent = true;
       return tell(item, { type: 'consent', turn: v.turn });
     }
-    // Must-confirm cards of our tools always ask here: once pre-authorization is in effect
-    // (also after consent given mid-run) Forsion can only reject them. Other cards only when granted.
+    // Must-confirm cards of our tools always ask here: in a run that requested pre-authorization Forsion
+    // can only reject them, consented or not (canApprove says so). Other cards only when granted.
     const mine = list.find(a => a.canApprove && (a.reason?.kind === 'confirm' || v.preauth === 'granted'));
     if (mine) {
       const detail = mine.reason?.detail ?? '';

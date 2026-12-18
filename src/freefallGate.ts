@@ -211,13 +211,20 @@ function splitNeeded(r: Resolved): RiskReason | undefined {
   return undefined;
 }
 
+let contextless = false;
+/** The engine's last confirmRequired call came without its call context (an engine that cannot tell runs
+ * apart): voice tasks then stop requesting pre-authorization. */
+export function engineLacksCallContext(): boolean { return contextless; }
+
 /** Engine `confirmRequired`: an English reason when a person must confirm this call, else null.
- * Only calls of the live gated voice run are judged; any other run, and engines that pass no call
- * context, keep the user's approval setting unchanged. Every judged call is recorded once (by its
- * call id when the engine gives one, else in order) so the call that runs is matched to its own verdict. */
+ * Only calls of the live gated voice run are judged; any other run keeps the user's approval setting.
+ * Without a call context the run is unknown: while a voice task is judged the call is judged as its own
+ * (fail closed). Every judged call is recorded once (by its call id when the engine gives one, else in
+ * order) so the call that runs is matched to its own verdict. */
 export function confirmReason(tool: string, args: unknown, lookup: ObservationLookup, call?: { runId?: unknown; toolCallId?: unknown }): string | null {
   const g = gate;
-  if (!g || !g.judge || typeof call?.runId !== 'string' || call.runId !== g.runId) return null;
+  contextless = typeof call?.runId !== 'string';
+  if (!g || !g.judge || (!contextless && call!.runId !== g.runId)) return null;
   let r: Resolved | undefined;
   try { r = resolve(tool, args, lookup); } catch { r = undefined; }
   // A batch with a step to confirm is refused before it runs (see beginCall): no card for it.
