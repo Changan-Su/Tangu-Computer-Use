@@ -47,8 +47,33 @@ private final class Overlay: NSPanel {
         }
         return super.performKeyEquivalent(with: event)
     }
-    override func cancelOperation(_ sender: Any?) { companion.dismiss() }
+    override func cancelOperation(_ sender: Any?) {
+        if self === companion.bar { companion.closeInput() } else { companion.dismiss() }
+    }
 }
+
+private func windowTitle(_ id: CGWindowID) -> String {
+    let rows = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [Message]
+    return String((rows?.first?[kCGWindowName as String] as? String ?? "").prefix(200))
+}
+
+private func hexColor(_ hex: String) -> NSColor? {
+    guard hex.count == 7, hex.hasPrefix("#"), let v = UInt32(hex.dropFirst(), radix: 16) else { return nil }
+    return NSColor(srgbRed: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+}
+
+// Only a person's click counts on the confirmation bar. Computer Use posts with
+// a nil source (state 0), this helper tags its own events and its own pid is
+// stamped on anything it creates.
+func isHumanInput(stateID: Int64, userData: Int64, pid: Int64) -> Bool {
+    userData != 0x5443554B && stateID == Int64(CGEventSourceStateID.hidSystemState.rawValue) && pid != Int64(getpid())
+}
+func isHumanInput(_ event: NSEvent?) -> Bool {
+    guard let cg = event?.cgEvent else { return false }
+    return isHumanInput(stateID: cg.getIntegerValueField(.eventSourceStateID), userData: cg.getIntegerValueField(.eventSourceUserData),
+                        pid: cg.getIntegerValueField(.eventSourceUnixProcessID))
+}
+
 
 private struct Target: Equatable {
     let pid: pid_t
@@ -184,6 +209,33 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     var hotKeyAt = 0.0
     var mouse = NSEvent.mouseLocation
     var clock: Double { ProcessInfo.processInfo.systemUptime }
+    // "Act after speaking" bar (default). Guide only keeps the card above.
+    var mode = "act"
+    var accent = NSColor(srgbRed: 44 / 255, green: 95 / 255, blue: 158 / 255, alpha: 1)
+    let bar = Overlay(520, 80)
+    let pill = NSVisualEffectView()
+    let dot = NSView()
+    let field = NSTextField()
+    let caption = NSTextField(labelWithString: "")
+    let consentText = NSTextField(wrappingLabelWithString: "")
+    let modeButton = NSButton()
+    let primary = NSButton()
+    let secondary = NSButton()
+    let statusPill = NSVisualEffectView()
+    let statusLabel = NSTextField(labelWithString: "")
+    var barState = "hidden"
+    var barHideAt = Double.infinity
+    var confirmShownAt = 0.0
+    var confirmId = ""
+    var working = false
+    var workText = ""
+    var workStatus = ""
+    var front: Message = [:]
+    var escPresses: [Double] = []
+    var escHidDown = false
+    #if FREEFALL_TEST
+    var published: [Message] = []
+    #endif
 
     override init() {
         super.init()
@@ -241,13 +293,17 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         put(query, 14, 12, 340, 28)
         button(confirm, t("提问", "Ask"), #selector(apply))
         put(confirm, 360, 11, 106, 30)
+        streamButton.isHidden = true // Live (Gemini) stays in the code for B, not on screen.
+        // Theme-colored point, no stroke (replaces the system blue ring).
         let ring = NSView(frame: NSRect(origin: .zero, size: marker.frame.size))
         ring.wantsLayer = true
         ring.layer?.cornerRadius = 19
-        ring.layer?.borderColor = NSColor.systemBlue.cgColor
-        ring.layer?.borderWidth = 4
-        ring.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.15).cgColor
         marker.contentView = ring
+        setupBar()
+        paintMarker()
+    }
+    func paintMarker() {
+        marker.contentView?.layer?.backgroundColor = accent.withAlphaComponent(0.42).cgColor
     }
     func show(_ title: String, _ text: String) {
         replay.isHidden = true
@@ -277,7 +333,11 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         hud.setFrameOrigin(origin)
     }
     func event(_ kind: String, _ fields: Message = [:]) {
-        publish(fields.merging(["type": kind, "turn": turn]) { _, b in b })
+        let message = fields.merging(["type": kind, "turn": turn]) { _, b in b }
+        #if FREEFALL_TEST
+        published.append(message)
+        #endif
+        publish(message)
     }
     @objc func readAnswer() {
         let answer = detail.stringValue
@@ -306,7 +366,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         query.isSelectable = true
         query.isHidden = false
         liveButton.isHidden = false
-        streamButton.isHidden = false
+        streamButton.isHidden = true
         streamButton.title = "Live"
         streamButton.state = .off
     }
@@ -473,6 +533,23 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         invalidate()
         if next != target { prior = ""; query.stringValue = "" }
         target = next
+        if mode == "act" {
+            // The app in front at this moment is the only one pre-authorized.
+            front = frontFields(next)
+            live = false
+            held = true
+            sentDown = false
+            hotKeyAt = clock
+            idle = clock + 48
+            let token = turn
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [self] in
+                guard held && turn == token else { return }
+                sentDown = true
+                presentListening()
+                event("down", front.merging(["mode": mode]) { a, _ in a })
+            }
+            return
+        }
         position()
         guard target != nil else { return pause(t("请先打开目标窗口。", "Open the window you want help with.")) }
         live = false
@@ -490,9 +567,14 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         guard held else { return }
         held = false
         idle = clock + 90
-        if !sentDown {
-            invalidate()
-            show(t("就绪", "Ready"), t("点 Live 实时共享语音和画面，或直接输入问题。按 Esc 停止。", "Choose Live for continuous screen and audio sharing. Esc to stop."))
+        // A tap opens the bar in both modes (typing, and the mode switch).
+        guard sentDown else { invalidate(); hud.orderOut(nil); return presentInput() }
+        if mode == "act" {
+            awaitingVoice = true
+            event("up")
+            barState = "listening"
+            statusLabel.stringValue = t("转写中…", "Transcribing…")
+            layoutBar()
             return
         }
         awaitingVoice = true
@@ -570,6 +652,24 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         }
     }
     func receive(_ msg: Message) {
+        switch msg["type"] as? String {
+        case "style":
+            if let fill = msg["fill"] as? String, let color = hexColor(fill) { accent = color; paintMarker(); if bar.isVisible { layoutBar() } }
+            return
+        case "task": return taskUpdate(msg)
+        case "instant": return instantScroll(msg)
+        case "confirm":
+            if let id = msg["id"] as? String, let summary = msg["summary"] as? String { presentConfirm(id, summary, msg["label"] as? String) }
+            return
+        default: break
+        }
+        if mode == "act" && !hud.isVisible {
+            guard msg["turn"] as? Int == turn else { return }
+            let text = msg["text"] as? String ?? ""
+            if msg["type"] as? String == "partial" && held { field.stringValue = String(text.suffix(120)) }
+            if msg["type"] as? String == "failure" { awaitingVoice = false; presentResult(t("没听清", "Didn’t catch that"), text) }
+            return
+        }
         guard !configuring, stream == nil, msg["turn"] as? Int == turn, hud.isVisible else { return }
         if let frame = msg["frame"] as? Int, frame != generation { return }
         let text = msg["text"] as? String ?? ""
@@ -695,8 +795,11 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     func tick() {
         let now = clock
         defer { lastTick = now }
+        if bar.isVisible && now > barHideAt { hideBar() }
+        if mode == "act" && held && now - hotKeyAt > 44 { return up() }
         guard hud.isVisible else { if stream != nil { dismiss() }; return }
-        let esc = CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_Escape))
+        // Physical Esc only: Computer Use's own key presses never close anything.
+        let esc = CGEventSource.keyState(.hidSystemState, key: CGKeyCode(kVK_Escape))
         defer { escWasDown = esc }
         if (esc && !escWasDown) || now > idle || now - lastTick > 3 { return dismiss() }
         if now > deadline || (proposal.map { now - $0.at >= 25 } ?? false) { return pause(stale) }
@@ -729,6 +832,316 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     }
 }
 
+
+// The "act after speaking" bar: a top-centered capsule for input, a small
+// working strip with one status line, the confirmation bar and the consent
+// card. Capsules only, no stroke; system light / dark, Forsion accent.
+extension Companion {
+    func setupBar() {
+        let root = NSView(frame: NSRect(origin: .zero, size: bar.frame.size))
+        bar.contentView = root
+        for view in [pill, statusPill] {
+            view.material = .popover
+            view.state = .active
+            view.blendingMode = .behindWindow
+            view.wantsLayer = true
+            view.layer?.masksToBounds = true
+            root.addSubview(view)
+        }
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 5
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 15)
+        field.target = self
+        field.action = #selector(submitBar)
+        field.placeholderString = t("想让它做什么？回车开始，按住 ⌃⌥空格说", "What should it do? Return to start, or hold ⌃⌥Space")
+        (field.cell as? NSTextFieldCell)?.sendsActionOnEndEditing = false
+        (field.cell as? NSTextFieldCell)?.usesSingleLineMode = true
+        caption.font = .systemFont(ofSize: 14, weight: .medium)
+        caption.lineBreakMode = .byTruncatingTail
+        consentText.font = .systemFont(ofSize: 14)
+        consentText.maximumNumberOfLines = 4
+        statusLabel.font = .systemFont(ofSize: 12)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.alignment = .center
+        for view in [dot, field, caption, consentText] as [NSView] { pill.addSubview(view) }
+        for (button, action) in [(modeButton, #selector(toggleMode)), (primary, #selector(primaryTap)), (secondary, #selector(secondaryTap))] {
+            button.isBordered = false
+            button.wantsLayer = true
+            button.focusRingType = .none
+            button.keyEquivalent = ""
+            button.target = self
+            button.action = action
+            pill.addSubview(button)
+        }
+        statusPill.addSubview(statusLabel)
+    }
+    private var onAccent: NSColor {
+        let c = accent.usingColorSpace(.sRGB) ?? accent
+        return 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent > 0.6 ? .black : .white
+    }
+    private func paint(_ button: NSButton, _ title: String, filled: Bool) {
+        button.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: filled ? onAccent : NSColor.labelColor])
+        button.layer?.backgroundColor = (filled ? accent : NSColor.labelColor.withAlphaComponent(0.09)).cgColor
+        button.layer?.cornerRadius = button.frame.height / 2
+    }
+    func layoutBar() {
+        let consent = barState == "consent"
+        let compact = ["working", "steer", "result"].contains(barState)
+        let width: CGFloat = consent ? 460 : compact ? 400 : 540
+        let pillHeight: CGFloat = consent ? (zh ? 112 : 136) : compact ? 40 : 48
+        let showStatus = !consent && !statusLabel.stringValue.isEmpty
+        let height = pillHeight + (showStatus ? 32 : 0)
+        bar.setContentSize(NSSize(width: width, height: height))
+        bar.contentView?.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        pill.frame = NSRect(x: 0, y: height - pillHeight, width: width, height: pillHeight)
+        pill.layer?.cornerRadius = min(pillHeight / 2, 22)
+        let mid = pillHeight / 2
+        let listening = barState == "listening"
+        dot.isHidden = consent
+        dot.frame = NSRect(x: 18, y: mid - 5, width: 10, height: 10)
+        field.isHidden = !(barState == "input" || listening)
+        field.isEditable = barState == "input"
+        caption.isHidden = field.isHidden == false || consent
+        consentText.isHidden = !consent
+        modeButton.isHidden = !(barState == "input" || listening)
+        secondary.isHidden = !(barState == "confirm" || consent)
+        primary.isHidden = barState == "result" || listening
+        bar.effectiveAppearance.performAsCurrentDrawingAppearance {
+            dot.layer?.backgroundColor = (listening || working || barState == "confirm" ? accent : NSColor.tertiaryLabelColor).cgColor
+            var right = width - 10
+            func place(_ button: NSButton, _ title: String, filled: Bool, _ w: CGFloat) {
+                let h: CGFloat = compact ? 28 : 32
+                button.frame = NSRect(x: right - w, y: consent ? 12 : mid - h / 2, width: w, height: h)
+                right -= w + 8
+                paint(button, title, filled: filled)
+            }
+            switch barState {
+            case "input":
+                place(primary, t("开始", "Go"), filled: true, 64)
+                place(modeButton, mode == "act" ? t("说完就做", "Act") : t("只指导", "Guide only"), filled: false, mode == "act" ? 84 : 96)
+            case "listening":
+                place(modeButton, mode == "act" ? t("说完就做", "Act") : t("只指导", "Guide only"), filled: false, 84)
+            case "working", "steer":
+                place(primary, t("停止", "Stop"), filled: false, 60)
+            case "confirm":
+                place(secondary, t("不", "No"), filled: false, 56)
+                place(primary, t("同意", "Allow"), filled: true, 72)
+                if let label = primary.toolTip, !label.isEmpty { paint(primary, label, filled: true) }
+            case "consent":
+                place(secondary, t("不用了", "Not now"), filled: false, 84)
+                place(primary, t("同意并启用", "Agree and enable"), filled: true, zh ? 104 : 140)
+            default: break
+            }
+            let textRight = barState == "result" ? width - 20 : right
+            field.frame = NSRect(x: 38, y: mid - 11, width: max(80, textRight - 46), height: 22)
+            caption.frame = NSRect(x: 38, y: mid - 10, width: max(80, textRight - 46), height: 20)
+            consentText.frame = NSRect(x: 22, y: 56, width: width - 44, height: pillHeight - 70)
+            statusPill.isHidden = !showStatus
+            if showStatus {
+                let w = min(width, ceil(statusLabel.intrinsicContentSize.width) + 34)
+                statusPill.frame = NSRect(x: (width - w) / 2, y: 0, width: w, height: 26)
+                statusPill.layer?.cornerRadius = 13
+                statusLabel.frame = NSRect(x: 14, y: 5, width: w - 28, height: 16)
+            }
+        }
+        positionBar()
+        bar.orderFrontRegardless()
+    }
+    func positionBar() {
+        let rect = target?.screenRect ?? .zero
+        let screen = NSScreen.screens.max { a, b in
+            func area(_ s: NSScreen) -> CGFloat { let r = s.frame.intersection(rect); return r.width * r.height }
+            return area(a) < area(b)
+        } ?? NSScreen.main
+        guard let frame = screen?.visibleFrame else { return }
+        bar.setFrameOrigin(CGPoint(x: frame.midX - bar.frame.width / 2, y: frame.maxY - bar.frame.height - 10))
+    }
+    func frontFields(_ window: Target?) -> Message {
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return [:] }
+        var fields: Message = ["app": String((app.localizedName ?? "").prefix(100)), "pid": Int(app.processIdentifier),
+                               "title": window.map { windowTitle($0.id) } ?? ""]
+        if let bundle = app.bundleIdentifier { fields["bundle"] = bundle }
+        return fields
+    }
+    func presentInput() {
+        if front.isEmpty { front = frontFields(target) }
+        barState = "input"
+        barHideAt = .infinity
+        statusLabel.stringValue = working ? t("再说一句 = 改口，按 Esc 收起", "Say it again to change course. Esc to close") : ""
+        layoutBar()
+        bar.makeKey()
+        bar.makeFirstResponder(field)
+    }
+    func presentListening() {
+        barState = "listening"
+        barHideAt = .infinity
+        field.stringValue = ""
+        field.placeholderString = t("正在听…", "Listening…")
+        statusLabel.stringValue = working ? t("改口：说完就换成新的话", "Changing course: the new words replace the task") : ""
+        layoutBar()
+    }
+    func presentWork() {
+        barState = "working"
+        barHideAt = .infinity
+        bar.makeFirstResponder(nil)
+        caption.stringValue = workText
+        caption.toolTip = workText
+        statusLabel.stringValue = workStatus
+        layoutBar()
+    }
+    func presentResult(_ title: String, _ detail: String) {
+        barState = "result"
+        caption.stringValue = title
+        statusLabel.stringValue = String(detail.prefix(160))
+        barHideAt = clock + (detail.isEmpty ? 2.5 : 5)
+        bar.makeFirstResponder(nil)
+        layoutBar()
+    }
+    func presentConfirm(_ id: String, _ summary: String, _ label: String?) {
+        confirmId = id
+        confirmShownAt = clock
+        barState = "confirm"
+        barHideAt = .infinity
+        bar.makeFirstResponder(nil)
+        caption.stringValue = String(summary.prefix(120))
+        caption.toolTip = summary
+        primary.toolTip = label.map { String($0.prefix(12)) }
+        statusLabel.stringValue = t("Forsion 在等你决定，这期间不会动", "Forsion is waiting and will not act meanwhile")
+        layoutBar()
+    }
+    func presentConsent() {
+        barState = "consent"
+        barHideAt = .infinity
+        consentText.stringValue = t("Forsion 会在你说话时最前面的那个应用里自己点击和输入。发送、删除、付款、输入密码之前会先问你。",
+            "Forsion will click and type by itself in the app that is in front while you speak. It asks you before sending, deleting, paying or entering a password.")
+        statusLabel.stringValue = ""
+        layoutBar()
+    }
+    func hideBar() {
+        barState = "hidden"
+        barHideAt = .infinity
+        field.stringValue = ""
+        field.placeholderString = t("想让它做什么？回车开始，按住 ⌃⌥空格说", "What should it do? Return to start, or hold ⌃⌥Space")
+        bar.makeFirstResponder(nil)
+        bar.orderOut(nil)
+    }
+    func closeInput() {
+        guard barState == "input" || barState == "listening" else { return }
+        field.stringValue = ""
+        working ? presentWork() : hideBar()
+    }
+    @objc func toggleMode() {
+        mode = mode == "act" ? "guide" : "act"
+        layoutBar()
+    }
+    @objc func submitBar() {
+        guard barState == "input" else { return }
+        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        guard text.utf16.count <= 800 else {
+            statusLabel.stringValue = t("最多 800 字，请缩短。", "Up to 800 characters. Please shorten it.")
+            return layoutBar()
+        }
+        field.stringValue = ""
+        if mode == "guide" {
+            hideBar()
+            position()
+            query.stringValue = text
+            return begin(text)
+        }
+        event("submit", front.merging(["text": text, "mode": mode]) { a, _ in a })
+        workText = text
+        workStatus = t("想一下…", "Thinking…")
+        presentWork()
+    }
+    @objc func primaryTap() {
+        switch barState {
+        case "input": submitBar()
+        case "working", "steer": stopAll()
+        case "confirm": answer(true)
+        case "consent": consentAnswer(true)
+        default: hideBar()
+        }
+    }
+    @objc func secondaryTap() {
+        if barState == "confirm" { answer(false) } else if barState == "consent" { consentAnswer(false) }
+    }
+    // Approve / deny only by a person's click, never in the first 600 ms.
+    func answer(_ approve: Bool, event input: NSEvent? = NSApp.currentEvent) {
+        guard barState == "confirm", !confirmId.isEmpty, clock - confirmShownAt >= 0.6, isHumanInput(input) else { return }
+        event(approve ? "approve" : "deny", ["id": confirmId])
+        confirmId = ""
+        workStatus = approve ? t("好，继续…", "OK, continuing…") : t("不做这一步", "Skipping that step")
+        presentWork()
+    }
+    func consentAnswer(_ yes: Bool, event input: NSEvent? = NSApp.currentEvent) {
+        guard barState == "consent", isHumanInput(input) else { return }
+        event("consent", ["answer": yes ? "yes" : "no"])
+        hideBar()
+    }
+    func taskUpdate(_ msg: Message) {
+        let status = msg["status"] as? String ?? ""
+        switch msg["state"] as? String {
+        case "starting":
+            working = true
+            if let text = msg["text"] as? String { workText = text }
+            workStatus = msg["preauth"] as? Bool == true ? t("想一下…", "Thinking…")
+                : t("想一下… 要确认的步骤会在 Forsion 里等你", "Thinking… Steps that need approval wait in Forsion")
+        case "working": working = true; workStatus = String(status.prefix(80))
+        case "steer": workStatus = t("听到改口，停下这一步", "Heard a change, stopping this step")
+        case "done": working = false; return presentResult(t("做完了", "Done"), status)
+        case "failed": working = false
+            return presentResult(t("没做完", "Didn’t finish"), status.isEmpty ? t("请在 Forsion 里查看这次任务。", "Check this task in Forsion.") : status)
+        case "stopped": working = false; return presentResult(t("已停止", "Stopped"), "")
+        case "timeout": working = false; return presentResult(t("已停止", "Stopped"), t("单次任务最长 10 分钟。", "A task can run for up to 10 minutes."))
+        case "unconfirmed": working = false; return presentResult(t("未能确认停止", "Stop unconfirmed"), t("请在 Forsion 里查看这次任务。", "Check this task in Forsion."))
+        default: return
+        }
+        // A new task or a steer follows a finished hold, so it leaves "Transcribing…";
+        // plain progress never covers a hold in progress, typing or a pending confirmation.
+        let keep: Set<String> = msg["state"] as? String == "working" ? ["input", "listening", "confirm"] : ["input", "confirm"]
+        if !keep.contains(barState) { presentWork() }
+    }
+    func instantScroll(_ msg: Message) {
+        let action = msg["action"] as? String
+        guard action == "up" || action == "down", let target, target == Target.current(), !quiet, AXIsProcessTrusted() else {
+            return presentResult(t("没能滚动", "Couldn’t scroll"), t("请回到原窗口再试。", "Return to the window and try again."))
+        }
+        let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: action == "up" ? 420 : -420, wheel2: 0, wheel3: 0)
+        wheel?.location = CGPoint(x: target.bounds.midX, y: target.bounds.midY)
+        wheel?.setIntegerValueField(.eventSourceUserData, value: 0x5443554B)
+        wheel?.postToPid(target.pid)
+        presentResult(action == "up" ? t("已向上滚动", "Scrolled up") : t("已向下滚动", "Scrolled down"), "")
+    }
+    /// Two physical Esc presses within 0.4 s. Reads hardware key state only,
+    /// so a single Esc still reaches the app and posted keys never count.
+    func escape(down: Bool, at now: Double) -> Bool {
+        defer { escHidDown = down }
+        guard down && !escHidDown else { return false }
+        escPresses = escPresses.filter { now - $0 <= 0.4 } + [now]
+        guard escPresses.count >= 2 else { return false }
+        escPresses = []
+        return true
+    }
+    func escTick() {
+        let down = CGEventSource.keyState(.hidSystemState, key: CGKeyCode(kVK_Escape))
+        if escape(down: down, at: clock) && (working || bar.isVisible || hud.isVisible || held || awaitingVoice) { stopAll() }
+    }
+    /// Stop the run, close the overlays and release the microphone (cancel).
+    func stopAll() {
+        event("stop")
+        dismiss()
+        working = false
+        presentResult(t("已停止", "Stopped"), "")
+    }
+}
+
 if CommandLine.arguments.contains("--check") { exit(0) }
 NSApplication.shared.setActivationPolicy(.accessory)
 private let companion = Companion()
@@ -754,5 +1167,6 @@ DispatchQueue.global().async {
     exit(0)
 }
 Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in companion.tick() }
+Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in companion.escTick() }
 publish(["type": "ready"])
 NSApplication.shared.run()

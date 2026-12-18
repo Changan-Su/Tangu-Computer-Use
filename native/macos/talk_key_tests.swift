@@ -74,3 +74,91 @@ companion.keyField.stringValue = "fixture"
 companion.dismiss()
 precondition(companion.keyField.stringValue.isEmpty && companion.keyField.isHidden && !NSApp.isActive)
 print("PASS native Live setup, no silent connection, secret cleared")
+
+// Act after speaking: the bar, the confirmation rules and double Esc.
+companion.target = nil
+precondition(companion.mode == "act" && companion.streamButton.isHidden)
+let hidState = Int64(CGEventSourceStateID.hidSystemState.rawValue)
+precondition(isHumanInput(stateID: hidState, userData: 0, pid: 0))
+precondition(!isHumanInput(stateID: hidState, userData: 0x5443554B, pid: 0))
+precondition(!isHumanInput(stateID: 0, userData: 0, pid: 0), "Computer Use posts with a nil source")
+precondition(!isHumanInput(stateID: hidState, userData: 0, pid: Int64(getpid())))
+let posted = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
+let spoofed = CGEvent(mouseEventSource: CGEventSource(stateID: .hidSystemState), mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
+precondition(!isHumanInput(NSEvent(cgEvent: posted)) && !isHumanInput(NSEvent(cgEvent: spoofed)) && !isHumanInput(nil))
+companion.escHidDown = false
+companion.escPresses = []
+precondition(!companion.escape(down: true, at: 10.0))
+precondition(!companion.escape(down: true, at: 10.1), "a held key is one press")
+precondition(!companion.escape(down: false, at: 10.15))
+precondition(companion.escape(down: true, at: 10.3), "second press within 0.4 s")
+_ = companion.escape(down: false, at: 10.35)
+precondition(!companion.escape(down: true, at: 11.0))
+_ = companion.escape(down: false, at: 11.05)
+precondition(!companion.escape(down: true, at: 11.5), "0.5 s apart is not a double press")
+print("PASS double Esc timing, human-only confirmation input")
+
+companion.published.removeAll()
+companion.presentConfirm("call-1", t("发送给小林？", "Send to Xiaolin?"), t("发送", "Send"))
+companion.answer(true, event: NSEvent(cgEvent: spoofed))
+companion.confirmShownAt -= 1
+companion.answer(true, event: NSEvent(cgEvent: posted))
+companion.answer(false, event: nil)
+precondition(companion.published.isEmpty && companion.barState == "confirm", "no approval from synthetic input or within 600 ms")
+companion.receive(["type": "task", "state": "starting", "text": "x", "preauth": false])
+precondition(companion.barState == "confirm", "status updates never replace a pending confirmation")
+companion.stopAll()
+precondition(companion.published.map { $0["type"] as? String } == ["stop", "cancel"], "stop releases the microphone via cancel")
+precondition(!companion.working && companion.barState == "result" && !companion.hud.isVisible)
+companion.published.removeAll()
+companion.presentInput()
+companion.field.stringValue = "  rename the note  "
+companion.front = ["app": "Notes", "bundle": "com.apple.Notes", "pid": 42, "title": "Groceries"]
+companion.submitBar()
+precondition(companion.published.count == 1 && companion.published[0]["type"] as? String == "submit")
+precondition(companion.published[0]["text"] as? String == "rename the note" && companion.published[0]["bundle"] as? String == "com.apple.Notes")
+precondition(companion.published[0]["mode"] as? String == "act" && companion.barState == "working")
+companion.receive(["type": "style", "fill": "#b36c46"])
+precondition(companion.accent.usingColorSpace(.sRGB)!.redComponent > 0.6)
+companion.receive(["type": "task", "state": "done", "status": "Renamed."])
+precondition(companion.barState == "result" && !companion.working)
+companion.hideBar()
+precondition(!NSApp.isActive)
+print("PASS typed submit carries the front app, accent follows the theme, results")
+
+// Screenshots of every bar state, light and dark (TANGU_HARNESS_QUIET keeps them off screen).
+func shoot(_ name: String) {
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
+    let view = companion.bar.contentView!
+    let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+    view.cacheDisplay(in: view.bounds, to: rep)
+    try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + "-bar-" + name + ".png"))
+}
+companion.receive(["type": "style", "fill": "#2c5f9e"])
+for look in ["light", "dark"] {
+    companion.bar.appearance = NSAppearance(named: look == "light" ? .aqua : .darkAqua)
+    companion.working = false
+    companion.presentInput()
+    companion.field.stringValue = t("把标题加粗，日期改成周五", "Make the title bold and the date Friday")
+    companion.layoutBar()
+    shoot("input-" + look)
+    companion.field.stringValue = ""
+    companion.presentListening()
+    companion.statusLabel.stringValue = t("转写中…", "Transcribing…")
+    companion.receive(["type": "task", "state": "working", "status": "x"])
+    precondition(companion.barState == "listening", "progress never covers a hold")
+    companion.receive(["type": "task", "state": "starting", "text": t("把标题加粗，日期改成周五", "Make the title bold and the date Friday"), "preauth": true])
+    precondition(companion.barState == "working", "a started task leaves Transcribing…")
+    companion.receive(["type": "task", "state": "working", "status": t("正在点击…", "Clicking…")])
+    shoot("working-" + look)
+    companion.receive(["type": "task", "state": "steer"])
+    shoot("steer-" + look)
+    companion.presentConfirm("call-2", t("发送给小林？", "Send to Xiaolin?"), t("发送", "Send"))
+    shoot("confirm-" + look)
+    companion.receive(["type": "task", "state": "stopped"])
+    shoot("stopped-" + look)
+    companion.presentConsent()
+    shoot("consent-" + look)
+    companion.hideBar()
+}
+print("PASS bar screenshots")
