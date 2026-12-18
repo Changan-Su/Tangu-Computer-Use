@@ -5,7 +5,7 @@
   "version": "0.3.0",
   "apiVersion": 2,
   "extends": { "id": "tangu-computer-use", "minVersion": "0.10.0" },
-  "description": "在「被操控的窗口」启用桌面助手（macOS 14+）。按住 ⌃⌥空格说一句，或轻按后打字回车，Forsion 就在最前面的应用里替你操作；发送、删除、付款、输入密码前先在浮层上问你。切到「只指导」只标出该点哪里。",
-  "descriptionEn": "Enable the companion in Controlled window (macOS 14+). Hold ⌃⌥Space and say it, or tap and type, and Forsion acts in the app in front. It asks on the bar before sending, deleting, paying or entering a password. Guide only just marks where to click.",
+  "description": "在「被操控的窗口」启用桌面助手（macOS 14+）。按住 ⌃⌥空格说一句，或轻按后打字回车，Forsion 就在你的电脑上替你操作（从最前面的应用开始）；发送、删除、付款、输入密码前先在浮层上问你。切到「只指导」只标出该点哪里。",
+  "descriptionEn": "Enable the companion in Controlled window (macOS 14+). Hold ⌃⌥Space and say it, or tap and type, and Forsion acts on your computer, starting in the app in front. It asks on the bar before sending, deleting, paying or entering a password. Guide only just marks where to click.",
   "main": "main.js"
 }

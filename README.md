@@ -3,8 +3,8 @@
 ### Freefall · 可选拓展 / Optional add-on
 
 [独立安装与使用 / Install and use](addons/freefall/README.md) · `npm run pack:freefall` (Python 3).
-macOS 14+ 在「被操控的窗口」启用桌面助手后，按住 ⌃⌥空格说一句（或轻按后打字回车），Forsion 就在最前面的应用里替你操作；发送、删除、付款、输入密码前先在浮层上问你。切到「只指导」只标出该点哪里。Freefall 单独安装。
-On macOS 14+, enable the companion in Controlled window, then hold ⌃⌥Space and say it (or tap and type) and Forsion acts in the app in front. It asks on the bar before sending, deleting, paying or entering a password. Guide only just marks where to click. Freefall installs separately.
+macOS 14+ 从命令面板「打开 Freefall 语音操控」，在「被操控的窗口」启用桌面助手后，按住 ⌃⌥空格说一句（或轻按后打字回车），Forsion 就在你的电脑上替你操作（从最前面的应用开始）；发送、删除、付款、输入密码前先在浮层上问你。切到「只指导」只标出该点哪里。Freefall 单独安装。
+On macOS 14+, choose Open Freefall Voice Control in the command palette and enable the companion in Controlled window, then hold ⌃⌥Space and say it (or tap and type) and Forsion acts on your computer, starting in the app in front. It asks on the bar before sending, deleting, paying or entering a password. Guide only just marks where to click. Freefall installs separately.
 
 
 Let a Forsion agent **observe and control desktop apps** on macOS, Windows and Linux — see the screen,

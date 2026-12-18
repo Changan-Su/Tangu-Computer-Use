@@ -97,7 +97,7 @@ function render() {
   shortcut.disabled = arming || (!armed && busy)
   shortcut.textContent = armed ? t('关闭桌面助手', 'Disable companion') : t('启用桌面助手', 'Enable companion')
   help.textContent = armed ? t('切到要操作的应用，轻按 ⌃⌥空格输入，或按住说话，说完就开始做。浮层上可切到「只指导」。按两下 Esc 全停。', 'Switch to an app, tap ⌃⌥Space to type or hold it to speak. It starts as soon as you finish. Switch to Guide only on the bar. Press Esc twice to stop.')
-    : t('启用后，在任意应用里轻按 ⌃⌥空格输入或按住说话，Forsion 直接在那个应用里动手。请保持此标签页打开。', 'Once enabled, tap ⌃⌥Space in any app to type or hold it to speak, and Forsion works in that app. Keep this tab open.')
+    : t('启用后，在任意应用里轻按 ⌃⌥空格输入或按住说话，Forsion 从那个应用开始，在你的电脑上直接动手。请保持此标签页打开。', 'Once enabled, tap ⌃⌥Space in any app to type or hold it to speak, and Forsion works on your computer, starting in that app. Keep this tab open.')
   draft.readOnly = busy
   preview.disabled = guide.disabled = run.disabled = empty || busy
   run.hidden = busy
@@ -226,6 +226,9 @@ function discard(rec, message = '') {
   recording = null
   stopTracks(rec)
   clearTimeout(rec.timer)
+  clearTimeout(rec.handshake)
+  clearTimeout(rec.finishing)
+  clearTimeout(rec.partialTimer)
   rec.packets.length = 0
   try { rec.connection?.close() } catch {}
   output.textContent = message
@@ -271,10 +274,19 @@ function recoverTranscript(rec) {
   accept(rec, text)
   output.textContent = t('转写中断，仅保留已识别的完整句子。执行前请核对。', 'Transcription interrupted. Only completed phrases were kept. Check before running.') + '\n' + output.textContent
 }
+// The talk key keeps its own copy of the audio while streaming, so a stream that
+// drops or stalls falls back to one whole-utterance transcription of the same audio
+// with the same speech service, unless that model only works as a stream.
 function streamFailed(rec) {
   if (recording !== rec || rec.batch) return
-  if (rec.sent || rec.supported || rec.items.size) return recoverTranscript(rec)
+  const whole = rec.sourceId === 'talk' && !rec.supported && rec.all?.length
+  if (!whole && (rec.sent || rec.supported || rec.items.size)) return recoverTranscript(rec)
   rec.batch = true
+  clearTimeout(rec.handshake)
+  clearTimeout(rec.finishing)
+  clearTimeout(rec.partialTimer)
+  if (whole) { rec.packets = rec.all; rec.items.clear() }
+  rec.all = null
   try { rec.connection?.close() } catch {}
   rec.connection = null
   if (rec.released) void batch(rec)
@@ -287,11 +299,12 @@ function receive(rec, event) {
   if (recording !== rec || rec.batch) return
   try {
     if (event.type === 'closed') return streamFailed(rec)
-    if (event.type === 'supported') { rec.supported = true; return }
+    if (event.type === 'supported') return streamOnly(rec)
     const m = JSON.parse(event.data)
-    if (m.type === 'dictation.supported') rec.supported = true
+    if (m.type === 'dictation.supported') streamOnly(rec)
     if (m.type === 'session.updated' && !rec.ready) {
       rec.ready = true
+      clearTimeout(rec.handshake)
       for (const packet of rec.packets) send(rec, packet)
       rec.packets.length = 0
       if (rec.released) rec.connection.finish()
@@ -305,12 +318,28 @@ function receive(rec, event) {
       if (m.type === 'conversation.item.input_audio_transcription.completed') rec.items.set(m.item_id, { text: m.transcript, done: true })
       if (m.type === 'conversation.item.input_audio_transcription.text') rec.items.set(m.item_id, { text: (m.text || '') + (m.stash || '') })
       output.textContent = [...rec.items.values()].map(item => item.text).join(' ')
-      if (rec.sourceId === 'talk' && !rec.released && Date.now() - (rec.lastPartial || 0) > 180) {
-        rec.lastPartial = Date.now()
-        hud('partial', output.textContent, rec.turn)
-      }
+      if (rec.sourceId === 'talk' && !rec.released) partial(rec)
     }
   } catch { streamFailed(rec) }
+}
+// A model that only works as a stream gets longer to answer; there is no whole-utterance fallback for it.
+function streamOnly(rec) {
+  rec.supported = true
+  if (rec.ready || rec.sourceId !== 'talk') return
+  clearTimeout(rec.handshake)
+  rec.handshake = setTimeout(() => streamFailed(rec), 8000)
+}
+// Shows the words while the key is held, at most every 180 ms; the latest words are never dropped.
+function partial(rec) {
+  clearTimeout(rec.partialTimer)
+  const post = () => {
+    if (recording !== rec || rec.released || rec.batch) return
+    rec.lastPartial = Date.now()
+    hud('partial', output.textContent, rec.turn)
+  }
+  const wait = 180 - (Date.now() - (rec.lastPartial || 0))
+  if (wait <= 0) post()
+  else rec.partialTimer = setTimeout(post, wait)
 }
 // If the key-up message is lost, stop recording even if the request is stalled.
 function keyHeartbeat(rec) {
@@ -327,8 +356,12 @@ function release(source) {
   render()
   rec.timer = setTimeout(() => recoverTranscript(rec), 30000)
   if (rec.batch) void batch(rec)
-  else if (rec.ready) {
-    try { rec.connection.finish() } catch { streamFailed(rec) }
+  else {
+    // A stream that has not answered shortly after the key comes up is treated as failed.
+    if (rec.sourceId === 'talk') rec.finishing = setTimeout(() => streamFailed(rec), 6500)
+    if (rec.ready) {
+      try { rec.connection.finish() } catch { streamFailed(rec) }
+    }
   }
 }
 // The desktop stream is exclusive per window. Leave an existing composer
@@ -357,10 +390,15 @@ async function capture(sourceId, app = '', live = false) {
     const input = rec.source = audio.createMediaStreamSource(stream)
     const node = rec.node = audio.createScriptProcessor(1024, 1, 1)
     function connectSpeech() {
+      // The same stream the Tangu composer uses, with the speech service chosen in Forsion.
       try {
         rec.connection = window.tangu.openVoiceInput?.(undefined, event => queueMicrotask(() => receive(rec, event)))
       } catch {}
       rec.batch = !rec.connection
+      if (rec.batch || rec.sourceId !== 'talk') return
+      rec.all = [...rec.packets]
+      // Not ready in time (a model still loading, a slow network): transcribe the whole utterance instead.
+      rec.handshake = setTimeout(() => streamFailed(rec), 4000)
     }
     if (!live) connectSpeech()
     node.onaudioprocess = ({ inputBuffer }) => {
@@ -386,7 +424,8 @@ async function capture(sourceId, app = '', live = false) {
           if (rec.quiet >= 12) return release(sourceId)
         }
       }
-      if (rec.ready) {
+      if (rec.all && rec.all.length < 720) rec.all.push(pcm.buffer)
+      if (rec.ready && !rec.batch) {
         try { send(rec, pcm.buffer) } catch { streamFailed(rec) }
       } else if (rec.packets.length < 720) rec.packets.push(pcm.buffer)
       else discard(rec, speechError)

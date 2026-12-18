@@ -6,7 +6,7 @@
  * resolve is passed as null: that always asks. Matching covers English and
  * Chinese control names. */
 
-export type RiskReason = 'send' | 'delete' | 'pay' | 'secret' | 'unknown' | 'other-app';
+export type RiskReason = 'send' | 'delete' | 'pay' | 'secret' | 'unknown';
 
 export interface RiskTarget {
   role?: string;
@@ -212,15 +212,6 @@ export function assessCall(tool: string, steps: RiskStep[]): RiskVerdict {
   return { ask: false };
 }
 
-/** Pre-authorization covers only the app that was frontmost when the user
- * spoke. Another app asks once; after that approval it joins the run's scope
- * (high-risk steps there still ask). An unknown app always asks. */
-export function assessScope(target: RiskTarget | null | undefined, allowedBundles: ReadonlySet<string>): RiskVerdict {
-  const bundle = lower(target?.bundleId);
-  if (!bundle) return { ask: true, reason: 'unknown' };
-  return allowedBundles.has(bundle) ? { ask: false } : { ask: true, reason: 'other-app' };
-}
-
 /** Short human summary for the native confirmation bar (Chinese / English). */
 export function riskSummary(reason: RiskReason, zh: boolean, target?: RiskTarget | null): string {
   const what = (target?.name ?? '').trim().slice(0, 60);
@@ -228,11 +219,10 @@ export function riskSummary(reason: RiskReason, zh: boolean, target?: RiskTarget
   const texts: Record<RiskReason, [string, string]> = {
     send: ['发送', 'Send'], delete: ['删除', 'Delete'], pay: ['付款或下单', 'Pay or place an order'],
     secret: ['往密码框输入', 'Type into a password field'], unknown: ['做一步它判断不了后果的操作', 'Take a step whose effect it cannot tell'],
-    'other-app': ['切到另一个应用操作', 'Work in another app'],
   };
   const [cn, en] = texts[reason];
   // The object when the screen names it: the window (recipient, subject, file, order) and any amount on the control.
-  const where = reason === 'other-app' ? '' : (target?.window ?? '').trim().slice(0, 60);
+  const where = (target?.window ?? '').trim().slice(0, 60);
   const tail = [what && (zh ? `「${what}」` : `“${what}”`), where && where !== what && (zh ? `· ${where}` : `· ${where}`),
     app && (zh ? `(${app})` : `(${app})`)].filter(Boolean).join(' ');
   return (zh ? cn : en) + (tail ? ' ' + tail : '');

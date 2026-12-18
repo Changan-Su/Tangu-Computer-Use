@@ -567,7 +567,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         if mode == "act" {
             // A confirmation on screen waits while the person speaks or types, then comes back.
             if barState == "confirm" || barState == "consent" { stashAsk() }
-            // The app in front at this moment is the only one pre-authorized.
+            // The app in front at this moment is where the task starts.
             front = frontFields(next)
             live = false
             held = true
@@ -1160,8 +1160,8 @@ extension Companion {
         barState = "consent"
         barHideAt = .infinity
         // Only Forsion's own card can record the consent; this bar explains it and can decline.
-        consentText.stringValue = t("Forsion 会在你说话时最前面的那个应用里自己点击和输入。发送、删除、付款、输入密码之前会先问你。",
-            "Forsion will click and type by itself in the app that is in front while you speak. It asks you before sending, deleting, paying or entering a password.")
+        consentText.stringValue = t("Forsion 会在你的电脑上自己点击和输入。发送、删除、付款、输入密码之前会先问你。",
+            "Forsion will click and type by itself on your computer. It asks you before sending, deleting, paying or entering a password.")
         consentHint.stringValue = t("在 Forsion 里点「允许」就开始。", "Allow it in Forsion to begin.")
         statusLabel.stringValue = ""
         layoutBar()

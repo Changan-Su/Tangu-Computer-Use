@@ -1,9 +1,9 @@
 // Freefall "act" runs: which tool calls a person must confirm (engine `confirmRequired`),
-// the live re-check of a confirmed call, the hold while a card is open or the user takes over,
-// and the app scope of the run's pre-authorization.
+// the live re-check of a confirmed call, and the hold while a card is open or the user takes over.
+// Pre-authorization covers the whole screen: any app, only the high-risk steps and unknown targets ask.
 // Inactive (every check answers "no", nothing is recorded) unless a voice run that requested
 // pre-authorization is live, so Computer Use without the add-on behaves exactly as before.
-import { assessCall, assessScope, assessStep, riskSummary, type RiskReason, type RiskStep, type RiskTarget } from './freefallRisk.ts';
+import { assessCall, assessStep, riskSummary, type RiskReason, type RiskStep, type RiskTarget } from './freefallRisk.ts';
 
 interface Rect { x: number; y: number; w: number; h: number }
 interface OutlineNodeView {
@@ -20,7 +20,7 @@ export type ObservationLookup = (stateId: string) => ObservationView | undefined
  * the saved state. undefined = it cannot be read. */
 export type LiveLookup = (stateId: string, signal?: AbortSignal) => Promise<ObservationView | undefined>;
 
-/** Pseudo app for the managed browser and page tools: outside the spoken-to app, asks once. */
+/** Pseudo app for the managed browser and page tools. */
 const BROWSER = 'forsion.browser';
 const KEYBOARD = new Set(['typetext', 'keypress', 'type', 'key']);
 const POINTER = new Set(['press', 'click', 'double_click', 'drag']);
@@ -32,8 +32,6 @@ type Lite = { role: string; subrole: string; name: string; secure?: boolean };
 interface Expect { ref?: string; point?: { x: number; y: number }; focused?: boolean; node?: Lite; hit?: Lite }
 interface Ask {
   reason: RiskReason; en: string; zh: string;
-  /** App keys this call works in (added to the scope after an approved "other app" call succeeds). */
-  apps: string[];
   /** act_ui on a saved frame: re-read live before input. */
   stateId?: string; screen: boolean;
   window?: { pid?: number; windowId?: number; title: string };
@@ -44,7 +42,7 @@ interface Gate {
   runId: string;
   /** Pre-authorization requested: calls are judged and recorded. Otherwise only the user-input hold applies. */
   judge: boolean;
-  apps: Set<string>; entries: Entry[]; texts: Map<string, Ask>; seq: number;
+  entries: Entry[]; texts: Map<string, Ask>; seq: number;
   /** The user is using the mouse or keyboard: calls wait, running ones are stopped. */
   userHold?: { release: Promise<void>; resolve: () => void };
   inflight: Set<AbortController>;
@@ -56,26 +54,16 @@ function appKey(bundle: string | undefined, pid?: number): string {
   const b = (bundle ?? '').toLowerCase();
   return b ? `${b}#${Number.isSafeInteger(pid) && (pid as number) > 0 ? pid : '*'}` : '';
 }
-function inScope(apps: ReadonlySet<string>, key: string): boolean {
-  if (!key) return false;
-  if (apps.has(key)) return true;
-  const [bundle, pid] = key.split('#');
-  // Any instance was allowed, or the call names only the bundle (ensure_app).
-  return apps.has(`${bundle}#*`) || (pid === '*' && [...apps].some(k => k.startsWith(bundle + '#')));
-}
 
 /** Every voice run (pre-authorized or not): `jev_ui` is not offered there. */
 export function markVoiceRun(runId: string, on: boolean): void { if (on) voiceRuns.add(runId); else voiceRuns.delete(runId); }
 export function isVoiceRun(runId: unknown): boolean { return typeof runId === 'string' && voiceRuns.has(runId); }
 
-/** A voice run that requested pre-authorization begins: only the app (bundle + pid) in front when
- * the user spoke is in scope. A bare bundle id allows any instance (tests, older helpers). */
-export function openVoiceGate(runId: string, front: string | { bundle: string; pid?: number } | undefined, judge = true): void {
-  const apps = new Set<string>();
-  const key = typeof front === 'string' ? appKey(front) : front ? appKey(front.bundle, front.pid) : '';
-  if (key) apps.add(key);
+/** A voice run begins. With pre-authorization requested (`judge`) every acting call is judged,
+ * in any app on the screen; otherwise only the user-input hold applies. */
+export function openVoiceGate(runId: string, judge = true): void {
   closeAll();
-  gate = { runId, judge, apps, entries: [], texts: new Map(), seq: 0, inflight: new Set() };
+  gate = { runId, judge, entries: [], texts: new Map(), seq: 0, inflight: new Set() };
 }
 function closeAll() {
   if (!gate) return;
@@ -99,7 +87,7 @@ export function confirmText(detail: string, zh: boolean): { summary: string; lab
   const labels: Record<RiskReason, [string, string, string, string]> = {
     send: ['发送', 'Send', '不发', 'Don’t send'], delete: ['删除', 'Delete', '不删', 'Don’t delete'],
     pay: ['付款', 'Pay', '不付', 'Don’t pay'], secret: ['输入', 'Type', '不输入', 'Don’t type'],
-    unknown: ['允许', 'Allow', '不允许', 'Don’t allow'], 'other-app': ['允许', 'Allow', '不允许', 'Don’t allow'],
+    unknown: ['允许', 'Allow', '不允许', 'Don’t allow'],
   };
   const [yz, ye, nz, ne] = labels[ask.reason];
   return { summary: zh ? ask.zh : ask.en, label: zh ? yz : ye, deny: zh ? nz : ne };
@@ -231,21 +219,16 @@ export function confirmReason(tool: string, args: unknown, lookup: ObservationLo
   if (r && splitNeeded(r)) return null;
   let ask: Ask | null = null;
   if (!r) {
-    ask = { reason: 'unknown', en: riskSummary('unknown', false), zh: riskSummary('unknown', true), apps: [], screen: tool === 'act_ui', expects: [] };
+    ask = { reason: 'unknown', en: riskSummary('unknown', false), zh: riskSummary('unknown', true), screen: tool === 'act_ui', expects: [] };
   } else {
     let verdict = assessCall(tool, r.steps);
     let about: RiskTarget | null = r.steps.find(s => assessStep(s).ask)?.target ?? null;
-    if (!verdict.ask) {
-      for (const app of r.apps) {
-        const scope = app && inScope(g.apps, app.key) ? { ask: false } : assessScope(app?.target, new Set());
-        if (scope.ask) { verdict = scope; about = app?.target ?? null; break; }
-      }
-    }
+    // Any app on the screen is covered; a call whose app cannot be told still asks.
+    if (!verdict.ask && r.apps.some(app => !app?.target.bundleId)) { verdict = { ask: true, reason: 'unknown' }; about = null; }
     if (verdict.ask) {
       const reason = verdict.reason ?? 'unknown';
-      const target = reason === 'other-app' ? { app: about?.app } : about;
-      ask = { reason, en: riskSummary(reason, false, target), zh: riskSummary(reason, true, target),
-        apps: r.apps.map(a => a?.key ?? '').filter(Boolean), stateId: r.stateId, screen: r.screen, window: r.window, expects: r.expects };
+      ask = { reason, en: riskSummary(reason, false, about), zh: riskSummary(reason, true, about),
+        stateId: r.stateId, screen: r.screen, window: r.window, expects: r.expects };
     }
   }
   const id = callId(call);
@@ -358,7 +341,7 @@ export async function beginCall(tool: string, args: unknown, lookup: Observation
   g.inflight.add(ticket.controller);
   return ticket;
 }
-/** After the call: an approved "other app" call that succeeded adds that app to this run's scope. */
+/** After the call: its verdict is used up. */
 export function finishCall(ticket: Ticket | undefined, ok: boolean): void {
   const g = gate;
   if (!ticket || !g || g.runId !== ticket.runId) return;
@@ -367,7 +350,6 @@ export function finishCall(ticket: Ticket | undefined, ok: boolean): void {
   if (!e) return;
   const i = g.entries.indexOf(e);
   if (i >= 0) g.entries.splice(i, 1);
-  if (ok && e.ask?.reason === 'other-app') for (const app of e.ask.apps) g.apps.add(app);
 }
 
 async function recheck(ask: Ask, live: LiveLookup, signal?: AbortSignal): Promise<void> {
