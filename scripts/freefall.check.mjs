@@ -200,12 +200,12 @@ async function voiceChecks() {
   }
   // Pure parts: model choice, prompt, instant commands, native fields.
   const catalog = [{ id: 'auto' }, { id: 'deepseek-v4-flash' }, { id: 'deepseek-v4-flash-vision' }]
-  assert.equal(A.pickVoiceModel(' my-model ', catalog), 'my-model')
-  assert.equal(A.pickVoiceModel('', catalog), 'deepseek-v4-flash-vision')
+  assert.deepEqual(A.pickVoiceModel(' my-model ', catalog), { id: 'my-model', source: 'user' })
+  assert.deepEqual(A.pickVoiceModel('', catalog), { id: 'deepseek-v4-flash-vision', source: 'auto' })
   assert.equal(A.pickVoiceModel(undefined, [{ id: 'auto' }, { id: 'deepseek-v4-flash' }]), undefined)
   assert.equal(A.pickVoiceModel('', undefined), undefined)
   assert.equal(A.pickVoiceModel('', []), undefined)
-  assert.equal(A.pickVoiceModel('', [{ id: 'x', upstream: 'deepseek/deepseek-v4.1-flash-1214' }]), 'x')
+  assert.deepEqual(A.pickVoiceModel('', [{ id: 'x', upstream: 'deepseek/deepseek-v4.1-flash-1214' }]), { id: 'x', source: 'auto' })
   assert.equal(A.pickVoiceModel('', [{ id: 'deepseek-v4-flash-vision', upstream: 'deepseek/deepseek-v4.1-flash-1017' }]), undefined)
   assert(A.isModelRejection(new Error('Model not found: x')) && !A.isModelRejection('Network timeout'))
   assert.equal(A.instantCommand(' 向下滚动。'), 'down')
@@ -231,6 +231,7 @@ async function voiceChecks() {
     async start(input) {
       order.push('start')
       starts.push(input)
+      if (input.modelId === 'gone-model') throw new Error('Model not found: gone-model')
       runState.set(input.requestId, { status: 'running', events: [], error: null, summary: 'Renamed.' })
       return { runId: input.requestId, sessionId: input.sessionId }
     },
@@ -393,8 +394,26 @@ async function voiceChecks() {
   press({ type: 'submit', turn: 9, text: 'once more', mode: 'act', front })
   await until(() => starts.length === before + 5, 'setting start')
   assert.equal(starts.at(-1).modelId, 'claude-x')
+  // The person's own model is never swapped for the default: rejected = the task fails and the bar says why.
+  const chosen = starts.at(-1)
+  Object.assign(runState.get(chosen.requestId), { status: 'failed', error: 'Model not found: claude-x' })
+  await until(() => native.some((m) => m.turn === 9 && m.state === 'failed'), 'chosen model failed')
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(starts.length, before + 5, 'a chosen model is not retried without modelId')
+  assert.match(native.find((m) => m.turn === 9 && m.state === 'failed').status, /model you chose is unavailable/)
+  // Refused at start too: no second start, no default model.
+  setting = 'gone-model'
+  press({ type: 'submit', turn: 13, text: 'and again', mode: 'act', front })
+  await until(() => native.some((m) => m.turn === 13 && m.state === 'failed'), 'chosen model refused at start')
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(starts.length, before + 6)
+  assert(starts.slice(before + 5).every((s) => s.modelId === 'gone-model'), 'never started without the chosen model')
+  assert.match(native.find((m) => m.turn === 13 && m.state === 'failed').status, /model you chose is unavailable/)
   setting = ''
-  console.log('PASS #39 model rejected provably before any step retries once without a model (not after a tool call); user setting wins')
+  press({ type: 'submit', turn: 14, text: 'last one', mode: 'act', front })
+  await until(() => starts.length === before + 7, 'catalog start after the chosen model')
+  assert.equal(starts.at(-1).modelId, 'deepseek-v4-flash-vision')
+  console.log('PASS #39 a catalog-picked model rejected provably before any step retries once without a model (not after a tool call); a model the person chose is never swapped, the bar says it is unavailable')
 
   // Ten-minute cap.
   clock += 10 * 60_000
@@ -430,13 +449,13 @@ async function voiceChecks() {
   let route3, press3
   const dispose3 = A.installAssist({ ...ctx, sdk: { runs: oldRuns }, registerScopedRoutes: (fn) => fn({ post(_p, h) { route3 = h } }) },
     (emit) => { press3 = emit; return Object.assign(() => {}, { send: (m) => native.push(m) }) }, () => clock,
-    { pollMs: 10, addonInstalled: async () => true, settings: () => ({ freefall_model: 'm-old' }) })
-  await route3({ user: { userId: 'u' }, body: { op: 'open', kind: 'talk', locale: 'en' } }, { json: (r) => r })
+    { pollMs: 10, addonInstalled: async () => true, settings: () => ({}) })
+  await route3({ user: { userId: 'u' }, body: { op: 'open', kind: 'talk', locale: 'en', models: ['deepseek-v4-flash-vision'] } }, { json: (r) => r })
   native.length = 0
   press3({ type: 'submit', turn: 1, text: 'old engine', mode: 'act', front })
-  await until(() => starts.at(-1)?.modelId === 'm-old', 'old engine model start')
+  await until(() => starts.at(-1)?.modelId === 'deepseek-v4-flash-vision', 'old engine catalog model start')
   const oldCount = starts.length
-  Object.assign(runState.get(starts.at(-1).requestId), { status: 'failed', error: 'Model not found: m-old' })
+  Object.assign(runState.get(starts.at(-1).requestId), { status: 'failed', error: 'Model not found: deepseek-v4-flash-vision' })
   await until(() => native.some((m) => m.state === 'failed'), 'old engine failed')
   assert.equal(starts.length, oldCount, '#39 no events: no retry')
   await dispose3()
@@ -474,7 +493,25 @@ async function voiceChecks() {
   assert.equal(await A.freefallInstalled(parent), false, 'an add-on of another plugin')
   writeFileSync(join(home, 'plugins', 'computer-use-freefall', 'manifest.json'), JSON.stringify({ id: 'computer-use-freefall', extends: { id: 'tangu-computer-use', minVersion: '0.10.0' } }))
   assert.equal(await A.freefallInstalled(parent), true)
-  console.log('PASS #27 open refused unless the Freefall add-on is installed (manifest beside this plugin; unreadable = not installed)')
+  // The settings rows follow the same check, read on every listing (cached 2 s).
+  const t0 = 1e12
+  assert.equal(A.freefallInstalledSync(parent, undefined, t0), true)
+  writeFileSync(join(home, 'plugins', 'computer-use-freefall', 'manifest.json'), '{broken')
+  assert.equal(A.freefallInstalledSync(parent, undefined, t0 + 1_000), true, 'cached for 2 s')
+  assert.equal(A.freefallInstalledSync(parent, undefined, t0 + 3_000), false, 'unreadable manifest = not installed')
+  const settingsOut = join(dir, 'settings.mjs')
+  await build({ entryPoints: ['src/settings.ts'], outfile: settingsOut, bundle: true, platform: 'node', format: 'esm',
+    banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" } })
+  const S = await import(pathToFileURL(settingsOut))
+  let addonOn = false
+  // The host spreads the meta and serializes the schema per request: the rows follow the add-on live.
+  const listed = { source: 'builtin', ...{ settings: S.settingsSchema(() => addonOn) } }
+  const keys = () => JSON.parse(JSON.stringify(listed.settings)).fields.map((f) => f.key)
+  assert(keys().includes('cursor_overlay') && !keys().some((k) => k.startsWith('freefall_')), 'no add-on: no Freefall rows')
+  addonOn = true
+  assert(keys().includes('freefall_model') && keys().includes('freefall_preauth'), 'add-on installed: both rows')
+  assert(!S.settingsSchema(() => { throw Error('unreadable') }).fields.some((f) => f.key.startsWith('freefall_')), 'check fails = hidden')
+  console.log('PASS #27 open refused unless the Freefall add-on is installed (manifest beside this plugin; unreadable = not installed); the two Freefall settings rows only while it is installed')
   rmSync(dir, { recursive: true, force: true })
 }
 

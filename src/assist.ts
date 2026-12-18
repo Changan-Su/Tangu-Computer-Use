@@ -2,6 +2,7 @@
  * never to an add-on, and can stop only the runs it created. */
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -92,14 +93,16 @@ export const VOICE_MODELS: ReadonlyArray<{ id: string; upstream: string }> = [
   { id: 'deepseek-v4-flash-vision', upstream: 'deepseek-v4.1-flash-1214' },
 ];
 export type CatalogModel = { id: string; upstream?: string };
-export function pickVoiceModel(setting: unknown, catalog: readonly CatalogModel[] | undefined): string | undefined {
+/** user = chosen in settings (never swapped for another model); auto = the catalog match (may fall back to the default). */
+export type VoiceModel = { id: string; source: 'user' | 'auto' };
+export function pickVoiceModel(setting: unknown, catalog: readonly CatalogModel[] | undefined): VoiceModel | undefined {
   const chosen = typeof setting === 'string' ? setting.trim() : '';
-  if (chosen && chosen.length <= 256) return chosen;
+  if (chosen && chosen.length <= 256) return { id: chosen, source: 'user' };
   // An unreadable or empty catalog is unknown, never "no match".
   if (!catalog?.length) return undefined;
   for (const want of VOICE_MODELS) {
     const hit = catalog.find(m => m.upstream ? m.upstream.toLowerCase().includes(want.upstream) : m.id === want.id);
-    if (hit) return hit.id;
+    if (hit) return { id: hit.id, source: 'auto' };
   }
   return undefined;
 }
@@ -167,6 +170,8 @@ interface Voice {
   text: string;
   front?: Front;
   modelId?: string;
+  /** user: a rejection fails the task (screen content never goes to a model the person did not pick); auto: may fall back. */
+  modelSource?: 'user' | 'auto';
   retried: boolean;
   startedAt: number;
   /** Fixed at the first attempt; a retry keeps it. */
@@ -271,16 +276,32 @@ const ADDON_ID = 'computer-use-freefall';
 /** The add-on's manifest beside this plugin (installed layout: <plugins>/<id>/manifest.json, extends us).
  * Unreadable = not installed. */
 export async function freefallInstalled(pluginDir: string, dataDir?: string): Promise<boolean> {
-  const homes = [path.dirname(path.resolve(pluginDir, '../..')), ...(dataDir ? [path.resolve(dataDir, '../../plugins')] : [])];
-  for (const home of [...new Set(homes)]) {
-    try {
-      const m = JSON.parse(await readFile(path.join(home, ADDON_ID, 'manifest.json'), 'utf8'));
-      const ext = Array.isArray(m?.extends) ? m.extends : [m?.extends];
-      if (m?.id === ADDON_ID && ext.some((e: any) => (typeof e === 'string' ? e : e?.id) === 'tangu-computer-use')) return true;
-    } catch { /* not here */ }
+  for (const file of addonManifests(pluginDir, dataDir)) {
+    if (extendsUs(await readFile(file, 'utf8').catch(() => ''))) return true;
   }
   return false;
 }
+function addonManifests(pluginDir: string, dataDir?: string): string[] {
+  const homes = [path.dirname(path.resolve(pluginDir, '../..')), ...(dataDir ? [path.resolve(dataDir, '../../plugins')] : [])];
+  return [...new Set(homes)].map(home => path.join(home, ADDON_ID, 'manifest.json'));
+}
+function extendsUs(raw: string): boolean {
+  try {
+    const m = JSON.parse(raw);
+    const ext = Array.isArray(m?.extends) ? m.extends : [m?.extends];
+    return m?.id === ADDON_ID && ext.some((e: any) => (typeof e === 'string' ? e : e?.id) === 'tangu-computer-use');
+  } catch { return false; }
+}
+/** Same check, synchronous and cached briefly: the settings page asks for the schema on every read. */
+export function freefallInstalledSync(pluginDir: string, dataDir?: string, now = Date.now()): boolean {
+  const key = pluginDir + '\0' + (dataDir ?? '');
+  const hit = installedCache.get(key);
+  if (hit && now - hit.at < 2_000) return hit.value;
+  const value = addonManifests(pluginDir, dataDir).some(file => { try { return extendsUs(readFileSync(file, 'utf8')); } catch { return false; } });
+  installedCache.set(key, { at: now, value });
+  return value;
+}
+const installedCache = new Map<string, { at: number; value: boolean }>();
 async function within<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -428,11 +449,14 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
         const fresh = randomUUID();
         await session.replace(fresh);
         await start({ ...input, sessionId: fresh });
-      } else if (v.modelId && isModelRejection(error)) {
+      } else if (v.modelId && v.modelSource === 'auto' && isModelRejection(error)) {
         v.modelId = undefined;
+        v.modelSource = undefined;
         v.retried = true;
         const { modelId: _drop, ...rest } = input;
         await start(rest);
+      } else if (v.modelId && v.modelSource === 'user' && isModelRejection(error)) {
+        throw Object.assign(Error('chosen model unavailable'), { chosenModel: true });
       } else throw error;
     }
   }
@@ -457,9 +481,9 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     v.limit = setTimeout(() => void fire(), Math.max(0, v.deadline - now()));
     v.limit.unref?.();
   }
-  function begin(item: Lease, text: string, turn: number, front: Front | undefined, modelId: string | undefined, retried = false, deadline?: number): Voice {
+  function begin(item: Lease, text: string, turn: number, front: Front | undefined, model: VoiceModel | undefined, retried = false, deadline?: number): Voice {
     const v: Voice = { runId: randomUUID(), scope: { user: item.user, abort: new AbortController() }, turn, text, front,
-      modelId, retried, startedAt: now(), deadline: deadline ?? now() + (options.limitMs ?? VOICE_LIMIT_MS), lastSeq: -1, tools: 0, ended: false };
+      modelId: model?.id, modelSource: model?.source, retried, startedAt: now(), deadline: deadline ?? now() + (options.limitMs ?? VOICE_LIMIT_MS), lastSeq: -1, tools: 0, ended: false };
     owned.set(v.runId, v.scope);
     markVoiceRun(v.runId, true);
     item.voice = v;
@@ -475,11 +499,11 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       tell(item, { type: 'task', turn, state: 'starting', text, preauth: v.preauth === 'granted', consent: v.preauth === 'ask' });
       v.watch = setInterval(() => void pump(item, v), options.pollMs ?? 700);
       v.watch.unref?.();
-    }, () => {
+    }, (error) => {
       owned.delete(v.runId);
       const cancelled = v.scope.abort.signal.aborted;
       ended(item, v);
-      if (!cancelled) tell(item, { type: 'task', turn, state: 'failed', text });
+      if (!cancelled) tell(item, { type: 'task', turn, state: 'failed', text, ...((error as { chosenModel?: boolean })?.chosenModel ? { status: chosenUnavailable(item) } : {}) });
     });
     return v;
   }
@@ -528,9 +552,11 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
         if (listed && (asked || v.asking || v.inForsion)) await syncApprovals(item, v);
         return;
       }
-      // A model the engine refused, provably before any step (every event read, no tool call):
+      // A catalog-picked model the engine refused, provably before any step (every event read, no tool call):
       // same words, Forsion's default model, same deadline. Without events (older engines) never.
-      const retry = info.status === 'failed' && v.modelId && !v.retried && isModelRejection(info.error)
+      // A model the person chose is never swapped: the task fails and says so.
+      const rejected = info.status === 'failed' && !!v.modelId && isModelRejection(info.error);
+      const retry = rejected && v.modelSource === 'auto' && !v.retried
         && (await readEvents(item, v).catch(() => ({ complete: false }))).complete && v.tools === 0;
       owned.delete(v.runId);
       ended(item, v);
@@ -538,7 +564,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
         if (!item.voice && !item.closing && !disposed) begin(item, v.text, v.turn, v.front, undefined, true, v.deadline);
         return;
       }
-      const summary = String(info.summary || '').trim().split('\n').at(-1)?.slice(0, 160) ?? '';
+      const summary = rejected && v.modelSource === 'user' ? chosenUnavailable(item)
+        : String(info.summary || '').trim().split('\n').at(-1)?.slice(0, 160) ?? '';
       tell(item, { type: 'task', turn: v.turn, state: info.status === 'done' ? 'done' : 'failed', status: summary });
     } catch { /* next tick retries; the lease or the limit stops it */ } finally {
       v.pumping = false;
@@ -615,6 +642,10 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     if (instant === 'stop') return tell(item, { type: 'task', turn, state: 'stopped' });
     if (seq !== item.voiceSeq || item.closing || disposed) return;
     begin(item, text, turn, front, pickVoiceModel(options.settings?.()?.freefall_model, item.catalog));
+  }
+  function chosenUnavailable(item: Lease): string {
+    return item.zh ? '你选的语音任务模型不可用，没有换用别的模型。请在设置里换一个。'
+      : 'The voice task model you chose is unavailable, so no other model was used. Pick another in Settings.';
   }
   /** Switching to guide only: an acting task stops. */
   async function stopActing(item: Lease) {

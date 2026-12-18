@@ -7,12 +7,12 @@
  */
 import type { TanguPlugin } from '@forsion/tangu-agent';
 import { buildToolProvider, PLUGIN_ID } from './tools.ts';
-import { SETTINGS } from './settings.ts';
+import { settingsSchema } from './settings.ts';
 import { cliMain } from './setup.ts';
 import { liveObservation, savedObservation, shutdownComputerUseSession } from './vendor/bridge.ts';
 import { stopJevRuns } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
-import { guardAssistTools, installAssist } from './assist.ts';
+import { freefallInstalledSync, guardAssistTools, installAssist } from './assist.ts';
 import { registerOverlayRoutes } from './overlayRoutes.ts';
 import { currentOverlayFill } from './overlayState.ts';
 
@@ -37,7 +37,7 @@ const plugin: TanguPlugin = {
       descriptionEn: 'Let the agent observe and control desktop apps (macOS / Windows / Linux): see the screen, click, type, scroll. macOS requires Accessibility + Screen Recording on first use.',
       defaultEnabled: false,
       scopes: ['global'],
-      settings: SETTINGS,
+      settings: settingsSchema(() => freefallInstalledSync(ctx.paths.pluginDir, ctx.paths.dataDir)),
       toolProvider: provider,
       promptSection: ({ execMode }) =>
         execMode === 'host'

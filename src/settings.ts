@@ -18,3 +18,16 @@ export const SETTINGS: PluginSettingsSchema = {
     { key: 'jev_threshold', type: 'number', label: `Jev 最低置信度（0.5–0.99，默认 ${DEFAULT_THRESHOLD}）`, labelEn: `Jev minimum confidence (0.5–0.99, default ${DEFAULT_THRESHOLD})`, default: DEFAULT_THRESHOLD, min: 0.5, max: 0.99, help: 'Jev 有多确定目标就在画面上，才去点。调低会更少中途停下来；点错了由每步结果确认兜住（那一步至少按 0.8 判，确认错了会在错的画面上接着做）。框贴不贴合只挡明显的坏框。', helpEn: 'How sure Jev must be that the target is on screen before clicking. Lower values stop less often; a wrong click is caught by the per-step result check, which never goes below 0.8 (a false confirmation would carry on on the wrong screen). Box fit only filters obviously broken boxes.' },
   ],
 };
+
+const FREEFALL_KEYS = new Set(['freefall_model', 'freefall_preauth']);
+/** The schema the host lists: the two Freefall rows only while the add-on is installed (the same check as
+ * /assist open). Read on every listing, so installing or removing the add-on shows or hides them without a restart. */
+export function settingsSchema(addonInstalled: () => boolean): PluginSettingsSchema {
+  return {
+    get fields() {
+      let installed = false;
+      try { installed = addonInstalled(); } catch { /* unreadable = not installed */ }
+      return installed ? SETTINGS.fields : SETTINGS.fields.filter(field => !FREEFALL_KEYS.has(field.key));
+    },
+  };
+}
