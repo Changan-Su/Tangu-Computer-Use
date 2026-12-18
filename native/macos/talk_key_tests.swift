@@ -245,6 +245,51 @@ precondition(companion.proposal != nil && !companion.verifying, "guide input nee
 companion.dismiss()
 print("PASS user input holds the act task until continue, guide input needs a person")
 
+// Review #6 / #10: spoken words that have not started their task never run after a mode switch, closing the bar,
+// or no transcript in time (each drops the turn: "cancel" goes to Forsion).
+func speak() {
+    companion.down()
+    companion.sentDown = true
+    companion.presentListening()
+    companion.up()
+}
+func sent() -> [String?] { companion.published.map { $0["type"] as? String } }
+companion.stopAll()
+companion.hideBar()
+companion.mode = "act"
+speak()
+precondition(companion.voicePending && companion.barState == "listening" && companion.voiceDeadline < .infinity)
+companion.published.removeAll()
+companion.toggleMode()
+precondition(sent() == ["cancel"] && companion.mode == "guide" && companion.barState == "input" && !companion.voicePending,
+             "switching to guide drops the words")
+precondition(companion.statusLabel.stringValue == t("已切换，刚才那句没有执行。", "Switched. What you just said was not run."))
+companion.published.removeAll()
+companion.toggleMode()
+precondition(sent().isEmpty && companion.mode == "act", "nothing pending: a switch drops nothing")
+companion.hideBar()
+speak()
+companion.published.removeAll()
+companion.voiceDeadline = companion.clock - 1
+companion.tick()
+precondition(sent() == ["cancel"] && companion.barState == "result" && !companion.voicePending, "no transcript in time: dropped, the bar says so")
+companion.hideBar()
+speak()
+companion.published.removeAll()
+companion.closeInput()
+precondition(sent() == ["cancel"] && companion.barState == "hidden", "closing while transcribing drops the words")
+// Taken words waiting for the previous task to stop: a switch still drops them.
+speak()
+companion.receive(["type": "task", "turn": companion.turn, "state": "steer"])
+precondition(companion.voicePending && companion.barState == "working")
+companion.published.removeAll()
+companion.toggleMode()
+precondition(sent() == ["cancel"] && !companion.voicePending && companion.mode == "guide")
+companion.mode = "act"
+companion.stopAll()
+companion.hideBar()
+print("PASS review #6 a mode switch drops words not yet started; #10 no transcript in 35 s ends the turn; closing while transcribing drops it")
+
 // Screenshots of every bar state, light and dark (TANGU_HARNESS_QUIET keeps them off screen).
 func shoot(_ name: String) {
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))

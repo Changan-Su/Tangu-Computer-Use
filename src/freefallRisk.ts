@@ -91,6 +91,17 @@ function isSecure(target: RiskTarget): boolean {
   const role = lower(target.role), subrole = lower(target.subrole);
   return target.secure === true || role === 'axsecuretextfield' || subrole === 'axsecuretextfield' || hit(lower(target.name), SECRET);
 }
+/** A browser text field whose input type could not be read (its document was not readable, e.g. a cross-origin
+ * frame): it may be a password field. Fields of a readable page carry their real type instead. */
+export const UNREADABLE_INPUT = 'AXUnreadableInput';
+function isUnreadable(target: RiskTarget): boolean {
+  return lower(target.subrole) === UNREADABLE_INPUT.toLowerCase();
+}
+/** The key types a character (or pastes) into whatever has the focus. */
+function makesText(mods: Set<string>, key: string): boolean {
+  if (mods.has('cmd') || mods.has('ctrl')) return key === 'v';
+  return [...key].length === 1;
+}
 function isSearch(target: RiskTarget): boolean {
   const role = lower(target.role), subrole = lower(target.subrole);
   return role === 'axsearchfield' || subrole === 'axsearchfield' || hit(lower(target.name), SEARCH);
@@ -134,28 +145,39 @@ function keyRisk(keys: string[], target: RiskTarget | null | undefined): RiskVer
     ? [keys.join('+')] : keys;
   // Any key into a password field asks.
   if (known(target) && isSecure(target) && joined.length) return { ask: true, reason: 'secret' };
+  // After Tab, or a Return / Space that pressed or submitted something, the focus may be anywhere:
+  // every later key of the same press list (other than more Tabs) cannot be judged.
+  let moved = false;
   for (const spec of joined) {
     const { mods, key } = chord(spec);
+    if (moved && key !== 'tab') return { ask: true, reason: 'unknown' };
+    // A character or a paste goes to the focused control: unknown focus (or a field of unknown type) asks.
+    if (makesText(mods, key) && (!known(target) || isUnreadable(target))) return { ask: true, reason: 'unknown' };
+    if (key === 'tab') { moved = true; continue; }
     if (key === 'space' || key === ' ' || key === 'spacebar') {
       // Space presses the focused control: unknown focus asks, a control is judged as a press.
       if (!known(target)) return { ask: true, reason: 'unknown' };
-      if (isTextEntry(target)) continue;
+      if (isTextEntry(target)) {
+        if (isUnreadable(target)) return { ask: true, reason: 'unknown' };
+        continue;
+      }
       const press = assessStep({ kind: 'press', target });
       if (press.ask) return press;
+      moved = true;
       continue;
     }
     if (key === 'return') {
       if (mods.has('cmd') || mods.has('ctrl')) return { ask: true, reason: 'send' };
       if (!known(target)) return { ask: true, reason: 'unknown' };
       if (isSecure(target)) return { ask: true, reason: 'secret' };
-      if (isSearch(target)) continue;
+      if (isSearch(target)) { moved = true; continue; }
       const kind = named(target);
       if (kind) return { ask: true, reason: kind };
       if (isMessaging(target)) return { ask: true, reason: 'send' };
       // A new line in a document, or a named harmless control. Return in any
       // other field submits a form whose effect is unknown.
       if (['axtextarea', 'document'].includes(lower(target.role))) continue;
-      if (PRESSABLE.includes(lower(target.role)) && lower(target.name)) continue;
+      if (PRESSABLE.includes(lower(target.role)) && lower(target.name)) { moved = true; continue; }
       return { ask: true, reason: 'unknown' };
     }
     if (key === 'delete') {
@@ -179,6 +201,10 @@ export function assessStep(step: RiskStep): RiskVerdict {
   if (INPUT_KINDS.has(kind)) {
     if (!known(target)) return { ask: true, reason: 'unknown' };
     if (isSecure(target)) return { ask: true, reason: 'secret' };
+    // A browser field whose type could not be read may be a password field.
+    if (isUnreadable(target)) return { ask: true, reason: 'unknown' };
+    // Typed text with a Tab followed by more text: the rest goes to another control.
+    if ((kind === 'typetext' || kind === 'type') && /\t[\s\S]/.test(step.text ?? '')) return { ask: true, reason: 'unknown' };
     // Typing a space or a new line into a focused button presses it.
     if (!isTextEntry(target) && /[\s]/.test(step.text ?? '')) {
       const press = assessStep({ kind: 'press', target });

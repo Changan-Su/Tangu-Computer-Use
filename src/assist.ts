@@ -7,7 +7,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ConfirmCallContext, TanguPluginContext, ToolProvider } from '@forsion/tangu-agent';
-import { beginCall, closeVoiceGate, confirmReason, confirmText, engineLacksCallContext, finishCall, holdForUser, isVoiceRun, markAnswered, markVoiceRun,
+import { approvedRunning, beginCall, bindCard, closeVoiceGate, confirmReason, confirmShowing, confirmText, engineLacksCallContext, finishCall, holdForUser, isVoiceRun, markAnswered, markVoiceRun,
   openVoiceGate, reconcileCards, resumeUser, type LiveLookup, type ObservationLookup } from './freefallGate.ts';
 
 /** The app that was frontmost when the user pressed the shortcut, read by the
@@ -550,7 +550,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       if (!terminal.has(info.status)) {
         // Cards waiting in Forsion: clicks there answer them and never hold the run.
         v.inForsion = (info.approvals ?? 0) > 0;
-        if (listed && (asked || v.asking || v.inForsion)) await syncApprovals(item, v);
+        // An ask of the gate that is still open is reconciled with the engine's cards on every poll.
+        if (listed && (asked || v.asking || v.inForsion || confirmShowing(v.runId))) await syncApprovals(item, v);
         return;
       }
       // A catalog-picked model the engine refused, provably before any step (every event read, no tool call):
@@ -578,7 +579,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     const list = await within(runs.approvals!(v.runId, item.user), 10_000);
     if (v.stopping || v.ended) return;
     // Cards the engine rejected or never showed stop holding the run's input.
-    reconcileCards(v.runId, list.filter(a => a.reason?.kind === 'confirm').map(a => String(a.reason?.detail ?? '')));
+    reconcileCards(v.runId, list.filter(a => a.reason?.kind === 'confirm').map(a => ({ id: String(a.approvalId ?? ''), detail: String(a.reason?.detail ?? '') })));
     v.inForsion = false;
     if (v.asking && list.some(a => a.approvalId === v.asking)) return;
     if (v.asking) {
@@ -597,8 +598,12 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     // can only reject them, consented or not (canApprove says so). Other cards only when granted.
     const mine = list.find(a => a.canApprove && (a.reason?.kind === 'confirm' || v.preauth === 'granted'));
     if (mine) {
+      // One card at a time: the next card waits until the step approved before it has run.
+      if (mine.reason?.kind === 'confirm' && approvedRunning(v.runId)) return;
       const detail = mine.reason?.detail ?? '';
       const text = confirmText(detail, !!item.zh);
+      // The gate's answer for this card is keyed by its approval id, not by its text.
+      if (mine.reason?.kind === 'confirm') bindCard(v.runId, mine.approvalId, String(detail));
       v.asking = mine.approvalId;
       v.askingDetail = String(detail);
       return tell(item, { type: 'confirm', turn: v.turn, id: mine.approvalId,
@@ -617,7 +622,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     v.asking = undefined;
     v.askingConsent = false;
     // Approved: it keeps holding the run's other input until that call has run. Rejected: released.
-    if (v.askingDetail !== undefined && decision !== 'decline') markAnswered(v.runId, v.askingDetail, decision === 'approve');
+    if (v.askingDetail !== undefined && decision !== 'decline') markAnswered(v.runId, id, decision === 'approve');
     v.askingDetail = undefined;
     const ok = await (decision === 'approve'
       ? runs.answerApproval(v.runId, item.user, id, 'approve', { source: 'native-gesture' })
@@ -632,7 +637,11 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     if (instant === 'up' || instant === 'down') {
       // Any new submission stops the acting task first, a local scroll too.
       if (previous && !(await stopVoice(item, previous))) return tell(item, { type: 'task', turn, state: 'unconfirmed' });
-      if (seq !== item.voiceSeq || item.closing || disposed) return;
+      if (seq !== item.voiceSeq || item.closing || disposed) {
+        // Dropped while the acting task was stopping: it did stop, and nothing else happens.
+        if (previous && !item.closing && !disposed) tell(item, { type: 'task', turn, state: 'stopped' });
+        return;
+      }
       return tell(item, { type: 'instant', turn, action: instant });
     }
     if (previous) {
@@ -641,7 +650,11 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       if (!(await stopVoice(item, previous))) return tell(item, { type: 'task', turn, state: 'unconfirmed' });
     }
     if (instant === 'stop') return tell(item, { type: 'task', turn, state: 'stopped' });
-    if (seq !== item.voiceSeq || item.closing || disposed) return;
+    if (seq !== item.voiceSeq || item.closing || disposed) {
+      // Dropped while the previous task was stopping: that task did stop, and nothing new starts.
+      if (previous && !item.closing && !disposed) tell(item, { type: 'task', turn, state: 'stopped' });
+      return;
+    }
     begin(item, text, turn, front, pickVoiceModel(options.settings?.()?.freefall_model, item.catalog));
   }
   function chosenUnavailable(item: Lease): string {
@@ -700,7 +713,12 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     } else if (event.type === 'up' && Number.isSafeInteger(turn)) {
       const info = item.turns?.get(turn!);
       if (info?.mode === 'act') { info.up = true; item.armed = turn; }
-    } else if (event.type === 'cancel') item.armed = undefined;
+    } else if (event.type === 'cancel') {
+      // The helper dropped its turn (Esc, a new hold, a mode switch, closing the bar, no transcript in time):
+      // its words never start a task, also when they were already taken and wait for the previous task to stop.
+      item.armed = undefined;
+      item.voiceSeq = (item.voiceSeq ?? 0) + 1;
+    }
     return false;
   }
 

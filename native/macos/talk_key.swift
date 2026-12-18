@@ -195,6 +195,10 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     var speaking = false
     var sentDown = false
     var awaitingVoice = false
+    /// Act mode: "Transcribing…" gives up at this time (longer than the add-on's own 30 s limit).
+    var voiceDeadline = Double.infinity
+    /// Act mode: words were spoken for a task that has not started yet (no "starting" back).
+    var voicePending = false
     var lastWindowCheck = 0.0
     var verifying = false
     var target: Target?
@@ -533,6 +537,8 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         if speaking { voice.stopSpeaking(at: .immediate); speaking = false }
         verifying = false
         awaitingVoice = false
+        voiceDeadline = .infinity
+        voicePending = false
         turn += 1
         generation += 1
         lastImage = nil
@@ -604,6 +610,8 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         guard sentDown else { invalidate(); hud.orderOut(nil); return presentInput() }
         if mode == "act" {
             awaitingVoice = true
+            voicePending = true
+            voiceDeadline = clock + 35
             event("up")
             barState = "listening"
             statusLabel.stringValue = t("转写中…", "Transcribing…")
@@ -710,6 +718,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
             if msg["type"] as? String == "partial" && held { field.stringValue = String(text.suffix(120)) }
             if msg["type"] as? String == "failure" {
                 awaitingVoice = false
+                voicePending = false
                 // The earlier task goes on: its waiting confirmation comes back.
                 if pendingAsk != nil { return afterEntry() }
                 presentResult(t("没听清", "Didn’t catch that"), text)
@@ -846,6 +855,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         defer { lastTick = now }
         if bar.isVisible && now > barHideAt { hideBar() }
         if mode == "act" && held && now - hotKeyAt > 44 { return up() }
+        if mode == "act" && awaitingVoice && !held && barState == "listening" && now > voiceDeadline { voiceTimedOut() }
         guard hud.isVisible else { if stream != nil { dismiss() }; return }
         // Physical Esc only: Computer Use's own key presses never close anything.
         let esc = CGEventSource.keyState(.hidSystemState, key: CGKeyCode(kVK_Escape))
@@ -1209,11 +1219,28 @@ extension Companion {
     }
     func closeInput() {
         guard barState == "input" || barState == "listening" else { return }
+        // Closing while it listens or transcribes drops that turn: its words never start a task.
+        if barState == "listening" { held = false; invalidate() }
         field.stringValue = ""
         afterEntry()
     }
+    /// Nothing came back for the words just spoken: that turn is dropped and the bar says so, then closes.
+    func voiceTimedOut() {
+        invalidate()
+        if pendingAsk != nil { return afterEntry() }
+        presentResult(t("没听清", "Didn’t catch that"), t("没有转写出来，请再说一次。", "Nothing was transcribed. Please say it again."))
+    }
     @objc func toggleMode() {
+        // Switching before the spoken words have started their task drops them: they never start an act task.
+        // (While a previous task is stopping for them, Forsion reports that task stopped.)
+        let dropped = mode == "act" && (held || voicePending)
+        let listening = barState == "listening"
+        if dropped { held = false; invalidate() }
         mode = mode == "act" ? "guide" : "act"
+        if dropped && listening {
+            presentInput()
+            statusLabel.stringValue = t("已切换，刚才那句没有执行。", "Switched. What you just said was not run.")
+        }
         layoutBar()
     }
     @objc func submitBar() {
@@ -1305,6 +1332,7 @@ extension Companion {
         // An ended task never replaces typing or a held shortcut; it only clears "working".
         func ended(_ title: String, _ detail: String) {
             working = false
+            voicePending = false
             userHeld = false
             pendingAsk = nil
             shownAsk = nil
@@ -1314,6 +1342,7 @@ extension Companion {
         switch state {
         case "starting":
             working = true
+            voicePending = false
             userHeld = false
             if let text = msg["text"] as? String { workText = text }
             workStatus = msg["preauth"] as? Bool == true ? t("想一下…", "Thinking…")

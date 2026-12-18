@@ -307,10 +307,12 @@ function receive(rec, event) {
       clearTimeout(rec.handshake)
       for (const packet of rec.packets) send(rec, packet)
       rec.packets.length = 0
-      if (rec.released) rec.connection.finish()
+      if (rec.released) finishStream(rec)
     } else if (m.type === 'session.finished' && rec.released) {
-      const final = [...rec.items.values()].filter(item => item.done).map(item => item.text)
-      accept(rec, final.join(' '))
+      const items = [...rec.items.values()]
+      // Words still not final when the stream ends: the whole utterance is transcribed again, never only the first half.
+      if (rec.sourceId === 'talk' && items.some(item => !item.done && item.text)) return streamFailed(rec)
+      accept(rec, items.filter(item => item.done).map(item => item.text).join(' '))
     } else if (m.type === 'error' || m.type === 'conversation.item.input_audio_transcription.failed') {
       streamFailed(rec)
     } else if (m.item_id && !rec.items.get(m.item_id)?.done) {
@@ -356,13 +358,16 @@ function release(source) {
   render()
   rec.timer = setTimeout(() => recoverTranscript(rec), 30000)
   if (rec.batch) void batch(rec)
-  else {
-    // A stream that has not answered shortly after the key comes up is treated as failed.
-    if (rec.sourceId === 'talk') rec.finishing = setTimeout(() => streamFailed(rec), 6500)
-    if (rec.ready) {
-      try { rec.connection.finish() } catch { streamFailed(rec) }
-    }
+  // Not ready yet: the handshake limit (4 s, 8 s for a stream-only model) still decides; finishing starts once it is.
+  else if (rec.ready) finishStream(rec)
+}
+// The stream is told the utterance ended. One that has not answered 6.5 s later is treated as failed.
+function finishStream(rec) {
+  if (rec.sourceId === 'talk') {
+    clearTimeout(rec.finishing)
+    rec.finishing = setTimeout(() => streamFailed(rec), 6500)
   }
+  try { rec.connection.finish() } catch { streamFailed(rec) }
 }
 // The desktop stream is exclusive per window. Leave an existing composer
 // dictation alone, including when it starts during the OS permission prompt.

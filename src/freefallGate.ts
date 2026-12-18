@@ -13,6 +13,8 @@ interface OutlineNodeView {
 export interface ObservationView {
   kind: 'desktop' | 'browser';
   target?: { appName: string; bundleId?: string; pid?: number; windowId?: number; windowTitle: string };
+  /** Browser pages: the page address when the frame was taken. */
+  url?: string;
   outline: { root: OutlineNodeView };
 }
 export type ObservationLookup = (stateId: string) => ObservationView | undefined;
@@ -34,10 +36,18 @@ interface Ask {
   reason: RiskReason; en: string; zh: string;
   /** act_ui on a saved frame: re-read live before input. */
   stateId?: string; screen: boolean;
+  /** evaluate_browser: the page must still be the one it was judged on. */
+  page: boolean;
   window?: { pid?: number; windowId?: number; title: string };
+  /** Managed-browser frame: the page address it was judged on. */
+  browser?: { url: string };
   expects: Expect[];
 }
-interface Entry { seq: number; key: string; byId: boolean; ask: Ask | null; state: 'pending' | 'approved' | 'running' | 'free'; seen: boolean; at: number }
+interface Entry {
+  seq: number; key: string; byId: boolean; ask: Ask | null; state: 'pending' | 'approved' | 'running' | 'free'; seen: boolean; at: number;
+  /** The engine approval shown for this ask (bound when the native bar shows it). */
+  card?: string;
+}
 interface Gate {
   runId: string;
   /** Pre-authorization requested: calls are judged and recorded. Otherwise only the user-input hold applies. */
@@ -50,10 +60,6 @@ interface Gate {
 let gate: Gate | undefined;
 const voiceRuns = new Set<string>();
 
-function appKey(bundle: string | undefined, pid?: number): string {
-  const b = (bundle ?? '').toLowerCase();
-  return b ? `${b}#${Number.isSafeInteger(pid) && (pid as number) > 0 ? pid : '*'}` : '';
-}
 
 /** Every voice run (pre-authorized or not): `jev_ui` is not offered there. */
 export function markVoiceRun(runId: string, on: boolean): void { if (on) voiceRuns.add(runId); else voiceRuns.delete(runId); }
@@ -67,14 +73,21 @@ export function openVoiceGate(runId: string, judge = true): void {
 }
 function closeAll() {
   if (!gate) return;
-  gate.userHold?.resolve();
-  for (const c of gate.inflight) c.abort(new Error('stopped'));
+  const g = gate;
   gate = undefined;
+  g.userHold?.resolve();
+  for (const c of g.inflight) c.abort(new Error('stopped'));
 }
 export function closeVoiceGate(runId: string): void {
   if (gate?.runId === runId) closeAll();
 }
 export function voiceGateActive(): boolean { return !!gate; }
+/** A pre-authorized voice task is live: browser frames then carry their fields' input types. */
+export function voiceGateJudging(): boolean { return !!gate?.judge; }
+/** An approved step of this run has not finished yet: the next card waits until it has (one card at a time). */
+export function approvedRunning(runId?: string): boolean {
+  return !!gate && runId === gate.runId && gate.entries.some(e => e.ask && (e.state === 'approved' || e.state === 'running'));
+}
 /** Cards of this run waiting for an answer, or an approved call still running: no other input is sent. */
 export function confirmShowing(runId?: string): boolean {
   return !!gate && runId === gate.runId && gate.entries.some(e => e.ask && e.state !== 'free');
@@ -127,27 +140,28 @@ function toTarget(node: OutlineNodeView, obs: ObservationView): RiskTarget {
   return { role: node.role, subrole: node.subrole, name: (node.title || node.description || '').slice(0, 200), secure,
     window: obs.target?.windowTitle, app: obs.kind === 'browser' ? 'Browser' : obs.target?.appName, bundleId: obs.kind === 'browser' ? BROWSER : obs.target?.bundleId };
 }
-function keyOf(obs: ObservationView): string {
-  return obs.kind === 'browser' ? `${BROWSER}#*` : appKey(obs.target?.bundleId, obs.target?.pid);
-}
 /** Keys that can move focus to another control. */
 function movesFocus(kind: string, step: any): boolean {
   if (POINTER.has(kind) || kind === 'keypress' || kind === 'key') return true;
   return KEYBOARD.has(kind) && /[\t\r\n]/.test(typeof step?.text === 'string' ? step.text : '');
 }
 
-interface Resolved { steps: RiskStep[]; apps: Array<{ key: string; target: RiskTarget } | null>; stateId?: string; screen: boolean;
-  window?: Ask['window']; expects: Expect[] }
+interface Resolved { steps: RiskStep[]; /** The app (or browser page) the call acts in can be told. */ appKnown: boolean;
+  stateId?: string; screen: boolean; page: boolean; window?: Ask['window']; browser?: Ask['browser']; expects: Expect[] }
 function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
   const a = args && typeof args === 'object' ? args : {};
   if (tool === 'ensure_app') {
-    const bundle = typeof a.bundleId === 'string' ? a.bundleId.toLowerCase() : '';
-    return { steps: [], apps: [bundle ? { key: appKey(bundle), target: { bundleId: bundle, app: bundle } } : null], screen: false, expects: [] };
-  }
-  if (tool === 'launch_browser' || tool === 'navigate_browser' || tool === 'evaluate_browser') {
-    return { steps: [], apps: [{ key: `${BROWSER}#*`, target: { bundleId: BROWSER, app: 'Browser' } }], screen: false, expects: [] };
+    // By bundle id, or by name: ensure_app itself refuses a name that matches more than one running or
+    // installed app, so a name it acts on is one app.
+    const named = (typeof a.bundleId === 'string' && a.bundleId.trim()) || (typeof a.app === 'string' && a.app.trim());
+    return { steps: [], appKnown: !!named, screen: false, page: false, expects: [] };
   }
   const stateId = typeof a.stateId === 'string' ? a.stateId.trim() : undefined;
+  if (tool === 'launch_browser' || tool === 'navigate_browser' || tool === 'evaluate_browser') {
+    const obs = tool === 'evaluate_browser' && stateId ? lookup(stateId) : undefined;
+    return { steps: [], appKnown: true, stateId, screen: false, page: tool === 'evaluate_browser', expects: [],
+      browser: obs?.kind === 'browser' && typeof obs.url === 'string' ? { url: obs.url } : undefined };
+  }
   const obs = stateId ? lookup(stateId) : undefined;
   const steps: RiskStep[] = [];
   const expects: Expect[] = [];
@@ -164,7 +178,8 @@ function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
     if (root && ref) {
       node = find(root, n => n.ref === ref || n.ref === '@' + ref);
       const r = node?.rect;
-      const center = r ? { x: r.x + r.w / 2, y: r.y + r.h / 2 } : undefined;
+      // Browser frames have no geometry: their controls are checked by ref only.
+      const center = r && r.w > 0 && r.h > 0 ? { x: r.x + r.w / 2, y: r.y + r.h / 2 } : undefined;
       expects.push({ ref, node: lite(node), ...(center ? { point: center, hit: lite(hitAt(root, center)) } : {}) });
     } else if (root && byPoint) {
       const point = { x: Number(step.x), y: Number(step.y) };
@@ -178,9 +193,9 @@ function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
     steps.push({ kind, text: typeof step?.text === 'string' ? step.text : undefined,
       keys: Array.isArray(step?.keys) ? step.keys.map(String) : undefined, target: node && obs ? toTarget(node, obs) : null });
   }
-  const app = obs ? { key: keyOf(obs), target: { bundleId: obs.kind === 'browser' ? BROWSER : obs.target?.bundleId, app: obs.kind === 'browser' ? 'Browser' : obs.target?.appName } } : null;
-  return { steps, apps: [app], stateId, screen: tool === 'act_ui', expects,
-    window: obs?.kind === 'desktop' && obs.target ? { pid: obs.target.pid, windowId: obs.target.windowId, title: obs.target.windowTitle } : undefined };
+  return { steps, appKnown: !!obs && (obs.kind === 'browser' || !!obs.target?.bundleId), stateId, screen: tool === 'act_ui', page: false, expects,
+    window: obs?.kind === 'desktop' && obs.target ? { pid: obs.target.pid, windowId: obs.target.windowId, title: obs.target.windowTitle } : undefined,
+    browser: obs?.kind === 'browser' && typeof obs.url === 'string' ? { url: obs.url } : undefined };
 }
 function argsKey(tool: string, args: unknown): string {
   try { return 'args:' + tool + ' ' + JSON.stringify(args); } catch { return 'args:' + tool; }
@@ -199,6 +214,23 @@ function splitNeeded(r: Resolved): RiskReason | undefined {
   return undefined;
 }
 
+/** The verdict for one call: the card text when a person must confirm it, or the reason a batch must be split. */
+function judge(tool: string, args: unknown, lookup: ObservationLookup): { ask: Ask | null; split?: RiskReason } {
+  let r: Resolved | undefined;
+  try { r = resolve(tool, args, lookup); } catch { r = undefined; }
+  if (!r) return { ask: { reason: 'unknown', en: riskSummary('unknown', false), zh: riskSummary('unknown', true), screen: tool === 'act_ui', page: false, expects: [] } };
+  const split = splitNeeded(r);
+  if (split) return { ask: null, split };
+  let verdict = assessCall(tool, r.steps);
+  let about: RiskTarget | null = r.steps.find(s => assessStep(s).ask)?.target ?? null;
+  // Any app on the screen is covered; a call whose app cannot be told still asks.
+  if (!verdict.ask && !r.appKnown) { verdict = { ask: true, reason: 'unknown' }; about = null; }
+  if (!verdict.ask) return { ask: null };
+  const reason = verdict.reason ?? 'unknown';
+  return { ask: { reason, en: riskSummary(reason, false, about), zh: riskSummary(reason, true, about),
+    stateId: r.stateId, screen: r.screen, page: r.page, window: r.window, browser: r.browser, expects: r.expects } };
+}
+
 let contextless = false;
 /** The engine's last confirmRequired call came without its call context (an engine that cannot tell runs
  * apart): voice tasks then stop requesting pre-authorization. */
@@ -213,24 +245,9 @@ export function confirmReason(tool: string, args: unknown, lookup: ObservationLo
   const g = gate;
   contextless = typeof call?.runId !== 'string';
   if (!g || !g.judge || (!contextless && call!.runId !== g.runId)) return null;
-  let r: Resolved | undefined;
-  try { r = resolve(tool, args, lookup); } catch { r = undefined; }
+  const { ask, split } = judge(tool, args, lookup);
   // A batch with a step to confirm is refused before it runs (see beginCall): no card for it.
-  if (r && splitNeeded(r)) return null;
-  let ask: Ask | null = null;
-  if (!r) {
-    ask = { reason: 'unknown', en: riskSummary('unknown', false), zh: riskSummary('unknown', true), screen: tool === 'act_ui', expects: [] };
-  } else {
-    let verdict = assessCall(tool, r.steps);
-    let about: RiskTarget | null = r.steps.find(s => assessStep(s).ask)?.target ?? null;
-    // Any app on the screen is covered; a call whose app cannot be told still asks.
-    if (!verdict.ask && r.apps.some(app => !app?.target.bundleId)) { verdict = { ask: true, reason: 'unknown' }; about = null; }
-    if (verdict.ask) {
-      const reason = verdict.reason ?? 'unknown';
-      ask = { reason, en: riskSummary(reason, false, about), zh: riskSummary(reason, true, about),
-        stateId: r.stateId, screen: r.screen, window: r.window, expects: r.expects };
-    }
-  }
+  if (split) return null;
   const id = callId(call);
   g.entries.push({ seq: ++g.seq, key: id ?? argsKey(tool, args), byId: !!id, ask, state: ask ? 'pending' : 'free', seen: false, at: Date.now() });
   // Old verdicts that never ran: only answered ("free") ones are dropped first; a pending ask is never dropped silently.
@@ -247,25 +264,45 @@ export function confirmReason(tool: string, args: unknown, lookup: ObservationLo
 
 /** The engine's open cards of this run (details of must-confirm cards): a card that was shown and is
  * gone without being approved here was rejected; one never shown for UNSEEN_MS was rejected by the engine. */
-export function reconcileCards(runId: string, details: readonly string[], now = Date.now()): void {
+export function reconcileCards(runId: string, cards: readonly (string | { id: string; detail: string })[], now = Date.now()): void {
   const g = gate;
   if (!g || g.runId !== runId) return;
+  const ids = new Set<string>();
   const open = new Map<string, number>();
-  for (const d of details) open.set(d, (open.get(d) ?? 0) + 1);
+  for (const c of cards) {
+    const card = typeof c === 'string' ? { id: '', detail: c } : c;
+    if (card.id) ids.add(card.id);
+    // Cards already bound to an entry are matched by their id below, not counted by text.
+    if (card.id && g.entries.some(e => e.card === card.id)) continue;
+    open.set(card.detail, (open.get(card.detail) ?? 0) + 1);
+  }
   for (const e of [...g.entries]) {
     // Approved here but never run (the engine dropped it): stop holding after a minute.
     if (e.ask && e.state === 'approved' && now - e.at > 60_000) { g.entries.splice(g.entries.indexOf(e), 1); continue; }
     if (!e.ask || e.state !== 'pending') continue;
+    if (e.card) {
+      if (ids.has(e.card)) e.seen = true;
+      else g.entries.splice(g.entries.indexOf(e), 1);
+      continue;
+    }
     const left = open.get(e.ask.en) ?? 0;
     if (left > 0) { open.set(e.ask.en, left - 1); e.seen = true; continue; }
     if (e.seen || now - e.at > UNSEEN_MS) g.entries.splice(g.entries.indexOf(e), 1);
   }
 }
-/** The person answered a card on the native bar. Approved: it holds until that call has run. */
-export function markAnswered(runId: string, detail: string, approved: boolean): void {
+/** The native bar shows the engine card `approvalId` with this text: it belongs to the oldest unbound ask with
+ * that text. Only a bound card can be answered. */
+export function bindCard(runId: string, approvalId: string, detail: string): void {
   const g = gate;
-  if (!g || g.runId !== runId) return;
-  const e = g.entries.find(x => x.ask && x.state === 'pending' && x.ask.en === detail);
+  if (!g || g.runId !== runId || !approvalId || g.entries.some(e => e.card === approvalId)) return;
+  const e = g.entries.find(x => x.ask && x.state === 'pending' && !x.card && x.ask.en === detail);
+  if (e) { e.card = approvalId; e.seen = true; }
+}
+/** The person answered the card `approvalId` on the native bar. Approved: it holds until that call has run. */
+export function markAnswered(runId: string, approvalId: string, approved: boolean): void {
+  const g = gate;
+  if (!g || g.runId !== runId || !approvalId) return;
+  const e = g.entries.find(x => x.ask && x.state === 'pending' && x.card === approvalId);
   if (!e) return;
   if (approved) { e.state = 'approved'; e.at = Date.now(); } else g.entries.splice(g.entries.indexOf(e), 1);
 }
@@ -310,18 +347,18 @@ export async function beginCall(tool: string, args: unknown, lookup: Observation
     g.inflight.add(plain.controller);
     return plain;
   }
-  let r: Resolved | undefined;
-  try { r = resolve(tool, args, lookup); } catch { r = undefined; }
-  const split = r && splitNeeded(r);
-  if (split) {
-    throw new Error(`This call has several steps and one of them needs the user's confirmation (${split}). Nothing was sent. Send that step alone in its own call, after the other steps.`);
+  // Judged again now: a call that needs a person runs only on its own approved record (fail closed when the
+  // engine skipped the check or the call id does not match).
+  const verdict = judge(tool, args, lookup);
+  if (verdict.split) {
+    throw new Error(`This call has several steps and one of them needs the user's confirmation (${verdict.split}). Nothing was sent. Send that step alone in its own call, after the other steps.`);
   }
   const id = callId(context);
   const key = argsKey(tool, args);
   const matches = g.entries.filter(e => e.state !== 'running' && (id && e.byId ? e.key === id : !e.byId && e.key === key));
-  // A confirmed call takes an ask verdict first (approved before pending), an unconfirmed one a plain verdict.
+  // A confirmed call takes only an ask the person approved (else a plain verdict); an unconfirmed one a plain verdict.
   const entry = context.userConfirmedCall
-    ? matches.find(e => e.ask && e.state === 'approved') ?? matches.find(e => e.ask) ?? matches.find(e => !e.ask)
+    ? matches.find(e => e.ask && e.state === 'approved') ?? matches.find(e => !e.ask)
     : matches.find(e => !e.ask) ?? matches.find(e => e.ask);
   if (context.userConfirmedCall) {
     // Approved on a card: its own verdict must be here. Missing = we cannot tell what was approved.
@@ -330,19 +367,25 @@ export async function beginCall(tool: string, args: unknown, lookup: Observation
     // A must-confirm verdict running without an answer: never.
     throw new Error('This step needs the user to confirm it first. Nothing was sent.');
   }
-  if (!(context.userConfirmedCall && entry?.ask) && confirmShowing(g.runId)) throw new Error(WAITING);
+  const approved = !!(context.userConfirmedCall && entry?.ask && entry.state === 'approved');
+  if (verdict.ask && !approved) throw new Error(NO_RECORD);
+  if (!approved && confirmShowing(g.runId)) throw new Error(WAITING);
   if (entry && !entry.ask) g.entries.splice(g.entries.indexOf(entry), 1);
-  const ticket: Ticket = { controller: new AbortController(), runId: g.runId, ...(entry?.ask ? { entry } : {}) };
-  if (entry?.ask) {
+  const ticket: Ticket = { controller: new AbortController(), runId: g.runId, ...(approved ? { entry } : {}) };
+  if (approved && entry?.ask) {
     entry.state = 'running';
     try { await recheck(entry.ask, live, context.signal); } catch (error) { finishCall(ticket, false); throw error; }
   }
   if (gate !== g) throw new Error('The voice task ended. Nothing was sent.');
+  // The user took over while this step waited or was re-read: it is not sent.
+  if (g.userHold) { finishCall(ticket, false); throw new Error(TAKEN_OVER); }
   g.inflight.add(ticket.controller);
   return ticket;
 }
+const NO_RECORD = 'This step needs the user\'s confirmation and no approval for it was recorded, so nothing was sent. Observe again and retry; it will ask the user.';
+const TAKEN_OVER = 'The user started using the mouse or keyboard, so this step was not sent. Wait for the user before acting again.';
 /** After the call: its verdict is used up. */
-export function finishCall(ticket: Ticket | undefined, ok: boolean): void {
+export function finishCall(ticket: Ticket | undefined, _ok?: boolean): void {
   const g = gate;
   if (!ticket || !g || g.runId !== ticket.runId) return;
   g.inflight.delete(ticket.controller);
@@ -353,19 +396,30 @@ export function finishCall(ticket: Ticket | undefined, ok: boolean): void {
 }
 
 async function recheck(ask: Ask, live: LiveLookup, signal?: AbortSignal): Promise<void> {
-  // Only screen input has a target to re-read; app switches and page tools act on their arguments.
-  if (!ask.screen) return;
+  // Screen input re-reads its target; evaluate_browser checks that the page is still the same one.
+  // App switches and browser navigation act on their arguments.
+  if (!ask.screen && !ask.page) return;
   const changed = 'The window changed since the user approved this step, so nothing was sent. Observe the window again; the step will ask again if it is still needed.';
-  if (!ask.stateId || !ask.window) {
+  if (!ask.stateId || !(ask.window || ask.browser)) {
     throw new Error('This step could not be checked against the live window, so nothing was sent. Observe the window again (with refs) and retry.');
   }
   let now: ObservationView | undefined;
   try { now = await live(ask.stateId, signal); } catch { now = undefined; }
-  if (!now || now.kind !== 'desktop' || !now.target) {
-    throw new Error('Could not read the window again before sending, so nothing was sent. Observe the window again and retry.');
+  if (ask.browser) {
+    if (!now || now.kind !== 'browser' || typeof now.url !== 'string') {
+      throw new Error('Could not read the page again before sending, so nothing was sent. Observe the page again and retry.');
+    }
+    if (now.url !== ask.browser.url) {
+      throw new Error('The page changed since the user approved this step (its address is different), so nothing was sent. Observe the page again; the step will ask again if it is still needed.');
+    }
+    if (!ask.screen) return;
+  } else {
+    if (!now || now.kind !== 'desktop' || !now.target || !ask.window) {
+      throw new Error('Could not read the window again before sending, so nothing was sent. Observe the window again and retry.');
+    }
+    const w = ask.window;
+    if (now.target.pid !== w.pid || (w.windowId && now.target.windowId && now.target.windowId !== w.windowId) || now.target.windowTitle !== w.title) throw new Error(changed);
   }
-  const w = ask.window;
-  if (now.target.pid !== w.pid || (w.windowId && now.target.windowId && now.target.windowId !== w.windowId) || now.target.windowTitle !== w.title) throw new Error(changed);
   const root = now.outline.root;
   for (const x of ask.expects) {
     if (x.ref !== undefined && !same(x.node, lite(find(root, n => n.ref === x.ref || n.ref === '@' + x.ref)))) throw new Error(changed);

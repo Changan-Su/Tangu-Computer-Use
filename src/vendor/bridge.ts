@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AgentToolResult, AgentToolUpdateCallback, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { canRetryInForeground, followsFocus, isBackgroundPointer, keysFollow, needsFrontmostProbe, backgroundPointerOutcome, outcomeAfterCheck, outcomeAfterObservedValues, prepareAction, validateKeyboardTarget, targetIsFrontmost, type ActionState, type PreparedAction } from "./actions.ts";
-import { cdpClickForContext, cdpDragForContext, cdpEvaluateForContext, cdpKeypressForContext, cdpMouseForContext, cdpNavigateContext, cdpScrollForContext, cdpSnapshotForContext, cdpViewportForContext, cdpViewportStamp, cdpTabForWindow, cdpTypeFocusedForContext, cdpTypeForContext, disconnectCdp, listCdpPageContexts, type CdpConsoleEntry, type CdpPageSnapshot } from "./cdp.ts";
+import { matchBrowserRefs, cdpClickForContext, cdpDragForContext, cdpEvaluateForContext, cdpKeypressForContext, cdpMouseForContext, cdpNavigateContext, cdpScrollForContext, cdpSnapshotForContext, cdpViewportForContext, cdpViewportStamp, cdpTabForWindow, cdpTypeFocusedForContext, cdpTypeForContext, disconnectCdp, listCdpPageContexts, type CdpConsoleEntry, type CdpPageSnapshot } from "./cdp.ts";
 import { getComputerUseConfig, isBrowserUseEnabled, isHeadlessMode, loadComputerUseConfig, operationConfig } from "./config.ts";
 import { applyWheelFix, wheelFix } from "../wheel.ts"; // Forsion patch, see UPSTREAM.md
 import { noteContact, webContentWait } from "../webContent.ts"; // Forsion patch, see UPSTREAM.md
@@ -358,12 +358,22 @@ export function savedObservation(stateId: string) {
 	const record = typeof stateId === "string" ? savedStates.get(stateId.trim()) : undefined;
 	if (!record) return undefined;
 	const value = record.value;
-	return { kind: value.kind, target: value.kind === "desktop" ? value.target : undefined, outline: value.outline };
+	return { kind: value.kind, target: value.kind === "desktop" ? value.target : undefined,
+		url: value.kind === "browser" ? value.snapshot.url : undefined, outline: value.outline };
 }
-/** Freefall's re-check of a confirmed step: the saved desktop frame's window read again now, its refs matched to
- * the saved frame. Nothing is adopted (the saved state stays current). undefined = the window cannot be read. */
+/** Freefall's re-check of a confirmed step: the saved frame's window (or managed-browser page) read again now, its
+ * refs matched to the saved frame. Nothing is adopted (the saved state stays current). undefined = it cannot be read. */
 export async function liveObservation(stateId: string, signal?: AbortSignal) {
 	const record = typeof stateId === "string" ? savedStates.get(stateId.trim()) : undefined;
+	if (record?.value.kind === "browser") {
+		const saved = record.value.snapshot;
+		if (saved.pixelsOnly) return undefined;
+		signal?.throwIfAborted();
+		const fresh = await cdpSnapshotForContext(saved.contextId, false);
+		// Another tab, or a page read only as pixels, cannot be compared.
+		if (!fresh || fresh.pixelsOnly || fresh.targetId !== saved.targetId) return undefined;
+		return { kind: "browser" as const, url: fresh.url, outline: matchBrowserRefs(record.value.outline, fresh.outline) };
+	}
 	if (!record || record.value.kind !== "desktop") return undefined;
 	const { target, capture, outline } = record.value;
 	const windows = await listWindows(target.pid, signal);

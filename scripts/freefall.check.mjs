@@ -182,6 +182,7 @@ try {
   await voiceChecks()
   await riskChecks()
   await preauthChecks()
+  await browserFieldChecks()
   await addonSpeechChecks()
 } finally {
   rmSync(temp, { recursive: true, force: true })
@@ -418,6 +419,24 @@ async function voiceChecks() {
   assert.equal(starts.at(-1).modelId, 'deepseek-v4-flash-vision')
   console.log('PASS #39 a catalog-picked model rejected provably before any step retries once without a model (not after a tool call); a model the person chose is never swapped, the bar says it is unavailable')
 
+  // Review #5: words already taken, waiting for the acting task to stop, are dropped when the helper cancels the turn.
+  const was = starts.length
+  press({ type: 'submit', turn: 15, text: 'acting before', mode: 'act', front })
+  await until(() => starts.length === was + 1, 'act before')
+  press({ type: 'down', turn: 16, app: 'Notes', mode: 'act', front })
+  press({ type: 'up', turn: 16 })
+  await post('poll', talk)
+  const taken = native.length
+  const said = await say(16, 'replace it'); assert(said.sent, JSON.stringify(said))
+  press({ type: 'cancel', turn: 17 })
+  await until(() => native.slice(taken).some((m) => m.state === 'stopped' && m.turn === 16), 'dropped: the stopped task is reported')
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(starts.length, was + 1, 'a cancelled turn starts nothing, even after its words were taken')
+  assert.equal(stops.at(-1), starts.at(-1).requestId, 'the task it replaced did stop')
+  console.log('PASS review #5 a turn the helper cancelled never starts, even after its words were taken')
+  press({ type: 'submit', turn: 18, text: 'acting again', mode: 'act', front })
+  await until(() => starts.length === was + 2, 'act again')
+
   // Ten-minute cap.
   clock += 10 * 60_000
   await until(() => native.some((m) => m.state === 'timeout'), '10 minute cap')
@@ -589,6 +608,25 @@ async function riskChecks() {
   assert.deepEqual(ask({ kind: 'click', target: btn('Submit', { window: 'Feedback' }) }), { ask: false }, 'Submit outside an order window')
   assert.equal(R.riskSummary('pay', false, btn('Pay $12.00', { window: 'Checkout — Order 12', app: 'Shop' })), 'Pay or place an order “Pay $12.00” · Checkout — Order 12 (Shop)', 'summary names the object')
   console.log('PASS #9 keys into password fields and Space / Return with unknown focus ask; #10 order windows and fr / de / es / ja words; #15 summary names the object')
+  // Review #2: after Tab in one press list the focus may be anywhere; a character or a paste with unknown focus asks.
+  const titleField = { role: 'AXTextField', name: 'Title' }
+  assert.equal(ask({ kind: 'keypress', keys: ['tab', 'a'], target: titleField }).reason, 'unknown', 'a character after Tab')
+  assert.equal(ask({ kind: 'keypress', keys: ['tab', 'cmd+v'], target: titleField }).reason, 'unknown', 'a paste after Tab')
+  assert.equal(ask({ kind: 'keypress', keys: ['tab', 'return'], target: { role: 'AXTextArea', name: 'Body' } }).reason, 'unknown', 'Return after Tab')
+  assert.deepEqual(ask({ kind: 'keypress', keys: ['tab', 'shift+tab'], target: titleField }), { ask: false }, 'Tabs alone only move the focus')
+  assert.equal(ask({ kind: 'keypress', keys: ['a'], target: null }).reason, 'unknown', 'a character with unknown focus')
+  assert.equal(ask({ kind: 'keypress', keys: ['cmd+v'], target: undefined }).reason, 'unknown', 'a paste with unknown focus')
+  assert.deepEqual(ask({ kind: 'keypress', keys: ['a'], target: titleField }), { ask: false }, 'a character into a known field')
+  assert.deepEqual(ask({ kind: 'keypress', keys: ['escape'], target: null }), { ask: false }, 'Esc with unknown focus')
+  assert.equal(ask({ kind: 'typeText', text: 'me\thunter2', target: titleField }).reason, 'unknown', 'typed text after a Tab')
+  // Review #1: browser fields carry their input type; one whose type could not be read asks before typing.
+  const unreadable = { role: 'textbox', subrole: R.UNREADABLE_INPUT, name: 'Code' }
+  assert.equal(ask({ kind: 'typeText', text: 'x', target: { role: 'textbox', subrole: 'AXSecureTextField', name: 'Field' } }).reason, 'secret')
+  assert.equal(ask({ kind: 'typeText', text: '1234', target: unreadable }).reason, 'unknown')
+  assert.equal(ask({ kind: 'keypress', keys: ['cmd+v'], target: unreadable }).reason, 'unknown')
+  assert.deepEqual(ask({ kind: 'typeText', text: 'milk', target: { role: 'textbox', subrole: '', name: 'Item' } }), { ask: false }, 'a plain field of a readable page')
+  assert.deepEqual(ask({ kind: 'click', target: unreadable }), { ask: false }, 'focusing it is fine')
+  console.log('PASS review #1 browser fields: password by type, unreadable type asks before typing; #2 keys after Tab, characters and pastes with unknown focus ask')
   rmSync(dir, { recursive: true, force: true })
 }
 
@@ -662,21 +700,30 @@ async function preauthChecks() {
   console.log('PASS #15 mixed batches refused without a card (step alone); #11 typing after a focus move counts as unknown; another instance of the app: no card')
 
   // #33: the hold starts when confirmRequired asks, not when the card shows; counted per card.
+  // Review #4: a card is answered by its approval id (bound when the bar shows it), never by its text.
+  let cardSeq = 0
+  const answerCard = (text, approved, runId = runNow) => { const id = 'card-' + ++cardSeq; G.bindCard(runId, id, text); G.markAnswered(runId, id, approved); return id }
   const send = act('s1', { action: 'press', ref: 'e2' })
   const bold = act('s1', { action: 'press', ref: 'e1' })
   assert.match(reason('act_ui', send), /^Send/)
   assert(G.confirmShowing('run-a'), 'held from the moment it asks')
   await assert.rejects(begin('act_ui', bold), /Waiting for the user/)
-  G.markAnswered('run-a', sendText, false)
+  G.markAnswered('run-a', 'card-unbound', false)
+  assert(G.confirmShowing('run-a'), 'review #4: an answer for a card that was never bound changes nothing')
+  answerCard(sendText, false)
   assert(!G.confirmShowing('run-a'), 'rejected: released')
   await begin('act_ui', bold).then((t) => G.finishCall(t, true))
   // Two identical cards: each has its own entry and its own re-check (#14).
   reason('act_ui', send); reason('act_ui', send)
-  G.markAnswered('run-a', sendText, true)
+  answerCard(sendText, true)
   await assert.rejects(begin('act_ui', bold), /Waiting/, 'the other card still holds')
+  assert(G.approvedRunning('run-a'), 'review #4: the next card waits until the approved step has run')
   const t1 = await begin('act_ui', send, { userConfirmedCall: true })
   await assert.rejects(begin('act_ui', bold), /Waiting/, 'held while the approved call runs')
   G.finishCall(t1, true)
+  assert(!G.approvedRunning('run-a'))
+  await assert.rejects(begin('act_ui', send, { userConfirmedCall: true }), /could not be matched/, 'review #4: a confirmed call takes only an approved record, never a pending one')
+  answerCard(sendText, true)
   liveView = (id) => id === 's1' ? { ...states.get('s1'), outline: withRoot([outline.root.children[0], node('e2', 'AXButton', '支付', Rc(60, 10))]) } : states.get(id)
   await assert.rejects(begin('act_ui', send, { userConfirmedCall: true }), /window changed/, '#14 the second card is re-checked too')
   liveView = (id) => states.get(id)
@@ -693,12 +740,32 @@ async function preauthChecks() {
   assert(!G.confirmShowing('run-a'), 'never shown: released after a while')
   reason('act_ui', send)
   await assert.rejects(begin('act_ui', send), /needs the user to confirm/, 'an ask never runs unconfirmed')
-  G.markAnswered('run-a', sendText, false)
-  console.log('PASS #33 hold from the ask until answered and run, counted per card; #14 one entry per call, missing = refused')
+  answerCard(sendText, false)
+  // Review #4: a bound card gone from the engine's list was rejected, even when another card has its text.
+  reason('act_ui', send)
+  G.bindCard('run-a', 'ap-x', sendText)
+  G.reconcileCards('run-a', [{ id: 'ap-y', detail: sendText }])
+  assert(!G.confirmShowing('run-a'), 'bound card gone: rejected')
+  // Review #3: judged again at run time; a must-confirm call without its own approved record never runs.
+  await assert.rejects(begin('act_ui', send), /no approval for it was recorded/, 'check skipped: refused')
+  G.confirmReason('act_ui', send, lookup, { runId: 'run-a', toolCallId: 'call-1' })
+  answerCard(sendText, true)
+  await assert.rejects(begin('act_ui', send, { toolCallId: 'call-2' }), /no approval for it was recorded/, 'another call id: refused')
+  await assert.rejects(begin('act_ui', send, { userConfirmedCall: true, toolCallId: 'call-2' }), /could not be matched/)
+  G.finishCall(await begin('act_ui', send, { userConfirmedCall: true, toolCallId: 'call-1' }), true)
+  // Review #7: the user takes over while an approved step is re-read: it is not sent.
+  reason('act_ui', send)
+  answerCard(sendText, true)
+  liveView = (id) => { G.holdForUser('run-a'); return states.get(id) }
+  await assert.rejects(begin('act_ui', send, { userConfirmedCall: true }), /was not sent/, 'taken over during the re-check')
+  G.resumeUser('run-a')
+  liveView = (id) => states.get(id)
+  assert(!G.confirmShowing('run-a'), 'that approval is used up')
+  console.log('PASS #33 hold from the ask until answered and run, counted per card; #14 one entry per call, missing = refused; review #3 no approved record = not run; #4 answers by approval id, one card at a time; #7 takeover during the re-check = not sent')
 
   // #13: the confirmed call re-reads the live window: same window, same control at the ref and point.
   const check = async (view, pattern, label) => {
-    reason('act_ui', send)
+    answerCard(reason('act_ui', send), true)
     liveView = view
     if (pattern) await assert.rejects(begin('act_ui', send, { userConfirmedCall: true }), pattern, label)
     else G.finishCall(await begin('act_ui', send, { userConfirmedCall: true }), true)
@@ -711,7 +778,7 @@ async function preauthChecks() {
   await check(() => ({ ...states.get('s1'), target: { ...notes, pid: 99 } }), /window changed/, 'other process')
   await check(() => ({ ...states.get('s1'), outline: withRoot([...outline.root.children, node('m1', 'AXSheet', 'Pay', Rc(0, 0, 800, 600))]) }), /window changed/, 'a sheet over the control')
   const byPoint = act('s1', { action: 'click', x: 70, y: 15 })
-  reason('act_ui', byPoint)
+  answerCard(reason('act_ui', byPoint), true)
   liveView = () => ({ ...states.get('s1'), outline: withRoot([outline.root.children[0], node('x', 'AXButton', 'Buy now', Rc(60, 10))]) })
   await assert.rejects(begin('act_ui', byPoint, { userConfirmedCall: true }), /window changed/, 'another control at the point')
   liveView = (id) => states.get(id)
@@ -726,12 +793,14 @@ async function preauthChecks() {
   assert.equal(mailSendText, 'Send “发送” · Inbox (Mail)', 'high-risk step in another app: card')
   await assert.rejects(begin('act_ui', bold), /Waiting for the user/, 'no input while that card is open')
   await assert.rejects(begin('act_ui', mailSend), /needs the user to confirm/, 'never runs unconfirmed')
-  G.markAnswered('run-a', mailSendText, true)
+  answerCard(mailSendText, true)
   liveView = (id) => id === 's7' ? { ...states.get('s7'), target: { ...states.get('s7').target, windowTitle: 'Drafts' } } : states.get(id)
   await assert.rejects(begin('act_ui', mailSend, { userConfirmedCall: true }), /window changed/, 'approved, then re-checked against the live window')
   liveView = (id) => states.get(id)
   assert.equal(reason('ensure_app', { bundleId: 'com.apple.Safari' }), null, 'switching to another app: no card')
   assert.equal(reason('ensure_app', { bundleId: 'com.apple.Notes' }), null)
+  assert.equal(reason('ensure_app', { app: 'Mail' }), null, 'review #11: by name (ensure_app refuses a name shared by several apps)')
+  assert.match(reason('ensure_app', {}), /cannot tell/, 'no app named: asks')
   assert.match(reason('act_ui', act('gone', { action: 'press', ref: 'e1' })), /cannot tell/, 'app cannot be told: asks')
   G.closeVoiceGate('run-a')
   G.openVoiceGate('run-b')
@@ -785,6 +854,7 @@ async function preauthChecks() {
   assert.equal(actTool.capabilities.confirmRequired(send, call('other')), null, 'other sessions keep their approval setting')
   assert(!G.engineLacksCallContext(), 'an engine that passes the context')
   await assert.rejects(actTool.execute(bold, ctxOf('run-c')), /Waiting for the user/)
+  answerCard(sendText, true, 'run-c')
   assert.equal(await actTool.execute(bold, ctxOf('other')), 'done', 'other runs are not held')
   assert.equal(await observe.execute({}, ctxOf(undefined)), 'seen')
   assert.equal(await actTool.execute(send, ctxOf('run-c', { userConfirmedCall: true })), 'done')
@@ -848,9 +918,17 @@ async function preauthChecks() {
   await until(() => answers.length === 1, 'native approve')
   assert.deepEqual(answers[0], { id: run1, approvalId: 'ap-1', decision: 'approve', opts: { source: 'native-gesture' } })
   assert(G.confirmShowing(run1), 'approved: still held until that call has run')
+  // Review #4: one card at a time; the next card waits until the approved step has run.
+  const detail1b = G.confirmReason('act_ui', mailSend, lookup, { runId: run1, sessionId: 's', preauthorized: true })
+  pending.set(run1, [{ approvalId: 'ap-1b', tool: 'act_ui', preview: 'x', reason: { kind: 'confirm', detail: detail1b }, canApprove: true, canReject: true }])
+  event(run1, 'approval_request', { approvalId: 'ap-1b' })
+  await new Promise((r) => setTimeout(r, 40))
+  assert(!native.some((m) => m.type === 'confirm' && m.id === 'ap-1b'), 'the next card is not shown while the approved step has not run')
   const approved = await G.beginCall('act_ui', send, lookup, async (id) => states.get(id), { runId: run1, userConfirmedCall: true })
   G.finishCall(approved, true)
-  assert(!G.confirmShowing(run1))
+  await until(() => native.some((m) => m.type === 'confirm' && m.id === 'ap-1b'), 'next card after the approved step ran')
+  pending.set(run1, [])
+  await until(() => !G.confirmShowing(run1), 'next card gone: released')
   // Approvals the plugin cannot answer stay in Forsion.
   pending.set(run1, [{ approvalId: 'ap-2', tool: 'run_bash', preview: 'ls', canApprove: false, canReject: false }])
   event(run1, 'approval_request', { approvalId: 'ap-2' })
@@ -942,6 +1020,97 @@ async function preauthChecks() {
   await dispose()
   assert(!G.voiceGateActive(), 'release closes the gate')
   console.log('PASS consent granted / none / unreadable / switched off, native-only answers, consent decline-only, others stay in Forsion; no frontmost app still pre-authorized; #19 no pre-authorization without call context; #20 a refused stop never throws')
+  rmSync(dir, { recursive: true, force: true })
+}
+
+// Managed-browser frames in a judged voice task: fields carry their input type (password by type, unreadable type asks),
+// and an approved step is re-checked against the page read again (same nodes keep their refs; other address,
+// replaced control or unreadable page = not run). Outside a judged voice task the outline is unchanged.
+async function browserFieldChecks() {
+  const dir = mkdtempSync(join(tmpdir(), 'cu-cdp-'))
+  const entry = join(dir, 'entry.mjs'), outfile = join(dir, 'cdp.mjs')
+  writeFileSync(entry, `export * from ${JSON.stringify(join(process.cwd(), 'src/vendor/cdp.ts'))}\nexport * as G from ${JSON.stringify(join(process.cwd(), 'src/freefallGate.ts'))}\n`)
+  // ws is CommonJS and requires Node built-ins: give the ESM bundle a require.
+  await build({ entryPoints: [entry], outfile, bundle: true, platform: 'node', format: 'esm',
+    banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" } })
+  const C = await import(pathToFileURL(outfile))
+  const G = C.G
+  const dom = { backendNodeId: 1, nodeName: '#document', children: [
+    { backendNodeId: 2, nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'user'] },
+    { backendNodeId: 3, nodeName: 'INPUT', attributes: ['type', 'PASSWORD'] },
+    { backendNodeId: 4, nodeName: 'DIV', shadowRoots: [{ backendNodeId: 5, nodeName: '#document-fragment', children: [{ backendNodeId: 6, nodeName: 'INPUT', attributes: ['autocomplete', 'one-time-code'] }] }] },
+    { backendNodeId: 7, nodeName: 'IFRAME', contentDocument: { backendNodeId: 8, nodeName: '#document', children: [{ backendNodeId: 9, nodeName: 'INPUT', attributes: ['type', 'password'] }] } },
+    { backendNodeId: 10, nodeName: 'BUTTON' }, { backendNodeId: 11, nodeName: 'BUTTON' }, { backendNodeId: 12, nodeName: 'BUTTON' },
+  ] }
+  const kinds = C.collectInputKinds(dom)
+  assert.deepEqual([...kinds.secret].sort((a, b) => a - b), [3, 6, 9], 'password by type, one-time code, same-origin frame and shadow root')
+  const ax = (nodeId, role, name, backendDOMNodeId, childIds = []) => ({ nodeId: String(nodeId), role: { value: role }, name: { value: name }, backendDOMNodeId, childIds: childIds.map(String) })
+  const pageOf = (children) => [ax(100, 'RootWebArea', 'Shop', 1, children.map((c) => c.nodeId)), ...children.map((c) => ({ ...c, parentId: '100' }))]
+  const base = [ax(101, 'textbox', 'Account', 2), ax(102, 'textbox', 'Field', 3), ax(103, 'textbox', 'Code', 99), ax(104, 'button', 'Pay now', 10)]
+  const outlineOf = (nodes, inputs) => C.cdpSnapshotOutline('snap', nodes, inputs).outline
+  const flat = (o) => { const out = []; const walk = (n) => { out.push(n); (n.children ?? []).forEach(walk) }; walk(o.root); return out }
+  const node = (o, name) => flat(o).find((n) => n.title === name)
+  assert(flat(outlineOf(pageOf(base), undefined)).every((n) => n.subrole === ''), 'not judged: browser outlines unchanged')
+  const saved = outlineOf(pageOf(base), kinds)
+  assert.deepEqual(['Account', 'Field', 'Code'].map((n) => node(saved, n).subrole), ['', 'AXSecureTextField', 'AXUnreadableInput'])
+  assert(flat(outlineOf(pageOf(base), null)).filter((n) => n.role === 'textbox').every((n) => n.subrole === 'AXUnreadableInput'), 'document unreadable: every field counts as unreadable')
+  assert(!G.voiceGateJudging())
+  // Ref matching of a page read again.
+  const again = C.matchBrowserRefs(saved, outlineOf(pageOf(base), kinds))
+  assert.equal(node(again, 'Pay now').ref, node(saved, 'Pay now').ref, 'the same node keeps its ref')
+  const inserted = C.matchBrowserRefs(saved, outlineOf(pageOf([ax(105, 'button', 'Banner', 11), ...base]), kinds))
+  assert.equal(node(inserted, 'Pay now').ref, node(saved, 'Pay now').ref, 'a node inserted earlier leaves the ref alone')
+  const swapped = C.matchBrowserRefs(saved, outlineOf(pageOf([...base.slice(0, 3), ax(106, 'button', 'Delete account', 12)]), kinds))
+  assert(!flat(swapped).some((n) => n.ref === node(saved, 'Pay now').ref && n.title === 'Pay now'))
+
+  G.openVoiceGate('run-w')
+  assert(G.voiceGateJudging(), 'judged while a pre-authorized voice task is live')
+  const url = 'https://shop.example/cart'
+  const states = new Map([['b1', { kind: 'browser', url, outline: saved }]])
+  const lookup = (id) => states.get(id)
+  let liveView = async () => ({ kind: 'browser', url, outline: inserted })
+  const live = (id) => liveView(id)
+  const call = { runId: 'run-w', sessionId: 's', preauthorized: true }
+  const reason = (tool, args) => G.confirmReason(tool, args, lookup, call)
+  const begin = (tool, args) => G.beginCall(tool, args, lookup, live, { runId: 'run-w', userConfirmedCall: true })
+  let n = 0
+  const answerCard = (text, approved) => { const id = 'w' + ++n; G.bindCard('run-w', id, text); G.markAnswered('run-w', id, approved) }
+  const typeInto = (name, text) => ({ stateId: 'b1', actions: [{ action: 'typeText', ref: node(saved, name).ref, text }] })
+  const secret = reason('act_ui', typeInto('Field', 'x'))
+  assert.match(secret, /^Type into a password field/, 'review #1: a password field by its type, whatever its name')
+  answerCard(secret, false)
+  assert.equal(reason('act_ui', typeInto('Account', 'me')), null, 'a plain field of a readable page: no card')
+  const code = reason('act_ui', typeInto('Code', '1234'))
+  assert.match(code, /cannot tell/, 'review #1: a field whose type could not be read asks')
+  answerCard(code, false)
+  // Review #8: an approved click is re-checked against the page itself.
+  const pay = { stateId: 'b1', actions: [{ action: 'click', ref: node(saved, 'Pay now').ref }] }
+  const payText = reason('act_ui', pay)
+  assert.match(payText, /^Pay or place an order/)
+  answerCard(payText, true)
+  G.finishCall(await begin('act_ui', pay), true)
+  const refused = async (view, pattern, label) => {
+    answerCard(reason('act_ui', pay), true)
+    liveView = view
+    await assert.rejects(begin('act_ui', pay), pattern, label)
+  }
+  await refused(async () => ({ kind: 'browser', url: 'https://shop.example/checkout', outline: again }), /page changed/, 'other address')
+  await refused(async () => ({ kind: 'browser', url, outline: swapped }), /window changed/, 'replaced control')
+  await refused(async () => undefined, /Could not read the page/, 'unreadable page')
+  // evaluate_browser: after approval, the page must still be at the same address.
+  const evaluate = { stateId: 'b1', expression: 'document.title' }
+  answerCard(reason('evaluate_browser', evaluate), true)
+  liveView = async () => ({ kind: 'browser', url: 'https://other.example/', outline: saved })
+  await assert.rejects(begin('evaluate_browser', evaluate), /page changed/, 'evaluate_browser on another page: not run')
+  answerCard(reason('evaluate_browser', evaluate), true)
+  liveView = async () => ({ kind: 'browser', url, outline: saved })
+  G.finishCall(await begin('evaluate_browser', evaluate), true)
+  answerCard(reason('evaluate_browser', { stateId: 'gone', expression: '1' }), true)
+  await assert.rejects(begin('evaluate_browser', { stateId: 'gone', expression: '1' }), /could not be checked/, 'expired frame: not run')
+  assert(!G.confirmShowing('run-w'))
+  G.closeVoiceGate('run-w')
+  assert(!G.voiceGateJudging())
+  console.log('PASS review #1 browser fields carry their type only in judged voice tasks (password by type, unreadable asks); #8 approved browser steps re-checked by page nodes and address')
   rmSync(dir, { recursive: true, force: true })
 }
 
@@ -1066,9 +1235,29 @@ async function addonSpeechChecks() {
   })
   assert.deepEqual([only.result.type, only.batches.length], ['failure', 0])
 
+  // Review #9: the stream ends with words not yet final: the whole utterance again, never only the first half.
+  const halfDone = await say('ends with words pending', (_m, cb) => {
+    message(cb, 'session.updated')
+    return { write() {}, finish() {
+      message(cb, 'conversation.item.input_audio_transcription.completed', { item_id: 'i1', transcript: 'first half' })
+      message(cb, 'conversation.item.input_audio_transcription.text', { item_id: 'i2', text: '', stash: 'second half' })
+      message(cb, 'session.finished')
+    }, close() {} }
+  })
+  assert.deepEqual([halfDone.result.type, halfDone.result.text, halfDone.batches.length, audioBytes(halfDone.batches[0])], ['transcript', 'batch words', 1, 5 * 2048])
+
+  // Review #10: the stall limit after release starts only once the stream is ready, so a stream-only model that
+  // answers within its own longer handshake limit is not cut off.
+  const late = await say('ready after release, within the handshake', (_m, cb) => {
+    setTimeout(() => cb({ type: 'supported' }), 100)
+    setTimeout(() => message(cb, 'session.updated'), 236)
+    return { write() {}, finish() { message(cb, 'conversation.item.input_audio_transcription.completed', { item_id: 'i1', transcript: 'late words' }); message(cb, 'session.finished') }, close() {} }
+  }, { before: 1, after: 0 })
+  assert.deepEqual([late.result.type, late.result.text, late.batches.length], ['transcript', 'late words', 0])
+
   // The whole-utterance fallback fails too: one failure on the bar, never stuck.
   const both = await say('fallback fails', neverReady, { batch: async () => { throw new Error('offline') } })
   assert.equal(both.result.type, 'failure')
   dispose()
-  console.log('PASS add-on speech: the host stream shows words while the key is held and its final words start the turn; never ready, dropped or stalled streams fall back to one whole-utterance request with all the audio; stream-only models and failed fallbacks end on the bar')
+  console.log('PASS add-on speech: the host stream shows words while the key is held and its final words start the turn; never ready, dropped or stalled streams fall back to one whole-utterance request with all the audio; stream-only models and failed fallbacks end on the bar; review #9 words pending at the end fall back; #10 the stall limit starts once the stream is ready')
 }
