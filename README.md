@@ -282,6 +282,8 @@ npm run check:live     # real machine, needs an authorized helper:
                        #  so not part of `check`)
 python3 scripts/run-timeline.py <session-id>   # rebuild a run step by step (model reasoning, tool calls,
                        # timings) from the engine's local state.db; a feedback export has none of that
+python3 scripts/step-timing.py <data-dir>...   # per model: time and rounds before the first action and the
+                       # gap between actions, read-only from the same state.db
 npm run build:native   # build the macOS Swift helper (arm64 + x86_64)
 npm run build:windows  # Windows Rust helper (must run on Windows)
 npm run build:linux    # Linux Rust helper (must run on Linux)
