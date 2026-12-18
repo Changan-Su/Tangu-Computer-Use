@@ -186,6 +186,12 @@ const sql = (q) => JSON.parse(execFileSync('sqlite3', ['-readonly', '-json', pat
 const runIds = () => new Set(sql('select id from agent_runs').map((r) => r.id))
 const readDisplay = async (calc, win) => {
   const look = await ask({ cmd: 'look', pid: calc.pid, windowId: win.windowId, includeImage: false })
+  // The result line carries the AX identifier "StandardInputView;value:<n>" (the newest one is last); the first
+  // static text can be the expression ("12×34+56" reads as 123456), so it is only the fallback.
+  const labelled = []
+  const walk = (n) => { if (!n) return; if (typeof n.identifier === 'string' && n.identifier.startsWith('StandardInputView;value:')) labelled.push(n.identifier); for (const c of n.children || []) walk(c) }
+  walk(look.outline)
+  if (labelled.length) return labelled.at(-1).slice('StandardInputView;value:'.length).replace(/[^\d.-]/g, '')
   return String(findNode(look.outline, (n) => n.role === 'AXStaticText' && n.value)?.value ?? '').replace(/[^\d.-]/g, '')
 }
 
