@@ -18,7 +18,8 @@ const FIXTURES = {
   './jevRun.ts': `export function stopJevRuns() {}`,
   './tools.ts': `export const PLUGIN_ID = 'computer-use'; export const buildToolProvider = () => ({ tools: () => [] });`,
   './setup.ts': `export async function cliMain() { return 0; }`,
-  './vendor/bridge.ts': `export async function shutdownComputerUseSession() { globalThis.__cuShutdowns = (globalThis.__cuShutdowns ?? 0) + 1; }`,
+  './vendor/bridge.ts': `export async function shutdownComputerUseSession() { globalThis.__cuShutdowns = (globalThis.__cuShutdowns ?? 0) + 1; }
+    export function savedObservation() { return undefined; }`,
 };
 
 const temp = mkdtempSync(path.join(os.tmpdir(), 'cu-exit-listeners-'));
