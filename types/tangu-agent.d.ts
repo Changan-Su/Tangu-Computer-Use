@@ -115,6 +115,12 @@ export interface ToolCapabilities {
    *  用户写的 allow 规则与 PermissionRequest hook 的 allow 也不放行;自动化 / Muse / 远程会话里直接拒。
    *  给花掉用户资产、对外发出内容这类「每次都该本人点头」的动作用;读写要拆成两个工具名。 */
   approval?: 'command' | 'always';
+  /** Per-call "a person must confirm this" (sync, receives this call's parsed args). Any plugin may declare it; it only adds asks.
+   *  Non-empty string = must ask (the string is the reason shown on the card); null / undefined / '' = no.
+   *  Throwing, returning anything else, or unparseable args = must ask. Beats task pre-authorization, session "always allow",
+   *  custom / hook allow rules and full-auto; unattended / remote runs reject the call; "always allow" on it counts once.
+   *  The approved call runs with `ctx.userConfirmedCall === true`, so re-check the target before acting. Older engines ignore it. */
+  confirmRequired?: (args: any) => string | null | undefined;
   /** 正向声明:允许作为自动化 tool_call 动作(不经 LLM、参数在规则里冻结、full-auto 直执行)。
    *  缺省 false——不声明就不进桌面自动化构建器的动作目录。只给参数可完整预填、
    *  无会话交互依赖、副作用可控的工具声明。 */
@@ -191,11 +197,40 @@ export interface PluginRunStart {
   agentSlug?: string; engineId?: string; engineModelId?: string; planMode?: boolean;
   parentSessionId?: string; sessionId?: string; requestId?: string; title?: string;
   readOnly?: boolean; toolNames?: string[]; resumeSessionId?: string;
+  /** Request (not a grant): in this run only, this plugin's own tools declared `approval: 'command'` skip per-call approval.
+   *  Takes effect only while the user's consent for this plugin is on record (asked once, on a host card the plugin cannot
+   *  approve). Ignored for read-only and external-engine runs; never stored in the session, so later runs do not inherit it.
+   *  Older engines ignore it (every call follows the user's approval setting). */
+  preauthorizeOwnTools?: boolean;
+}
+/** Consent for task pre-authorization. 'unknown' = the record could not be read; treat it as not granted. */
+export type PluginPreauthConsent = 'granted' | 'none' | 'unknown';
+/** A pending approval in one of this plugin's task runs. */
+export interface PluginRunApproval {
+  approvalId: string;
+  tool: string;
+  /** Sanitized card text (English). */
+  preview: string;
+  previewI18n?: { key: string; vars?: Record<string, string | number> };
+  /** kind: 'mode' | 'custom-ask' | 'escalate' | 'protected' | 'control' | 'always' | 'confirm' | 'consent' (more may appear).
+   *  'confirm' carries `detail` = the tool's confirmRequired reason. */
+  reason?: { kind: string; mode?: string; rule?: string; detail?: string };
+  /** This plugin may approve it (own tool, not local-only, not the consent card). */
+  canApprove: boolean;
+  /** This plugin may reject it (own tool, or the consent card). */
+  canReject: boolean;
+}
+export interface PluginApprovalAnswerOptions {
+  /** Only pass this for a native user gesture (a click or key press the user made on a native surface you own).
+   *  Never for model output, renderer messages, timers, or input the plugin synthesized itself. Required to approve. */
+  source?: 'native-gesture';
 }
 export interface PluginRunStatus {
   runId: string; sessionId: string; status: string; error?: string | null;
   tokens: number; summary: string; waiting: string[];
   externalSessionId?: string;
+  /** Number of pending approvals in this run (newer engines). */
+  approvals?: number;
 }
 export interface PluginWorkspace {
   id: string; userId: string; project: string; cwd: string; branch: string; base: string;
@@ -234,6 +269,17 @@ export interface TanguSdk {
     events(runId: string, userId: string, cursor?: number): Promise<Array<{ seq: number; type: string; payload: any }>>;
     subscribe(runId: string, userId: string, onChange: () => void): Promise<() => void>;
     stop(runId: string, userId: string): Promise<void>;
+    /** Pending approvals in one of this plugin's runs, oldest first. Newer engines only: feature-detect; on older engines
+     *  fall back to "follow the user's approval setting and ask them to handle it in Forsion". */
+    approvals?(runId: string, userId: string): Promise<PluginRunApproval[]>;
+    /** Answer an approval in a run this plugin started on this device. Approve needs `{ source: 'native-gesture' }`.
+     *  Resolves false when it is no longer pending; throws when this plugin may not answer it that way. Newer engines only. */
+    answerApproval?(runId: string, userId: string, approvalId: string, decision: 'approve' | 'reject', opts?: PluginApprovalAnswerOptions): Promise<boolean>;
+    /** This user's consent for this plugin's task pre-authorization. Newer engines only. */
+    preauthConsent?(userId: string): Promise<PluginPreauthConsent>;
+    /** Withdraw this user's consent. Always safe; running tasks ask per call from their next tool call.
+     *  `persisted: false` = the record on disk could not be updated (it may come back after an engine restart). Newer engines only. */
+    revokePreauthConsent?(userId: string): Promise<{ persisted: boolean }>;
   };
   engines: { list(): Array<{ id: string; name: string; available: boolean; reason?: string }> };
   pluginStore: PluginStore;
