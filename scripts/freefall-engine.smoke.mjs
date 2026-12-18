@@ -158,6 +158,7 @@ export * as G from ${JSON.stringify(path.join(root, 'src/freefallGate.ts'))}
   }
   await new Promise((r) => setTimeout(r, 100))
   assert(!ran.some((r) => !e1(r)), '(c) not run while waiting')
+  assert((await runs.approvals(R1, USER)).some((a) => a.approvalId === risky.approvalId), '(c) the card is still waiting after the renderer posts')
   const shown = await until(() => told.find((m) => m.type === 'confirm' && m.id === risky.approvalId), 'native bar shows the card')
   press({ type: 'approve', turn: 1, id: shown.id })
   const sent = await until(() => ran.find((r) => !e1(r)), 'approved press ran')
