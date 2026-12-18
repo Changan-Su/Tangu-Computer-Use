@@ -1,6 +1,6 @@
 // No real microphone, global shortcut, user profile or Tangu session.
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -69,6 +69,7 @@ try {
       return Object.assign(() => { releases++ }, { send: (msg) => hud.push(msg) })
     },
     () => clock,
+    { addonInstalled: async () => true },
   )
   const post = (op, body, userId = 'a') =>
     route({ user: { userId }, body: { ...body, op } }, { json: (result) => result })
@@ -154,15 +155,15 @@ try {
   await post('start', { ...input, ...active })
   const provider = guardAssistTools({ tools: () => [{ execute: (_, context) => context.signal }] })
   const tool = provider.tools()[0]
-  const signal = tool.execute({}, { runId: active.id })
+  const signal = await tool.execute({}, { runId: active.id })
   const sibling = new AbortController().signal
-  assert.equal(tool.execute({}, { runId: 'separate', signal: sibling }), sibling)
+  assert.equal(await tool.execute({}, { runId: 'separate', signal: sibling }), sibling)
   assert.equal(signal.aborted, false)
   revoked = true
   const closingParent = dispose()
   assert.equal(signal.aborted, true)
   await closingParent
-  assert.throws(() => tool.execute({}, { runId: active.id }), /abort/i)
+  await assert.rejects(tool.execute({}, { runId: active.id }), /abort/i)
   assert.equal(sibling.aborted, false)
   revoked = false
   const closeNext = installAssist({
@@ -257,7 +258,8 @@ async function voiceChecks() {
     registerScopedRoutes: (fn) => fn({ post(_p, handler) { route = handler } }),
   }
   const dispose = A.installAssist(ctx, startKey, () => clock, {
-    toolNames: () => ['find_roots', 'observe_ui', 'act_ui', 'ensure_app'], settings: () => ({ freefall_model: setting }), pollMs: 10, accent: () => '#b36c46',
+    toolNames: () => ['find_roots', 'observe_ui', 'act_ui', 'ensure_app', 'jev_ui'], settings: () => ({ freefall_model: setting }), pollMs: 10, accent: () => '#b36c46',
+    addonInstalled: async () => true, limitMs: 10 * 60_000,
   })
   assert.equal(keyStarts, 0, 'installing the parent alone starts no helper, shortcut or microphone')
   const post = (op, body, userId = 'u') => route({ user: { userId }, body: { ...body, op } }, { json: (r) => r })
@@ -301,6 +303,29 @@ async function voiceChecks() {
   assert.equal(stops.at(-1), starts[1].requestId)
   console.log('PASS double Esc (native stop) ends the run')
 
+  // #22: a stop that arrives while the task is getting ready means it never starts.
+  const ready = starts.length
+  press({ type: 'submit', turn: 4, text: 'quick one', mode: 'act', front })
+  press({ type: 'stop', turn: 4 })
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(starts.length, ready, 'stopped before start: no run created')
+  assert(!native.some((m) => m.state === 'failed' && m.turn === 4), 'a cancelled start is not reported as failed')
+  // #31: switching to guide only stops the acting task first.
+  press({ type: 'submit', turn: 4, text: 'acting', mode: 'act', front })
+  await until(() => starts.length === ready + 1, 'act start')
+  press({ type: 'submit', turn: 4, text: 'how do I do this?', mode: 'guide', front })
+  await until(() => stops.at(-1) === starts.at(-1).requestId, 'guide stops the act task')
+  // The person takes over with mouse or keyboard: held natively reported, continue resumes.
+  press({ type: 'submit', turn: 4, text: 'acting again', mode: 'act', front })
+  await until(() => starts.length === ready + 2 && native.some((m) => m.state === 'starting' && m.text === 'acting again'), 'act start 2')
+  press({ type: 'user', turn: 4 })
+  await until(() => native.some((m) => m.state === 'held'), 'held')
+  press({ type: 'resume', turn: 4 })
+  await until(() => native.some((m) => m.status === 'Continuing…'), 'resume')
+  press({ type: 'stop', turn: 4 })
+  await until(() => stops.at(-1) === starts.at(-1).requestId, 'stop 4')
+  console.log('PASS #22 stop while starting creates no run; #31 guide only stops the act task; user input holds the run until continue')
+
   // Voice: the renderer can only fill in the transcript of a turn the helper armed.
   const before = starts.length
   const say = (turn, text = 'archive this') => post('companion', { ...talk, type: 'transcript', turn, text })
@@ -330,27 +355,46 @@ async function voiceChecks() {
   await until(() => native.length > mark, 'instant')
   assert.deepEqual(native.at(-1), { type: 'instant', turn: 8, action: 'down' })
   assert.equal(starts.length, before + 1, 'instant scroll runs locally, no task')
-  console.log('PASS renderer transcript only for an armed native turn, once; renderer cannot approve or propose in act mode; instant scroll stays local')
+  assert.equal(stops.at(-1), starts.at(-1).requestId, '#31 the scroll stopped the acting task first')
+  // #4: a Guide-only hold (its down carries no mode) never starts a task.
+  press({ type: 'down', turn: 10, app: 'Notes' })
+  press({ type: 'up', turn: 10 })
+  await post('poll', talk)
+  assert.equal((await say(10, 'how do I archive this')).sent, true)
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(starts.length, before + 1, '#4 guide transcript starts nothing')
+  console.log('PASS renderer transcript only for an armed native turn, once; renderer cannot approve or propose in act mode; instant scroll stays local; #4 no mode = guide')
 
-  // A model the engine refused before any step: same words, Forsion default.
+  // A model the engine refused before any step (#39: all events read, no tool call): same words, Forsion default, same deadline.
+  press({ type: 'submit', turn: 11, text: 'archive this', mode: 'act', front })
+  await until(() => starts.length === before + 2, 'fallback base start')
   const live = starts.at(-1)
   runState.get(live.requestId).status = 'failed'
   runState.get(live.requestId).error = 'Model not found: deepseek-v4-flash-vision'
-  await until(() => starts.length === before + 2, 'model fallback')
+  await until(() => starts.length === before + 3, 'model fallback')
   assert.equal(starts.at(-1).modelId, undefined)
   assert.equal(starts.at(-1).prompt, live.prompt)
   assert.equal(starts.at(-1).sessionId, live.sessionId)
   runState.get(starts.at(-1).requestId).status = 'failed'
   runState.get(starts.at(-1).requestId).error = 'Model not found: default'
   await until(() => native.some((m) => m.state === 'failed'), 'no second fallback')
-  assert.equal(starts.length, before + 2)
+  assert.equal(starts.length, before + 3)
+  // #39: a tool call happened before the model failed: never retried.
+  press({ type: 'submit', turn: 12, text: 'archive that', mode: 'act', front })
+  await until(() => starts.length === before + 4, 'tool-call base start')
+  const acted = runState.get(starts.at(-1).requestId)
+  acted.events.push({ seq: 1, type: 'tool_call', payload: { name: 'act_ui', args: {} } })
+  acted.error = 'Model not found: deepseek-v4-flash-vision'
+  acted.status = 'failed'
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(starts.length, before + 4, '#39 a step ran: no retry')
   // The user's own model choice wins.
   setting = 'claude-x'
   press({ type: 'submit', turn: 9, text: 'once more', mode: 'act', front })
-  await until(() => starts.length === before + 3, 'setting start')
+  await until(() => starts.length === before + 5, 'setting start')
   assert.equal(starts.at(-1).modelId, 'claude-x')
   setting = ''
-  console.log('PASS model rejected before any step retries once without a model; user setting wins')
+  console.log('PASS #39 model rejected provably before any step retries once without a model (not after a tool call); user setting wins')
 
   // Ten-minute cap.
   clock += 10 * 60_000
@@ -365,7 +409,7 @@ async function voiceChecks() {
   native.length = 0
   let route2, press2
   const dispose2 = A.installAssist({ ...ctx, sdk: { runs: oldRuns }, registerScopedRoutes: (fn) => fn({ post(_p, h) { route2 = h } }) },
-    (emit) => { press2 = emit; return Object.assign(() => {}, { send: (m) => native.push(m) }) }, () => clock, { pollMs: 10 })
+    (emit) => { press2 = emit; return Object.assign(() => {}, { send: (m) => native.push(m) }) }, () => clock, { pollMs: 10, addonInstalled: async () => true })
   const lease = await route2({ user: { userId: 'u' }, body: { op: 'open', kind: 'talk', locale: 'zh', models: 'oops' } }, { json: (r) => r })
   assert(lease.id)
   const count = starts.length
@@ -381,6 +425,56 @@ async function voiceChecks() {
   assert.equal(starts.length, count + 1, 'guide-only text never starts a task')
   await dispose2()
   console.log('PASS unreadable session file kept, unreadable catalog uses the default, old engine without events and approvals falls back')
+
+  // #39: an engine without events never retries (it cannot prove no step ran).
+  let route3, press3
+  const dispose3 = A.installAssist({ ...ctx, sdk: { runs: oldRuns }, registerScopedRoutes: (fn) => fn({ post(_p, h) { route3 = h } }) },
+    (emit) => { press3 = emit; return Object.assign(() => {}, { send: (m) => native.push(m) }) }, () => clock,
+    { pollMs: 10, addonInstalled: async () => true, settings: () => ({ freefall_model: 'm-old' }) })
+  await route3({ user: { userId: 'u' }, body: { op: 'open', kind: 'talk', locale: 'en' } }, { json: (r) => r })
+  native.length = 0
+  press3({ type: 'submit', turn: 1, text: 'old engine', mode: 'act', front })
+  await until(() => starts.at(-1)?.modelId === 'm-old', 'old engine model start')
+  const oldCount = starts.length
+  Object.assign(runState.get(starts.at(-1).requestId), { status: 'failed', error: 'Model not found: m-old' })
+  await until(() => native.some((m) => m.state === 'failed'), 'old engine failed')
+  assert.equal(starts.length, oldCount, '#39 no events: no retry')
+  await dispose3()
+
+  // #21: the cap is a timer armed before start: it stops without any polling, and retries a failed stop.
+  let route4, press4
+  const dispose4 = A.installAssist({ ...ctx, registerScopedRoutes: (fn) => fn({ post(_p, h) { route4 = h } }) },
+    (emit) => { press4 = emit; return Object.assign(() => {}, { send: (m) => native.push(m) }) }, Date.now,
+    { pollMs: 1e9, limitMs: 80, limitRetryMs: 20, addonInstalled: async () => true })
+  await route4({ user: { userId: 'u' }, body: { op: 'open', kind: 'talk', locale: 'en' } }, { json: (r) => r })
+  native.length = 0
+  stopFails = true
+  press4({ type: 'submit', turn: 1, text: 'slow task', mode: 'act', front })
+  await until(() => native.some((m) => m.state === 'unconfirmed'), 'failed stop at the cap')
+  stopFails = false
+  await until(() => native.some((m) => m.state === 'timeout'), 'retried stop at the cap')
+  assert.equal(stops.at(-1), starts.at(-1).requestId)
+  await dispose4()
+  console.log('PASS #21 the 10-minute cap is an independent timer, retried until the stop is confirmed; #39 old engines never retry')
+
+  // #27: without the add-on installed nothing starts; the manifest is read from disk, unreadable = not installed.
+  let route5, starts5 = 0
+  const dispose5 = A.installAssist({ ...ctx, registerScopedRoutes: (fn) => fn({ post(_p, h) { route5 = h } }) },
+    () => { starts5++; return Object.assign(() => {}, { send() {} }) }, Date.now)
+  for (const kind of ['talk', 'task']) assert.equal((await route5({ user: { userId: 'u' }, body: { op: 'open', kind } }, { json: (r) => r })).error, 'unavailable')
+  assert.equal(starts5, 0, 'no helper, no shortcut without the add-on')
+  await dispose5()
+  const home = join(dir, 'home'), parent = join(home, 'plugins', 'tangu-computer-use', 'tangu', 'engine')
+  mkdirSync(parent, { recursive: true })
+  assert.equal(await A.freefallInstalled(parent), false)
+  mkdirSync(join(home, 'plugins', 'computer-use-freefall'))
+  writeFileSync(join(home, 'plugins', 'computer-use-freefall', 'manifest.json'), '{broken')
+  assert.equal(await A.freefallInstalled(parent), false, 'unreadable manifest = not installed')
+  writeFileSync(join(home, 'plugins', 'computer-use-freefall', 'manifest.json'), JSON.stringify({ id: 'computer-use-freefall', extends: { id: 'other' } }))
+  assert.equal(await A.freefallInstalled(parent), false, 'an add-on of another plugin')
+  writeFileSync(join(home, 'plugins', 'computer-use-freefall', 'manifest.json'), JSON.stringify({ id: 'computer-use-freefall', extends: { id: 'tangu-computer-use', minVersion: '0.10.0' } }))
+  assert.equal(await A.freefallInstalled(parent), true)
+  console.log('PASS #27 open refused unless the Freefall add-on is installed (manifest beside this plugin; unreadable = not installed)')
   rmSync(dir, { recursive: true, force: true })
 }
 
@@ -440,6 +534,24 @@ async function riskChecks() {
   assert.equal(R.assessScope({ name: 'x' }, allowed).reason, 'unknown')
   assert.equal(R.riskSummary('send', true, btn('发送', { app: '微信' })), '发送 「发送」 (微信)')
   console.log('PASS high-risk table: send / delete / pay / password in English and Chinese, chords, unknown targets ask, other apps ask')
+  // #9: any key or text into a password field asks; Space / Return with unknown focus ask; Space presses a focused button.
+  const secure = { role: 'AXSecureTextField', name: '' }
+  assert.equal(ask({ kind: 'keypress', keys: ['a'], target: secure }).reason, 'secret', 'a character key into a password field')
+  assert.equal(ask({ kind: 'keypress', keys: ['cmd+v'], target: { role: 'AXTextField', name: 'Passwort' } }).reason, 'secret')
+  assert.equal(ask({ kind: 'keypress', keys: ['space'], target: null }).reason, 'unknown', 'Space with unknown focus')
+  assert.equal(ask({ kind: 'keypress', keys: ['shift', 'space'], target: null }).reason, 'unknown')
+  assert.equal(ask({ kind: 'keypress', keys: ['space'], target: btn('Send') }).reason, 'send', 'Space on a focused Send button')
+  assert.deepEqual(ask({ kind: 'keypress', keys: ['space'], target: { role: 'AXTextArea', name: 'Body' } }), { ask: false })
+  assert.equal(ask({ kind: 'typeText', text: ' ', target: btn('Delete') }).reason, 'delete', 'typing a space into a focused button')
+  // #10: order / payment windows, French / German / Spanish / Japanese words.
+  for (const [name, window, reason] of [['Submit', 'Checkout', 'pay'], ['Order', 'Your orders', 'pay'], ['Confirm', '订单确认', 'pay'], ['提交', '支付', 'pay'],
+    ['Buy', '', 'pay'], ['Envoyer', '', 'send'], ['Senden', '', 'send'], ['Enviar', '', 'send'], ['送信', '', 'send'], ['Supprimer', '', 'delete'],
+    ['Löschen', '', 'delete'], ['Eliminar', '', 'delete'], ['削除', '', 'delete'], ['Payer', '', 'pay'], ['Jetzt kaufen', '', 'pay'], ['Comprar', '', 'pay'], ['購入する', '', 'pay']]) {
+    assert.deepEqual(ask({ kind: 'click', target: btn(name, { window }) }), { ask: true, reason }, `${name} / ${window}`)
+  }
+  assert.deepEqual(ask({ kind: 'click', target: btn('Submit', { window: 'Feedback' }) }), { ask: false }, 'Submit outside an order window')
+  assert.equal(R.riskSummary('pay', false, btn('Pay $12.00', { window: 'Checkout — Order 12', app: 'Shop' })), 'Pay or place an order “Pay $12.00” · Checkout — Order 12 (Shop)', 'summary names the object')
+  console.log('PASS #9 keys into password fields and Space / Return with unknown focus ask; #10 order windows and fr / de / es / ja words; #15 summary names the object')
   rmSync(dir, { recursive: true, force: true })
 }
 
@@ -460,82 +572,179 @@ async function preauthChecks() {
       await new Promise((r) => setTimeout(r, 5))
     }
   }
-  // The per-call gate, with a saved Notes observation.
-  const outline = { root: { ref: 'e0', role: 'AXWindow', subrole: '', title: 'Groceries', description: '', focused: false, children: [
-    { ref: 'e1', role: 'AXButton', subrole: '', title: 'Bold', description: '', focused: false, children: [] },
-    { ref: 'e2', role: 'AXButton', subrole: '', title: '发送', description: '', focused: false, children: [] },
-    { ref: 'e3', role: 'AXTextField', subrole: 'AXSecureTextField', title: '', description: '', focused: true, children: [] },
-    { ref: 'e4', role: 'AXTextArea', subrole: '', title: 'Body', description: '', focused: false, children: [] },
+  // The per-call gate, with saved Notes / Mail observations (rects for the live re-check).
+  const Rc = (x, y, w = 40, h = 20) => ({ x, y, w, h })
+  const node = (ref, role, title, rect, extra = {}) => ({ ref, role, subrole: '', title, description: '', focused: false, rect, children: [], ...extra })
+  const outline = { root: { ...node('e0', 'AXWindow', 'Groceries', Rc(0, 0, 800, 600)), children: [
+    node('e1', 'AXButton', 'Bold', Rc(10, 10)), node('e2', 'AXButton', '发送', Rc(60, 10)),
+    node('e3', 'AXTextField', '', Rc(10, 40, 200, 20), { subrole: 'AXSecureTextField', focused: true }), node('e4', 'AXTextArea', 'Body', Rc(10, 80, 400, 300)),
   ] } }
-  const states = new Map([['s1', { kind: 'desktop', target: { appName: 'Notes', bundleId: 'com.apple.Notes', windowTitle: 'Groceries' }, outline }],
-    ['s2', { kind: 'desktop', target: { appName: 'Mail', bundleId: 'com.apple.mail', windowTitle: 'Inbox' }, outline: { root: { ...outline.root, children: [outline.root.children[0]] } } }]])
+  const notes = { appName: 'Notes', bundleId: 'com.apple.Notes', pid: 42, windowId: 7, windowTitle: 'Groceries' }
+  const withRoot = (children, extra = {}) => ({ root: { ...outline.root, ...extra, children } })
+  const states = new Map([['s1', { kind: 'desktop', target: notes, outline }],
+    ['s2', { kind: 'desktop', target: { appName: 'Mail', bundleId: 'com.apple.mail', pid: 50, windowId: 9, windowTitle: 'Inbox' }, outline: withRoot([outline.root.children[0]]) }],
+    ['s3', { kind: 'desktop', target: { ...notes, pid: 43 }, outline }],
+    ['s5', { kind: 'desktop', target: notes, outline: withRoot([outline.root.children[0], { ...outline.root.children[3], focused: true }]) }],
+    ['s6', { kind: 'desktop', target: notes, outline: withRoot([outline.root.children[0]]) }]])
   const lookup = (id) => states.get(id)
+  let liveView = (id) => states.get(id)
+  const live = async (id) => liveView(id)
   const act = (stateId, ...actions) => ({ stateId, actions })
   let runNow = 'run-a'
   const reason = (tool, args, runId = runNow) => G.confirmReason(tool, args, lookup, { runId, sessionId: 's', preauthorized: true })
+  const begin = (tool, args, extra = {}) => G.beginCall(tool, args, lookup, live, { runId: runNow, ...extra })
   assert.equal(reason('act_ui', act('s1', { action: 'press', ref: 'e2' })), null, 'no voice run: the gate never asks')
-  G.openVoiceGate('run-a', 'com.apple.Notes')
+  G.openVoiceGate('run-a', { bundle: 'com.apple.Notes', pid: 42 })
   assert.equal(G.confirmReason('act_ui', act('s1', { action: 'press', ref: 'e2' }), lookup), null, 'engine without call context: unchanged')
   assert.equal(reason('act_ui', act('s1', { action: 'press', ref: 'e2' }), 'someone-else'), null, 'another run: unchanged')
   assert.equal(reason('act_ui', act('s1', { action: 'press', ref: 'e1' })), null)
   assert.equal(reason('act_ui', act('s1', { action: 'typeText', ref: 'e4', text: 'milk' })), null)
-  assert.match(reason('act_ui', act('s1', { action: 'press', ref: 'e1' }, { action: 'press', ref: 'e2' })), /^Send/)
   assert.match(reason('act_ui', act('s1', { action: 'typeText', text: 'hunter2' })), /password/, 'focused secure field')
   assert.match(reason('act_ui', act('s1', { action: 'click', x: 10, y: 10 })), /cannot tell/, 'coordinates: target unknown')
   assert.match(reason('act_ui', act('gone', { action: 'press', ref: 'e1' })), /cannot tell/, 'expired state asks')
-  assert.deepEqual([G.confirmText('Send “发送” (Notes)', true).label, G.confirmText('Send “发送” (Notes)', true).deny, G.confirmText('Send “发送” (Notes)', false).deny], ['发送', '不发', 'Don’t send'])
-  // Another app asks once; after the confirmed call it joins this run's scope.
+  const sendText = reason('act_ui', act('s1', { action: 'press', ref: 'e2' }))
+  assert.equal(sendText, 'Send “发送” · Groceries (Notes)', '#15 summary names the window')
+  assert.deepEqual([G.confirmText(sendText, true).label, G.confirmText(sendText, true).deny, G.confirmText(sendText, false).deny], ['发送', '不发', 'Don’t send'])
+  // #34: another instance (same bundle, other pid) is another app.
+  assert.match(reason('act_ui', act('s3', { action: 'press', ref: 'e1' })), /another app/, 'same bundle, other pid')
+  G.closeVoiceGate('run-a')
+
+  // #15: a batch with a step to confirm and other steps shows no card and is refused before it runs.
+  G.openVoiceGate('run-a', { bundle: 'com.apple.Notes', pid: 42 })
+  const mixed = act('s1', { action: 'press', ref: 'e1' }, { action: 'press', ref: 'e2' })
+  assert.equal(reason('act_ui', mixed), null, 'no card for a mixed batch')
+  await assert.rejects(begin('act_ui', mixed), /Send that step alone/)
+  // #11: after Tab (or a click) in the same call, typing goes to an unknown control: asks, so the batch is refused.
+  const tabType = act('s5', { action: 'keypress', keys: ['tab'] }, { action: 'typeText', text: 'x' })
+  assert.equal(reason('act_ui', tabType), null)
+  await assert.rejects(begin('act_ui', tabType), /alone/)
+  assert.equal(reason('act_ui', act('s5', { action: 'typeText', text: 'x' })), null, 'typing into the focused text area alone is fine')
+  await begin('act_ui', act('s5', { action: 'typeText', text: 'x' })).then((t) => G.finishCall(t, true))
+  console.log('PASS #15 mixed batches refused without a card (step alone); #11 typing after a focus move counts as unknown; #34 same bundle other pid = other app')
+
+  // #33: the hold starts when confirmRequired asks, not when the card shows; counted per card.
+  const send = act('s1', { action: 'press', ref: 'e2' })
+  const bold = act('s1', { action: 'press', ref: 'e1' })
+  assert.match(reason('act_ui', send), /^Send/)
+  assert(G.confirmShowing('run-a'), 'held from the moment it asks')
+  await assert.rejects(begin('act_ui', bold), /Waiting for the user/)
+  G.markAnswered('run-a', sendText, false)
+  assert(!G.confirmShowing('run-a'), 'rejected: released')
+  await begin('act_ui', bold).then((t) => G.finishCall(t, true))
+  // Two identical cards: each has its own entry and its own re-check (#14).
+  reason('act_ui', send); reason('act_ui', send)
+  G.markAnswered('run-a', sendText, true)
+  await assert.rejects(begin('act_ui', bold), /Waiting/, 'the other card still holds')
+  const t1 = await begin('act_ui', send, { userConfirmedCall: true })
+  await assert.rejects(begin('act_ui', bold), /Waiting/, 'held while the approved call runs')
+  G.finishCall(t1, true)
+  liveView = (id) => id === 's1' ? { ...states.get('s1'), outline: withRoot([outline.root.children[0], node('e2', 'AXButton', '支付', Rc(60, 10))]) } : states.get(id)
+  await assert.rejects(begin('act_ui', send, { userConfirmedCall: true }), /window changed/, '#14 the second card is re-checked too')
+  liveView = (id) => states.get(id)
+  await assert.rejects(begin('act_ui', send, { userConfirmedCall: true }), /could not be matched/, '#14 no entry left: refused')
+  assert(!G.confirmShowing('run-a'))
+  // An ask the engine never showed stops holding after a while; a shown card that is gone was rejected.
+  reason('act_ui', send)
+  G.reconcileCards('run-a', [sendText])
+  assert(G.confirmShowing('run-a'))
+  G.reconcileCards('run-a', [])
+  assert(!G.confirmShowing('run-a'), 'shown, then gone: rejected')
+  reason('act_ui', send)
+  G.reconcileCards('run-a', [], Date.now() + G.UNSEEN_MS + 1)
+  assert(!G.confirmShowing('run-a'), 'never shown: released after a while')
+  reason('act_ui', send)
+  await assert.rejects(begin('act_ui', send), /needs the user to confirm/, 'an ask never runs unconfirmed')
+  G.markAnswered('run-a', sendText, false)
+  console.log('PASS #33 hold from the ask until answered and run, counted per card; #14 one entry per call, missing = refused')
+
+  // #13: the confirmed call re-reads the live window: same window, same control at the ref and point.
+  const check = async (view, pattern, label) => {
+    reason('act_ui', send)
+    liveView = view
+    if (pattern) await assert.rejects(begin('act_ui', send, { userConfirmedCall: true }), pattern, label)
+    else G.finishCall(await begin('act_ui', send, { userConfirmedCall: true }), true)
+    liveView = (id) => states.get(id)
+  }
+  await check((id) => states.get(id))
+  await check(() => undefined, /Could not read the window/, 'unreadable = not sent')
+  await check(async () => { throw new Error('io') }, /Could not read the window/, 'read error = not sent')
+  await check(() => ({ ...states.get('s1'), target: { ...notes, windowTitle: 'Other' } }), /window changed/, 'other window title')
+  await check(() => ({ ...states.get('s1'), target: { ...notes, pid: 99 } }), /window changed/, 'other process')
+  await check(() => ({ ...states.get('s1'), outline: withRoot([...outline.root.children, node('m1', 'AXSheet', 'Pay', Rc(0, 0, 800, 600))]) }), /window changed/, 'a sheet over the control')
+  const byPoint = act('s1', { action: 'click', x: 70, y: 15 })
+  reason('act_ui', byPoint)
+  liveView = () => ({ ...states.get('s1'), outline: withRoot([outline.root.children[0], node('x', 'AXButton', 'Buy now', Rc(60, 10))]) })
+  await assert.rejects(begin('act_ui', byPoint, { userConfirmedCall: true }), /window changed/, 'another control at the point')
+  liveView = (id) => states.get(id)
+  console.log('PASS #13 confirmed input re-reads the live window: unreadable, other window / process, covered or replaced control = not sent')
+
+  // #6: an approved switch adds the app only after it succeeded. A new run has its own scope.
   const mail = act('s2', { action: 'press', ref: 'e1' })
   assert.match(reason('act_ui', mail), /another app/)
-  assert.match(reason('ensure_app', { bundleId: 'com.apple.mail' }), /another app/)
+  G.finishCall(await begin('act_ui', mail, { userConfirmedCall: true }), false)
+  assert.match(reason('act_ui', mail), /another app/, 'failed: not added')
+  G.finishCall(await begin('act_ui', mail, { userConfirmedCall: true }), true)
+  assert.equal(reason('act_ui', mail), null, 'succeeded: in scope for this run')
+  await begin('act_ui', mail).then((t) => G.finishCall(t, true))
+  assert.match(reason('ensure_app', { bundleId: 'com.apple.Safari' }), /another app/)
   assert.equal(reason('ensure_app', { bundleId: 'com.apple.Notes' }), null)
-  G.confirmedCall('act_ui', mail, lookup, 'other-run')
-  assert.match(reason('act_ui', mail), /another app/, 'another run cannot widen this run')
-  const sendMail = act('s2', { action: 'keypress', keys: ['cmd', 'return'], ref: 'e1' })
-  assert.match(reason('act_ui', sendMail), /^Send/)
-  G.confirmedCall('act_ui', sendMail, lookup, 'run-a')
-  assert.match(reason('act_ui', mail), /another app/, 'approving a send there does not add the app')
-  G.confirmedCall('act_ui', mail, lookup, 'run-a')
-  assert.equal(reason('act_ui', mail), null, 'approved app stays in scope for this run')
-  assert.match(reason('act_ui', act('s2', { action: 'press', ref: 'e2' })) ?? 'missing-ref', /cannot tell|missing/, 'high risk still asks there')
-  // A confirmed call whose saved frame is gone is not executed.
-  const send = act('s1', { action: 'press', ref: 'e2' })
-  assert.match(reason('act_ui', send), /^Send/)
-  const saved = states.get('s1')
-  states.delete('s1')
-  assert.throws(() => G.confirmedCall('act_ui', send, lookup, 'run-a'), /target changed/)
-  states.set('s1', saved)
-  // A new run has its own scope.
-  G.openVoiceGate('run-b', 'com.apple.Notes')
+  G.closeVoiceGate('run-a')
+  G.openVoiceGate('run-b', { bundle: 'com.apple.Notes', pid: 42 })
   runNow = 'run-b'
   assert.match(reason('act_ui', mail), /another app/)
-  G.closeVoiceGate('run-a')
-  assert(G.voiceGateActive(), 'closing an old run leaves the new gate')
   G.closeVoiceGate('run-b')
   assert.equal(reason('act_ui', mail), null)
+  // Not pre-authorized: nothing judged, only the user-input hold.
+  G.openVoiceGate('run-b', { bundle: 'com.apple.Notes', pid: 42 }, false)
+  assert.equal(reason('act_ui', send), null)
+  G.closeVoiceGate('run-b')
+  console.log('PASS #6 another app joins the scope only after its approved call succeeded; per run; unjudged without pre-authorization')
 
-  // Tool wrapper: confirmRequired only on acting tools, nothing sent while the native bar asks.
+  // The user takes over: the running step is stopped, the next one waits until "continue".
+  G.openVoiceGate('run-b', { bundle: 'com.apple.Notes', pid: 42 })
+  const running = await begin('act_ui', bold)
+  assert(G.holdForUser('run-b'))
+  assert(running.controller.signal.aborted, 'the running step is stopped')
+  G.finishCall(running, false)
+  let resumed = false
+  const waiting = begin('act_ui', bold).then((t) => { resumed = true; G.finishCall(t, true) })
+  await new Promise((r) => setTimeout(r, 20))
+  assert(!resumed && G.userHolding('run-b'), 'held until the user continues')
+  G.resumeUser('run-b')
+  await waiting
+  assert(resumed)
+  G.holdForUser('run-b')
+  const ended = begin('act_ui', bold)
+  G.closeVoiceGate('run-b')
+  await assert.rejects(ended, /ended/, 'stopping the task releases the wait without input')
+  console.log('PASS user input during an act run stops the running step and holds the next until continue')
+
+  // Tool wrapper: confirmRequired only on acting tools; jev_ui refused in voice runs (#16).
   const calls = []
   const provider = { tools: () => [
     { name: 'observe_ui', capabilities: {}, execute: () => 'seen' },
     { name: 'act_ui', capabilities: { approval: 'command' }, execute: (args) => { calls.push(args); return 'done' } },
+    { name: 'jev_ui', capabilities: { approval: 'command' }, execute: () => 'jev' },
   ] }
-  const [observe, actTool] = A.guardAssistTools(provider, lookup).tools()
+  const [observe, actTool, jevTool] = A.guardAssistTools(provider, lookup, live).tools()
   assert.equal(observe.capabilities.confirmRequired, undefined)
   const call = (runId) => ({ runId, sessionId: 's', preauthorized: true })
+  const ctxOf = (runId, extra = {}) => ({ userId: 'u', sessionId: 's', appId: 'a', runId, ...extra })
   assert.equal(actTool.capabilities.confirmRequired(send, call('run-c')), null)
   G.openVoiceGate('run-c', 'com.apple.Notes')
   assert.match(actTool.capabilities.confirmRequired(send, call('run-c')), /^Send/)
   assert.equal(actTool.capabilities.confirmRequired(send), null, 'old engine passes args only')
   assert.equal(actTool.capabilities.confirmRequired(send, call('other')), null, 'other sessions keep their approval setting')
-  G.setConfirmShowing(true)
-  assert.throws(() => actTool.execute(act('s1', { action: 'press', ref: 'e1' }), { userId: 'u', sessionId: 's', appId: 'a', runId: 'run-c' }), /Waiting for the user/)
-  assert.equal(await actTool.execute(act('s1', { action: 'press', ref: 'e1' }), { userId: 'u', sessionId: 's2', appId: 'a', runId: 'other' }), 'done', 'other runs are not held')
-  assert.equal(await observe.execute({}, { userId: 'u', sessionId: 's', appId: 'a' }), 'seen')
-  G.setConfirmShowing(false)
-  assert.equal(await actTool.execute(send, { userId: 'u', sessionId: 's', appId: 'a', runId: 'run-c', userConfirmedCall: true }), 'done')
+  await assert.rejects(actTool.execute(bold, ctxOf('run-c')), /Waiting for the user/)
+  assert.equal(await actTool.execute(bold, ctxOf('other')), 'done', 'other runs are not held')
+  assert.equal(await observe.execute({}, ctxOf(undefined)), 'seen')
+  assert.equal(await actTool.execute(send, ctxOf('run-c', { userConfirmedCall: true })), 'done')
+  assert.equal(await jevTool.execute({}, ctxOf('other')), 'jev')
+  G.markVoiceRun('run-c', true)
+  await assert.rejects(jevTool.execute({}, ctxOf('run-c')), /not available in voice tasks/, '#16')
+  G.markVoiceRun('run-c', false)
   G.closeVoiceGate('run-c')
-  console.log('PASS per-call gate only for the voice run (other runs and args-only engines unchanged): high risk and unknown targets ask, other app once per run, expired frame refused, no input while asking')
+  console.log('PASS per-call gate only for the voice run (other runs and args-only engines unchanged): high risk and unknown targets ask, other app once per run, expired frame refused, no input while asking; #16 jev_ui refused in voice runs')
 
   // The engine side.
   let consent = 'granted', revokes = 0, enabled = true
@@ -561,7 +770,7 @@ async function preauthChecks() {
   let route, press
   const ctx = { sdk: { runs }, paths: { dataDir: dir, pluginDir: dir }, log() {}, registerScopedRoutes: (fn) => fn({ post(_p, h) { route = h } }) }
   const dispose = A.installAssist(ctx, (emit) => { press = emit; emit({ type: 'ready' }); return Object.assign(() => {}, { send: (m) => native.push(m) }) },
-    Date.now, { pollMs: 10, settings: () => ({ freefall_preauth: enabled }) })
+    Date.now, { pollMs: 10, settings: () => ({ freefall_preauth: enabled }), addonInstalled: async () => true })
   const post = (op, body) => route({ user: { userId: 'u' }, body: { ...body, op } }, { json: (r) => r })
   await post('open', { kind: 'talk', locale: 'zh' })
   const front = { name: 'Notes', bundle: 'com.apple.Notes', pid: 42, title: 'Groceries' }
@@ -573,12 +782,13 @@ async function preauthChecks() {
   const run1 = starts[0].requestId
   await until(() => native.some((m) => m.state === 'starting' && m.preauth === true), 'preauth status')
   // A must-confirm card of our own tool shows on the native bar with the gate's Chinese text.
-  G.confirmReason('act_ui', send, lookup, { runId: run1, sessionId: 's', preauthorized: true })
-  pending.set(run1, [{ approvalId: 'ap-1', tool: 'act_ui', preview: 'act_ui …', reason: { kind: 'confirm', detail: 'Send “发送” (Notes)' }, canApprove: true, canReject: true }])
+  const detail1 = G.confirmReason('act_ui', send, lookup, { runId: run1, sessionId: 's', preauthorized: true })
+  assert(G.confirmShowing(run1), '#33 held as soon as it asks, before any card shows')
+  pending.set(run1, [{ approvalId: 'ap-1', tool: 'act_ui', preview: 'act_ui …', reason: { kind: 'confirm', detail: detail1 }, canApprove: true, canReject: true }])
   event(run1, 'approval_request', { approvalId: 'ap-1' })
   await until(() => native.some((m) => m.type === 'confirm'), 'native confirm')
   const shown = native.find((m) => m.type === 'confirm')
-  assert.deepEqual([shown.id, shown.summary, shown.label, shown.deny], ['ap-1', '发送 「发送」 (Notes)', '发送', '不发'])
+  assert.deepEqual([shown.id, shown.summary, shown.label, shown.deny], ['ap-1', '发送 「发送」 · Groceries (Notes)', '发送', '不发'])
   assert(G.confirmShowing(run1) && !G.confirmShowing('other'), 'no input from the voice run while the bar asks')
   // The renderer cannot answer: no op does it, and its events never reach the engine.
   for (const op of ['approve', 'answer', 'confirm', 'deny']) assert.equal((await post(op, { id: 'ap-1', decision: 'approve' })).error !== undefined, true)
@@ -588,6 +798,9 @@ async function preauthChecks() {
   press({ type: 'approve', turn: 1, id: 'ap-1' })
   await until(() => answers.length === 1, 'native approve')
   assert.deepEqual(answers[0], { id: run1, approvalId: 'ap-1', decision: 'approve', opts: { source: 'native-gesture' } })
+  assert(G.confirmShowing(run1), 'approved: still held until that call has run')
+  const approved = await G.beginCall('act_ui', send, lookup, async (id) => states.get(id), { runId: run1, userConfirmedCall: true })
+  G.finishCall(approved, true)
   assert(!G.confirmShowing(run1))
   // Approvals the plugin cannot answer stay in Forsion.
   pending.set(run1, [{ approvalId: 'ap-2', tool: 'run_bash', preview: 'ls', canApprove: false, canReject: false }])

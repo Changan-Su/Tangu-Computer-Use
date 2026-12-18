@@ -41,22 +41,33 @@ const INPUT_KINDS = new Set(['settext', 'typetext', 'fill', 'type']);
 const KEY_KINDS = new Set(['keypress', 'key']);
 const POINTER_KINDS = new Set(['press', 'click', 'double_click', 'drag']);
 
-// English words are matched as whole words; Chinese phrases as substrings.
+// Latin-script words (English, French, German, Spanish) are matched as whole words;
+// Chinese and Japanese phrases as substrings. Other languages are not recognised.
 const WORDS: Record<'send' | 'delete' | 'pay', { en: string[]; zh: string[] }> = {
   send: {
-    en: ['send', 'send now', 'send message', 'send email', 'send mail', 'post', 'publish', 'tweet', 'share now', 'reply all and send'],
-    zh: ['发送', '发出', '发布', '发表', '寄出', '群发', '转发给'],
+    en: ['send', 'send now', 'send message', 'send email', 'send mail', 'post', 'publish', 'tweet', 'share now', 'reply all and send',
+      'envoyer', 'publier', 'senden', 'absenden', 'versenden', 'enviar', 'publicar'],
+    zh: ['发送', '发出', '发布', '发表', '寄出', '群发', '转发给', '送信', '送る', '投稿'],
   },
   delete: {
-    en: ['delete', 'remove', 'trash', 'move to trash', 'move to bin', 'erase', 'discard', 'clear all', 'empty trash', 'permanently delete', 'unsend', 'wipe'],
-    zh: ['删除', '移除', '废纸篓', '回收站', '清空', '抹掉', '永久删除', '撤回', '丢弃', '删掉'],
+    en: ['delete', 'remove', 'trash', 'move to trash', 'move to bin', 'erase', 'discard', 'clear all', 'empty trash', 'permanently delete', 'unsend', 'wipe',
+      'supprimer', 'effacer', 'löschen', 'entfernen', 'eliminar', 'borrar', 'suprimir'],
+    zh: ['删除', '移除', '废纸篓', '回收站', '清空', '抹掉', '永久删除', '撤回', '丢弃', '删掉', '削除', '消去', 'ゴミ箱'],
   },
   pay: {
-    en: ['pay', 'pay now', 'buy', 'buy now', 'purchase', 'checkout', 'check out', 'place order', 'order now', 'submit order', 'confirm order', 'confirm payment', 'subscribe', 'top up', 'apple pay', 'add funds', 'transfer'],
-    zh: ['支付', '付款', '购买', '下单', '结算', '提交订单', '确认订单', '立即购买', '确认支付', '去结算', '订阅', '充值', '转账', '买单'],
+    en: ['pay', 'pay now', 'buy', 'buy now', 'purchase', 'checkout', 'check out', 'place order', 'order now', 'submit order', 'confirm order', 'confirm payment', 'subscribe', 'top up', 'apple pay', 'add funds', 'transfer',
+      'payer', 'acheter', 'commander', 'bezahlen', 'kaufen', 'jetzt kaufen', 'zahlungspflichtig bestellen', 'bestellen', 'pagar', 'comprar', 'realizar pedido'],
+    zh: ['支付', '付款', '购买', '下单', '结算', '提交订单', '确认订单', '立即购买', '确认支付', '去结算', '订阅', '充值', '转账', '买单',
+      '支払', '購入', '注文', '決済'],
   },
 };
-const SECRET = { en: ['password', 'passcode', 'passphrase', 'pin', 'pin code', 'security code', 'cvv', 'cvc', 'one-time code', 'verification code', 'api key', 'secret'], zh: ['密码', '口令', '验证码', '安全码', '支付密码', '密钥', '动态码'] };
+// In a window about an order or a payment, these submit it.
+const PAY_WINDOW = { en: ['order', 'orders', 'payment', 'payments', 'checkout', 'check out', 'billing', 'cart', 'commande', 'paiement', 'bestellung', 'zahlung', 'kasse', 'pedido', 'pago'],
+  zh: ['订单', '支付', '付款', '结算', '收银台', '注文', '支払', '決済'] };
+const PAY_ACTIONS = { en: ['submit', 'place order', 'order', 'checkout', 'check out', 'buy', 'pay', 'confirm', 'continue', 'valider', 'bestätigen', 'confirmar'],
+  zh: ['提交', '确认', '下单', '购买', '支付', '付款', '確定', '確認'] };
+const SECRET = { en: ['password', 'passcode', 'passphrase', 'pin', 'pin code', 'security code', 'cvv', 'cvc', 'one-time code', 'verification code', 'api key', 'secret',
+  'mot de passe', 'passwort', 'kennwort', 'contraseña'], zh: ['密码', '口令', '验证码', '安全码', '支付密码', '密钥', '动态码', 'パスワード', '暗証番号'] };
 // Only a search box may take Return unasked; a form "address" field may submit an order.
 const SEARCH = { en: ['search'], zh: ['搜索'] };
 // Apps and windows where Return in a text area sends.
@@ -98,6 +109,7 @@ const GENERIC = { en: ['ok', 'okay', 'yes', 'confirm', 'continue', 'proceed', 'a
 function named(target: RiskTarget): 'send' | 'delete' | 'pay' | undefined {
   const name = lower(target.name);
   for (const kind of ['pay', 'delete', 'send'] as const) if (hit(name, WORDS[kind])) return kind;
+  if (hit(name, PAY_ACTIONS) && hit(lower(target.window), PAY_WINDOW)) return 'pay';
   if (!name || hit(name, GENERIC)) {
     const context = lower(target.window);
     for (const kind of ['pay', 'delete', 'send'] as const) if (hit(context, WORDS[kind])) return kind;
@@ -120,8 +132,18 @@ function keyRisk(keys: string[], target: RiskTarget | null | undefined): RiskVer
   // ['command', 'delete'] is one chord; ['return'] or ['cmd+return'] as well.
   const joined = keys.every(key => !/[+]/.test(key)) && keys.length > 1 && keys.slice(0, -1).every(key => chord(key).key === '')
     ? [keys.join('+')] : keys;
+  // Any key into a password field asks.
+  if (known(target) && isSecure(target) && joined.length) return { ask: true, reason: 'secret' };
   for (const spec of joined) {
     const { mods, key } = chord(spec);
+    if (key === 'space' || key === ' ' || key === 'spacebar') {
+      // Space presses the focused control: unknown focus asks, a control is judged as a press.
+      if (!known(target)) return { ask: true, reason: 'unknown' };
+      if (isTextEntry(target)) continue;
+      const press = assessStep({ kind: 'press', target });
+      if (press.ask) return press;
+      continue;
+    }
     if (key === 'return') {
       if (mods.has('cmd') || mods.has('ctrl')) return { ask: true, reason: 'send' };
       if (!known(target)) return { ask: true, reason: 'unknown' };
@@ -157,6 +179,11 @@ export function assessStep(step: RiskStep): RiskVerdict {
   if (INPUT_KINDS.has(kind)) {
     if (!known(target)) return { ask: true, reason: 'unknown' };
     if (isSecure(target)) return { ask: true, reason: 'secret' };
+    // Typing a space or a new line into a focused button presses it.
+    if (!isTextEntry(target) && /[\s]/.test(step.text ?? '')) {
+      const press = assessStep({ kind: 'press', target });
+      if (press.ask) return press;
+    }
     // Text that ends a line in a chat composer sends it.
     if (/[\r\n]/.test(step.text ?? '') && isMessaging(target) && !isSearch(target)) return { ask: true, reason: 'send' };
     return step.keys?.length ? keyRisk(step.keys, target) : { ask: false };
@@ -204,6 +231,9 @@ export function riskSummary(reason: RiskReason, zh: boolean, target?: RiskTarget
     'other-app': ['切到另一个应用操作', 'Work in another app'],
   };
   const [cn, en] = texts[reason];
-  const tail = [what && (zh ? `「${what}」` : `“${what}”`), app && (zh ? `(${app})` : `(${app})`)].filter(Boolean).join(' ');
+  // The object when the screen names it: the window (recipient, subject, file, order) and any amount on the control.
+  const where = reason === 'other-app' ? '' : (target?.window ?? '').trim().slice(0, 60);
+  const tail = [what && (zh ? `「${what}」` : `“${what}”`), where && where !== what && (zh ? `· ${where}` : `· ${where}`),
+    app && (zh ? `(${app})` : `(${app})`)].filter(Boolean).join(' ');
   return (zh ? cn : en) + (tail ? ' ' + tail : '');
 }

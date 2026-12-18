@@ -360,6 +360,24 @@ export function savedObservation(stateId: string) {
 	const value = record.value;
 	return { kind: value.kind, target: value.kind === "desktop" ? value.target : undefined, outline: value.outline };
 }
+/** Freefall's re-check of a confirmed step: the saved desktop frame's window read again now, its refs matched to
+ * the saved frame. Nothing is adopted (the saved state stays current). undefined = the window cannot be read. */
+export async function liveObservation(stateId: string, signal?: AbortSignal) {
+	const record = typeof stateId === "string" ? savedStates.get(stateId.trim()) : undefined;
+	if (!record || record.value.kind !== "desktop") return undefined;
+	const { target, capture, outline } = record.value;
+	const windows = await listWindows(target.pid, signal);
+	const window = target.windowId > 0 ? windows.find(w => w.windowId === target.windowId)
+		: target.nativeWindowRef ? windows.find(w => w.windowRef === target.nativeWindowRef) : undefined;
+	if (!window) return undefined;
+	const look = await currentPlatformBackend.observe({
+		target: nativeWindowRequest(target), readText: "never", includeImage: false,
+		maxDimension: Math.max(capture.width, capture.height) || undefined, flushWeb: false as const,
+	}, { signal, timeoutMs: LOOK_TIMEOUT_MS });
+	if (!look.parsedOutline) return undefined;
+	const now = serializeOutline(stabilizeRefs(restoreOutline(outline), look.parsedOutline));
+	return { kind: "desktop" as const, target: { ...target, windowTitle: window.title ?? "" }, outline: now };
+}
 let resourceScheduler = new ResourceScheduler();
 let sessionLifetime = new AbortController();
 let shuttingDown: Promise<void> | undefined;

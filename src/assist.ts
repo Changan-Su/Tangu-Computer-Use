@@ -6,15 +6,15 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ConfirmCallContext, TanguPluginContext, ToolProvider } from '@forsion/tangu-agent';
-import { closeVoiceGate, confirmedCall, confirmReason, confirmShowing, confirmText, openVoiceGate, setConfirmShowing,
-  type ObservationLookup } from './freefallGate.ts';
+import { beginCall, closeVoiceGate, confirmReason, confirmText, finishCall, holdForUser, isVoiceRun, markAnswered, markVoiceRun,
+  openVoiceGate, reconcileCards, resumeUser, type LiveLookup, type ObservationLookup } from './freefallGate.ts';
 
 /** The app that was frontmost when the user pressed the shortcut, read by the
  * native helper. The display name is for people and the prompt only. */
 export type Front = { name: string; bundle: string; pid: number; title: string };
 type Mode = 'act' | 'guide';
 type KeyEvent = {
-  type: 'ready' | 'up' | 'lost' | 'down' | 'cancel' | 'live' | 'scene' | 'submit' | 'stop' | 'approve' | 'deny' | 'consent';
+  type: 'ready' | 'up' | 'lost' | 'down' | 'cancel' | 'live' | 'scene' | 'submit' | 'stop' | 'approve' | 'deny' | 'consent' | 'user' | 'resume';
   turn?: number; frame?: number; app?: string; text?: string; prior?: string; image?: string; step?: number;
   mode?: Mode; front?: Front;
   /** approve / deny: the approval shown on the native bar. consent: 'no' declines the engine's consent card. */
@@ -57,8 +57,9 @@ function macKey(dir: string): StartKey {
         if (ev.type === 'ready') return send({ type: 'ready' });
         if (!Number.isSafeInteger(ev.turn)) return lost();
         const turn = ev.turn as number;
-        const mode: Mode = ev.mode === 'guide' ? 'guide' : 'act';
-        if (['cancel', 'live', 'up', 'stop'].includes(ev.type)) send({ type: ev.type, turn });
+        // Only an explicit act turn may start a task; anything else only guides.
+        const mode: Mode = ev.mode === 'act' ? 'act' : 'guide';
+        if (['cancel', 'live', 'up', 'stop', 'user', 'resume'].includes(ev.type)) send({ type: ev.type, turn });
         else if (ev.type === 'down') send({ type: 'down', turn, app: String(ev.app || '').slice(0, 100), mode, front: parseFront(ev) });
         else if (ev.type === 'submit') {
           // Typed on the native bar. Never relayed through the renderer.
@@ -168,8 +169,14 @@ interface Voice {
   modelId?: string;
   retried: boolean;
   startedAt: number;
+  /** Fixed at the first attempt; a retry keeps it. */
+  deadline: number;
   started?: Promise<boolean>;
   watch?: NodeJS.Timeout;
+  /** The ten-minute stop: armed before start, independent of polling, re-armed until a stop is confirmed. */
+  limit?: NodeJS.Timeout;
+  timedOut?: boolean;
+  askingDetail?: string;
   pumping?: boolean;
   lastSeq: number;
   tools: number;
@@ -211,23 +218,33 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // hold tool definitions from this activation. Revoke our own calls synchronously
 // and keep failed stop requests for the next activation of this module.
 const owned = new Map<string, OwnedRun>();
-export function guardAssistTools(provider: ToolProvider, lookup: ObservationLookup = () => undefined): ToolProvider {
+export function guardAssistTools(provider: ToolProvider, lookup: ObservationLookup = () => undefined, live: LiveLookup = async () => undefined): ToolProvider {
   return { ...provider, tools: () => provider.tools().map(tool => {
     const acts = !!tool.capabilities?.approval;
     return {
     ...tool,
     // Answers "no" unless a Freefall voice run is live (see freefallGate.ts).
     ...(acts ? { capabilities: { ...tool.capabilities, confirmRequired: (args: any, call?: ConfirmCallContext) => confirmReason(tool.name, args, lookup, call) } } : {}),
-    execute(args, context) {
-      if (acts && confirmShowing(context.runId)) {
-        throw new Error('Waiting for the user to answer a confirmation. No input is sent until they do; try this step again after.');
+    async execute(args, context) {
+      // Jev picks its own target after any approval, so voice tasks never use it.
+      if (tool.name === 'jev_ui' && isVoiceRun(context.runId)) {
+        throw new Error('jev_ui is not available in voice tasks. Use observe_ui and act_ui instead.');
       }
-      if (acts && context.userConfirmedCall) confirmedCall(tool.name, args, lookup, context.runId);
       const scope = context.runId && owned.get(context.runId);
-      if (!scope) return tool.execute(args, context);
-      const signal = scope.abort.signal;
-      signal.throwIfAborted();
-      return tool.execute(args, { ...context, signal: context.signal ? AbortSignal.any([signal, context.signal]) : signal });
+      const signals = [scope ? scope.abort.signal : undefined, context.signal].filter((s): s is AbortSignal => !!s);
+      const ticket = acts ? await beginCall(tool.name, args, lookup, live, { ...context, signal: signals.length ? AbortSignal.any(signals) : undefined }) : undefined;
+      if (ticket) signals.push(ticket.controller.signal);
+      let ok = false;
+      try {
+        if (!scope && !ticket) return await tool.execute(args, context);
+        const signal = AbortSignal.any(signals);
+        signal.throwIfAborted();
+        const result = await tool.execute(args, { ...context, signal });
+        ok = !(result as { isError?: unknown } | undefined)?.isError;
+        return result;
+      } finally {
+        finishCall(ticket, ok);
+      }
     },
   }; }) };
 }
@@ -241,6 +258,32 @@ export interface AssistOptions {
   accent?: () => string | undefined;
   /** Poll interval of a running voice task. */
   pollMs?: number;
+  /** Voice task cap (tests shorten it) and the retry interval of an unconfirmed stop. */
+  limitMs?: number;
+  limitRetryMs?: number;
+  /** Whether the Freefall add-on is installed. Default: its manifest next to this plugin's folder. */
+  addonInstalled?: () => Promise<boolean>;
+}
+
+const ADDON_ID = 'computer-use-freefall';
+/** The add-on's manifest beside this plugin (installed layout: <plugins>/<id>/manifest.json, extends us).
+ * Unreadable = not installed. */
+export async function freefallInstalled(pluginDir: string, dataDir?: string): Promise<boolean> {
+  const homes = [path.dirname(path.resolve(pluginDir, '../..')), ...(dataDir ? [path.resolve(dataDir, '../../plugins')] : [])];
+  for (const home of [...new Set(homes)]) {
+    try {
+      const m = JSON.parse(await readFile(path.join(home, ADDON_ID, 'manifest.json'), 'utf8'));
+      const ext = Array.isArray(m?.extends) ? m.extends : [m?.extends];
+      if (m?.id === ADDON_ID && ext.some((e: any) => (typeof e === 'string' ? e : e?.id) === 'tangu-computer-use')) return true;
+    } catch { /* not here */ }
+  }
+  return false;
+}
+async function within<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error('timeout')), ms); })]);
+  } finally { clearTimeout(timer); }
 }
 
 export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now = Date.now, options: AssistOptions = {}) {
@@ -323,16 +366,16 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     const attempt = v.stopping ??= (async () => {
       v.scope.abort.abort();
       clearInterval(v.watch);
-      if (!(await v.started?.catch(() => false))) { owned.delete(v.runId); v.ended = true; closeVoiceGate(v.runId); return true; }
+      // Closing the gate first releases a held step and stops input of this run at once.
+      closeVoiceGate(v.runId);
+      if (!(await v.started?.catch(() => false))) { owned.delete(v.runId); ended(item, v); return true; }
       clearInterval(v.watch);
-      try { await runs.stop(v.runId, item.user); } catch { return false; }
+      try { await within(runs.stop(v.runId, item.user), 10_000); } catch { return false; }
       for (let i = 0; i < 50; i++) {
-        const info = await runs.status(v.runId, item.user).catch(() => null);
+        const info = await within(runs.status(v.runId, item.user), 5_000).catch(() => null);
         if (info && terminal.has(info.status)) {
           if (owned.get(v.runId) === v.scope) owned.delete(v.runId);
-          v.ended = true;
-          closeVoiceGate(v.runId);
-          if (item.voice === v) item.voice = undefined;
+          ended(item, v);
           return true;
         }
         await new Promise(resolve => setTimeout(resolve, 100));
@@ -355,34 +398,65 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     return consent === 'granted' ? 'granted' : consent === 'none' ? 'ask' : 'off';
   }
   async function launch(item: Lease, v: Voice, session: { id: string; replace: (id: string) => Promise<void> }) {
-    const names = options.toolNames?.() ?? [];
-    v.preauth = await preauthFor(item);
+    // Jev chooses its target after an approval: never offered to a voice task.
+    const names = (options.toolNames?.() ?? []).filter(name => name !== 'jev_ui');
+    // No fresh frontmost app for this submission = no pre-authorization for it.
+    v.preauth = v.front ? await preauthFor(item) : 'off';
+    // Judged per call only when pre-authorization is requested; the user-input hold applies to every voice run.
+    openVoiceGate(v.runId, v.front ? { bundle: v.front.bundle, pid: v.front.pid } : undefined, v.preauth !== 'off');
     // 'ask' also requests it: the engine then asks for consent once, on a card in Forsion.
     const input = { userId: item.user, cwd, requestId: v.runId, sessionId: session.id, title: 'Computer Use',
       prompt: voicePrompt(v.text, v.front), ...(names.length ? { toolNames: names } : {}),
       ...(v.modelId ? { modelId: v.modelId } : {}), ...(v.preauth !== 'off' ? { preauthorizeOwnTools: true } : {}) };
+    // A stop that came in while this was getting ready wins: the run is never created.
+    const start = async (body: typeof input) => {
+      if (disposed || item.closing || v.scope.abort.signal.aborted) throw Error('expired');
+      await runs.start(body);
+    };
     try {
-      await runs.start(input);
+      await start(input);
     } catch (error) {
       // Both checks fail before the engine creates the run, so the same request ID is safe.
       if (/not owned by this plugin/i.test(String((error as Error)?.message))) {
         const fresh = randomUUID();
         await session.replace(fresh);
-        await runs.start({ ...input, sessionId: fresh });
+        await start({ ...input, sessionId: fresh });
       } else if (v.modelId && isModelRejection(error)) {
         v.modelId = undefined;
         v.retried = true;
         const { modelId: _drop, ...rest } = input;
-        await runs.start(rest);
+        await start(rest);
       } else throw error;
     }
   }
-  function begin(item: Lease, text: string, turn: number, front: Front | undefined, modelId: string | undefined, retried = false): Voice {
+  function ended(item: Lease, v: Voice) {
+    v.ended = true;
+    clearInterval(v.watch);
+    clearTimeout(v.limit);
+    closeVoiceGate(v.runId);
+    markVoiceRun(v.runId, false);
+    if (item.voice === v) item.voice = undefined;
+  }
+  /** Stops the run at its deadline whatever polling does; an unconfirmed stop is retried, never dropped. */
+  function armLimit(item: Lease, v: Voice) {
+    const fire = async () => {
+      if (v.ended) return;
+      v.timedOut = true;
+      const ok = await stopVoice(item, v).catch(() => false);
+      if (ok) return tell(item, { type: 'task', turn: v.turn, state: 'timeout' });
+      tell(item, { type: 'task', turn: v.turn, state: 'unconfirmed' });
+      if (!v.ended) { v.limit = setTimeout(() => void fire(), options.limitRetryMs ?? 5_000); v.limit.unref?.(); }
+    };
+    v.limit = setTimeout(() => void fire(), Math.max(0, v.deadline - now()));
+    v.limit.unref?.();
+  }
+  function begin(item: Lease, text: string, turn: number, front: Front | undefined, modelId: string | undefined, retried = false, deadline?: number): Voice {
     const v: Voice = { runId: randomUUID(), scope: { user: item.user, abort: new AbortController() }, turn, text, front,
-      modelId, retried, startedAt: now(), lastSeq: -1, tools: 0, ended: false };
+      modelId, retried, startedAt: now(), deadline: deadline ?? now() + (options.limitMs ?? VOICE_LIMIT_MS), lastSeq: -1, tools: 0, ended: false };
     owned.set(v.runId, v.scope);
-    openVoiceGate(v.runId, front?.bundle);
+    markVoiceRun(v.runId, true);
     item.voice = v;
+    armLimit(item, v);
     v.started = (async () => {
       await mkdir(cwd, { recursive: true, mode: 0o700 });
       if (disposed || item.closing || v.scope.abort.signal.aborted) throw Error('expired');
@@ -396,35 +470,45 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       v.watch.unref?.();
     }, () => {
       owned.delete(v.runId);
-      v.ended = true;
-      closeVoiceGate(v.runId);
-      if (item.voice === v) item.voice = undefined;
-      tell(item, { type: 'task', turn, state: 'failed', text });
+      const cancelled = v.scope.abort.signal.aborted;
+      ended(item, v);
+      if (!cancelled) tell(item, { type: 'task', turn, state: 'failed', text });
     });
     return v;
   }
-  async function pump(item: Lease, v: Voice) {
-    if (v.pumping || v.ended || v.stopping) return;
-    v.pumping = true;
-    try {
-      if (now() - v.startedAt >= VOICE_LIMIT_MS) {
-        const ok = await stopVoice(item, v);
-        tell(item, { type: 'task', turn: v.turn, state: ok ? 'timeout' : 'unconfirmed' });
-        return;
-      }
-      const events = runs.events ? await runs.events(v.runId, item.user, Math.max(0, v.lastSeq)) : [];
-      let line: string | undefined;
-      let asked = false;
+  /** New events of the run. complete = every page read (false: no event API, or still more). */
+  async function readEvents(item: Lease, v: Voice): Promise<{ line?: string; asked: boolean; complete: boolean }> {
+    let line: string | undefined;
+    let asked = false;
+    if (!runs.events) return { asked, complete: false };
+    for (let page = 0; page < 20; page++) {
+      const events = await within(runs.events(v.runId, item.user, Math.max(0, v.lastSeq)), 5_000);
+      let fresh = 0;
       for (const e of events) {
         if (!(e.seq > v.lastSeq)) continue;
+        fresh++;
         v.lastSeq = e.seq;
         const p = e.payload ?? {};
         if (e.type === 'tool_call') { v.tools++; line = describeStep(String(p.name ?? p.tool ?? ''), p.args ?? p.arguments, !!item.zh); }
         else if (e.type === 'approval_request') { asked = true; line = item.zh ? '有一步要你在 Forsion 里确认' : 'A step needs your OK in Forsion'; }
       }
+      if (!fresh) return { line, asked, complete: true };
+    }
+    return { line, asked, complete: false };
+  }
+  async function pump(item: Lease, v: Voice) {
+    if (v.pumping || v.ended || v.stopping) return;
+    v.pumping = true;
+    try {
+      if (now() >= v.deadline) {
+        const ok = await stopVoice(item, v);
+        tell(item, { type: 'task', turn: v.turn, state: ok ? 'timeout' : 'unconfirmed' });
+        return;
+      }
+      const { line, asked } = await readEvents(item, v);
       const listed = probePreauth(runs);
       if (line && !v.stopping && !(asked && listed)) tell(item, { type: 'task', turn: v.turn, state: 'working', status: line });
-      const info = await runs.status(v.runId, item.user);
+      const info = await within(runs.status(v.runId, item.user), 10_000);
       // Switched off in settings while running: withdraw now; the engine re-reads consent at the next call.
       if (v.preauth !== 'off' && options.settings?.()?.freefall_preauth === false) {
         v.preauth = 'off';
@@ -435,14 +519,14 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
         if (listed && (asked || v.asking || (info.approvals ?? 0) > 0)) await syncApprovals(item, v);
         return;
       }
-      v.ended = true;
-      clearInterval(v.watch);
+      // A model the engine refused, provably before any step (every event read, no tool call):
+      // same words, Forsion's default model, same deadline. Without events (older engines) never.
+      const retry = info.status === 'failed' && v.modelId && !v.retried && isModelRejection(info.error)
+        && (await readEvents(item, v).catch(() => ({ complete: false }))).complete && v.tools === 0;
       owned.delete(v.runId);
-      closeVoiceGate(v.runId);
-      if (item.voice === v) item.voice = undefined;
-      // A model the engine refused, before any step: same words, Forsion's default model.
-      if (info.status === 'failed' && v.modelId && !v.retried && v.tools === 0 && isModelRejection(info.error)) {
-        if (!item.voice && !item.closing && !disposed) begin(item, v.text, v.turn, v.front, undefined, true);
+      ended(item, v);
+      if (retry) {
+        if (!item.voice && !item.closing && !disposed) begin(item, v.text, v.turn, v.front, undefined, true, v.deadline);
         return;
       }
       const summary = String(info.summary || '').trim().split('\n').at(-1)?.slice(0, 160) ?? '';
@@ -454,13 +538,15 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
   /** Pending approvals of the voice run. Only a pre-authorized run asks on the native bar;
    * otherwise (and for other tools) the person answers in Forsion. */
   async function syncApprovals(item: Lease, v: Voice) {
-    const list = await runs.approvals!(v.runId, item.user);
+    const list = await within(runs.approvals!(v.runId, item.user), 10_000);
     if (v.stopping || v.ended) return;
+    // Cards the engine rejected or never showed stop holding the run's input.
+    reconcileCards(v.runId, list.filter(a => a.reason?.kind === 'confirm').map(a => String(a.reason?.detail ?? '')));
     if (v.asking && list.some(a => a.approvalId === v.asking)) return;
     if (v.asking) {
       v.asking = undefined;
       v.askingConsent = false;
-      setConfirmShowing(false);
+      v.askingDetail = undefined;
       tell(item, { type: 'settled', turn: v.turn });
     }
     const consent = list.find(a => a.reason?.kind === 'consent');
@@ -476,7 +562,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       const detail = mine.reason?.detail ?? '';
       const text = confirmText(detail, !!item.zh);
       v.asking = mine.approvalId;
-      setConfirmShowing(true);
+      v.askingDetail = String(detail);
       return tell(item, { type: 'confirm', turn: v.turn, id: mine.approvalId,
         summary: text?.summary ?? String(detail || mine.preview || '').slice(0, 160), ...(text ? { label: text.label, deny: text.deny } : {}) });
     }
@@ -489,7 +575,9 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     if ((decision === 'decline') !== !!v.askingConsent) return;
     v.asking = undefined;
     v.askingConsent = false;
-    setConfirmShowing(false);
+    // Approved: it keeps holding the run's other input until that call has run. Rejected: released.
+    if (v.askingDetail !== undefined && decision !== 'decline') markAnswered(v.runId, v.askingDetail, decision === 'approve');
+    v.askingDetail = undefined;
     const ok = await (decision === 'approve'
       ? runs.answerApproval(v.runId, item.user, id, 'approve', { source: 'native-gesture' })
       : runs.answerApproval(v.runId, item.user, id, 'reject')).catch(() => false);
@@ -499,8 +587,13 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
   async function dispatch(item: Lease, text: string, turn: number, front: Front | undefined) {
     const seq = item.voiceSeq = (item.voiceSeq ?? 0) + 1;
     const instant = instantCommand(text);
-    if (instant === 'up' || instant === 'down') return tell(item, { type: 'instant', turn, action: instant });
     const previous = item.voice;
+    if (instant === 'up' || instant === 'down') {
+      // Any new submission stops the acting task first, a local scroll too.
+      if (previous && !(await stopVoice(item, previous))) return tell(item, { type: 'task', turn, state: 'unconfirmed' });
+      if (seq !== item.voiceSeq || item.closing || disposed) return;
+      return tell(item, { type: 'instant', turn, action: instant });
+    }
     if (previous) {
       if (instant !== 'stop') tell(item, { type: 'task', turn, state: 'steer' });
       // Rephrasing: the old run must really have stopped before the new one starts.
@@ -509,6 +602,13 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     if (instant === 'stop') return tell(item, { type: 'task', turn, state: 'stopped' });
     if (seq !== item.voiceSeq || item.closing || disposed) return;
     begin(item, text, turn, front, pickVoiceModel(options.settings?.()?.freefall_model, item.catalog));
+  }
+  /** Switching to guide only: an acting task stops. */
+  async function stopActing(item: Lease) {
+    item.voiceSeq = (item.voiceSeq ?? 0) + 1;
+    const v = item.voice;
+    if (!v) return;
+    tell(item, { type: 'task', turn: v.turn, state: (await stopVoice(item, v)) ? 'stopped' : 'unconfirmed' });
   }
   async function userStop(item: Lease) {
     item.voiceSeq = (item.voiceSeq ?? 0) + 1;
@@ -528,12 +628,28 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       return true;
     }
     if (event.type === 'submit') {
-      if (Number.isSafeInteger(turn) && event.mode !== 'guide' && event.text) void dispatch(item, event.text, turn!, event.front);
+      if (Number.isSafeInteger(turn) && event.mode === 'act' && event.text) void dispatch(item, event.text, turn!, event.front);
+      // Guide only: the acting task stops first.
+      else if (event.mode !== 'act') void stopActing(item);
+      return true;
+    }
+    // The person used the mouse or keyboard (hardware only, checked natively): the run's input waits for them.
+    if (event.type === 'user') {
+      const v = item.voice;
+      if (v && !v.ended && !v.stopping && holdForUser(v.runId)) tell(item, { type: 'task', turn: v.turn, state: 'held' });
+      return true;
+    }
+    if (event.type === 'resume') {
+      const v = item.voice;
+      if (v && !v.ended && !v.stopping) {
+        resumeUser(v.runId);
+        tell(item, { type: 'task', turn: v.turn, state: 'working', status: item.zh ? '继续…' : 'Continuing…' });
+      }
       return true;
     }
     if (event.type === 'down' && Number.isSafeInteger(turn)) {
       item.turns ??= new Map();
-      item.turns.set(turn!, { mode: event.mode === 'guide' ? 'guide' : 'act', front: event.front });
+      item.turns.set(turn!, { mode: event.mode === 'act' ? 'act' : 'guide', front: event.front });
       for (const key of item.turns.keys()) if (item.turns.size > 4) item.turns.delete(key);
       item.armed = undefined;
     } else if (event.type === 'up' && Number.isSafeInteger(turn)) {
@@ -552,6 +668,9 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       try {
         if (op === 'open') {
           if (kind !== 'talk' && kind !== 'task') return fail('invalid');
+          // Without the Freefall add-on installed, nothing here starts (no helper, no shortcut, no task).
+          const installed = await (options.addonInstalled ?? (() => freefallInstalled(ctx.paths.pluginDir, ctx.paths.dataDir)))().catch(() => false);
+          if (!installed || disposed) return fail('unavailable');
           if ([...active.values()].some(s => s.kind === kind)) return fail('busy');
           const item: Lease = { id: randomUUID(), user, kind, expires: now() + leaseMs, queued: [] };
           if (kind === 'talk') {
@@ -616,6 +735,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
             return res.json({ sent: true });
           }
           if (info?.mode === 'act' && type === 'proposal') return fail('invalid');
+          // A guide-only request stops an acting task first.
+          if (info?.mode !== 'act' && type === 'transcript' && item.voice) void stopActing(item);
           if ((type === 'proposal' || frame != null) && (!Number.isSafeInteger(frame) || frame !== item.frame)) return fail('expired');
           if (type === 'speech') item.frame = undefined;
           const point = Number.isFinite(x) && Number.isFinite(y) && x >= 0 && x < 1000 && y >= 0 && y < 1000;
