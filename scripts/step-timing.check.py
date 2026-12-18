@@ -36,4 +36,6 @@ assert abs(r['first'] - 3.5) < 1e-6, r          # 2 + 1 model, 0.5 s of the reje
 assert r['rounds'] == 2, r
 assert [round(g, 3) for g in r['gaps']] == [1.8], r   # 0.8 s tool (60.8 - 60 waiting) + 1 s model
 assert r['before'] == ['act_ui (not run)'], r
-print('PASS step timing: rejected calls are not actions, approval waits and parked results are not tool time')
+assert abs(r['total'] - 5.8) < 1e-6, r            # 4 s model + 0.5 + 0.8 + 0.5 s tools, no waiting
+assert r['actions'] == 2 and r['run'] == 'run-1', r
+print('PASS step timing: rejected calls are not actions, approval waits and parked results are not tool time, total excludes waits')
