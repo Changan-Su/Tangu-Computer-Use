@@ -478,7 +478,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       v.asking = mine.approvalId;
       setConfirmShowing(true);
       return tell(item, { type: 'confirm', turn: v.turn, id: mine.approvalId,
-        summary: text?.summary ?? String(detail || mine.preview || '').slice(0, 160), ...(text ? { label: text.label } : {}) });
+        summary: text?.summary ?? String(detail || mine.preview || '').slice(0, 160), ...(text ? { label: text.label, deny: text.deny } : {}) });
     }
     if (list.length) tell(item, { type: 'task', turn: v.turn, state: 'working', status: item.zh ? '有一步要你在 Forsion 里确认' : 'A step needs your OK in Forsion' });
   }

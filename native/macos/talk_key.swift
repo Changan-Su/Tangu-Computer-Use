@@ -223,6 +223,18 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     let secondary = NSButton()
     let statusPill = NSVisualEffectView()
     let statusLabel = NSTextField(labelWithString: "")
+    // Paper tint over the blur material: near white in light, near black in dark. Without it
+    // the material alone reads as mid grey wherever nothing light sits behind the bar.
+    let paper = NSView()
+    let statusPaper = NSView()
+    let statusDot = NSView()
+    let mic = NSImageView()
+    /// Round icon key: submit (arrow) on the input bar, stop (square) while working.
+    let goButton = NSButton()
+    let consentTitle = NSTextField(labelWithString: "")
+    let consentHint = NSTextField(wrappingLabelWithString: "")
+    var confirmLabel = ""
+    var denyLabel = ""
     var barState = "hidden"
     var barHideAt = Double.infinity
     var confirmShownAt = 0.0
@@ -659,7 +671,9 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         case "task": return taskUpdate(msg)
         case "instant": return instantScroll(msg)
         case "confirm":
-            if let id = msg["id"] as? String, let summary = msg["summary"] as? String { presentConfirm(id, summary, msg["label"] as? String) }
+            if let id = msg["id"] as? String, let summary = msg["summary"] as? String {
+                presentConfirm(id, summary, msg["label"] as? String, deny: msg["deny"] as? String)
+            }
             return
         case "consent": return presentConsent()
         case "settled":
@@ -845,16 +859,24 @@ extension Companion {
     func setupBar() {
         let root = NSView(frame: NSRect(origin: .zero, size: bar.frame.size))
         bar.contentView = root
-        for view in [pill, statusPill] {
+        for (view, tint) in [(pill, paper), (statusPill, statusPaper)] {
             view.material = .popover
             view.state = .active
             view.blendingMode = .behindWindow
             view.wantsLayer = true
             view.layer?.masksToBounds = true
+            tint.wantsLayer = true
+            tint.autoresizingMask = [.width, .height]
+            view.addSubview(tint)
             root.addSubview(view)
         }
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 5
+        for view in [dot, statusDot] { view.wantsLayer = true }
+        mic.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: t("麦克风", "Microphone"))
+        mic.imageScaling = .scaleProportionallyUpOrDown
+        consentTitle.font = .systemFont(ofSize: 15, weight: .semibold)
+        consentHint.font = .systemFont(ofSize: 12)
+        consentHint.textColor = .secondaryLabelColor
+        for view in [consentTitle, consentHint, mic] as [NSView] { pill.addSubview(view) }
         field.isBordered = false
         field.isBezeled = false
         field.drawsBackground = false
@@ -867,14 +889,16 @@ extension Companion {
         (field.cell as? NSTextFieldCell)?.usesSingleLineMode = true
         caption.font = .systemFont(ofSize: 14, weight: .medium)
         caption.lineBreakMode = .byTruncatingTail
-        consentText.font = .systemFont(ofSize: 14)
-        consentText.maximumNumberOfLines = 4
-        statusLabel.font = .systemFont(ofSize: 12)
+        consentText.font = .systemFont(ofSize: 13.5)
+        consentText.maximumNumberOfLines = 5
+        statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.alignment = .center
+        statusLabel.alignment = .left
         for view in [dot, field, caption, consentText] as [NSView] { pill.addSubview(view) }
-        for (button, action) in [(modeButton, #selector(toggleMode)), (primary, #selector(primaryTap)), (secondary, #selector(secondaryTap))] {
+        goButton.imagePosition = .imageOnly
+        for (button, action) in [(modeButton, #selector(toggleMode)), (primary, #selector(primaryTap)), (secondary, #selector(secondaryTap)),
+                                 (goButton, #selector(goTap))] {
             button.isBordered = false
             button.wantsLayer = true
             button.focusRingType = .none
@@ -883,7 +907,25 @@ extension Companion {
             button.action = action
             pill.addSubview(button)
         }
+        statusPill.addSubview(statusDot)
         statusPill.addSubview(statusLabel)
+    }
+    private var paperColor: NSColor {
+        NSColor(name: nil) { look in
+            look.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                ? NSColor(srgbRed: 0x2a / 255, green: 0x29 / 255, blue: 0x2b / 255, alpha: 0.9)
+                : NSColor(srgbRed: 0xfd / 255, green: 0xfd / 255, blue: 0xfc / 255, alpha: 0.9)
+        }
+    }
+    private func textWidth(_ text: String, _ font: NSFont) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: font]).width)
+    }
+    @objc func goTap() {
+        switch barState {
+        case "input": if working && field.stringValue.trimmingCharacters(in: .whitespaces).isEmpty { stopAll() } else { submitBar() }
+        case "working", "steer": stopAll()
+        default: break
+        }
     }
     private var onAccent: NSColor {
         let c = accent.usingColorSpace(.sRGB) ?? accent
@@ -897,61 +939,111 @@ extension Companion {
     }
     func layoutBar() {
         let consent = barState == "consent"
-        let compact = ["working", "steer", "result"].contains(barState)
-        let width: CGFloat = consent ? 460 : compact ? 400 : 540
-        let pillHeight: CGFloat = consent ? (zh ? 128 : 150) : compact ? 40 : 48
+        let strip = ["working", "steer", "result"].contains(barState)
+        let confirm = barState == "confirm"
+        let listening = barState == "listening"
+        let entry = barState == "input" || listening
+        let width: CGFloat = consent ? 480 : strip ? 360 : confirm ? 480 : 540
+        let inset: CGFloat = 20
+        var pillHeight: CGFloat = strip ? 34 : confirm ? 44 : 48
+        var bodyHeight: CGFloat = 0
+        if consent {
+            consentTitle.stringValue = t("让 Forsion 替你动手？", "Let Forsion click and type for you?")
+            bodyHeight = ceil(consentText.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width - 2 * inset, height: 400)).height ?? 40)
+            pillHeight = 18 + 20 + 6 + bodyHeight + 8 + 18 + 12 + 30 + 14
+        }
         let showStatus = !consent && !statusLabel.stringValue.isEmpty
-        let height = pillHeight + (showStatus ? 32 : 0)
+        let height = pillHeight + (showStatus ? 26 : 0)
         bar.setContentSize(NSSize(width: width, height: height))
         bar.contentView?.frame = NSRect(x: 0, y: 0, width: width, height: height)
         pill.frame = NSRect(x: 0, y: height - pillHeight, width: width, height: pillHeight)
-        pill.layer?.cornerRadius = min(pillHeight / 2, 22)
+        // Capsules; the consent card is a dialog (DESIGN.md --radius-lg).
+        pill.layer?.cornerRadius = consent ? 16 : pillHeight / 2
+        paper.frame = pill.bounds
         let mid = pillHeight / 2
-        let listening = barState == "listening"
         dot.isHidden = consent
-        dot.frame = NSRect(x: 18, y: mid - 5, width: 10, height: 10)
-        field.isHidden = !(barState == "input" || listening)
+        let dotSize: CGFloat = strip ? 6 : 8
+        dot.frame = NSRect(x: strip ? 14 : 18, y: mid - dotSize / 2, width: dotSize, height: dotSize)
+        dot.layer?.cornerRadius = dotSize / 2
+        field.isHidden = !entry
         field.isEditable = barState == "input"
-        caption.isHidden = field.isHidden == false || consent
-        consentText.isHidden = !consent
-        modeButton.isHidden = !(barState == "input" || listening)
-        secondary.isHidden = !(barState == "confirm" || consent)
-        primary.isHidden = barState == "result" || listening || consent
+        caption.isHidden = entry || consent
+        caption.font = .systemFont(ofSize: strip ? 13 : 14, weight: confirm ? .semibold : .medium)
+        // A long task reads from its end (方案: 「…成周五，然后发出去」).
+        caption.lineBreakMode = barState == "working" || barState == "steer" ? .byTruncatingHead : .byTruncatingTail
+        for view in [consentTitle, consentText, consentHint] as [NSView] { view.isHidden = !consent }
+        modeButton.isHidden = !entry
+        mic.isHidden = !(entry || barState == "working" || barState == "steer")
+        goButton.isHidden = !(barState == "input" || barState == "working" || barState == "steer")
+        secondary.isHidden = !(confirm || consent)
+        primary.isHidden = !confirm
         bar.effectiveAppearance.performAsCurrentDrawingAppearance {
-            dot.layer?.backgroundColor = (listening || working || barState == "confirm" ? accent : NSColor.tertiaryLabelColor).cgColor
-            var right = width - 10
-            func place(_ button: NSButton, _ title: String, filled: Bool, _ w: CGFloat) {
-                let h: CGFloat = compact ? 28 : 32
-                button.frame = NSRect(x: right - w, y: consent ? 12 : mid - h / 2, width: w, height: h)
-                right -= w + 8
+            paper.layer?.backgroundColor = paperColor.cgColor
+            statusPaper.layer?.backgroundColor = paperColor.cgColor
+            dot.layer?.backgroundColor = (listening || working || confirm ? accent : NSColor.tertiaryLabelColor).cgColor
+            var right = width - (strip ? 5 : 8)
+            func place(_ view: NSView, _ w: CGFloat, _ h: CGFloat, y: CGFloat? = nil, gap: CGFloat = 8) {
+                view.frame = NSRect(x: right - w, y: y ?? (mid - h / 2), width: w, height: h)
+                right -= w + gap
+            }
+            func text(_ button: NSButton, _ title: String, filled: Bool, y: CGFloat? = nil) {
+                let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+                place(button, textWidth(title, font) + 26, 30, y: y)
                 paint(button, title, filled: filled)
             }
+            func round(_ symbol: String, _ size: CGFloat) {
+                place(goButton, size, size, gap: 6)
+                let config = NSImage.SymbolConfiguration(pointSize: size * 0.42, weight: .bold)
+                goButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol == "stop.fill" ? t("停止", "Stop") : t("开始", "Go"))?
+                    .withSymbolConfiguration(config)
+                goButton.contentTintColor = onAccent
+                goButton.layer?.backgroundColor = accent.cgColor
+                goButton.layer?.cornerRadius = size / 2
+                goButton.toolTip = symbol == "stop.fill" ? t("停止", "Stop") : t("开始", "Go")
+            }
+            func micIcon(_ size: CGFloat) {
+                place(mic, size, size, gap: 10)
+                mic.contentTintColor = listening ? accent : .secondaryLabelColor
+            }
             switch barState {
-            case "input":
-                place(primary, t("开始", "Go"), filled: true, 64)
-                place(modeButton, mode == "act" ? t("说完就做", "Act") : t("只指导", "Guide only"), filled: false, mode == "act" ? 84 : 96)
-            case "listening":
-                place(modeButton, mode == "act" ? t("说完就做", "Act") : t("只指导", "Guide only"), filled: false, 84)
+            case "input", "listening":
+                if barState == "input" { round(working ? "stop.fill" : "arrow.up", 32) }
+                micIcon(16)
+                // Small secondary switch; the default mode needs no attention.
+                let label = mode == "act" ? t("说完就做", "Act") : t("只指导", "Guide only")
+                let font = NSFont.systemFont(ofSize: 11)
+                place(modeButton, textWidth(label, font) + 8, 20)
+                modeButton.attributedTitle = NSAttributedString(string: label, attributes: [.font: font, .foregroundColor: NSColor.tertiaryLabelColor])
+                modeButton.layer?.backgroundColor = NSColor.clear.cgColor
+                modeButton.toolTip = t("切换：说完就做 / 只指导", "Switch: act / guide only")
             case "working", "steer":
-                place(primary, t("停止", "Stop"), filled: false, 60)
+                round("stop.fill", 24)
+                micIcon(14)
             case "confirm":
-                place(secondary, t("不", "No"), filled: false, 56)
-                place(primary, t("同意", "Allow"), filled: true, 72)
-                if let label = primary.toolTip, !label.isEmpty { paint(primary, label, filled: true) }
+                text(secondary, denyLabel.isEmpty ? t("不允许", "Don’t allow") : denyLabel, filled: false)
+                text(primary, confirmLabel.isEmpty ? t("允许", "Allow") : confirmLabel, filled: true)
             case "consent":
-                place(secondary, t("不用了", "Not now"), filled: false, 84)
+                text(secondary, t("不用了", "Not now"), filled: false, y: 14)
             default: break
             }
-            let textRight = barState == "result" ? width - 20 : right
-            field.frame = NSRect(x: 38, y: mid - 11, width: max(80, textRight - 46), height: 22)
-            caption.frame = NSRect(x: 38, y: mid - 10, width: max(80, textRight - 46), height: 20)
-            consentText.frame = NSRect(x: 22, y: 56, width: width - 44, height: pillHeight - 70)
+            let left: CGFloat = strip ? 28 : 36
+            let textRight = barState == "result" ? width - 16 : right
+            field.frame = NSRect(x: left, y: mid - 11, width: max(80, textRight - left - 4), height: 22)
+            caption.frame = NSRect(x: left, y: mid - 9, width: max(60, textRight - left - 4), height: 18)
+            consentTitle.frame = NSRect(x: inset, y: pillHeight - 18 - 20, width: width - 2 * inset, height: 20)
+            consentText.frame = NSRect(x: inset, y: pillHeight - 18 - 20 - 6 - bodyHeight, width: width - 2 * inset, height: bodyHeight)
+            consentHint.frame = NSRect(x: inset, y: 14 + 30 + 12, width: width - 2 * inset, height: 18)
             statusPill.isHidden = !showStatus
             if showStatus {
-                let w = min(width, ceil(statusLabel.intrinsicContentSize.width) + 34)
-                statusPill.frame = NSRect(x: (width - w) / 2, y: 0, width: w, height: 26)
-                statusPill.layer?.cornerRadius = 13
-                statusLabel.frame = NSRect(x: 14, y: 5, width: w - 28, height: 16)
+                // Measured with the label's font: intrinsic size undercounts CJK fallback glyphs.
+                let w = min(width, textWidth(statusLabel.stringValue, statusLabel.font ?? .systemFont(ofSize: 11)) + 37)
+                statusPill.frame = NSRect(x: (width - w) / 2, y: 0, width: w, height: 20)
+                statusPill.layer?.cornerRadius = 10
+                statusPaper.frame = statusPill.bounds
+                statusDot.frame = NSRect(x: 10, y: 7.5, width: 5, height: 5)
+                statusDot.layer?.cornerRadius = 2.5
+                statusDot.layer?.backgroundColor = (working || confirm ? accent : NSColor.tertiaryLabelColor).cgColor
+                statusLabel.frame = NSRect(x: 21, y: 3, width: w - 29, height: 14)
             }
         }
         positionBar()
@@ -1007,7 +1099,7 @@ extension Companion {
         bar.makeFirstResponder(nil)
         layoutBar()
     }
-    func presentConfirm(_ id: String, _ summary: String, _ label: String?) {
+    func presentConfirm(_ id: String, _ summary: String, _ label: String?, deny: String? = nil) {
         confirmId = id
         confirmShownAt = clock
         barState = "confirm"
@@ -1015,7 +1107,8 @@ extension Companion {
         bar.makeFirstResponder(nil)
         caption.stringValue = String(summary.prefix(120))
         caption.toolTip = summary
-        primary.toolTip = label.map { String($0.prefix(12)) }
+        confirmLabel = label.map { String($0.prefix(12)) } ?? ""
+        denyLabel = deny.map { String($0.prefix(16)) } ?? ""
         statusLabel.stringValue = t("Forsion 在等你决定，这期间不会动", "Forsion is waiting and will not act meanwhile")
         layoutBar()
     }
@@ -1023,8 +1116,9 @@ extension Companion {
         barState = "consent"
         barHideAt = .infinity
         // Only Forsion's own card can record the consent; this bar explains it and can decline.
-        consentText.stringValue = t("Forsion 会在你说话时最前面的那个应用里自己点击和输入。发送、删除、付款、输入密码之前会先问你。\n在 Forsion 里点「允许」就开始。",
-            "Forsion will click and type by itself in the app that is in front while you speak. It asks you before sending, deleting, paying or entering a password.\nAllow it in Forsion to begin.")
+        consentText.stringValue = t("Forsion 会在你说话时最前面的那个应用里自己点击和输入。发送、删除、付款、输入密码之前会先问你。",
+            "Forsion will click and type by itself in the app that is in front while you speak. It asks you before sending, deleting, paying or entering a password.")
+        consentHint.stringValue = t("在 Forsion 里点「允许」就开始。", "Allow it in Forsion to begin.")
         statusLabel.stringValue = ""
         layoutBar()
     }

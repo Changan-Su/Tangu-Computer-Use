@@ -42,14 +42,17 @@ export function voiceGateActive(): boolean { return !!gate; }
 export function setConfirmShowing(on: boolean): void { showing = on && !!gate; }
 export function confirmShowing(): boolean { return showing; }
 /** Native text for an engine card whose reason came from `confirmReason`. */
-export function confirmText(detail: string, zh: boolean): { summary: string; label: string } | undefined {
+export function confirmText(detail: string, zh: boolean): { summary: string; label: string; deny: string } | undefined {
   const ask = gate?.texts.get(detail);
   if (!ask) return undefined;
-  const labels: Record<RiskReason, [string, string]> = {
-    send: ['发送', 'Send'], delete: ['删除', 'Delete'], pay: ['付款', 'Pay'], secret: ['输入', 'Type'],
-    unknown: ['同意', 'Allow'], 'other-app': ['同意', 'Allow'],
+  // [yes zh, yes en, no zh, no en]: the "no" key names the action it skips.
+  const labels: Record<RiskReason, [string, string, string, string]> = {
+    send: ['发送', 'Send', '不发', 'Don’t send'], delete: ['删除', 'Delete', '不删', 'Don’t delete'],
+    pay: ['付款', 'Pay', '不付', 'Don’t pay'], secret: ['输入', 'Type', '不输入', 'Don’t type'],
+    unknown: ['允许', 'Allow', '不允许', 'Don’t allow'], 'other-app': ['允许', 'Allow', '不允许', 'Don’t allow'],
   };
-  return { summary: zh ? ask.zh : ask.en, label: labels[ask.reason][zh ? 0 : 1] };
+  const [yz, ye, nz, ne] = labels[ask.reason];
+  return { summary: zh ? ask.zh : ask.en, label: zh ? yz : ye, deny: zh ? nz : ne };
 }
 
 function find(node: OutlineNodeView | undefined, test: (n: OutlineNodeView) => boolean, depth = 0): OutlineNodeView | undefined {

@@ -148,7 +148,7 @@ for look in ["light", "dark"] {
     companion.bar.appearance = NSAppearance(named: look == "light" ? .aqua : .darkAqua)
     companion.working = false
     companion.presentInput()
-    companion.field.stringValue = t("把标题加粗，日期改成周五", "Make the title bold and the date Friday")
+    companion.field.stringValue = t("把标题加粗，日期改成周五，然后发出去", "Make the title bold, set the date to Friday, then send it")
     companion.layoutBar()
     shoot("input-" + look)
     companion.field.stringValue = ""
@@ -156,17 +156,21 @@ for look in ["light", "dark"] {
     companion.statusLabel.stringValue = t("转写中…", "Transcribing…")
     companion.receive(["type": "task", "state": "working", "status": "x"])
     precondition(companion.barState == "listening", "progress never covers a hold")
-    companion.receive(["type": "task", "state": "starting", "text": t("把标题加粗，日期改成周五", "Make the title bold and the date Friday"), "preauth": true])
+    companion.receive(["type": "task", "state": "starting", "text": t("把标题加粗，日期改成周五，然后发出去", "Make the title bold, set the date to Friday, then send it"), "preauth": true])
     precondition(companion.barState == "working", "a started task leaves Transcribing…")
     companion.receive(["type": "task", "state": "working", "status": t("正在点击…", "Clicking…")])
     shoot("working-" + look)
     companion.receive(["type": "task", "state": "steer"])
     shoot("steer-" + look)
-    companion.presentConfirm("call-2", t("发送给小林？", "Send to Xiaolin?"), t("发送", "Send"))
+    precondition(companion.bar.frame.width < 400 && companion.caption.lineBreakMode == .byTruncatingHead && !companion.goButton.isHidden,
+                 "working is a narrow strip that keeps the end of the request, with a round stop key")
+    companion.presentConfirm("call-2", t("发送给小林？", "Send to Xiaolin?"), t("发送", "Send"), deny: t("不发", "Don’t send"))
+    precondition(companion.secondary.attributedTitle.string == t("不发", "Don’t send"), "the no key names the action")
     shoot("confirm-" + look)
     companion.receive(["type": "task", "state": "stopped"])
     shoot("stopped-" + look)
     companion.presentConsent()
+    precondition(companion.pill.layer?.cornerRadius == 16 && !companion.consentHint.isHidden && companion.primary.isHidden)
     shoot("consent-" + look)
     companion.hideBar()
 }

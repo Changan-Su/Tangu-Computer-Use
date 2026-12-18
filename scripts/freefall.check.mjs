@@ -479,7 +479,7 @@ async function preauthChecks() {
   assert.match(G.confirmReason('act_ui', act('s1', { action: 'typeText', text: 'hunter2' }), lookup), /password/, 'focused secure field')
   assert.match(G.confirmReason('act_ui', act('s1', { action: 'click', x: 10, y: 10 }), lookup), /cannot tell/, 'coordinates: target unknown')
   assert.match(G.confirmReason('act_ui', act('gone', { action: 'press', ref: 'e1' }), lookup), /cannot tell/, 'expired state asks')
-  assert.equal(G.confirmText('Send “发送” (Notes)', true).label, '发送')
+  assert.deepEqual([G.confirmText('Send “发送” (Notes)', true).label, G.confirmText('Send “发送” (Notes)', true).deny, G.confirmText('Send “发送” (Notes)', false).deny], ['发送', '不发', 'Don’t send'])
   // Another app asks once; after the confirmed call it joins this run's scope.
   const mail = act('s2', { action: 'press', ref: 'e1' })
   assert.match(G.confirmReason('act_ui', mail, lookup), /another app/)
@@ -569,7 +569,7 @@ async function preauthChecks() {
   event(run1, 'approval_request', { approvalId: 'ap-1' })
   await until(() => native.some((m) => m.type === 'confirm'), 'native confirm')
   const shown = native.find((m) => m.type === 'confirm')
-  assert.deepEqual([shown.id, shown.summary, shown.label], ['ap-1', '发送 「发送」 (Notes)', '发送'])
+  assert.deepEqual([shown.id, shown.summary, shown.label, shown.deny], ['ap-1', '发送 「发送」 (Notes)', '发送', '不发'])
   assert(G.confirmShowing(), 'no input while the bar asks')
   // The renderer cannot answer: no op does it, and its events never reach the engine.
   for (const op of ['approve', 'answer', 'confirm', 'deny']) assert.equal((await post(op, { id: 'ap-1', decision: 'approve' })).error !== undefined, true)
