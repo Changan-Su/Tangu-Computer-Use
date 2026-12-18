@@ -485,15 +485,22 @@ async function preauthChecks() {
   assert.match(G.confirmReason('act_ui', mail, lookup), /another app/)
   assert.match(G.confirmReason('ensure_app', { bundleId: 'com.apple.mail' }, lookup), /another app/)
   assert.equal(G.confirmReason('ensure_app', { bundleId: 'com.apple.Notes' }, lookup), null)
-  G.confirmedCall('act_ui', mail, lookup)
+  G.confirmedCall('act_ui', mail, lookup, 'other-run')
+  assert.match(G.confirmReason('act_ui', mail, lookup), /another app/, 'another run cannot widen this run')
+  const sendMail = act('s2', { action: 'keypress', keys: ['cmd', 'return'], ref: 'e1' })
+  assert.match(G.confirmReason('act_ui', sendMail, lookup), /^Send/)
+  G.confirmedCall('act_ui', sendMail, lookup, 'run-a')
+  assert.match(G.confirmReason('act_ui', mail, lookup), /another app/, 'approving a send there does not add the app')
+  G.confirmedCall('act_ui', mail, lookup, 'run-a')
   assert.equal(G.confirmReason('act_ui', mail, lookup), null, 'approved app stays in scope for this run')
   assert.match(G.confirmReason('act_ui', act('s2', { action: 'press', ref: 'e2' }), lookup) ?? 'missing-ref', /cannot tell|missing/, 'high risk still asks there')
-  // A confirmed call whose target changed meanwhile is not executed.
+  // A confirmed call whose saved frame is gone is not executed.
   const send = act('s1', { action: 'press', ref: 'e2' })
   assert.match(G.confirmReason('act_ui', send, lookup), /^Send/)
-  states.get('s1').outline.root.children[1].title = 'Delete'
-  assert.throws(() => G.confirmedCall('act_ui', send, lookup), /target changed/)
-  states.get('s1').outline.root.children[1].title = '发送'
+  const saved = states.get('s1')
+  states.delete('s1')
+  assert.throws(() => G.confirmedCall('act_ui', send, lookup, 'run-a'), /target changed/)
+  states.set('s1', saved)
   // A new run has its own scope.
   G.openVoiceGate('run-b', 'com.apple.Notes')
   assert.match(G.confirmReason('act_ui', mail, lookup), /another app/)
@@ -519,7 +526,7 @@ async function preauthChecks() {
   G.setConfirmShowing(false)
   assert.equal(await actTool.execute(send, { userId: 'u', sessionId: 's', appId: 'a', userConfirmedCall: true }), 'done')
   G.closeVoiceGate('run-c')
-  console.log('PASS per-call gate: high risk and unknown targets ask, other app once per run, changed target refused, no input while asking')
+  console.log('PASS per-call gate: high risk and unknown targets ask, other app once per run (only its own approval widens it), expired frame refused, no input while asking')
 
   // The engine side.
   let consent = 'granted', revokes = 0, enabled = true
@@ -604,11 +611,18 @@ async function preauthChecks() {
   press({ type: 'consent', turn: 2, answer: 'no' })
   await until(() => answers.length === 2, 'decline consent')
   assert.deepEqual(answers[1], { id: run2, approvalId: 'c-1', decision: 'reject', opts: undefined })
-  // A must-confirm card in a run without pre-authorization goes to Forsion.
+  // Consent given in Forsion mid-run: its must-confirm cards are plugin-only now, so they ask here.
   pending.set(run2, [{ approvalId: 'ap-3', tool: 'act_ui', preview: 'x', reason: { kind: 'confirm', detail: 'Send' }, canApprove: true, canReject: true }])
   event(run2, 'approval_request', {})
+  await until(() => native.some((m) => m.type === 'confirm' && m.id === 'ap-3'), 'confirm after consent')
+  press({ type: 'approve', turn: 2, id: 'ap-3' })
+  await until(() => answers.length === 3, 'approve after consent')
+  assert.deepEqual(answers[2].opts, { source: 'native-gesture' })
+  // A plain mode card without pre-authorization stays in Forsion.
+  pending.set(run2, [{ approvalId: 'ap-4', tool: 'act_ui', preview: 'x', reason: { kind: 'mode' }, canApprove: true, canReject: true }])
+  event(run2, 'approval_request', {})
   await new Promise((r) => setTimeout(r, 40))
-  assert(!native.some((m) => m.type === 'confirm'), 'not pre-authorized: answered in Forsion')
+  assert(!native.some((m) => m.type === 'confirm' && m.id === 'ap-4'), 'not pre-authorized: per-call cards in Forsion')
   pending.set(run2, [])
   press({ type: 'stop', turn: 2 })
   await until(() => runState.get(run2).status === 'cancelled', 'stop 2')

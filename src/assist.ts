@@ -222,7 +222,7 @@ export function guardAssistTools(provider: ToolProvider, lookup: ObservationLook
       if (acts && confirmShowing()) {
         throw new Error('Waiting for the user to answer a confirmation. No input is sent until they do; try this step again after.');
       }
-      if (acts && context.userConfirmedCall) confirmedCall(tool.name, args, lookup);
+      if (acts && context.userConfirmedCall) confirmedCall(tool.name, args, lookup, context.runId);
       const scope = context.runId && owned.get(context.runId);
       if (!scope) return tool.execute(args, context);
       const signal = scope.abort.signal;
@@ -469,7 +469,9 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       v.askingConsent = true;
       return tell(item, { type: 'consent', turn: v.turn });
     }
-    const mine = v.preauth === 'granted' ? list.find(a => a.canApprove) : undefined;
+    // Must-confirm cards of our tools always ask here: once pre-authorization is in effect
+    // (also after consent given mid-run) Forsion can only reject them. Other cards only when granted.
+    const mine = list.find(a => a.canApprove && (a.reason?.kind === 'confirm' || v.preauth === 'granted'));
     if (mine) {
       const detail = mine.reason?.detail ?? '';
       const text = confirmText(detail, !!item.zh);

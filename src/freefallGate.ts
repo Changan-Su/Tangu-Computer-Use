@@ -131,9 +131,10 @@ export function confirmReason(tool: string, args: unknown, lookup: ObservationLo
   return ask.en;
 }
 
-/** Right before a confirmed call acts: the target must still be what the person approved.
- * Throws (English, for the model) when it changed; otherwise the approved app joins the run's scope. */
-export function confirmedCall(tool: string, args: unknown, lookup: ObservationLookup): void {
+/** Right before a confirmed call acts: its saved frame must still resolve to what the person approved
+ * (an evicted frame does not). Frames are immutable, so a live change on screen is left to the bridge's
+ * stale-state and stale-ref checks. An approved "other app" ask adds that app to this run's scope only. */
+export function confirmedCall(tool: string, args: unknown, lookup: ObservationLookup, runId?: string): void {
   const g = gate;
   if (!g) return;
   const key = callKey(tool, args);
@@ -145,5 +146,5 @@ export function confirmedCall(tool: string, args: unknown, lookup: ObservationLo
   if (now !== ask.fingerprint) {
     throw new Error('The target changed while waiting for confirmation, so nothing was sent. Observe the window again and ask before retrying.');
   }
-  for (const bundle of ask.bundles) g.bundles.add(bundle);
+  if (ask.reason === 'other-app' && runId === g.runId) for (const bundle of ask.bundles) g.bundles.add(bundle);
 }
