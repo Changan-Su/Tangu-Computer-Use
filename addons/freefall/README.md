@@ -4,23 +4,30 @@
 
 需要本机桌面版、已开启「插件拓展」和电脑操作 0.10.0 或以上版本。退出应用，把拓展 ZIP 解压到 `~/.forsion/plugins/computer-use-freefall/`（开发版用 `~/.forsion-dev/plugins/`），与父插件同级。在设置 → 插件 → 电脑操作 → 拓展启用 Freefall，关闭「只跑原版」。
 
-1. macOS 14+ 在「被操控的窗口」点「启用桌面助手」，保留标签页，切到目标应用。轻按 ⌃⌥空格，点 **Live**。第一次使用要允许麦克风和屏幕录制，授权后重新打开浮层。
-2. 在原生浮层中输入自己的 Gemini API 密钥，点「开始 Live」。需要有 Gemini Live Duplex 1 使用权限。密钥只用于本次连接。语音和当前窗口 JPEG 会持续发给 Google，可产生费用，请避开私密窗口。此连接独立于 Forsion 模型设置和额度。
-3. 直接说话。模型可以边听边回应。试试「帮我指出保存按钮」，再插话纠正目标。蓝圈显示建议位置，点击与滚动需点浮层按钮逐次确认。画面变化会使确认失效。插话清除待播音频和待确认建议。自己在共享窗口打字或滚动时，旧建议会撤销，对话继续。已发出的操作无法撤回。
-4. 点「停止」、按 Esc 或切窗结束。连接中断、麦克风或取景失败时停止共享。每次连接最多十分钟。关闭标签页、停用或卸载拓展会释放助手。模型主要针对英语优化，中文识别和对话表现可能不同。
+1. macOS 14+ 在「被操控的窗口」点「启用桌面助手」，保留标签页，切到要操作的应用。第一次使用要允许麦克风、辅助功能和屏幕录制。
+2. **说完就做**（缺省）：按住 ⌃⌥空格说一句，松开就开始；或轻按 ⌃⌥空格，在屏幕顶部的输入条里打字，回车开始。Forsion 只在你按下时（打字时是回车那一刻）最前面的那个应用里点击和输入，进度显示在顶部的小条上。
+3. 第一次会在 Forsion 里请你同意一次。之后，发送、删除、付款、输入密码、换到别的应用、看不清目标的那一步，都先在浮层上问你：只认你自己点的「允许」，出现后 0.6 秒内的点击不算；Forsion 里的卡片只能拒绝。设置里关掉「Freefall 说完就做：允许直接操作」即撤销同意，之后每一步按你的审批设置在 Forsion 里问。
+4. 再说一句就改口，旧任务先停下。说「向下滚动」「向上滚动」直接滚动当前窗口。你自己动鼠标或键盘时任务会停在这一步，浮层上点「继续」或再说一句接着做。说「停止」、连按两下 Esc 或点停止键结束；每个任务最长 10 分钟。
+5. **只指导**：输入条右侧的小开关切换。只在当前窗口标出该点哪里；「点这里」要你自己点，且只发这一次点击。
 
-「分句」沿用 Forsion 听写服务和图像识别模型，停顿后逐句处理。按住快捷键可以单次提问。输入「指出保存」「点击取消」「向下滚动」走 Mac 本地文字定位和滚动预演。没有唯一匹配不会点击。面板中的「执行」仍是独立 Tangu 任务，使用常规工具权限。关闭父插件前请先停止该任务。
+语音经 Forsion 听写服务转写。说完就做的任务用设置里的「Freefall 语音任务模型」（留空用目录里的 DS 4.1 Flash 1214，没有就用 Forsion 缺省模型）；只指导时，当前窗口的截图交给 Forsion 的图像识别模型。面板里的「执行…」是一个普通的 Tangu 任务，按常规工具权限问你。关闭父插件前请先停止任务。
 
 ## Try it
 
 Requires local Forsion Desktop with Plugin add-ons enabled and Computer Use 0.10.0 or newer. Quit and extract the separate ZIP to `~/.forsion/plugins/computer-use-freefall/` (dev uses `~/.forsion-dev/plugins/`). Enable under Settings → Plugins → Computer Use → Add-ons, with Original only off.
 
-On macOS 14+, enable the companion in Controlled window. Leave the tab open, switch apps, tap ⌃⌥Space and select **Live**. Grant microphone and Screen Recording access and reopen if prompted. Enter your own Gemini API key in the native overlay and choose Start Live. The key is used for this connection only. Requires Gemini Live Duplex 1 access, independent of your Forsion subscription. Microphone audio and images of this window stream continuously to Google. Charges may apply. Avoid sensitive windows.
+On macOS 14+, choose Enable companion in Controlled window, leave the tab open and switch to the app you want to use. The first time, allow microphone, Accessibility and Screen Recording.
 
-Talk and interrupt while the model speaks. Ask it to point out a control. Clicks and scrolls require Accessibility and individual confirmation. Interrupting clears queued audio and pending suggestions. Typing or scrolling in the shared window dismisses pending suggestions while keeping the conversation open. Completed input cannot be undone. Esc, Stop, switching windows, connection or media failure, closing the view and disabling or removing the add-on end sharing. Each session lasts up to ten minutes. The model is optimized for English.
+**Act** (default): hold ⌃⌥Space, say what to do and release. Or tap ⌃⌥Space, type in the bar at the top of the screen and press Return. Forsion clicks and types only in the app that was in front when you pressed the key (for typing, when you pressed Return). Progress shows in the small bar at the top.
 
-Phrases uses Forsion dictation and vision after pauses. Hold ⌃⌥Space for a single request. Typed “point to Save”, “click Cancel” and “scroll down” work locally. Run in the panel starts a regular Tangu task with its usual permissions. Stop that task before disabling the parent.
+Forsion asks for your consent once. After that, the bar asks you first before sending, deleting, paying, entering a password, switching to another app, or acting on a target it cannot identify. Only your own click on Allow counts, and not within 0.6 s of the question appearing. The card in Forsion can only decline. Turn off “Freefall act: allow acting directly” in settings to withdraw consent; each step then asks in Forsion under your approval setting.
+
+Say it again to change course: the old task stops first. “Scroll down” and “scroll up” scroll the current window directly. If you use the mouse or keyboard yourself, the task waits at that step; click Continue on the bar or say something new. Say “stop”, press Esc twice or use the stop key to end. A task runs for up to 10 minutes.
+
+**Guide only** (the small switch in the bar) marks where to click in the current window. Click here sends that one click only after your own click.
+
+Speech is transcribed by Forsion dictation. Act tasks use the “Freefall voice task model” setting (empty = DS 4.1 Flash 1214 when the catalog has it, otherwise the Forsion default model). Guide only sends a picture of the current window to Forsion's vision model. Run… in the panel starts a regular Tangu task with its usual permissions. Stop it before disabling the parent.
 
 ## Source / 来源
 
-Adapted from [Freefall Live](https://github.com/walidboulanouar/freefall/tree/278430a88c15b3fb8279f67ef3a7539a5ffc8fe2/src/freefall/live) (interactions.py and agent.py), its macOS client (UI/Overlay.swift, Capture.swift, InputTap.swift and ClientSession.swift) and v1 coordinate grammar. [MIT license](LICENSE.freefall). The native helper uses [Gemini Live Interactions](https://aistudio.google.com/docs/live-api/live-interactions) directly with 16 kHz PCM input, 24 kHz playback and up to one numbered JPEG per second. The Python service is unnecessary.
+Adapted from [Freefall Live](https://github.com/walidboulanouar/freefall/tree/278430a88c15b3fb8279f67ef3a7539a5ffc8fe2/src/freefall/live) (interactions.py and agent.py), its macOS client (UI/Overlay.swift, Capture.swift, InputTap.swift and ClientSession.swift) and v1 coordinate grammar. [MIT license](LICENSE.freefall).

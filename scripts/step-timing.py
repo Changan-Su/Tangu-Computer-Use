@@ -2,17 +2,22 @@
 """How long Computer Use tasks wait before their first action, per model.
 
 Reads Tangu's run history read-only and prints, for runs that used act_ui / jev_ui:
-  - time from task start to the first acting tool call (model time + tool time,
-    approval waits excluded), and the model rounds spent before it;
-  - the gap between adjacent acting calls;
+  - time from task start to the first acting tool call that really ran (model time +
+    tool time, approval waits excluded), and the model rounds spent before it;
+  - the gap between adjacent acting calls that ran;
   - both grouped by model, plus the tools called before the first action.
 
 Usage:
   python3 scripts/step-timing.py [--since YYYY-MM-DD] [-v] DATA_DIR_OR_DB...
   python3 scripts/step-timing.py ~/.forsion-dev ~/.forsion
 A directory is searched for tangu/state.db, then state.db. Nothing is written.
+
+An acting call "ran" when it has a final result that is not an error and its approval
+(if any) was not declined. Rejected, refused or failed calls are listed under "before".
+A tool's time counts once per call (the final result, not a parked placeholder), minus
+the time its approval card waited for a person.
 """
-import argparse, collections, json, os, sqlite3, statistics as st, sys
+import argparse, collections, datetime, json, os, sqlite3, statistics as st, sys
 
 ACT = {'act_ui', 'jev_ui', 'ensure_app', 'launch_browser', 'navigate_browser', 'evaluate_browser'}
 CU = ACT | {'observe_ui', 'find_roots', 'search_ui', 'expand_ui', 'inspect_ui', 'read_text', 'wait_for'}
@@ -30,29 +35,63 @@ def open_db(arg):
     return sqlite3.connect('file:' + path + '?mode=ro', uri=True)
 
 
+def seconds(start, end):
+    """Seconds between two event timestamps; 0 when either cannot be read."""
+    try:
+        a = datetime.datetime.fromisoformat(str(start).replace(' ', 'T').replace('Z', '+00:00'))
+        b = datetime.datetime.fromisoformat(str(end).replace(' ', 'T').replace('Z', '+00:00'))
+        return max(0.0, (b - a).total_seconds())
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def run(db, rid):
     """One run: net seconds and rounds before the first action, gaps between actions."""
     model = (db.execute('select model_id from agent_runs where id=?', (rid,)).fetchone() or ['?'])[0] or '(default)'
-    net = 0.0; last = None; first = None; rounds = 0; before = []; gaps = []; names = set()
-    for kind, payload in db.execute('select type,payload from agent_run_events where run_id=? order by seq', (rid,)):
+    events = []
+    for kind, payload, at in db.execute('select type,payload,created_at from agent_run_events where run_id=? order by seq', (rid,)):
         try:
             p = json.loads(payload) if payload else {}
         except ValueError:
             continue
+        events.append((kind, p if isinstance(p, dict) else {}, at))
+    # First pass: which calls really ran, and how long each one's approval card waited.
+    asked = {}; waits = collections.Counter(); declined = set(); ran = set()
+    for kind, p, at in events:
+        if kind == 'approval_request' and p.get('approvalId'):
+            asked[p['approvalId']] = (p.get('toolCallId'), at)
+        elif kind == 'approval_result' and p.get('approvalId') in asked:
+            call, start = asked.pop(p['approvalId'])
+            waits[call] += seconds(start, at)
+            if p.get('action') not in ('approve', 'always'):
+                declined.add(call)
+        elif kind == 'tool_result' and not p.get('parked') and not p.get('isError'):
+            ran.add(p.get('id'))
+    ran -= declined
+    net = 0.0; last = None; first = None; rounds = 0; before = []; gaps = []; names = set()
+    timed = set(); acted = set()
+    for kind, p, _at in events:
         if kind == 'usage':
             net += (p.get('llmMs') or 0) / 1000; rounds += 1
         elif kind == 'tool_result':
-            net += (p.get('elapsedMs') or 0) / 1000
+            cid = p.get('id')
+            if p.get('parked') or cid in timed:
+                continue
+            timed.add(cid)
+            net += max(0.0, (p.get('elapsedMs') or 0) / 1000 - waits.get(cid, 0))
         elif kind == 'tool_call':
-            name = p.get('name'); names.add(name)
-            if name in ACT:
+            name = p.get('name'); names.add(name); cid = p.get('id')
+            if name in ACT and cid in ran:
+                if cid in acted:
+                    continue
+                acted.add(cid)
                 if first is None:
                     first = (net, rounds)
                 else:
                     gaps.append(net - last)
                 last = net
             elif first is None:
-                before.append(name)
+                before.append(name if name not in ACT else name + ' (not run)')
     if first is None or not names & CU:
         return None
     return {'model': str(model), 'first': first[0], 'rounds': first[1], 'gaps': gaps, 'before': before, 'id': rid[:8]}

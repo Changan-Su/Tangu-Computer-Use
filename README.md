@@ -3,8 +3,8 @@
 ### Freefall · 可选拓展 / Optional add-on
 
 [独立安装与使用 / Install and use](addons/freefall/README.md) · `npm run pack:freefall` (Python 3).
-macOS 14+ 可启用桌面浮层，按 ⌃⌥空格看屏提问或确认操作。Freefall 在本机桌面端的「被操控的窗口」中提供按住说话、预演和确认执行。
-On macOS 14+, enable the desktop companion for window guidance with ⌃⌥Space. Freefall installs separately and adds push-to-talk, preview and confirmed tasks in Controlled window.
+macOS 14+ 在「被操控的窗口」启用桌面助手后，按住 ⌃⌥空格说一句（或轻按后打字回车），Forsion 就在最前面的应用里替你操作；发送、删除、付款、输入密码前先在浮层上问你。切到「只指导」只标出该点哪里。Freefall 单独安装。
+On macOS 14+, enable the companion in Controlled window, then hold ⌃⌥Space and say it (or tap and type) and Forsion acts in the app in front. It asks on the bar before sending, deleting, paying or entering a password. Guide only just marks where to click. Freefall installs separately.
 
 
 Let a Forsion agent **observe and control desktop apps** on macOS, Windows and Linux — see the screen,

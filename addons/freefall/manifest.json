@@ -5,7 +5,7 @@
   "version": "0.3.0",
   "apiVersion": 2,
   "extends": { "id": "tangu-computer-use", "minVersion": "0.10.0" },
-  "description": "在「被操控的窗口」启用桌面助手。macOS 上轻按 ⌃⌥空格，选择 Live 持续共享当前窗口、语音对话和打断。",
-  "descriptionEn": "Enable the companion in Controlled window. Tap ⌃⌥Space and choose Live on macOS to share a window, talk and interrupt in real time.",
+  "description": "在「被操控的窗口」启用桌面助手（macOS 14+）。按住 ⌃⌥空格说一句，或轻按后打字回车，Forsion 就在最前面的应用里替你操作；发送、删除、付款、输入密码前先在浮层上问你。切到「只指导」只标出该点哪里。",
+  "descriptionEn": "Enable the companion in Controlled window (macOS 14+). Hold ⌃⌥Space and say it, or tap and type, and Forsion acts in the app in front. It asks on the bar before sending, deleting, paying or entering a password. Guide only just marks where to click.",
   "main": "main.js"
 }
