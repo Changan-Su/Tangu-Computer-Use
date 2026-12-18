@@ -86,6 +86,7 @@ precondition(!isHumanInput(stateID: hidState, userData: 0, pid: Int64(getpid()))
 let posted = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
 let spoofed = CGEvent(mouseEventSource: CGEventSource(stateID: .hidSystemState), mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
 precondition(!isHumanInput(NSEvent(cgEvent: posted)) && !isHumanInput(NSEvent(cgEvent: spoofed)) && !isHumanInput(nil))
+precondition(posted.getIntegerValueField(.eventSourceStateID) != hidState, "a nil-source event (Computer Use) is not HID state by itself")
 precondition(!countsAsPress(human: true, pressAt: 10.3, shownAt: 10.0), "a press begun within 600 ms never counts, released later or not")
 precondition(countsAsPress(human: true, pressAt: 10.7, shownAt: 10.0) && !countsAsPress(human: false, pressAt: 11, shownAt: 10))
 companion.escHidDown = false
@@ -199,25 +200,38 @@ companion.published.removeAll()
 companion.userActed(human: false)
 precondition(companion.published.isEmpty && companion.barState == "working", "posted input never holds the task")
 companion.userActed(human: true)
-precondition(companion.published.map { $0["type"] as? String } == ["user"] && companion.barState == "held")
-precondition(!companion.primary.isHidden && !companion.secondary.isHidden && companion.statusLabel.stringValue.contains(t("继续", "Continue")))
+precondition(companion.published.map { $0["type"] as? String } == ["user"] && companion.barState == "working", "Forsion decides whether it holds")
+companion.userActed(human: true)
+precondition(companion.published.count == 1, "at most one report per 0.25 s")
+companion.userSentAt -= 1
+companion.userActed(human: true)
+precondition(companion.published.count == 2 && companion.barState == "working", "not held by Forsion: a later takeover reports again")
+companion.receive(["type": "task", "turn": t2, "state": "held"])
+precondition(companion.barState == "held" && !companion.primary.isHidden && !companion.secondary.isHidden && companion.statusLabel.stringValue.contains(t("继续", "Continue")))
+companion.userSentAt -= 1
 companion.userActed(human: true)
 companion.receive(["type": "task", "turn": t2, "state": "working", "status": "Clicking…"])
-precondition(companion.published.count == 1 && companion.barState == "held", "one hold; progress never covers it")
+precondition(companion.published.count == 2 && companion.barState == "held", "held: no more reports; progress never covers it")
 companion.heldShownAt -= 1
 companion.pressAt = companion.clock
 companion.resume(event: NSEvent(cgEvent: posted))
 companion.primaryTap()
-precondition(companion.published.count == 1 && companion.barState == "held", "only a person's press continues")
+precondition(companion.published.count == 2 && companion.barState == "held", "only a person's press continues")
 companion.down(); companion.up()
 companion.closeInput()
 precondition(companion.barState == "held", "after typing the held task is still held")
 companion.receive(["type": "task", "turn": t2, "state": "steer"])
 precondition(!companion.userHeld && companion.barState == "working", "speaking again replaces the held task")
 companion.presentConfirm("c-4", "Send?", "Send")
+let reported = companion.published.count
+companion.userSentAt -= 1
 companion.userActed(human: true)
-precondition(!companion.userHeld && companion.barState == "confirm", "a confirmation is already waiting for the person")
+precondition(companion.published.count == reported && companion.barState == "confirm", "a confirmation is already waiting for the person")
 companion.secondaryTap()
+// An instant scroll follows Forsion stopping the acting task: nothing of it stays on the bar.
+companion.pendingAsk = ["type": "confirm", "turn": t2, "id": "c-5", "summary": "x"]
+companion.receive(["type": "instant", "turn": companion.turn, "action": "down"])
+precondition(!companion.working && companion.pendingAsk == nil && companion.barState == "result")
 companion.stopAll()
 companion.hideBar()
 // Guide 「点这里」: same human-press rule before any input is sent.
@@ -260,7 +274,7 @@ for look in ["light", "dark"] {
     shoot("steer-" + look)
     precondition(companion.bar.frame.width < 400 && companion.caption.lineBreakMode == .byTruncatingHead && !companion.goButton.isHidden,
                  "working is a narrow strip that keeps the end of the request, with a round stop key")
-    companion.userActed(human: true)
+    companion.receive(["type": "task", "turn": companion.turn, "state": "held"])
     shoot("held-" + look)
     companion.userHeld = false
     companion.presentConfirm("call-2", t("发送给小林？", "Send to Xiaolin?"), t("发送", "Send"), deny: t("不发", "Don’t send"))

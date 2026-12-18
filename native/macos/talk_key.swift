@@ -261,6 +261,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     /// The person's own mouse or keyboard input held the Act task until they continue.
     var userHeld = false
     var heldShownAt = 0.0
+    var userSentAt = -Double.infinity
     var userMonitor: Any?
     #if FREEFALL_TEST
     var published: [Message] = []
@@ -1277,13 +1278,12 @@ extension Companion {
         presentWork()
     }
     /// While an Act task runs, the person's own click, scroll or key press holds it. Hardware
-    /// input only: what Computer Use or this helper posts never counts. Speaking again or
-    /// Continue goes on; nothing runs meanwhile.
+    /// input only: what Computer Use or this helper posts never counts. Forsion decides (it may
+    /// not hold, e.g. while a card waits there) and answers "held"; only then the bar says so.
     func userActed(human: Bool) {
-        guard human, working, !userHeld, barState != "confirm", barState != "consent" else { return }
-        userHeld = true
+        guard human, working, !userHeld, barState != "confirm", barState != "consent", clock - userSentAt >= 0.25 else { return }
+        userSentAt = clock
         event("user")
-        if barState == "working" || barState == "steer" { presentHeld() }
     }
     func watchUser(_ on: Bool) {
         guard !quiet else { return }
@@ -1336,6 +1336,11 @@ extension Companion {
         if !keep.contains(barState) { presentWork() }
     }
     func instantScroll(_ msg: Message) {
+        // Forsion stopped any acting task before scrolling: nothing of it is left on the bar.
+        working = false
+        userHeld = false
+        pendingAsk = nil
+        shownAsk = nil
         let action = msg["action"] as? String
         guard action == "up" || action == "down", let target, target == Target.current(), !quiet, AXIsProcessTrusted() else {
             return presentResult(t("没能滚动", "Couldn’t scroll"), t("请回到原窗口再试。", "Return to the window and try again."))
