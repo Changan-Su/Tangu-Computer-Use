@@ -178,6 +178,10 @@ interface Voice {
   /** Fixed at the first attempt; a retry keeps it. */
   deadline: number;
   started?: Promise<boolean>;
+  /** Started from spoken words (not typed). */
+  spoken?: boolean;
+  /** The helper was told it started: from then on it is the bar's task. */
+  told?: boolean;
   watch?: NodeJS.Timeout;
   /** The ten-minute stop: armed before start, independent of polling, re-armed until a stop is confirmed. */
   limit?: NodeJS.Timeout;
@@ -497,6 +501,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     })();
     v.started.then(() => {
       if (v.stopping || v.ended) return;
+      v.told = true;
       tell(item, { type: 'task', turn, state: 'starting', text, preauth: v.preauth === 'granted', consent: v.preauth === 'ask' });
       v.watch = setInterval(() => void pump(item, v), options.pollMs ?? 700);
       v.watch.unref?.();
@@ -630,7 +635,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     if (!ok && !v.ended) tell(item, { type: 'task', turn: v.turn, state: 'working', status: item.zh ? '这一步已在 Forsion 里处理' : 'This step was handled in Forsion' });
   }
   // Native turn only: typed text from the helper, or a transcript for the turn the helper armed.
-  async function dispatch(item: Lease, text: string, turn: number, front: Front | undefined) {
+  async function dispatch(item: Lease, text: string, turn: number, front: Front | undefined, spoken = false) {
     const seq = item.voiceSeq = (item.voiceSeq ?? 0) + 1;
     const instant = instantCommand(text);
     const previous = item.voice;
@@ -655,7 +660,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       if (previous && !item.closing && !disposed) tell(item, { type: 'task', turn, state: 'stopped' });
       return;
     }
-    begin(item, text, turn, front, pickVoiceModel(options.settings?.()?.freefall_model, item.catalog));
+    begin(item, text, turn, front, pickVoiceModel(options.settings?.()?.freefall_model, item.catalog)).spoken = spoken;
   }
   function chosenUnavailable(item: Lease): string {
     return item.zh ? '你选的语音任务模型不可用，没有换用别的模型。请在设置里换一个。'
@@ -718,6 +723,11 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       // its words never start a task, also when they were already taken and wait for the previous task to stop.
       item.armed = undefined;
       item.voiceSeq = (item.voiceSeq ?? 0) + 1;
+      // Spoken words whose task has not reached the bar yet: that task stops before it starts.
+      const v = item.voice;
+      if (v?.spoken && !v.told && !v.ended && !v.stopping) {
+        void stopVoice(item, v).then(ok => { if (!ok) tell(item, { type: 'task', turn: v.turn, state: 'unconfirmed' }); });
+      }
     }
     return false;
   }
@@ -794,7 +804,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
             if (item.armed !== turn || !info.up || !text.trim()) return fail('expired');
             item.armed = undefined;
             info.up = false;
-            void dispatch(item, text.trim(), turn, info.front);
+            void dispatch(item, text.trim(), turn, info.front, true);
             return res.json({ sent: true });
           }
           if (info?.mode === 'act' && type === 'proposal') return fail('invalid');

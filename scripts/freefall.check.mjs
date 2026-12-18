@@ -230,9 +230,10 @@ async function voiceChecks() {
   let clock = 5000
   const starts = [], stops = [], order = [], native = []
   const runState = new Map()
-  let stopFails = false, keyStarts = 0, setting = ''
+  let stopFails = false, keyStarts = 0, setting = '', startDelay = null
   const runs = {
     async start(input) {
+      if (startDelay) await startDelay
       order.push('start')
       starts.push(input)
       if (input.modelId === 'gone-model') throw new Error('Model not found: gone-model')
@@ -433,7 +434,22 @@ async function voiceChecks() {
   await new Promise((r) => setTimeout(r, 40))
   assert.equal(starts.length, was + 1, 'a cancelled turn starts nothing, even after its words were taken')
   assert.equal(stops.at(-1), starts.at(-1).requestId, 'the task it replaced did stop')
-  console.log('PASS review #5 a turn the helper cancelled never starts, even after its words were taken')
+  // Spoken words with no task to replace: a helper cancel (mode switch, closing the bar, no transcript in time) before
+  // the task reached the bar stops it; it is never shown as starting.
+  let release
+  startDelay = new Promise((r) => { release = r })
+  press({ type: 'down', turn: 19, app: 'Notes', mode: 'act', front })
+  press({ type: 'up', turn: 19 })
+  await post('poll', talk)
+  const n0 = starts.length, m0 = native.length
+  assert((await say(19, 'quick one')).sent)
+  press({ type: 'cancel', turn: 20 })
+  release()
+  startDelay = null
+  await new Promise((r) => setTimeout(r, 120))
+  assert(starts.slice(n0).every((s) => stops.includes(s.requestId)), 'a run that did start is stopped at once')
+  assert(!native.slice(m0).some((m) => m.turn === 19 && (m.state === 'starting' || m.state === 'failed')), 'never shown as starting')
+  console.log('PASS review #5 a turn the helper cancelled never starts, even after its words were taken; #6 spoken words cancelled before their task reached the bar stop it')
   press({ type: 'submit', turn: 18, text: 'acting again', mode: 'act', front })
   await until(() => starts.length === was + 2, 'act again')
 
