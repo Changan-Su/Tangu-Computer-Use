@@ -32,6 +32,7 @@ import { isSupportedPlatform } from './helperState.ts';
 import { autoInstallFailed, ensureHelperCurrent, guideMissingPermissions } from './onboarding.ts';
 import { executionNote, expectNote, foregroundNote, goneHint, imageNote, noRootsHint, scrollNote, selfWindowNote, staleCoordinatesNote } from './foregroundNote.ts';
 import { runJev, parseJevArgs } from './jevRun.ts';
+import { isVoiceRun } from './freefallGate.ts';
 import { supportsJev } from './jev.ts';
 import { inspectScreenshot } from './pixelInspection.ts';
 import { reportLaunchForeground, watchRunAbort, withOverlayRun } from './overlayState.ts';
@@ -692,7 +693,8 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       }
       syncSettings(store);
       const pctx = makePiCtx(tcx, false);
-      pctx.jevEnabled = supportsJev() && store.getScopeSettings(PLUGIN_ID, 'global').jev_enabled === true;
+      // Voice tasks never get jev_ui (see assist.ts): their hints do not name it either.
+      pctx.jevEnabled = supportsJev() && store.getScopeSettings(PLUGIN_ID, 'global').jev_enabled === true && !isVoiceRun(context.runId);
       pctx.foregroundAllowed = spec.approval === 'command';
       const mode = browserMode();
       pctx.compactBrowserControls = mode !== 'standard';

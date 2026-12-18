@@ -42,6 +42,8 @@ let secure: { on: boolean; front?: number } | undefined;
 export function setSecureInput(on: boolean | undefined, front?: number): void {
   secure = typeof on === 'boolean' ? { on, front: Number.isSafeInteger(front) ? front : undefined } : undefined;
 }
+/** What the helper last reported (checks). */
+export function secureInputState(): { on: boolean; front?: number } | undefined { return secure && { ...secure }; }
 /** Secure input for keys sent to this app: on anywhere = a password field may have them; off counts only for the
  * app in front (an app in the background turns its secure input off); else not known. */
 function secureFor(pid: number | undefined): boolean | undefined {

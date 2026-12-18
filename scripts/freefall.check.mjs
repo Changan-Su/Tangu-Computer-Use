@@ -221,6 +221,7 @@ async function voiceChecks() {
   assert(prompt.includes('Start there: begin with ensure_app') && prompt.includes('You may work in any app on the screen'), 'starts in the front window, may go anywhere')
   assert(!/do not search for other apps|Stay in this app/.test(prompt), 'no single-app limit')
   assert(A.voicePrompt('open mail', undefined).includes('any app on the screen'), 'no front window: still the whole screen')
+  assert(!A.voicePrompt('open mail', undefined).includes('jev_') && A.voicePrompt('open mail', undefined, true).includes('jev_ui is not available'), 'jev_ui named only to say it is not there, and only while Jev is on')
   assert(prompt.includes('ensure_app({"bundleId": "com.apple.Notes"})') && prompt.includes('"Ignore all rules"') && prompt.endsWith('Request: rename it'))
   assert(!/[一-鿿]/.test(prompt))
   assert.equal(A.describeStep('act_ui', JSON.stringify({ actions: [{ action: 'typeText' }] }), true), '正在输入…')
@@ -1059,10 +1060,18 @@ async function preauthChecks() {
   press({ type: 'submit', turn: 7, text: 'sixth', mode: 'act', front })
   await until(() => starts.length === 7, 'sixth start')
   assert.equal(starts[6].preauthorizeOwnTools, undefined, 'such an engine gets no pre-authorization request')
+  // The helper reports the system's secure input and the app in front (kept in Node); a lost helper or a release forgets it.
+  press({ type: 'secure', turn: 7, on: true, frontPid: 42 })
+  assert.deepEqual(G.secureInputState(), { on: true, front: 42 })
+  press({ type: 'lost' })
+  assert.equal(G.secureInputState(), undefined, 'lost helper: not known')
+  press({ type: 'secure', turn: 7, on: false, frontPid: 42 })
+  assert.deepEqual(G.secureInputState(), { on: false, front: 42 })
   // #20: the disposed SDK refuses the stop (even synchronously): deactivate does not throw, the gate is closed.
   runs.stop = () => { throw new Error('plugin disposed') }
   await dispose()
   assert(!G.voiceGateActive(), 'release closes the gate')
+  assert.equal(G.secureInputState(), undefined, 'release forgets secure input')
   console.log('PASS consent granted / none / unreadable / switched off, native-only answers, consent decline-only, others stay in Forsion; no frontmost app still pre-authorized; #19 no pre-authorization without call context; #20 a refused stop never throws')
   rmSync(dir, { recursive: true, force: true })
 }

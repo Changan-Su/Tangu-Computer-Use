@@ -79,6 +79,23 @@ func isHumanInput(_ event: NSEvent?) -> Bool {
 func countsAsPress(human: Bool, pressAt: Double, shownAt: Double) -> Bool {
     human && pressAt - shownAt >= 0.6
 }
+/// The app this helper runs for (Forsion): the nearest ancestor process that is a regular app.
+func ownerApp(from pid: pid_t, parent: (pid_t) -> pid_t?, isApp: (pid_t) -> Bool) -> pid_t? {
+    var current = pid
+    for _ in 0..<16 {
+        guard let up = parent(current), up > 1, up != current else { return nil }
+        if isApp(up) { return up }
+        current = up
+    }
+    return nil
+}
+func parentPid(_ pid: pid_t) -> pid_t? {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+    return info.kp_eproc.e_ppid
+}
 
 
 private struct Target: Equatable {
@@ -267,9 +284,12 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     var heldShownAt = 0.0
     var userSentAt = -Double.infinity
     var userMonitor: Any?
+    /// The secure-input state last sent to Forsion (see secureTick).
+    var reportedSecure: (on: Bool, front: Int32)?
     #if FREEFALL_TEST
     var published: [Message] = []
     var fixtureFront: Message?
+    var ownerOpened = 0
     #endif
 
     override init() {
@@ -1017,7 +1037,7 @@ extension Companion {
         mic.isHidden = !(entry || barState == "working" || barState == "steer")
         goButton.isHidden = !(barState == "input" || barState == "working" || barState == "steer")
         secondary.isHidden = !(confirm || consent || paused)
-        primary.isHidden = !(confirm || paused)
+        primary.isHidden = !(confirm || paused || consent)
         bar.effectiveAppearance.performAsCurrentDrawingAppearance {
             paper.layer?.backgroundColor = paperColor.cgColor
             statusPaper.layer?.backgroundColor = paperColor.cgColor
@@ -1067,7 +1087,12 @@ extension Companion {
                 text(secondary, t("停止", "Stop"), filled: false)
                 text(primary, t("继续", "Continue"), filled: true)
             case "consent":
-                text(secondary, t("不用了", "Not now"), filled: false, y: 14)
+                // The way to agree is on the right; declining sits at the left edge, away from where the
+                // confirmation keys were, so a quick second click cannot land on it.
+                text(primary, t("去 Forsion 允许", "Allow in Forsion"), filled: true, y: 14)
+                let no = t("不用了", "Not now")
+                secondary.frame = NSRect(x: inset, y: 14, width: textWidth(no, NSFont.systemFont(ofSize: 13, weight: .semibold)) + 26, height: 30)
+                paint(secondary, no, filled: false)
             default: break
             }
             let left: CGFloat = strip ? 28 : 36
@@ -1168,8 +1193,9 @@ extension Companion {
     }
     func presentConsent() {
         barState = "consent"
+        confirmShownAt = clock
         barHideAt = .infinity
-        // Only Forsion's own card can record the consent; this bar explains it and can decline.
+        // Only Forsion's own card can record the consent; this bar explains it, brings Forsion forward and can decline.
         consentText.stringValue = t("Forsion 会在你的电脑上自己点击和输入。发送、删除、付款、输入密码之前会先问你。",
             "Forsion will click and type by itself on your computer. It asks you before sending, deleting, paying or entering a password.")
         consentHint.stringValue = t("在 Forsion 里点「允许」就开始。", "Allow it in Forsion to begin.")
@@ -1273,7 +1299,7 @@ extension Companion {
         case "working", "steer": stopAll()
         case "confirm": answer(true)
         case "held": resume()
-        case "consent": return   // agreeing happens only on Forsion's card
+        case "consent": showForsion()   // agreeing happens only on Forsion's card
         default: hideBar()
         }
     }
@@ -1291,10 +1317,34 @@ extension Companion {
         presentWork()
     }
     func consentAnswer(_ yes: Bool, event input: NSEvent? = NSApp.currentEvent) {
-        guard barState == "consent", isHumanInput(input) else { return }
+        guard barState == "consent", countsAsPress(human: isHumanInput(input), pressAt: pressAt, shownAt: confirmShownAt) else { return }
         event("consent", ["answer": yes ? "yes" : "no"])
         shownAsk = nil
         hideBar()
+    }
+    /// 「去 Forsion 允许」: brings Forsion's window forward, where its own card records the answer. Records nothing here.
+    func showForsion(event input: NSEvent? = NSApp.currentEvent) {
+        guard barState == "consent", countsAsPress(human: isHumanInput(input), pressAt: pressAt, shownAt: confirmShownAt) else { return }
+        openOwner()
+    }
+    #if FREEFALL_TEST
+    func openOwner() { ownerOpened += 1 }
+    #else
+    func openOwner() {
+        // Opening a running app brings it forward (as the Dock does); a background helper cannot just activate it.
+        guard let pid = ownerApp(from: getpid(), parent: parentPid, isApp: { NSRunningApplication(processIdentifier: $0)?.activationPolicy == .regular }),
+              let url = NSRunningApplication(processIdentifier: pid)?.bundleURL else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
+    }
+    #endif
+    /// The system's secure keyboard input (a password field has the keyboard) and the app in front, sent on change.
+    /// Forsion asks before typing where it cannot tell the focus only while it is on.
+    func secureTick(on: Bool = IsSecureEventInputEnabled(), front: Int32 = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0) {
+        if let last = reportedSecure, last.on == on, last.front == front { return }
+        reportedSecure = (on, front)
+        event("secure", ["on": on, "front": Int(front)])
     }
     /// Continue after the person's own input held the task (same press rules as a confirmation).
     func resume(event input: NSEvent? = NSApp.currentEvent) {
@@ -1432,5 +1482,6 @@ DispatchQueue.global().async {
 }
 Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in companion.tick() }
 Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in companion.escTick() }
+Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in companion.secureTick() }
 publish(["type": "ready"])
 NSApplication.shared.run()
