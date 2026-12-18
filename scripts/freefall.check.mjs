@@ -1041,6 +1041,7 @@ async function browserFieldChecks() {
     { backendNodeId: 4, nodeName: 'DIV', shadowRoots: [{ backendNodeId: 5, nodeName: '#document-fragment', children: [{ backendNodeId: 6, nodeName: 'INPUT', attributes: ['autocomplete', 'one-time-code'] }] }] },
     { backendNodeId: 7, nodeName: 'IFRAME', contentDocument: { backendNodeId: 8, nodeName: '#document', children: [{ backendNodeId: 9, nodeName: 'INPUT', attributes: ['type', 'password'] }] } },
     { backendNodeId: 10, nodeName: 'BUTTON' }, { backendNodeId: 11, nodeName: 'BUTTON' }, { backendNodeId: 12, nodeName: 'BUTTON' },
+    { backendNodeId: 13, nodeName: 'TEXTAREA' }, { backendNodeId: 14, nodeName: 'DIV', attributes: ['contenteditable', 'true'] },
   ] }
   const kinds = C.collectInputKinds(dom)
   assert.deepEqual([...kinds.secret].sort((a, b) => a - b), [3, 6, 9], 'password by type, one-time code, same-origin frame and shadow root')
@@ -1054,6 +1055,8 @@ async function browserFieldChecks() {
   const saved = outlineOf(pageOf(base), kinds)
   assert.deepEqual(['Account', 'Field', 'Code'].map((n) => node(saved, n).subrole), ['', 'AXSecureTextField', 'AXUnreadableInput'])
   assert(flat(outlineOf(pageOf(base), null)).filter((n) => n.role === 'textbox').every((n) => n.subrole === 'AXUnreadableInput'), 'document unreadable: every field counts as unreadable')
+  const rich = outlineOf(pageOf([ax(107, 'textbox', 'Message', 13), ax(108, 'textbox', 'Compose', 14)]), kinds)
+  assert.deepEqual(['Message', 'Compose'].map((n) => node(rich, n).subrole), ['', ''], 'a text area and a rich-text box of a readable page: plain fields, typing does not ask')
   assert(!G.voiceGateJudging())
   // Ref matching of a page read again.
   const again = C.matchBrowserRefs(saved, outlineOf(pageOf(base), kinds))
