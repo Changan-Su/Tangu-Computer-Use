@@ -86,6 +86,8 @@ precondition(!isHumanInput(stateID: hidState, userData: 0, pid: Int64(getpid()))
 let posted = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
 let spoofed = CGEvent(mouseEventSource: CGEventSource(stateID: .hidSystemState), mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
 precondition(!isHumanInput(NSEvent(cgEvent: posted)) && !isHumanInput(NSEvent(cgEvent: spoofed)) && !isHumanInput(nil))
+precondition(!countsAsPress(human: true, pressAt: 10.3, shownAt: 10.0), "a press begun within 600 ms never counts, released later or not")
+precondition(countsAsPress(human: true, pressAt: 10.7, shownAt: 10.0) && !countsAsPress(human: false, pressAt: 11, shownAt: 10))
 companion.escHidDown = false
 companion.escPresses = []
 precondition(!companion.escape(down: true, at: 10.0))
@@ -105,11 +107,13 @@ companion.confirmShownAt -= 1
 companion.answer(true, event: NSEvent(cgEvent: posted))
 companion.answer(false, event: nil)
 precondition(companion.published.isEmpty && companion.barState == "confirm", "no approval from synthetic input or within 600 ms")
-companion.receive(["type": "task", "state": "starting", "text": "x", "preauth": false])
+companion.receive(["type": "task", "turn": companion.turn, "state": "starting", "text": "x", "preauth": false])
 precondition(companion.barState == "confirm", "status updates never replace a pending confirmation")
 companion.receive(["type": "settled"])
+precondition(companion.barState == "confirm", "messages without the task's turn are dropped")
+companion.receive(["type": "settled", "turn": companion.turn])
 precondition(companion.barState == "working" && companion.confirmId.isEmpty, "answered in Forsion: the bar goes back to work")
-companion.receive(["type": "consent"])
+companion.receive(["type": "consent", "turn": companion.turn])
 precondition(companion.barState == "consent" && companion.primary.isHidden && !companion.secondary.isHidden, "consent here can only decline")
 companion.primaryTap()
 precondition(companion.published.isEmpty, "no agreeing from the native bar")
@@ -122,18 +126,110 @@ precondition(!companion.working && companion.barState == "result" && !companion.
 companion.published.removeAll()
 companion.presentInput()
 companion.field.stringValue = "  rename the note  "
-companion.front = ["app": "Notes", "bundle": "com.apple.Notes", "pid": 42, "title": "Groceries"]
+companion.front = ["app": "Mail", "bundle": "com.apple.mail", "pid": 7, "title": "Inbox"]
+companion.fixtureFront = ["app": "Notes", "bundle": "com.apple.Notes", "pid": 42, "title": "Groceries"]
 companion.submitBar()
 precondition(companion.published.count == 1 && companion.published[0]["type"] as? String == "submit")
 precondition(companion.published[0]["text"] as? String == "rename the note" && companion.published[0]["bundle"] as? String == "com.apple.Notes")
+precondition(companion.published[0]["pid"] as? Int == 42, "#34 the app in front at Return, not one kept from earlier")
 precondition(companion.published[0]["mode"] as? String == "act" && companion.barState == "working")
 companion.receive(["type": "style", "fill": "#b36c46"])
 precondition(companion.accent.usingColorSpace(.sRGB)!.redComponent > 0.6)
-companion.receive(["type": "task", "state": "done", "status": "Renamed."])
+companion.receive(["type": "task", "turn": companion.turn, "state": "done", "status": "Renamed."])
 precondition(companion.barState == "result" && !companion.working)
+companion.published.removeAll()
+companion.fixtureFront = [:]
+companion.presentInput()
+companion.field.stringValue = "tidy up"
+companion.submitBar()
+precondition(companion.published[0]["bundle"] == nil && companion.published[0]["pid"] == nil, "no app in front: nothing is pre-authorized")
 companion.hideBar()
 precondition(!NSApp.isActive)
 print("PASS typed submit carries the front app, accent follows the theme, results")
+
+// #32: the shortcut never strands a confirmation; a newer task drops what an older one sends.
+companion.published.removeAll()
+companion.mode = "act"
+let t1 = companion.turn
+companion.receive(["type": "task", "turn": t1, "state": "starting", "text": "old task", "preauth": true])
+companion.receive(["type": "confirm", "turn": t1, "id": "c-old", "summary": "Send?", "label": "Send"])
+precondition(companion.barState == "confirm" && companion.confirmId == "c-old")
+companion.down(); companion.up()
+precondition(companion.barState == "input" && companion.confirmId.isEmpty && companion.pendingAsk?["id"] as? String == "c-old")
+companion.receive(["type": "task", "turn": t1, "state": "working", "status": "x"])
+precondition(companion.barState == "input", "progress never covers typing")
+companion.closeInput()
+precondition(companion.barState == "confirm" && companion.confirmId == "c-old", "closing the input bar brings the confirmation back")
+companion.down(); companion.up()
+companion.receive(["type": "settled", "turn": t1])
+precondition(companion.pendingAsk == nil && companion.barState == "input")
+companion.receive(["type": "confirm", "turn": t1, "id": "c-2", "summary": "Delete?"])
+precondition(companion.barState == "input" && companion.pendingAsk?["id"] as? String == "c-2", "a confirmation never covers typing")
+companion.fixtureFront = ["app": "Notes", "bundle": "com.apple.Notes", "pid": 42, "title": "Groceries"]
+companion.field.stringValue = "new task"
+companion.submitBar()
+let t2 = companion.turn
+precondition(t2 > t1 && companion.barState == "working")
+companion.receive(["type": "task", "turn": t2, "state": "steer"])
+precondition(companion.pendingAsk == nil, "the replaced task's confirmation is dropped")
+companion.receive(["type": "confirm", "turn": t1, "id": "c-3", "summary": "x"])
+companion.receive(["type": "task", "turn": t1, "state": "stopped"])
+precondition(companion.barState == "working" && companion.confirmId.isEmpty, "messages of the older task are dropped")
+companion.receive(["type": "task", "turn": t2, "state": "starting", "text": "new task", "preauth": true])
+precondition(companion.working && companion.barState == "working")
+companion.down(); companion.up()
+companion.receive(["type": "task", "turn": t2, "state": "done", "status": "ok"])
+precondition(companion.barState == "input" && !companion.working, "an ended task never replaces typing")
+companion.closeInput()
+precondition(companion.barState == "hidden")
+print("PASS confirmation waits behind the input bar, turn checks on task / confirm / settled")
+
+// #31: guide only on the bar stops the acting task first.
+companion.receive(["type": "task", "turn": t2, "state": "starting", "text": "new task", "preauth": true])
+companion.published.removeAll()
+companion.mode = "guide"
+companion.presentInput()
+companion.field.stringValue = "where is the menu"
+companion.submitBar()
+precondition(companion.published.first?["type"] as? String == "submit" && companion.published.first?["mode"] as? String == "guide")
+companion.mode = "act"
+// The person's own input holds the Act task; posted input never does.
+companion.receive(["type": "task", "turn": t2, "state": "starting", "text": "new task", "preauth": true])
+companion.published.removeAll()
+companion.userActed(human: false)
+precondition(companion.published.isEmpty && companion.barState == "working", "posted input never holds the task")
+companion.userActed(human: true)
+precondition(companion.published.map { $0["type"] as? String } == ["user"] && companion.barState == "held")
+precondition(!companion.primary.isHidden && !companion.secondary.isHidden && companion.statusLabel.stringValue.contains(t("继续", "Continue")))
+companion.userActed(human: true)
+companion.receive(["type": "task", "turn": t2, "state": "working", "status": "Clicking…"])
+precondition(companion.published.count == 1 && companion.barState == "held", "one hold; progress never covers it")
+companion.heldShownAt -= 1
+companion.pressAt = companion.clock
+companion.resume(event: NSEvent(cgEvent: posted))
+companion.primaryTap()
+precondition(companion.published.count == 1 && companion.barState == "held", "only a person's press continues")
+companion.down(); companion.up()
+companion.closeInput()
+precondition(companion.barState == "held", "after typing the held task is still held")
+companion.receive(["type": "task", "turn": t2, "state": "steer"])
+precondition(!companion.userHeld && companion.barState == "working", "speaking again replaces the held task")
+companion.presentConfirm("c-4", "Send?", "Send")
+companion.userActed(human: true)
+precondition(!companion.userHeld && companion.barState == "confirm", "a confirmation is already waiting for the person")
+companion.secondaryTap()
+companion.stopAll()
+companion.hideBar()
+// Guide 「点这里」: same human-press rule before any input is sent.
+companion.fixtureTarget = Target(pid: 1, id: 23, bounds: CGRect(x: 0, y: 0, width: 400, height: 400))
+companion.target = companion.fixtureTarget
+companion.proposal = Proposal(action: "click", point: CGPoint(x: 10, y: 10), target: companion.fixtureTarget!, image: Data())
+companion.pressAt = companion.clock + 1
+companion.apply(event: NSEvent(cgEvent: posted))
+companion.apply(event: nil)
+precondition(companion.proposal != nil && !companion.verifying, "guide input needs a person's press")
+companion.dismiss()
+print("PASS user input holds the act task until continue, guide input needs a person")
 
 // Screenshots of every bar state, light and dark (TANGU_HARNESS_QUIET keeps them off screen).
 func shoot(_ name: String) {
@@ -154,20 +250,23 @@ for look in ["light", "dark"] {
     companion.field.stringValue = ""
     companion.presentListening()
     companion.statusLabel.stringValue = t("转写中…", "Transcribing…")
-    companion.receive(["type": "task", "state": "working", "status": "x"])
+    companion.receive(["type": "task", "turn": companion.turn, "state": "working", "status": "x"])
     precondition(companion.barState == "listening", "progress never covers a hold")
-    companion.receive(["type": "task", "state": "starting", "text": t("把标题加粗，日期改成周五，然后发出去", "Make the title bold, set the date to Friday, then send it"), "preauth": true])
+    companion.receive(["type": "task", "turn": companion.turn, "state": "starting", "text": t("把标题加粗，日期改成周五，然后发出去", "Make the title bold, set the date to Friday, then send it"), "preauth": true])
     precondition(companion.barState == "working", "a started task leaves Transcribing…")
-    companion.receive(["type": "task", "state": "working", "status": t("正在点击…", "Clicking…")])
+    companion.receive(["type": "task", "turn": companion.turn, "state": "working", "status": t("正在点击…", "Clicking…")])
     shoot("working-" + look)
-    companion.receive(["type": "task", "state": "steer"])
+    companion.receive(["type": "task", "turn": companion.turn, "state": "steer"])
     shoot("steer-" + look)
     precondition(companion.bar.frame.width < 400 && companion.caption.lineBreakMode == .byTruncatingHead && !companion.goButton.isHidden,
                  "working is a narrow strip that keeps the end of the request, with a round stop key")
+    companion.userActed(human: true)
+    shoot("held-" + look)
+    companion.userHeld = false
     companion.presentConfirm("call-2", t("发送给小林？", "Send to Xiaolin?"), t("发送", "Send"), deny: t("不发", "Don’t send"))
     precondition(companion.secondary.attributedTitle.string == t("不发", "Don’t send"), "the no key names the action")
     shoot("confirm-" + look)
-    companion.receive(["type": "task", "state": "stopped"])
+    companion.receive(["type": "task", "turn": companion.turn, "state": "stopped"])
     shoot("stopped-" + look)
     companion.presentConsent()
     precondition(companion.pill.layer?.cornerRadius == 16 && !companion.consentHint.isHidden && companion.primary.isHidden)

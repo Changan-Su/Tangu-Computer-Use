@@ -807,7 +807,16 @@ async function preauthChecks() {
   event(run1, 'approval_request', { approvalId: 'ap-2' })
   await until(() => native.some((m) => m.status === '有一步要你在 Forsion 里确认'), 'Forsion hint')
   assert(!native.some((m) => m.type === 'confirm' && m.id === 'ap-2'))
+  // Clicks in Forsion that answer its card never hold the run; once it is gone they do.
+  press({ type: 'user', turn: 1 })
+  await new Promise((r) => setTimeout(r, 30))
+  assert(!native.some((m) => m.state === 'held') && !G.userHolding(run1), 'a card waiting in Forsion: no hold')
   pending.set(run1, [])
+  await new Promise((r) => setTimeout(r, 40))
+  press({ type: 'user', turn: 1 })
+  await until(() => native.some((m) => m.state === 'held') && G.userHolding(run1), 'held after the card')
+  press({ type: 'resume', turn: 1 })
+  await until(() => !G.userHolding(run1), 'continue')
   // Switching it off in the panel withdraws consent while the run is going.
   enabled = false
   await until(() => revokes === 1, 'revoke while running')

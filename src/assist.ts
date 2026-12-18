@@ -187,6 +187,8 @@ interface Voice {
   /** The approval shown on the native bar (only that id can be answered). */
   asking?: string;
   askingConsent?: boolean;
+  /** A card of this run waits in Forsion: clicks there answer it and never hold the run. */
+  inForsion?: boolean;
 }
 type Turn = { mode: Mode; front?: Front; up?: boolean };
 
@@ -516,7 +518,9 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       }
       if (v.stopping) return;
       if (!terminal.has(info.status)) {
-        if (listed && (asked || v.asking || (info.approvals ?? 0) > 0)) await syncApprovals(item, v);
+        // Cards waiting in Forsion: clicks there answer them and never hold the run.
+        v.inForsion = (info.approvals ?? 0) > 0;
+        if (listed && (asked || v.asking || v.inForsion)) await syncApprovals(item, v);
         return;
       }
       // A model the engine refused, provably before any step (every event read, no tool call):
@@ -542,6 +546,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     if (v.stopping || v.ended) return;
     // Cards the engine rejected or never showed stop holding the run's input.
     reconcileCards(v.runId, list.filter(a => a.reason?.kind === 'confirm').map(a => String(a.reason?.detail ?? '')));
+    v.inForsion = false;
     if (v.asking && list.some(a => a.approvalId === v.asking)) return;
     if (v.asking) {
       v.asking = undefined;
@@ -566,7 +571,10 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       return tell(item, { type: 'confirm', turn: v.turn, id: mine.approvalId,
         summary: text?.summary ?? String(detail || mine.preview || '').slice(0, 160), ...(text ? { label: text.label, deny: text.deny } : {}) });
     }
-    if (list.length) tell(item, { type: 'task', turn: v.turn, state: 'working', status: item.zh ? '有一步要你在 Forsion 里确认' : 'A step needs your OK in Forsion' });
+    if (list.length) {
+      v.inForsion = true;
+      tell(item, { type: 'task', turn: v.turn, state: 'working', status: item.zh ? '有一步要你在 Forsion 里确认' : 'A step needs your OK in Forsion' });
+    }
   }
   /** Only from the native helper's stdout (a person's click there); never from the renderer. */
   async function answer(item: Lease, id: string | undefined, decision: 'approve' | 'reject' | 'decline') {
@@ -636,7 +644,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     // The person used the mouse or keyboard (hardware only, checked natively): the run's input waits for them.
     if (event.type === 'user') {
       const v = item.voice;
-      if (v && !v.ended && !v.stopping && holdForUser(v.runId)) tell(item, { type: 'task', turn: v.turn, state: 'held' });
+      if (v && !v.ended && !v.stopping && !v.asking && !v.inForsion && holdForUser(v.runId)) tell(item, { type: 'task', turn: v.turn, state: 'held' });
       return true;
     }
     if (event.type === 'resume') {

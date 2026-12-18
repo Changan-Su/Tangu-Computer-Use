@@ -37,6 +37,8 @@ private final class Overlay: NSPanel {
     // Ignore events the helper posts itself. Actions cannot confirm another one.
     override func sendEvent(_ event: NSEvent) {
         if let cg = event.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == 0x5443554B { return }
+        // A button acts on release; the 600 ms guard is measured from the press.
+        if event.type == .leftMouseDown || event.type == .keyDown { companion.pressAt = isHumanInput(event) ? event.timestamp : -.infinity }
         super.sendEvent(event)
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -72,6 +74,10 @@ func isHumanInput(_ event: NSEvent?) -> Bool {
     guard let cg = event?.cgEvent else { return false }
     return isHumanInput(stateID: cg.getIntegerValueField(.eventSourceStateID), userData: cg.getIntegerValueField(.eventSourceUserData),
                         pid: cg.getIntegerValueField(.eventSourceUnixProcessID))
+}
+/// A click counts only if a person made it and pressed (not released) at least 600 ms after it appeared.
+func countsAsPress(human: Bool, pressAt: Double, shownAt: Double) -> Bool {
+    human && pressAt - shownAt >= 0.6
 }
 
 
@@ -239,14 +245,26 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     var barHideAt = Double.infinity
     var confirmShownAt = 0.0
     var confirmId = ""
-    var working = false
+    /// When the last press inside the companion's windows began (human only, else -inf).
+    var pressAt = -Double.infinity
+    var working = false { didSet { if working != oldValue { watchUser(working) } } }
     var workText = ""
     var workStatus = ""
     var front: Message = [:]
     var escPresses: [Double] = []
     var escHidDown = false
+    /// Turn of the newest task Forsion reported; messages of older tasks are dropped.
+    var taskTurn = Int.min
+    /// The confirmation or consent message on screen, and one waiting while the person types or speaks.
+    var shownAsk: Message?
+    var pendingAsk: Message?
+    /// The person's own mouse or keyboard input held the Act task until they continue.
+    var userHeld = false
+    var heldShownAt = 0.0
+    var userMonitor: Any?
     #if FREEFALL_TEST
     var published: [Message] = []
+    var fixtureFront: Message?
     #endif
 
     override init() {
@@ -303,7 +321,7 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         query.delegate = self
         (query.cell as? NSTextFieldCell)?.sendsActionOnEndEditing = false
         put(query, 14, 12, 340, 28)
-        button(confirm, t("提问", "Ask"), #selector(apply))
+        button(confirm, t("提问", "Ask"), #selector(applyTap))
         put(confirm, 360, 11, 106, 30)
         streamButton.isHidden = true // Live (Gemini) stays in the code for B, not on screen.
         // Theme-colored point, no stroke (replaces the system blue ring).
@@ -546,6 +564,8 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         if next != target { prior = ""; query.stringValue = "" }
         target = next
         if mode == "act" {
+            // A confirmation on screen waits while the person speaks or types, then comes back.
+            if barState == "confirm" || barState == "consent" { stashAsk() }
             // The app in front at this moment is the only one pre-authorized.
             front = frontFields(next)
             live = false
@@ -668,17 +688,18 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         case "style":
             if let fill = msg["fill"] as? String, let color = hexColor(fill) { accent = color; paintMarker(); if bar.isVisible { layoutBar() } }
             return
-        case "task": return taskUpdate(msg)
+        case "task": return currentTask(msg) ? taskUpdate(msg) : ()
         case "instant": return instantScroll(msg)
-        case "confirm":
-            if let id = msg["id"] as? String, let summary = msg["summary"] as? String {
-                presentConfirm(id, summary, msg["label"] as? String, deny: msg["deny"] as? String)
-            }
-            return
-        case "consent": return presentConsent()
+        case "confirm", "consent":
+            guard currentTask(msg) else { return }
+            // Never over the person's typing or speaking: it waits and comes back after.
+            if barState == "input" || barState == "listening" { pendingAsk = msg; return }
+            return showAsk(msg)
         case "settled":
             // Answered elsewhere (Forsion) or no longer pending.
-            if barState == "confirm" || barState == "consent" { confirmId = ""; if working { presentWork() } else { hideBar() } }
+            guard currentTask(msg) else { return }
+            pendingAsk = nil
+            if barState == "confirm" || barState == "consent" { confirmId = ""; shownAsk = nil; if working { presentWork() } else { hideBar() } }
             return
         default: break
         }
@@ -686,7 +707,12 @@ private final class Companion: NSObject, NSTextFieldDelegate {
             guard msg["turn"] as? Int == turn else { return }
             let text = msg["text"] as? String ?? ""
             if msg["type"] as? String == "partial" && held { field.stringValue = String(text.suffix(120)) }
-            if msg["type"] as? String == "failure" { awaitingVoice = false; presentResult(t("没听清", "Didn’t catch that"), text) }
+            if msg["type"] as? String == "failure" {
+                awaitingVoice = false
+                // The earlier task goes on: its waiting confirmation comes back.
+                if pendingAsk != nil { return afterEntry() }
+                presentResult(t("没听清", "Didn’t catch that"), text)
+            }
             return
         }
         guard !configuring, stream == nil, msg["turn"] as? Int == turn, hud.isVisible else { return }
@@ -743,11 +769,14 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         show(live ? t("● 分句", "● Phrases") : t("当前窗口", "Current window"), text)
         replay.isHidden = false
     }
-    @objc func apply() {
+    @objc func applyTap() { apply(event: NSApp.currentEvent) }
+    func apply(event input: NSEvent?) {
         if configuring { startStream(); return }
         if stream != nil && proposal == nil { return }
         guard !verifying else { return }
         guard let p = proposal else { return ask() }
+        // Sending input needs a person's press on 「点这里」, begun 600 ms after it was offered.
+        guard countsAsPress(human: isHumanInput(input), pressAt: pressAt, shownAt: p.at) else { return }
         // Account for local speech even if the remote transcript hasn't arrived.
         guard !held && !awaitingVoice else { return }
         guard AXIsProcessTrusted() else {
@@ -941,11 +970,12 @@ extension Companion {
         let consent = barState == "consent"
         let strip = ["working", "steer", "result"].contains(barState)
         let confirm = barState == "confirm"
+        let paused = barState == "held"
         let listening = barState == "listening"
         let entry = barState == "input" || listening
-        let width: CGFloat = consent ? 480 : strip ? 360 : confirm ? 480 : 540
+        let width: CGFloat = consent ? 480 : strip ? 360 : confirm || paused ? 480 : 540
         let inset: CGFloat = 20
-        var pillHeight: CGFloat = strip ? 34 : confirm ? 44 : 48
+        var pillHeight: CGFloat = strip ? 34 : confirm || paused ? 44 : 48
         var bodyHeight: CGFloat = 0
         if consent {
             consentTitle.stringValue = t("让 Forsion 替你动手？", "Let Forsion click and type for you?")
@@ -975,12 +1005,12 @@ extension Companion {
         modeButton.isHidden = !entry
         mic.isHidden = !(entry || barState == "working" || barState == "steer")
         goButton.isHidden = !(barState == "input" || barState == "working" || barState == "steer")
-        secondary.isHidden = !(confirm || consent)
-        primary.isHidden = !confirm
+        secondary.isHidden = !(confirm || consent || paused)
+        primary.isHidden = !(confirm || paused)
         bar.effectiveAppearance.performAsCurrentDrawingAppearance {
             paper.layer?.backgroundColor = paperColor.cgColor
             statusPaper.layer?.backgroundColor = paperColor.cgColor
-            dot.layer?.backgroundColor = (listening || working || confirm ? accent : NSColor.tertiaryLabelColor).cgColor
+            dot.layer?.backgroundColor = (listening || (working && !paused) || confirm ? accent : NSColor.tertiaryLabelColor).cgColor
             var right = width - (strip ? 5 : 8)
             func place(_ view: NSView, _ w: CGFloat, _ h: CGFloat, y: CGFloat? = nil, gap: CGFloat = 8) {
                 view.frame = NSRect(x: right - w, y: y ?? (mid - h / 2), width: w, height: h)
@@ -1022,6 +1052,9 @@ extension Companion {
             case "confirm":
                 text(secondary, denyLabel.isEmpty ? t("不允许", "Don’t allow") : denyLabel, filled: false)
                 text(primary, confirmLabel.isEmpty ? t("允许", "Allow") : confirmLabel, filled: true)
+            case "held":
+                text(secondary, t("停止", "Stop"), filled: false)
+                text(primary, t("继续", "Continue"), filled: true)
             case "consent":
                 text(secondary, t("不用了", "Not now"), filled: false, y: 14)
             default: break
@@ -1042,7 +1075,7 @@ extension Companion {
                 statusPaper.frame = statusPill.bounds
                 statusDot.frame = NSRect(x: 10, y: 7.5, width: 5, height: 5)
                 statusDot.layer?.cornerRadius = 2.5
-                statusDot.layer?.backgroundColor = (working || confirm ? accent : NSColor.tertiaryLabelColor).cgColor
+                statusDot.layer?.backgroundColor = ((working && !paused) || confirm ? accent : NSColor.tertiaryLabelColor).cgColor
                 statusLabel.frame = NSRect(x: 21, y: 3, width: w - 29, height: 14)
             }
         }
@@ -1066,7 +1099,6 @@ extension Companion {
         return fields
     }
     func presentInput() {
-        if front.isEmpty { front = frontFields(target) }
         barState = "input"
         barHideAt = .infinity
         statusLabel.stringValue = working ? t("再说一句 = 改口，按 Esc 收起", "Say it again to change course. Esc to close") : ""
@@ -1083,12 +1115,23 @@ extension Companion {
         layoutBar()
     }
     func presentWork() {
+        if userHeld { return presentHeld() }
         barState = "working"
         barHideAt = .infinity
         bar.makeFirstResponder(nil)
         caption.stringValue = workText
         caption.toolTip = workText
         statusLabel.stringValue = workStatus
+        layoutBar()
+    }
+    func presentHeld() {
+        if barState != "held" { heldShownAt = clock }
+        barState = "held"
+        barHideAt = .infinity
+        bar.makeFirstResponder(nil)
+        caption.stringValue = workText
+        caption.toolTip = workText
+        statusLabel.stringValue = t("你在操作，已停下。再说一句或点继续", "You took over, so it stopped. Say it again or click Continue")
         layoutBar()
     }
     func presentResult(_ title: String, _ detail: String) {
@@ -1122,6 +1165,39 @@ extension Companion {
         statusLabel.stringValue = ""
         layoutBar()
     }
+    func showAsk(_ msg: Message) {
+        if msg["type"] as? String == "consent" { shownAsk = msg; return presentConsent() }
+        guard let id = msg["id"] as? String, let summary = msg["summary"] as? String else { return }
+        shownAsk = msg
+        presentConfirm(id, summary, msg["label"] as? String, deny: msg["deny"] as? String)
+    }
+    /// The shortcut covers a confirmation: it waits, unanswered, until the input bar closes.
+    func stashAsk() {
+        if let shownAsk { pendingAsk = shownAsk }
+        shownAsk = nil
+        confirmId = ""
+    }
+    /// Leaving the input bar: a waiting confirmation comes back, else the task, else nothing.
+    func afterEntry() {
+        if let ask = pendingAsk { pendingAsk = nil; return showAsk(ask) }
+        working ? presentWork() : hideBar()
+    }
+    /// Task, confirmation and settled messages carry the turn that started their task;
+    /// once a newer task starts, whatever an older one still sends is dropped.
+    func currentTask(_ msg: Message) -> Bool {
+        guard let turn = msg["turn"] as? Int, turn >= taskTurn else { return false }
+        let state = msg["state"] as? String
+        if msg["type"] as? String == "task" && (state == "starting" || state == "steer") && turn > taskTurn {
+            taskTurn = turn
+            if let old = pendingAsk?["turn"] as? Int, old < turn { pendingAsk = nil }
+        }
+        return true
+    }
+    #if FREEFALL_TEST
+    func currentFront() -> Message { fixtureFront ?? frontFields(Target.current()) }
+    #else
+    func currentFront() -> Message { frontFields(Target.current()) }
+    #endif
     func hideBar() {
         barState = "hidden"
         barHideAt = .infinity
@@ -1133,7 +1209,7 @@ extension Companion {
     func closeInput() {
         guard barState == "input" || barState == "listening" else { return }
         field.stringValue = ""
-        working ? presentWork() : hideBar()
+        afterEntry()
     }
     @objc func toggleMode() {
         mode = mode == "act" ? "guide" : "act"
@@ -1149,12 +1225,16 @@ extension Companion {
         }
         field.stringValue = ""
         if mode == "guide" {
+            // Guide only replaces an acting task, which stops first.
+            if working { event("submit", ["text": text, "mode": "guide"]) }
             hideBar()
             position()
             query.stringValue = text
             return begin(text)
         }
-        event("submit", front.merging(["text": text, "mode": mode]) { a, _ in a })
+        // The app in front when Return is pressed, never one kept from an earlier request.
+        event("submit", currentFront().merging(["text": text, "mode": mode]) { a, _ in a })
+        userHeld = false
         workText = text
         workStatus = t("想一下…", "Thinking…")
         presentWork()
@@ -1164,48 +1244,95 @@ extension Companion {
         case "input": submitBar()
         case "working", "steer": stopAll()
         case "confirm": answer(true)
+        case "held": resume()
         case "consent": return   // agreeing happens only on Forsion's card
         default: hideBar()
         }
     }
     @objc func secondaryTap() {
-        if barState == "confirm" { answer(false) } else if barState == "consent" { consentAnswer(false) }
+        if barState == "confirm" { answer(false) } else if barState == "consent" { consentAnswer(false) } else if barState == "held" { stopAll() }
     }
-    // Approve / deny only by a person's click, never in the first 600 ms.
+    // Approve / deny only by a person's click, pressed no sooner than 600 ms after it appeared.
     func answer(_ approve: Bool, event input: NSEvent? = NSApp.currentEvent) {
-        guard barState == "confirm", !confirmId.isEmpty, clock - confirmShownAt >= 0.6, isHumanInput(input) else { return }
+        guard barState == "confirm", !confirmId.isEmpty,
+              countsAsPress(human: isHumanInput(input), pressAt: pressAt, shownAt: confirmShownAt) else { return }
         event(approve ? "approve" : "deny", ["id": confirmId])
         confirmId = ""
+        shownAsk = nil
         workStatus = approve ? t("好，继续…", "OK, continuing…") : t("不做这一步", "Skipping that step")
         presentWork()
     }
     func consentAnswer(_ yes: Bool, event input: NSEvent? = NSApp.currentEvent) {
         guard barState == "consent", isHumanInput(input) else { return }
         event("consent", ["answer": yes ? "yes" : "no"])
+        shownAsk = nil
         hideBar()
+    }
+    /// Continue after the person's own input held the task (same press rules as a confirmation).
+    func resume(event input: NSEvent? = NSApp.currentEvent) {
+        guard barState == "held", userHeld, countsAsPress(human: isHumanInput(input), pressAt: pressAt, shownAt: heldShownAt) else { return }
+        userHeld = false
+        event("resume")
+        workStatus = t("继续…", "Continuing…")
+        presentWork()
+    }
+    /// While an Act task runs, the person's own click, scroll or key press holds it. Hardware
+    /// input only: what Computer Use or this helper posts never counts. Speaking again or
+    /// Continue goes on; nothing runs meanwhile.
+    func userActed(human: Bool) {
+        guard human, working, !userHeld, barState != "confirm", barState != "consent" else { return }
+        userHeld = true
+        event("user")
+        if barState == "working" || barState == "steer" { presentHeld() }
+    }
+    func watchUser(_ on: Bool) {
+        guard !quiet else { return }
+        if on && userMonitor == nil {
+            // Reads the event type, its source and the shortcut keys only; never what was typed or where.
+            userMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown]) { [weak self] e in
+                let flags = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                let shortcut = e.type == .keyDown && (e.keyCode == UInt16(kVK_Escape) || (e.keyCode == UInt16(kVK_Space) && flags.contains([.control, .option])))
+                self?.userActed(human: !shortcut && isHumanInput(e))
+            }
+        } else if !on, let monitor = userMonitor {
+            NSEvent.removeMonitor(monitor)
+            userMonitor = nil
+        }
     }
     func taskUpdate(_ msg: Message) {
         let status = msg["status"] as? String ?? ""
-        switch msg["state"] as? String {
+        let state = msg["state"] as? String
+        // An ended task never replaces typing or a held shortcut; it only clears "working".
+        func ended(_ title: String, _ detail: String) {
+            working = false
+            userHeld = false
+            pendingAsk = nil
+            shownAsk = nil
+            if barState == "input" || (barState == "listening" && held) { statusLabel.stringValue = title; return layoutBar() }
+            presentResult(title, detail)
+        }
+        switch state {
         case "starting":
             working = true
+            userHeld = false
             if let text = msg["text"] as? String { workText = text }
             workStatus = msg["preauth"] as? Bool == true ? t("想一下…", "Thinking…")
                 : msg["consent"] as? Bool == true ? t("想一下… 第一次要在 Forsion 里同意一次", "Thinking… Allow it once in Forsion the first time")
                 : t("想一下… 要确认的步骤会在 Forsion 里等你", "Thinking… Steps that need approval wait in Forsion")
         case "working": working = true; workStatus = String(status.prefix(80))
-        case "steer": workStatus = t("听到改口，停下这一步", "Heard a change, stopping this step")
-        case "done": working = false; return presentResult(t("做完了", "Done"), status)
-        case "failed": working = false
-            return presentResult(t("没做完", "Didn’t finish"), status.isEmpty ? t("请在 Forsion 里查看这次任务。", "Check this task in Forsion.") : status)
-        case "stopped": working = false; return presentResult(t("已停止", "Stopped"), "")
-        case "timeout": working = false; return presentResult(t("已停止", "Stopped"), t("单次任务最长 10 分钟。", "A task can run for up to 10 minutes."))
-        case "unconfirmed": working = false; return presentResult(t("未能确认停止", "Stop unconfirmed"), t("请在 Forsion 里查看这次任务。", "Check this task in Forsion."))
+        case "held": userHeld = working
+        case "steer": userHeld = false; workStatus = t("听到改口，停下这一步", "Heard a change, stopping this step")
+        case "done": return ended(t("做完了", "Done"), status)
+        case "failed":
+            return ended(t("没做完", "Didn’t finish"), status.isEmpty ? t("请在 Forsion 里查看这次任务。", "Check this task in Forsion.") : status)
+        case "stopped": return ended(t("已停止", "Stopped"), "")
+        case "timeout": return ended(t("已停止", "Stopped"), t("单次任务最长 10 分钟。", "A task can run for up to 10 minutes."))
+        case "unconfirmed": return ended(t("未能确认停止", "Stop unconfirmed"), t("请在 Forsion 里查看这次任务。", "Check this task in Forsion."))
         default: return
         }
         // A new task or a steer follows a finished hold, so it leaves "Transcribing…";
-        // plain progress never covers a hold in progress, typing or a pending confirmation.
-        let keep: Set<String> = msg["state"] as? String == "working" ? ["input", "listening", "confirm"] : ["input", "confirm"]
+        // plain progress never covers a hold in progress, typing, a confirmation or the held bar.
+        let keep: Set<String> = state == "working" || state == "held" ? ["input", "listening", "confirm", "consent", "held"] : ["input", "confirm", "consent"]
         if !keep.contains(barState) { presentWork() }
     }
     func instantScroll(_ msg: Message) {
@@ -1235,6 +1362,9 @@ extension Companion {
     }
     /// Stop the run, close the overlays and release the microphone (cancel).
     func stopAll() {
+        pendingAsk = nil
+        shownAsk = nil
+        userHeld = false
         event("stop")
         dismiss()
         working = false
