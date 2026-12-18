@@ -353,6 +353,13 @@ export function pixelBinding(id: string, owner: string, byView: boolean) {
 	if (record.value.snapshot.owner !== owner) throw new Error("Browser state belongs to another conversation.");
 	return { stateId: record.stateId, root: storeBrowserRootRef(record.value.snapshot.contextId), detail: !!record.value.snapshot.viewport?.origin };
 }
+/** Read-only view of a saved observation (Freefall's per-call risk check runs synchronously). */
+export function savedObservation(stateId: string) {
+	const record = typeof stateId === "string" ? savedStates.get(stateId.trim()) : undefined;
+	if (!record) return undefined;
+	const value = record.value;
+	return { kind: value.kind, target: value.kind === "desktop" ? value.target : undefined, outline: value.outline };
+}
 let resourceScheduler = new ResourceScheduler();
 let sessionLifetime = new AbortController();
 let shuttingDown: Promise<void> | undefined;

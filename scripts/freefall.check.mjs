@@ -180,6 +180,7 @@ try {
   console.log('PASS stale key, loss, expiry and deactivation clean up the child and owned run')
   await voiceChecks()
   await riskChecks()
+  await preauthChecks()
 } finally {
   rmSync(temp, { recursive: true, force: true })
 }
@@ -373,6 +374,7 @@ async function voiceChecks() {
   assert.equal(starts.at(-1).modelId, undefined, 'unreadable catalog = Forsion default')
   assert.notEqual(starts.at(-1).sessionId, first.sessionId)
   assert.equal(readFileSync(join(dir, 'freefall-session.json'), 'utf8'), '{broken')
+  assert.equal(starts.at(-1).preauthorizeOwnTools, undefined, 'old engine: no pre-authorization request')
   await until(() => native.some((m) => m.state === 'starting' && m.preauth === false), 'fallback hint')
   press2({ type: 'submit', turn: 2, text: 'x', mode: 'guide', front })
   await new Promise((r) => setTimeout(r, 30))
@@ -441,3 +443,192 @@ async function riskChecks() {
   rmSync(dir, { recursive: true, force: true })
 }
 
+
+// Engine with scoped pre-authorization: consent states, the revoke switch, approvals answered
+// only from the native helper, the per-call gate and the app scope.
+async function preauthChecks() {
+  const dir = mkdtempSync(join(tmpdir(), 'cu-preauth-'))
+  const entry = join(dir, 'entry.mjs'), outfile = join(dir, 'bundle.mjs')
+  writeFileSync(entry, `export * from ${JSON.stringify(join(process.cwd(), 'src/assist.ts'))}\nexport * as G from ${JSON.stringify(join(process.cwd(), 'src/freefallGate.ts'))}\n`)
+  await build({ entryPoints: [entry], outfile, bundle: true, platform: 'node', format: 'esm' })
+  const A = await import(pathToFileURL(outfile))
+  const G = A.G
+  const until = async (fn, label, ms = 3000) => {
+    const t0 = Date.now()
+    while (!fn()) {
+      if (Date.now() - t0 > ms) throw new Error('timeout: ' + label)
+      await new Promise((r) => setTimeout(r, 5))
+    }
+  }
+  // The per-call gate, with a saved Notes observation.
+  const outline = { root: { ref: 'e0', role: 'AXWindow', subrole: '', title: 'Groceries', description: '', focused: false, children: [
+    { ref: 'e1', role: 'AXButton', subrole: '', title: 'Bold', description: '', focused: false, children: [] },
+    { ref: 'e2', role: 'AXButton', subrole: '', title: '发送', description: '', focused: false, children: [] },
+    { ref: 'e3', role: 'AXTextField', subrole: 'AXSecureTextField', title: '', description: '', focused: true, children: [] },
+    { ref: 'e4', role: 'AXTextArea', subrole: '', title: 'Body', description: '', focused: false, children: [] },
+  ] } }
+  const states = new Map([['s1', { kind: 'desktop', target: { appName: 'Notes', bundleId: 'com.apple.Notes', windowTitle: 'Groceries' }, outline }],
+    ['s2', { kind: 'desktop', target: { appName: 'Mail', bundleId: 'com.apple.mail', windowTitle: 'Inbox' }, outline: { root: { ...outline.root, children: [outline.root.children[0]] } } }]])
+  const lookup = (id) => states.get(id)
+  const act = (stateId, ...actions) => ({ stateId, actions })
+  assert.equal(G.confirmReason('act_ui', act('s1', { action: 'press', ref: 'e2' }), lookup), null, 'no voice run: the gate never asks')
+  G.openVoiceGate('run-a', 'com.apple.Notes')
+  assert.equal(G.confirmReason('act_ui', act('s1', { action: 'press', ref: 'e1' }), lookup), null)
+  assert.equal(G.confirmReason('act_ui', act('s1', { action: 'typeText', ref: 'e4', text: 'milk' }), lookup), null)
+  assert.match(G.confirmReason('act_ui', act('s1', { action: 'press', ref: 'e1' }, { action: 'press', ref: 'e2' }), lookup), /^Send/)
+  assert.match(G.confirmReason('act_ui', act('s1', { action: 'typeText', text: 'hunter2' }), lookup), /password/, 'focused secure field')
+  assert.match(G.confirmReason('act_ui', act('s1', { action: 'click', x: 10, y: 10 }), lookup), /cannot tell/, 'coordinates: target unknown')
+  assert.match(G.confirmReason('act_ui', act('gone', { action: 'press', ref: 'e1' }), lookup), /cannot tell/, 'expired state asks')
+  assert.equal(G.confirmText('Send “发送” (Notes)', true).label, '发送')
+  // Another app asks once; after the confirmed call it joins this run's scope.
+  const mail = act('s2', { action: 'press', ref: 'e1' })
+  assert.match(G.confirmReason('act_ui', mail, lookup), /another app/)
+  assert.match(G.confirmReason('ensure_app', { bundleId: 'com.apple.mail' }, lookup), /another app/)
+  assert.equal(G.confirmReason('ensure_app', { bundleId: 'com.apple.Notes' }, lookup), null)
+  G.confirmedCall('act_ui', mail, lookup)
+  assert.equal(G.confirmReason('act_ui', mail, lookup), null, 'approved app stays in scope for this run')
+  assert.match(G.confirmReason('act_ui', act('s2', { action: 'press', ref: 'e2' }), lookup) ?? 'missing-ref', /cannot tell|missing/, 'high risk still asks there')
+  // A confirmed call whose target changed meanwhile is not executed.
+  const send = act('s1', { action: 'press', ref: 'e2' })
+  assert.match(G.confirmReason('act_ui', send, lookup), /^Send/)
+  states.get('s1').outline.root.children[1].title = 'Delete'
+  assert.throws(() => G.confirmedCall('act_ui', send, lookup), /target changed/)
+  states.get('s1').outline.root.children[1].title = '发送'
+  // A new run has its own scope.
+  G.openVoiceGate('run-b', 'com.apple.Notes')
+  assert.match(G.confirmReason('act_ui', mail, lookup), /another app/)
+  G.closeVoiceGate('run-a')
+  assert(G.voiceGateActive(), 'closing an old run leaves the new gate')
+  G.closeVoiceGate('run-b')
+  assert.equal(G.confirmReason('act_ui', mail, lookup), null)
+
+  // Tool wrapper: confirmRequired only on acting tools, nothing sent while the native bar asks.
+  const calls = []
+  const provider = { tools: () => [
+    { name: 'observe_ui', capabilities: {}, execute: () => 'seen' },
+    { name: 'act_ui', capabilities: { approval: 'command' }, execute: (args) => { calls.push(args); return 'done' } },
+  ] }
+  const [observe, actTool] = A.guardAssistTools(provider, lookup).tools()
+  assert.equal(observe.capabilities.confirmRequired, undefined)
+  assert.equal(actTool.capabilities.confirmRequired(send), null)
+  G.openVoiceGate('run-c', 'com.apple.Notes')
+  assert.match(actTool.capabilities.confirmRequired(send), /^Send/)
+  G.setConfirmShowing(true)
+  assert.throws(() => actTool.execute(act('s1', { action: 'press', ref: 'e1' }), { userId: 'u', sessionId: 's', appId: 'a' }), /Waiting for the user/)
+  assert.equal(await observe.execute({}, { userId: 'u', sessionId: 's', appId: 'a' }), 'seen')
+  G.setConfirmShowing(false)
+  assert.equal(await actTool.execute(send, { userId: 'u', sessionId: 's', appId: 'a', userConfirmedCall: true }), 'done')
+  G.closeVoiceGate('run-c')
+  console.log('PASS per-call gate: high risk and unknown targets ask, other app once per run, changed target refused, no input while asking')
+
+  // The engine side.
+  let consent = 'granted', revokes = 0, enabled = true
+  const starts = [], answers = [], native = []
+  const pending = new Map()
+  const runState = new Map()
+  const runs = {
+    async start(input) { starts.push(input); runState.set(input.requestId, { status: 'running', events: [], seq: 0 }); return { runId: input.requestId, sessionId: input.sessionId } },
+    async status(id) { const s = runState.get(id); return { status: s.status, summary: '', waiting: [], approvals: (pending.get(id) ?? []).length } },
+    async events(id, _u, cursor) { return runState.get(id).events.filter((e) => e.seq >= cursor) },
+    async stop(id) { runState.get(id).status = 'cancelled' },
+    async approvals(id) { return pending.get(id) ?? [] },
+    async answerApproval(id, _u, approvalId, decision, opts) {
+      answers.push({ id, approvalId, decision, opts })
+      if (decision === 'approve' && opts?.source !== 'native-gesture') throw new Error('not allowed')
+      pending.set(id, (pending.get(id) ?? []).filter((a) => a.approvalId !== approvalId))
+      return true
+    },
+    async preauthConsent() { if (consent === 'throw') throw new Error('io'); return consent },
+    async revokePreauthConsent() { revokes++; return { persisted: true } },
+  }
+  assert(A.probePreauth(runs))
+  let route, press
+  const ctx = { sdk: { runs }, paths: { dataDir: dir, pluginDir: dir }, log() {}, registerScopedRoutes: (fn) => fn({ post(_p, h) { route = h } }) }
+  const dispose = A.installAssist(ctx, (emit) => { press = emit; emit({ type: 'ready' }); return Object.assign(() => {}, { send: (m) => native.push(m) }) },
+    Date.now, { pollMs: 10, settings: () => ({ freefall_preauth: enabled }) })
+  const post = (op, body) => route({ user: { userId: 'u' }, body: { ...body, op } }, { json: (r) => r })
+  await post('open', { kind: 'talk', locale: 'zh' })
+  const front = { name: 'Notes', bundle: 'com.apple.Notes', pid: 42, title: 'Groceries' }
+  const event = (id, type, payload) => { const s = runState.get(id); s.events.push({ seq: ++s.seq, type, payload }) }
+
+  press({ type: 'submit', turn: 1, text: 'send it', mode: 'act', front })
+  await until(() => starts.length === 1, 'granted start')
+  assert.equal(starts[0].preauthorizeOwnTools, true)
+  const run1 = starts[0].requestId
+  await until(() => native.some((m) => m.state === 'starting' && m.preauth === true), 'preauth status')
+  // A must-confirm card of our own tool shows on the native bar with the gate's Chinese text.
+  G.confirmReason('act_ui', send, lookup)
+  pending.set(run1, [{ approvalId: 'ap-1', tool: 'act_ui', preview: 'act_ui …', reason: { kind: 'confirm', detail: 'Send “发送” (Notes)' }, canApprove: true, canReject: true }])
+  event(run1, 'approval_request', { approvalId: 'ap-1' })
+  await until(() => native.some((m) => m.type === 'confirm'), 'native confirm')
+  const shown = native.find((m) => m.type === 'confirm')
+  assert.deepEqual([shown.id, shown.summary, shown.label], ['ap-1', '发送 「发送」 (Notes)', '发送'])
+  assert(G.confirmShowing(), 'no input while the bar asks')
+  // The renderer cannot answer: no op does it, and its events never reach the engine.
+  for (const op of ['approve', 'answer', 'confirm', 'deny']) assert.equal((await post(op, { id: 'ap-1', decision: 'approve' })).error !== undefined, true)
+  press({ type: 'approve', turn: 1, id: 'ap-other' })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(answers.length, 0, 'only the shown approval can be answered')
+  press({ type: 'approve', turn: 1, id: 'ap-1' })
+  await until(() => answers.length === 1, 'native approve')
+  assert.deepEqual(answers[0], { id: run1, approvalId: 'ap-1', decision: 'approve', opts: { source: 'native-gesture' } })
+  assert(!G.confirmShowing())
+  // Approvals the plugin cannot answer stay in Forsion.
+  pending.set(run1, [{ approvalId: 'ap-2', tool: 'run_bash', preview: 'ls', canApprove: false, canReject: false }])
+  event(run1, 'approval_request', { approvalId: 'ap-2' })
+  await until(() => native.some((m) => m.status === '有一步要你在 Forsion 里确认'), 'Forsion hint')
+  assert(!native.some((m) => m.type === 'confirm' && m.id === 'ap-2'))
+  pending.set(run1, [])
+  // Switching it off in the panel withdraws consent while the run is going.
+  enabled = false
+  await until(() => revokes === 1, 'revoke while running')
+  enabled = true
+  press({ type: 'stop', turn: 1 })
+  await until(() => runState.get(run1).status === 'cancelled' && !G.voiceGateActive(), 'stop closes the gate')
+
+  // No consent yet: requested; the consent card shows natively and can only be declined.
+  consent = 'none'
+  native.length = 0
+  press({ type: 'submit', turn: 2, text: 'again', mode: 'act', front })
+  await until(() => starts.length === 2, 'consent start')
+  const run2 = starts[1].requestId
+  assert.equal(starts[1].preauthorizeOwnTools, true)
+  await until(() => native.some((m) => m.state === 'starting' && m.consent === true && m.preauth === false), 'consent hint')
+  pending.set(run2, [{ approvalId: 'c-1', tool: 'act_ui', preview: 'consent', reason: { kind: 'consent' }, canApprove: false, canReject: true }])
+  event(run2, 'approval_request', { approvalId: 'c-1' })
+  await until(() => native.some((m) => m.type === 'consent'), 'native consent')
+  press({ type: 'approve', turn: 2, id: 'c-1' })
+  press({ type: 'consent', turn: 2, answer: 'yes' })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(answers.length, 1, 'the plugin never agrees to consent')
+  press({ type: 'consent', turn: 2, answer: 'no' })
+  await until(() => answers.length === 2, 'decline consent')
+  assert.deepEqual(answers[1], { id: run2, approvalId: 'c-1', decision: 'reject', opts: undefined })
+  // A must-confirm card in a run without pre-authorization goes to Forsion.
+  pending.set(run2, [{ approvalId: 'ap-3', tool: 'act_ui', preview: 'x', reason: { kind: 'confirm', detail: 'Send' }, canApprove: true, canReject: true }])
+  event(run2, 'approval_request', {})
+  await new Promise((r) => setTimeout(r, 40))
+  assert(!native.some((m) => m.type === 'confirm'), 'not pre-authorized: answered in Forsion')
+  pending.set(run2, [])
+  press({ type: 'stop', turn: 2 })
+  await until(() => runState.get(run2).status === 'cancelled', 'stop 2')
+
+  // Unreadable consent: no request, nothing written. Switched off: revoke, no request.
+  consent = 'throw'
+  press({ type: 'submit', turn: 3, text: 'third', mode: 'act', front })
+  await until(() => starts.length === 3, 'unknown consent start')
+  assert.equal(starts[2].preauthorizeOwnTools, undefined)
+  press({ type: 'stop', turn: 3 })
+  await until(() => runState.get(starts[2].requestId).status === 'cancelled', 'stop 3')
+  consent = 'granted'
+  enabled = false
+  const before = revokes
+  press({ type: 'submit', turn: 4, text: 'fourth', mode: 'act', front })
+  await until(() => starts.length === 4, 'off start')
+  assert.equal(starts[3].preauthorizeOwnTools, undefined)
+  assert.equal(revokes, before + 1)
+  await dispose()
+  assert(!G.voiceGateActive(), 'release closes the gate')
+  console.log('PASS consent granted / none / unreadable / switched off, native-only answers, consent decline-only, others stay in Forsion')
+  rmSync(dir, { recursive: true, force: true })
+}

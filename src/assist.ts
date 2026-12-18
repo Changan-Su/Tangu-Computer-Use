@@ -6,15 +6,19 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { TanguPluginContext, ToolProvider } from '@forsion/tangu-agent';
+import { closeVoiceGate, confirmedCall, confirmReason, confirmShowing, confirmText, openVoiceGate, setConfirmShowing,
+  type ObservationLookup } from './freefallGate.ts';
 
 /** The app that was frontmost when the user pressed the shortcut, read by the
  * native helper. The display name is for people and the prompt only. */
 export type Front = { name: string; bundle: string; pid: number; title: string };
 type Mode = 'act' | 'guide';
 type KeyEvent = {
-  type: 'ready' | 'up' | 'lost' | 'down' | 'cancel' | 'live' | 'scene' | 'submit' | 'stop';
+  type: 'ready' | 'up' | 'lost' | 'down' | 'cancel' | 'live' | 'scene' | 'submit' | 'stop' | 'approve' | 'deny' | 'consent';
   turn?: number; frame?: number; app?: string; text?: string; prior?: string; image?: string; step?: number;
   mode?: Mode; front?: Front;
+  /** approve / deny: the approval shown on the native bar. consent: 'no' declines the engine's consent card. */
+  id?: string; answer?: 'yes' | 'no';
 };
 type KeyHandle = (() => void) & { send?: (data: Record<string, unknown>) => void };
 type StartKey = (send: (event: KeyEvent) => void, zh: boolean) => KeyHandle;
@@ -60,6 +64,11 @@ function macKey(dir: string): StartKey {
           // Typed on the native bar. Never relayed through the renderer.
           const text = typeof ev.text === 'string' ? ev.text.trim() : '';
           if (text && text.length <= 800) send({ type: 'submit', turn, text, mode, front: parseFront(ev) });
+        } else if ((ev.type === 'approve' || ev.type === 'deny') && typeof ev.id === 'string' && /^[\w.:-]{1,128}$/.test(ev.id)) {
+          // A person's click on the native bar, checked there (600 ms, physical input only).
+          send({ type: ev.type, turn, id: ev.id });
+        } else if (ev.type === 'consent' && (ev.answer === 'yes' || ev.answer === 'no')) {
+          send({ type: 'consent', turn, answer: ev.answer });
         } else if (ev.type === 'scene' && Number.isSafeInteger(ev.frame) && typeof ev.image === 'string' && ev.image.length <= 2_000_000) {
           send({ type: 'scene', turn, frame: ev.frame, text: String(ev.text).slice(0, 800), step: Number(ev.step),
             prior: String(ev.prior || '').slice(0, 600), image: ev.image });
@@ -142,10 +151,11 @@ export function describeStep(name: string, rawArgs: unknown, zh: boolean): strin
 }
 
 /** Feature probe for the engine's scoped pre-authorization (never by version).
- * Until the engine exposes it, every voice task starts without one and its
- * approvals stay in Forsion under the user's tier. */
-export function probePreauth(_runs: unknown): boolean {
-  return false;
+ * Without it, a voice task starts without one and its approvals stay in
+ * Forsion under the user's tier. */
+export function probePreauth(runs: unknown): boolean {
+  const r = runs as Record<string, unknown> | undefined;
+  return !!r && ['preauthConsent', 'approvals', 'answerApproval'].every(name => typeof r[name] === 'function');
 }
 
 type OwnedRun = { user: string; abort: AbortController };
@@ -165,6 +175,11 @@ interface Voice {
   tools: number;
   stopping?: Promise<boolean>;
   ended: boolean;
+  /** granted = pre-authorized; ask = requested, the engine asks for consent in Forsion once; off = per call in Forsion. */
+  preauth?: 'granted' | 'ask' | 'off';
+  /** The approval shown on the native bar (only that id can be answered). */
+  asking?: string;
+  askingConsent?: boolean;
 }
 type Turn = { mode: Mode; front?: Front; up?: boolean };
 
@@ -196,17 +211,25 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // hold tool definitions from this activation. Revoke our own calls synchronously
 // and keep failed stop requests for the next activation of this module.
 const owned = new Map<string, OwnedRun>();
-export function guardAssistTools(provider: ToolProvider): ToolProvider {
-  return { ...provider, tools: () => provider.tools().map(tool => ({
+export function guardAssistTools(provider: ToolProvider, lookup: ObservationLookup = () => undefined): ToolProvider {
+  return { ...provider, tools: () => provider.tools().map(tool => {
+    const acts = !!tool.capabilities?.approval;
+    return {
     ...tool,
+    // Answers "no" unless a Freefall voice run is live (see freefallGate.ts).
+    ...(acts ? { capabilities: { ...tool.capabilities, confirmRequired: (args: any) => confirmReason(tool.name, args, lookup) } } : {}),
     execute(args, context) {
+      if (acts && confirmShowing()) {
+        throw new Error('Waiting for the user to answer a confirmation. No input is sent until they do; try this step again after.');
+      }
+      if (acts && context.userConfirmedCall) confirmedCall(tool.name, args, lookup);
       const scope = context.runId && owned.get(context.runId);
       if (!scope) return tool.execute(args, context);
       const signal = scope.abort.signal;
       signal.throwIfAborted();
       return tool.execute(args, { ...context, signal: context.signal ? AbortSignal.any([signal, context.signal]) : signal });
     },
-  })) };
+  }; }) };
 }
 
 export interface AssistOptions {
@@ -300,7 +323,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     const attempt = v.stopping ??= (async () => {
       v.scope.abort.abort();
       clearInterval(v.watch);
-      if (!(await v.started?.catch(() => false))) { owned.delete(v.runId); v.ended = true; return true; }
+      if (!(await v.started?.catch(() => false))) { owned.delete(v.runId); v.ended = true; closeVoiceGate(v.runId); return true; }
       clearInterval(v.watch);
       try { await runs.stop(v.runId, item.user); } catch { return false; }
       for (let i = 0; i < 50; i++) {
@@ -308,6 +331,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
         if (info && terminal.has(info.status)) {
           if (owned.get(v.runId) === v.scope) owned.delete(v.runId);
           v.ended = true;
+          closeVoiceGate(v.runId);
           if (item.voice === v) item.voice = undefined;
           return true;
         }
@@ -320,11 +344,23 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     if (!ok && v.stopping === attempt) v.stopping = undefined;
     return ok;
   }
+  /** Off in settings = withdraw the consent. Unreadable = not granted. */
+  async function preauthFor(item: Lease): Promise<'granted' | 'ask' | 'off'> {
+    if (!probePreauth(runs)) return 'off';
+    if (options.settings?.()?.freefall_preauth === false) {
+      await runs.revokePreauthConsent?.(item.user).catch(() => undefined);
+      return 'off';
+    }
+    const consent = await runs.preauthConsent!(item.user).catch(() => 'unknown');
+    return consent === 'granted' ? 'granted' : consent === 'none' ? 'ask' : 'off';
+  }
   async function launch(item: Lease, v: Voice, session: { id: string; replace: (id: string) => Promise<void> }) {
     const names = options.toolNames?.() ?? [];
+    v.preauth = await preauthFor(item);
+    // 'ask' also requests it: the engine then asks for consent once, on a card in Forsion.
     const input = { userId: item.user, cwd, requestId: v.runId, sessionId: session.id, title: 'Computer Use',
       prompt: voicePrompt(v.text, v.front), ...(names.length ? { toolNames: names } : {}),
-      ...(v.modelId ? { modelId: v.modelId } : {}) };
+      ...(v.modelId ? { modelId: v.modelId } : {}), ...(v.preauth !== 'off' ? { preauthorizeOwnTools: true } : {}) };
     try {
       await runs.start(input);
     } catch (error) {
@@ -345,6 +381,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     const v: Voice = { runId: randomUUID(), scope: { user: item.user, abort: new AbortController() }, turn, text, front,
       modelId, retried, startedAt: now(), lastSeq: -1, tools: 0, ended: false };
     owned.set(v.runId, v.scope);
+    openVoiceGate(v.runId, front?.bundle);
     item.voice = v;
     v.started = (async () => {
       await mkdir(cwd, { recursive: true, mode: 0o700 });
@@ -354,12 +391,13 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     })();
     v.started.then(() => {
       if (v.stopping || v.ended) return;
-      tell(item, { type: 'task', turn, state: 'starting', text, preauth: probePreauth(runs) });
+      tell(item, { type: 'task', turn, state: 'starting', text, preauth: v.preauth === 'granted', consent: v.preauth === 'ask' });
       v.watch = setInterval(() => void pump(item, v), options.pollMs ?? 700);
       v.watch.unref?.();
     }, () => {
       owned.delete(v.runId);
       v.ended = true;
+      closeVoiceGate(v.runId);
       if (item.voice === v) item.voice = undefined;
       tell(item, { type: 'task', turn, state: 'failed', text });
     });
@@ -376,19 +414,31 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       }
       const events = runs.events ? await runs.events(v.runId, item.user, Math.max(0, v.lastSeq)) : [];
       let line: string | undefined;
+      let asked = false;
       for (const e of events) {
         if (!(e.seq > v.lastSeq)) continue;
         v.lastSeq = e.seq;
         const p = e.payload ?? {};
         if (e.type === 'tool_call') { v.tools++; line = describeStep(String(p.name ?? p.tool ?? ''), p.args ?? p.arguments, !!item.zh); }
-        else if (e.type === 'approval_request') line = item.zh ? '有一步要你在 Forsion 里确认' : 'A step needs your OK in Forsion';
+        else if (e.type === 'approval_request') { asked = true; line = item.zh ? '有一步要你在 Forsion 里确认' : 'A step needs your OK in Forsion'; }
       }
-      if (line && !v.stopping) tell(item, { type: 'task', turn: v.turn, state: 'working', status: line });
+      const listed = probePreauth(runs);
+      if (line && !v.stopping && !(asked && listed)) tell(item, { type: 'task', turn: v.turn, state: 'working', status: line });
       const info = await runs.status(v.runId, item.user);
-      if (v.stopping || !terminal.has(info.status)) return;
+      // Switched off in settings while running: withdraw now; the engine re-reads consent at the next call.
+      if (v.preauth !== 'off' && options.settings?.()?.freefall_preauth === false) {
+        v.preauth = 'off';
+        void runs.revokePreauthConsent?.(item.user).catch(() => undefined);
+      }
+      if (v.stopping) return;
+      if (!terminal.has(info.status)) {
+        if (listed && (asked || v.asking || (info.approvals ?? 0) > 0)) await syncApprovals(item, v);
+        return;
+      }
       v.ended = true;
       clearInterval(v.watch);
       owned.delete(v.runId);
+      closeVoiceGate(v.runId);
       if (item.voice === v) item.voice = undefined;
       // A model the engine refused, before any step: same words, Forsion's default model.
       if (info.status === 'failed' && v.modelId && !v.retried && v.tools === 0 && isModelRejection(info.error)) {
@@ -400,6 +450,48 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     } catch { /* next tick retries; the lease or the limit stops it */ } finally {
       v.pumping = false;
     }
+  }
+  /** Pending approvals of the voice run. Only a pre-authorized run asks on the native bar;
+   * otherwise (and for other tools) the person answers in Forsion. */
+  async function syncApprovals(item: Lease, v: Voice) {
+    const list = await runs.approvals!(v.runId, item.user);
+    if (v.stopping || v.ended) return;
+    if (v.asking && list.some(a => a.approvalId === v.asking)) return;
+    if (v.asking) {
+      v.asking = undefined;
+      v.askingConsent = false;
+      setConfirmShowing(false);
+      tell(item, { type: 'settled', turn: v.turn });
+    }
+    const consent = list.find(a => a.reason?.kind === 'consent');
+    if (consent) {
+      v.asking = consent.approvalId;
+      v.askingConsent = true;
+      return tell(item, { type: 'consent', turn: v.turn });
+    }
+    const mine = v.preauth === 'granted' ? list.find(a => a.canApprove) : undefined;
+    if (mine) {
+      const detail = mine.reason?.detail ?? '';
+      const text = confirmText(detail, !!item.zh);
+      v.asking = mine.approvalId;
+      setConfirmShowing(true);
+      return tell(item, { type: 'confirm', turn: v.turn, id: mine.approvalId,
+        summary: text?.summary ?? String(detail || mine.preview || '').slice(0, 160), ...(text ? { label: text.label } : {}) });
+    }
+    if (list.length) tell(item, { type: 'task', turn: v.turn, state: 'working', status: item.zh ? '有一步要你在 Forsion 里确认' : 'A step needs your OK in Forsion' });
+  }
+  /** Only from the native helper's stdout (a person's click there); never from the renderer. */
+  async function answer(item: Lease, id: string | undefined, decision: 'approve' | 'reject' | 'decline') {
+    const v = item.voice;
+    if (!v || !id || v.asking !== id || !runs.answerApproval) return;
+    if ((decision === 'decline') !== !!v.askingConsent) return;
+    v.asking = undefined;
+    v.askingConsent = false;
+    setConfirmShowing(false);
+    const ok = await (decision === 'approve'
+      ? runs.answerApproval(v.runId, item.user, id, 'approve', { source: 'native-gesture' })
+      : runs.answerApproval(v.runId, item.user, id, 'reject')).catch(() => false);
+    if (!ok && !v.ended) tell(item, { type: 'task', turn: v.turn, state: 'working', status: item.zh ? '这一步已在 Forsion 里处理' : 'This step was handled in Forsion' });
   }
   // Native turn only: typed text from the helper, or a transcript for the turn the helper armed.
   async function dispatch(item: Lease, text: string, turn: number, front: Front | undefined) {
@@ -427,6 +519,12 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
   function native(item: Lease, event: KeyEvent): boolean {
     const turn = event.turn;
     if (event.type === 'stop') { void userStop(item); return true; }
+    if (event.type === 'approve' || event.type === 'deny') { void answer(item, event.id, event.type === 'approve' ? 'approve' : 'reject'); return true; }
+    if (event.type === 'consent') {
+      // The plugin may only decline the consent card; agreeing happens on the card in Forsion.
+      if (event.answer === 'no') void answer(item, item.voice?.asking, 'decline');
+      return true;
+    }
     if (event.type === 'submit') {
       if (Number.isSafeInteger(turn) && event.mode !== 'guide' && event.text) void dispatch(item, event.text, turn!, event.front);
       return true;

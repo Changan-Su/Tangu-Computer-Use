@@ -661,6 +661,11 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         case "confirm":
             if let id = msg["id"] as? String, let summary = msg["summary"] as? String { presentConfirm(id, summary, msg["label"] as? String) }
             return
+        case "consent": return presentConsent()
+        case "settled":
+            // Answered elsewhere (Forsion) or no longer pending.
+            if barState == "confirm" || barState == "consent" { confirmId = ""; if working { presentWork() } else { hideBar() } }
+            return
         default: break
         }
         if mode == "act" && !hud.isVisible {
@@ -894,7 +899,7 @@ extension Companion {
         let consent = barState == "consent"
         let compact = ["working", "steer", "result"].contains(barState)
         let width: CGFloat = consent ? 460 : compact ? 400 : 540
-        let pillHeight: CGFloat = consent ? (zh ? 112 : 136) : compact ? 40 : 48
+        let pillHeight: CGFloat = consent ? (zh ? 128 : 150) : compact ? 40 : 48
         let showStatus = !consent && !statusLabel.stringValue.isEmpty
         let height = pillHeight + (showStatus ? 32 : 0)
         bar.setContentSize(NSSize(width: width, height: height))
@@ -911,7 +916,7 @@ extension Companion {
         consentText.isHidden = !consent
         modeButton.isHidden = !(barState == "input" || listening)
         secondary.isHidden = !(barState == "confirm" || consent)
-        primary.isHidden = barState == "result" || listening
+        primary.isHidden = barState == "result" || listening || consent
         bar.effectiveAppearance.performAsCurrentDrawingAppearance {
             dot.layer?.backgroundColor = (listening || working || barState == "confirm" ? accent : NSColor.tertiaryLabelColor).cgColor
             var right = width - 10
@@ -935,7 +940,6 @@ extension Companion {
                 if let label = primary.toolTip, !label.isEmpty { paint(primary, label, filled: true) }
             case "consent":
                 place(secondary, t("不用了", "Not now"), filled: false, 84)
-                place(primary, t("同意并启用", "Agree and enable"), filled: true, zh ? 104 : 140)
             default: break
             }
             let textRight = barState == "result" ? width - 20 : right
@@ -1018,8 +1022,9 @@ extension Companion {
     func presentConsent() {
         barState = "consent"
         barHideAt = .infinity
-        consentText.stringValue = t("Forsion 会在你说话时最前面的那个应用里自己点击和输入。发送、删除、付款、输入密码之前会先问你。",
-            "Forsion will click and type by itself in the app that is in front while you speak. It asks you before sending, deleting, paying or entering a password.")
+        // Only Forsion's own card can record the consent; this bar explains it and can decline.
+        consentText.stringValue = t("Forsion 会在你说话时最前面的那个应用里自己点击和输入。发送、删除、付款、输入密码之前会先问你。\n在 Forsion 里点「允许」就开始。",
+            "Forsion will click and type by itself in the app that is in front while you speak. It asks you before sending, deleting, paying or entering a password.\nAllow it in Forsion to begin.")
         statusLabel.stringValue = ""
         layoutBar()
     }
@@ -1065,7 +1070,7 @@ extension Companion {
         case "input": submitBar()
         case "working", "steer": stopAll()
         case "confirm": answer(true)
-        case "consent": consentAnswer(true)
+        case "consent": return   // agreeing happens only on Forsion's card
         default: hideBar()
         }
     }
@@ -1092,6 +1097,7 @@ extension Companion {
             working = true
             if let text = msg["text"] as? String { workText = text }
             workStatus = msg["preauth"] as? Bool == true ? t("想一下…", "Thinking…")
+                : msg["consent"] as? Bool == true ? t("想一下… 第一次要在 Forsion 里同意一次", "Thinking… Allow it once in Forsion the first time")
                 : t("想一下… 要确认的步骤会在 Forsion 里等你", "Thinking… Steps that need approval wait in Forsion")
         case "working": working = true; workStatus = String(status.prefix(80))
         case "steer": workStatus = t("听到改口，停下这一步", "Heard a change, stopping this step")

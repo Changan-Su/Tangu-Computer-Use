@@ -9,7 +9,7 @@ import type { TanguPlugin } from '@forsion/tangu-agent';
 import { buildToolProvider, PLUGIN_ID } from './tools.ts';
 import { SETTINGS } from './settings.ts';
 import { cliMain } from './setup.ts';
-import { shutdownComputerUseSession } from './vendor/bridge.ts';
+import { savedObservation, shutdownComputerUseSession } from './vendor/bridge.ts';
 import { stopJevRuns } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
 import { guardAssistTools, installAssist } from './assist.ts';
@@ -28,7 +28,7 @@ let disposeAssist: ReturnType<typeof installAssist> | undefined;
 
 const plugin: TanguPlugin = {
   activate(ctx) {
-    const provider = guardAssistTools(buildToolProvider(ctx.sdk.pluginStore, ctx.sdk.validateBrowserUrl));
+    const provider = guardAssistTools(buildToolProvider(ctx.sdk.pluginStore, ctx.sdk.validateBrowserUrl), savedObservation);
     ctx.registerPlugin({
       id: PLUGIN_ID,
       name: '电脑操作',
