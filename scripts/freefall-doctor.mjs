@@ -1,18 +1,16 @@
 #!/usr/bin/env node
 // Freefall doctor: walks the companion chain of one Forsion home, read-only, and says where it breaks.
 //
-//   node scripts/freefall-doctor.mjs [--home ~/.forsion-dev] [--user-data <desktop userData>] [--log <desktop stdout log>] [--open]
+//   node scripts/freefall-doctor.mjs [--home ~/.forsion-dev] [--user-data <desktop userData>] [--log <desktop stdout log>] [--socket <helper socket>]
 //
 // Checks, in the order the chain needs them:
 //   1. bundle: parent plugin version, engine half built, talk-key present / executable / signed / newer than its source, `--check` runs
 //   2. add-on: manifest (apiVersion 2, extends tangu-computer-use, minVersion met), the view and slot it hooks are in the parent
 //   3. desktop: "Plugin add-ons" switch, renderer storage per origin (disabled plugins, Original only, hold, host checkup,
 //      and whether the Controlled window view was ever opened and closed with the slot seen)
-//   4. engine: process for this home, Computer Use enabled / active, /assist route answers, Freefall settings, consent file
+//   4. engine: process for this home, the Computer Use switch and Freefall settings in config.json, consent file
 //   5. processes: talk-key, the helper serving this home's socket (and whether it still runs a replaced binary), helper permissions
-//   6. --open (opt-in): opens a companion lease on the engine like the panel does, waits for talk-key's ready, closes it.
-//      While it is open (about a second) ⌃⌥Space is live: run it when nobody is pressing it.
-// The engine token is taken from the engine's own environment and never printed. Nothing is written anywhere.
+// No credentials are read or used, nothing is sent to the engine, and nothing is written anywhere.
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -121,24 +119,7 @@ say(enginePid ? 'ok' : 'fail', 'engine for this home', enginePid ? `pid ${engine
 const engineCfg = readJson(path.join(HOME, 'config.json'))?.plugins?.global?.['computer-use'] ?? {}
 say('info', 'Freefall settings', `allow acting directly ${engineCfg.freefall_preauth ?? 'default (on)'} · voice task model ${engineCfg.freefall_model || 'empty (catalog match, else the default model)'}`)
 say('info', 'consent', fs.existsSync(path.join(HOME, 'tangu', 'plugin-preauth-consent.json')) ? 'a consent file exists' : 'not given yet (asked once, on a card in Forsion)')
-let assist
-const token = enginePid ? (run('ps', ['eww', '-o', 'command=', '-p', enginePid]).stdout ?? '').split(' ').find((e) => e.startsWith('TANGU_LOCAL_TOKEN='))?.slice(18) : undefined
-const api = async (p, body) => {
-  const r = await fetch(`http://127.0.0.1:${port}${p}`, { method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(10_000),
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) })
-  return { status: r.status, body: await r.json().catch(() => undefined) }
-}
-if (enginePid && !token) say('warn', 'engine API', 'no local token in the engine environment')
-if (enginePid && token) {
-  const list = (await api('/agent/plugins').catch(() => ({ body: undefined }))).body?.plugins ?? []
-  const cu = list.find((p) => p.id === 'computer-use')
-  say(cu?.enabled && cu?.active ? 'ok' : 'fail', 'Computer Use in the engine', cu ? `${cu.version} enabled ${cu.enabled} active ${cu.active}` : 'not listed')
-  for (const owner of ['tangu-computer-use', 'computer-use']) {
-    const probe = await api(`/extensions/${owner}/computer-use/assist`, { op: 'poll', id: 'none' }).catch(() => ({ status: 0 }))
-    if (probe.status !== 404 && probe.status !== 0) { assist = `/extensions/${owner}/computer-use/assist`; break }
-  }
-  say(assist ? 'ok' : 'fail', '/assist route', assist ?? 'not mounted')
-}
+say(engineCfg.__enabled === false ? 'fail' : 'ok', 'Computer Use switch in the engine config', `__enabled ${engineCfg.__enabled ?? 'unset'} in config.json`)
 
 // 5. processes
 const talkProcs = ps.split('\n').filter((l) => /prebuilt\/macos\/[^/]+\/talk-key/.test(l))
@@ -155,28 +136,6 @@ else {
   const perm = await helperAsk(sock, { cmd: 'permissionStatus' }).catch((e) => ({ error: e.message }))
   say(perm.accessibility && perm.screenRecordingPreflight ? 'ok' : 'warn', 'helper permissions',
     perm.error ?? `accessibility ${perm.accessibility} · screen recording ${perm.screenRecordingPreflight}`)
-}
-
-// 6. --open
-if (args.includes('--open')) {
-  if (!assist) say('fail', 'open companion', 'no /assist route')
-  else {
-    const t0 = Date.now()
-    const opened = await api(assist, { op: 'open', kind: 'talk', locale: 'en' })
-    if (!opened.body?.id) say('fail', 'open companion', `engine answered ${opened.status} ${JSON.stringify(opened.body)}`)
-    else {
-      let ready = false, error
-      while (!ready && !error && Date.now() - t0 < 5_000) {
-        await new Promise((r) => setTimeout(r, 100))
-        const r = await api(assist, { op: 'poll', id: opened.body.id })
-        if (r.body?.error) error = r.body.error
-        ready = (r.body?.events ?? []).some((e) => e.type === 'ready')
-      }
-      const tk = (run('ps', ['-axww', '-o', 'pid=,command=']).stdout ?? '').split('\n').find((l) => /prebuilt\/macos\/[^/]+\/talk-key/.test(l))
-      await api(assist, { op: 'close', id: opened.body.id }).catch(() => {})
-      say(ready ? 'ok' : 'fail', 'open companion', ready ? `talk-key ready after ${Date.now() - t0} ms (pid ${tk?.trim().split(/\s+/)[0] ?? '?'}), closed again` : `no ready within 5 s${error ? ' · ' + error : ''}`)
-    }
-  }
 }
 
 // Optional: lines of a desktop stdout log that mention the chain.

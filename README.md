@@ -286,7 +286,7 @@ python3 scripts/step-timing.py <data-dir>...   # per model: time and rounds befo
                        # gap between actions, read-only from the same state.db
 node scripts/freefall-doctor.mjs --home ~/.forsion-dev   # Freefall companion chain, read-only: talk-key built /
                        # signed, add-on and its hook, add-on switches, whether the Controlled window was opened,
-                       # engine route, helper; --open briefly opens a companion lease and waits for talk-key's ready
+                       # engine process and settings, talk-key and helper processes; reads no credentials
 npm run build:native   # build the macOS Swift helper (arm64 + x86_64)
 npm run build:windows  # Windows Rust helper (must run on Windows)
 npm run build:linux    # Linux Rust helper (must run on Linux)
