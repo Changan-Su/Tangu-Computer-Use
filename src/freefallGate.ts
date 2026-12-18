@@ -38,9 +38,9 @@ export function closeVoiceGate(runId: string): void {
   showing = false;
 }
 export function voiceGateActive(): boolean { return !!gate; }
-/** The native confirmation bar is up: Computer Use sends no input meanwhile. */
+/** The native confirmation bar is up: the voice run's Computer Use calls send no input meanwhile. */
 export function setConfirmShowing(on: boolean): void { showing = on && !!gate; }
-export function confirmShowing(): boolean { return showing; }
+export function confirmShowing(runId?: string): boolean { return showing && !!runId && runId === gate?.runId; }
 /** Native text for an engine card whose reason came from `confirmReason`. */
 export function confirmText(detail: string, zh: boolean): { summary: string; label: string; deny: string } | undefined {
   const ask = gate?.texts.get(detail);
@@ -109,10 +109,12 @@ function callKey(tool: string, args: unknown): string {
   try { return tool + ' ' + JSON.stringify(args); } catch { return tool; }
 }
 
-/** Engine `confirmRequired`: an English reason when a person must confirm this call, else null. */
-export function confirmReason(tool: string, args: unknown, lookup: ObservationLookup): string | null {
+/** Engine `confirmRequired`: an English reason when a person must confirm this call, else null.
+ * Only calls of the live voice run are judged; any other run, and engines that pass no call
+ * context, keep the user's approval setting unchanged. */
+export function confirmReason(tool: string, args: unknown, lookup: ObservationLookup, call?: { runId?: unknown }): string | null {
   const g = gate;
-  if (!g) return null;
+  if (!g || typeof call?.runId !== 'string' || call.runId !== g.runId) return null;
   let r: Resolved;
   try { r = resolve(tool, args, lookup); } catch { return riskSummary('unknown', false); }
   let verdict = assessCall(tool, r.steps);
@@ -139,7 +141,7 @@ export function confirmReason(tool: string, args: unknown, lookup: ObservationLo
  * stale-state and stale-ref checks. An approved "other app" ask adds that app to this run's scope only. */
 export function confirmedCall(tool: string, args: unknown, lookup: ObservationLookup, runId?: string): void {
   const g = gate;
-  if (!g) return;
+  if (!g || runId !== g.runId) return;
   const key = callKey(tool, args);
   const ask = g.asks.get(key);
   if (!ask) return;
@@ -149,5 +151,5 @@ export function confirmedCall(tool: string, args: unknown, lookup: ObservationLo
   if (now !== ask.fingerprint) {
     throw new Error('The target changed while waiting for confirmation, so nothing was sent. Observe the window again and ask before retrying.');
   }
-  if (ask.reason === 'other-app' && runId === g.runId) for (const bundle of ask.bundles) g.bundles.add(bundle);
+  if (ask.reason === 'other-app') for (const bundle of ask.bundles) g.bundles.add(bundle);
 }

@@ -119,8 +119,9 @@ export interface ToolCapabilities {
    *  Non-empty string = must ask (the string is the reason shown on the card); null / undefined / '' = no.
    *  Throwing, returning anything else, or unparseable args = must ask. Beats task pre-authorization, session "always allow",
    *  custom / hook allow rules and full-auto; unattended / remote runs reject the call; "always allow" on it counts once.
-   *  The approved call runs with `ctx.userConfirmedCall === true`, so re-check the target before acting. Older engines ignore it. */
-  confirmRequired?: (args: any) => string | null | undefined;
+   *  The approved call runs with `ctx.userConfirmedCall === true`, so re-check the target before acting. Older engines ignore it.
+   *  `call` (newer engines) identifies the run; engines that pass only `args` give no context. */
+  confirmRequired?: (args: any, call?: ConfirmCallContext) => string | null | undefined;
   /** 正向声明:允许作为自动化 tool_call 动作(不经 LLM、参数在规则里冻结、full-auto 直执行)。
    *  缺省 false——不声明就不进桌面自动化构建器的动作目录。只给参数可完整预填、
    *  无会话交互依赖、副作用可控的工具声明。 */
@@ -202,6 +203,16 @@ export interface PluginRunStart {
    *  approve). Ignored for read-only and external-engine runs; never stored in the session, so later runs do not inherit it.
    *  Older engines ignore it (every call follows the user's approval setting). */
   preauthorizeOwnTools?: boolean;
+}
+/** Second argument of `capabilities.confirmRequired` (frozen snapshot, taken when the call is checked). */
+export interface ConfirmCallContext {
+  /** The run this call belongs to. */
+  readonly runId: string;
+  /** The conversation (session) of that run; '' when unknown. */
+  readonly sessionId: string;
+  /** True when this run was started by the plugin that owns this tool with `preauthorizeOwnTools`, the person has
+   *  consented, and the run is not remote: your own task pre-authorization is in effect right now. */
+  readonly preauthorized: boolean;
 }
 /** Consent for task pre-authorization. 'unknown' = the record could not be read; treat it as not granted. */
 export type PluginPreauthConsent = 'granted' | 'none' | 'unknown';

@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import type { TanguPluginContext, ToolProvider } from '@forsion/tangu-agent';
+import type { ConfirmCallContext, TanguPluginContext, ToolProvider } from '@forsion/tangu-agent';
 import { closeVoiceGate, confirmedCall, confirmReason, confirmShowing, confirmText, openVoiceGate, setConfirmShowing,
   type ObservationLookup } from './freefallGate.ts';
 
@@ -217,9 +217,9 @@ export function guardAssistTools(provider: ToolProvider, lookup: ObservationLook
     return {
     ...tool,
     // Answers "no" unless a Freefall voice run is live (see freefallGate.ts).
-    ...(acts ? { capabilities: { ...tool.capabilities, confirmRequired: (args: any) => confirmReason(tool.name, args, lookup) } } : {}),
+    ...(acts ? { capabilities: { ...tool.capabilities, confirmRequired: (args: any, call?: ConfirmCallContext) => confirmReason(tool.name, args, lookup, call) } } : {}),
     execute(args, context) {
-      if (acts && confirmShowing()) {
+      if (acts && confirmShowing(context.runId)) {
         throw new Error('Waiting for the user to answer a confirmation. No input is sent until they do; try this step again after.');
       }
       if (acts && context.userConfirmedCall) confirmedCall(tool.name, args, lookup, context.runId);
