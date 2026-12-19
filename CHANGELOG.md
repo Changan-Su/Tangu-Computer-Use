@@ -1,5 +1,10 @@
 # 更新日志
 
+## Unreleased
+
+- Freefall：语音通话里打开「实时操控」后，通话里交给 Tangu 的事由桌面助手在电脑上做（新版 Forsion）：任务落在这次通话的会话里，用这段对话的模型（不是 Freefall 的语音任务模型）和 Freefall 的审批档位，进度回到通话并显示在顶部小条上；改口先停旧任务，挂断即停。
+- Freefall: with Live control on in a voice call (newer Forsion), tasks handed to Tangu in the call are done on this computer by the companion, in the call's chat, with that chat's model (not the Freefall voice task model) and the approval level chosen in Freefall; progress goes back to the call and shows on the bar; a correction stops the old task first, hanging up stops it.
+
 ## 0.10.0
 
 - 独立拓展 Freefall 0.3.0 加入 Gemini Live Duplex 全双工模式，支持持续发送语音和当前窗口、实时播放、插话打断、指向与逐次确认。原模式保留为「分句」。
