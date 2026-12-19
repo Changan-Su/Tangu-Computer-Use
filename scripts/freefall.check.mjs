@@ -2063,7 +2063,9 @@ async function spaceChecks() {
 
   // The base's real slot service, loaded the way the host does, with a stub engine route.
   const { doc, win, Ev, MutationObserver, click } = miniDom()
-  const engine = { opens: 0, closes: 0, polls: 0, events: [], tasks: [], store: { freefall_model: 'my-model', freefall_approval: 'none' }, sets: [] }
+  const engine = { opens: 0, closes: 0, polls: 0, events: [], tasks: [], store: { freefall_model: 'my-model', freefall_approval: 'none' }, sets: [], gets: [], gone: 0,
+    closeFails: false, hangGet: 0, setDelay: 0, setGate: null }
+  const answer = () => ({ model: engine.store.freefall_model, approval: engine.store.freefall_approval })
   const confirms = []
   const baseCtx = {
     registerView() {}, getLocale: () => 'zh', ui: { confirm: async (o) => { confirms.push(o); return true } },
@@ -2072,10 +2074,20 @@ async function spaceChecks() {
       async request(_engine, path, { body }) {
         assert.equal(path, '/assist')
         if (body.op === 'open') { engine.opens++; return { id: 'L' + engine.opens } }
-        if (body.op === 'close') { engine.closes++; return { closed: true } }
+        if (body.op === 'close') { engine.closes++; if (engine.closeFails) throw new Error('io'); return { closed: true } }
         if (body.op === 'poll') { engine.polls++; return { events: engine.events.splice(0).map((e) => ({ at: Date.now(), ...e })), ...(engine.tasks.length ? { tasks: engine.tasks.splice(0) } : {}) } }
-        if (body.op === 'settings-get') return { model: engine.store.freefall_model, approval: engine.store.freefall_approval }
-        if (body.op === 'settings-set') { engine.sets.push([body.key, body.value]); engine.store[body.key] = body.value; return { model: engine.store.freefall_model, approval: engine.store.freefall_approval } }
+        if (body.op === 'settings-gone') { engine.gone++; return { ok: true } }
+        if (body.op === 'settings-get') {
+          engine.gets.push(body.listed === true)
+          if (engine.hangGet > 0) { engine.hangGet--; return new Promise(() => {}) }
+          return answer()
+        }
+        if (body.op === 'settings-set') {
+          if (engine.setGate) await engine.setGate
+          if (engine.setDelay) await pause(engine.setDelay)
+          engine.sets.push([body.key, body.value]); engine.store[body.key] = body.value
+          return answer()
+        }
         return { error: 'invalid' }
       },
     },
@@ -2087,78 +2099,159 @@ async function spaceChecks() {
   doc.addEventListener('cu-assist-detach', T.detachHost)
 
   const navigator = { platform: 'MacIntel', mediaDevices: {} }
-  function loadAddon({ kinds, locale = 'zh' } = {}) {
-    const out = { views: [], commands: [], live: [], pickers: [], spaces: [], links: [] }
+  let spaceList = []
+  const subs = new Set()
+  const listSpaces = (ids) => { spaceList = ids.map((id) => ({ id, name: id })); for (const cb of [...subs]) cb() }
+  function loadAddon({ kinds = ['asr', 'chat'], spaces = true, locale = 'zh' } = {}) {
+    const out = { views: [], commands: [], live: [], pickers: [], spaces: [], links: [], mains: [] }
     const ctx = {
-      base: { id: 'tangu-computer-use', view: () => ({ insert: (sel, node) => { out.live.push([sel, node]); return () => node.remove?.() } }), style: () => () => {} },
+      base: { id: 'tangu-computer-use', view: () => ({ insert: (sel, node) => { out.live.push([sel, node]); node.inLive = true; return () => { node.inLive = false; node.remove?.() } } }), style: () => () => {} },
       getLocale: () => locale, registerCommand: (c) => out.commands.push(c), registerView: (v) => out.views.push(v),
-      app: { openSpace: async (id) => { out.spaces.push(id); return true }, openLink: (l) => out.links.push(l) },
+      app: { openSpace: async (id) => { out.spaces.push('app:' + id); return true }, openLink: (l) => out.links.push(l) },
+      ...(spaces ? { spaces: { list: () => spaceList, subscribe: (cb) => { subs.add(cb); return () => subs.delete(cb) },
+        open: async (id) => { out.spaces.push(id); return spaceList.some((s) => s.id === id) } } } : {}),
       ui: { ...(kinds ? { modelPickerKinds: kinds } : {}),
         mountModelPicker: (el, opts) => { const handle = { opts, update(p) { Object.assign(opts, p) }, dispose() { handle.gone = true } }; out.pickers.push(handle); return handle } },
       tangu: {},
     }
-    // The add-on's 3 s settings retry runs 100x faster.
-    const timer = (fn, ms = 0) => setTimeout(fn, ms === 3000 ? 30 : ms)
+    win.tangu = { showMainPanel: (target) => out.mains.push(target) }
+    // The add-on's timers run faster: 3 s settings retry, 5 s settings answer, 30 s wait for the Space list.
+    const timer = (fn, ms = 0) => setTimeout(fn, ({ 3000: 30, 5000: 60, 30000: 150 })[ms] ?? ms)
     out.dispose = new Function('ctx', 'window', 'document', 'navigator', 'CustomEvent', 'MutationObserver', 'AudioContext', 'setTimeout',
       readFileSync('addons/freefall/main.js', 'utf8'))(ctx, win, doc, navigator, Ev, MutationObserver, class {}, timer)
+    out.inLive = () => out.live.filter(([sel, node]) => node.inLive && sel === '[data-cu-assist-slot]').map(([, node]) => node)
     return out
   }
+  const liveLink = 'forsion://open?view=plugin:tangu-computer-use:live'
 
-  // Older host (no chat picker kind): no Space, no view, the panel stays in the live view as before.
-  const old = loadAddon({ kinds: ['asr', 'translation'] })
-  assert.equal(old.views.length, 0)
-  assert.equal(old.live[0][1].dataset.cuPanel, 'freefall')
-  assert(!doc.body.querySelector('[data-cu-assist-host]'))
-  await old.commands[0].run()
-  assert.deepEqual([old.spaces.length, old.links[0]], [0, 'forsion://open?view=plugin:tangu-computer-use:live'])
-  old.dispose()
-  const older = loadAddon({})
-  assert.equal(older.views.length, 0)
-  older.dispose()
+  // Older host (no ctx.spaces): no Space, no view, the panel stays in the live view as before.
+  for (const opts of [{ kinds: ['asr', 'translation'], spaces: false }, { kinds: ['chat'], spaces: false }, {}]) {
+    const old = loadAddon({ ...opts, ...(opts.spaces === undefined ? { spaces: false } : {}) })
+    assert.equal(old.views.length, 0)
+    assert.equal(old.live[0][1].dataset.cuPanel, 'freefall')
+    assert(!doc.body.querySelector('[data-cu-assist-host]'))
+    await old.commands[0].run()
+    assert.deepEqual([old.spaces.length, old.links[0]], [0, liveLink])
+    old.dispose()
+  }
   // A current host with a base too old to serve the add-on's slot: the old panel too, never a dead switch.
   doc.removeEventListener('cu-assist-attach', T.attachHost)
-  const unserved = loadAddon({ kinds: ['chat'] })
-  assert.equal(unserved.views.length, 0)
+  const unserved = loadAddon()
+  listSpaces(['computer-use-freefall'])
+  await pause(20)
   assert.equal(unserved.live[0][1].dataset.cuPanel, 'freefall')
+  assert.equal(unserved.inLive()[0]?.dataset.cuPanel, 'freefall')
   assert(!doc.body.querySelector('[data-cu-assist-host]'))
   unserved.dispose()
+  listSpaces([])
   doc.addEventListener('cu-assist-attach', T.attachHost)
   console.log('PASS older hosts: no Space, the panel stays in the live view, the command opens the live view')
 
-  // The first settings read fails (engine still starting): retried, so the settings list still learns of the page.
-  let gets = 0
-  const request = baseCtx.tangu.request
-  baseCtx.tangu.request = async (e, path, opts) => (opts.body.op === 'settings-get' && ++gets === 1 ? { error: 'unavailable' } : request(e, path, opts))
-  const ff = loadAddon({ kinds: ['asr', 'translation', 'chat'] })
-  await until(() => gets >= 2, 'settings read retried')
+  // Review #8: a host with the chat picker that never lists the add-on's Space keeps the old panel (and the view
+  // only points to it); a person's own Space called "freefall" is never taken for Freefall's.
+  listSpaces(['freefall'])
+  const unlisted = loadAddon()
+  await pause(250)
+  assert.equal(unlisted.inLive()[0]?.dataset.cuPanel, 'freefall', 'not listed: the old panel stays')
+  assert.equal(unlisted.views.length, 1, 'the view is registered first: the host lists the Space only then')
+  await unlisted.commands[0].run()
+  assert.deepEqual([unlisted.spaces, unlisted.links.at(-1)], [[], liveLink], 'the command never opens the person\'s own freefall Space')
+  listSpaces(['freefall', 'computer-use-freefall'])
+  await pause(20)
+  assert.equal(unlisted.inLive()[0]?.dataset.cuPanel, 'freefall', 'listed only after the wait: the old panel stays for this run')
+  const notice = doc.createElement('div'); doc.body.append(notice)
+  const offNotice = unlisted.views[0].mount(notice)
+  assert(notice.textContent.includes('被操控的窗口') && !notice.querySelector('[data-cu-assist-for]'), 'the page points to the live view')
+  offNotice(); notice.remove()
+  unlisted.dispose()
+  assert.equal(engine.gets.length, 0, 'no settings read without a listed Space')
+  listSpaces([])
+  console.log('PASS review #8: the Space only once the host lists it (else the old panel); the command never opens a person\'s own freefall Space')
+
+  // Review #9: a detached window registers the view, shows where Freefall is, holds no slot and no lease.
+  doc.documentElement.dataset.window = 'detached'
+  const detached = loadAddon()
+  assert.equal(detached.views.length, 1)
+  assert(!doc.body.querySelector('[data-cu-assist-host]'))
+  const away = doc.createElement('div'); doc.body.append(away)
+  const offAway = detached.views[0].mount(away)
+  assert(away.textContent.includes('请在主窗口里打开 Freefall'))
+  click(away.all('button')[0])
+  assert.deepEqual(detached.mains, [{ spaceId: 'computer-use-freefall', type: 'plugin:computer-use-freefall:page' }], 'back to the main window')
+  await detached.commands[0].run()
+  assert.equal(detached.mains.length, 2)
+  assert.equal(engine.opens + engine.gets.length, 0, 'no lease and no settings read from a detached window')
+  offAway(); away.remove(); detached.dispose()
+  doc.documentElement.dataset.window = 'main'
+  console.log('PASS review #9: a detached window shows "open it in the main window" with a way back, and holds no slot or lease')
+
+  // Review #1: settings travel only through the channel the attach handed to Freefall. Another plugin's panel or a
+  // second host claiming the slot gets nothing.
+  engine.hangGet = 1 // review #11: the first read times out (engine still starting); the retry brings the page back
+  const ff = loadAddon()
   const hostSlot = doc.body.querySelector('[data-cu-assist-host]')
+  assert(hostSlot.hidden && T.hostSlots.has(hostSlot), 'the base serves the add-on\'s slot, kept hidden in the main window')
+  const mountPage = () => { const el = doc.createElement('div'); doc.body.append(el); return { el, off: ff.views[0].mount(el) } }
+  let page = mountPage()
+  assert(page.el.textContent.includes('被操控的窗口'), 'before the Space is listed the page points to the live view')
+  listSpaces(['freefall', 'computer-use-freefall'])
+  await until(() => ff.inLive()[0] && !ff.inLive()[0].dataset.cuPanel, 'moved to the Space')
   const panel = hostSlot.querySelector('[data-cu-panel]')
-  assert(hostSlot.hidden && panel && T.hostSlots.has(hostSlot), 'the base serves the add-on\'s slot, kept hidden in the main window')
-  const [[liveSel, moved]] = ff.live
-  assert.equal(liveSel, '[data-cu-assist-slot]')
-  assert(!moved.dataset.cuPanel && !moved.querySelector('[data-cu-action]') && !moved.all('textarea').length, 'the live view keeps no second set of controls')
+  assert(panel, 'the panel lives in the add-on\'s slot')
+  const [moved] = ff.inLive()
+  assert(!moved.querySelector('[data-cu-action]') && !moved.all('textarea').length, 'the live view keeps no second set of controls')
   assert(moved.textContent.includes('去 Freefall 管理'))
   click(moved.querySelector('button'))
   await ff.commands[0].run()
-  assert.deepEqual(ff.spaces, ['freefall', 'freefall'], 'the live view line and the command open the Space')
-  assert.equal(ff.views[0].id, 'page')
-  assert.equal(engine.opens, 0, 'loading arms nothing')
-
-  // The page: four blocks, values from the two settings.
-  const mountPage = () => { const el = doc.createElement('div'); doc.body.append(el); return { el, off: ff.views[0].mount(el) } }
-  let page = mountPage()
+  assert.deepEqual(ff.spaces, ['computer-use-freefall', 'computer-use-freefall'], 'the live view line and the command open Freefall\'s own Space')
   const picker = ff.pickers.at(-1)
   assert.deepEqual([picker.opts.kind, picker.opts.followLabel], ['chat', '自动'])
-  await until(() => picker.opts.value === 'my-model' && !picker.opts.disabled, 'model read')
+  await until(() => picker.opts.value === 'my-model' && !picker.opts.disabled, 'the retry brings the page back after a read timed out')
+  assert(engine.gets.every(Boolean), 'reads say the Space is listed')
   const tiers = () => page.el.all('button').filter((b) => b.getAttribute('role') === 'radio')
+  const checked = () => tiers().map((b) => b.getAttribute('aria-checked')).indexOf('true')
   const toggle = () => page.el.querySelector('button[data-cu-assist-for]')
-  assert.deepEqual(tiers().map((b) => b.getAttribute('aria-checked')), ['false', 'false', 'true'])
+  assert.equal(checked(), 2)
   assert(page.el.textContent.includes('还没有任务。按住 ⌃⌥空格说一句试试。'), 'empty, no demo rows')
+  assert.equal(engine.opens, 0, 'loading arms nothing')
+
+  const intruder = doc.createElement('section'); intruder.dataset.cuPanel = 'other'
+  hostSlot.append(intruder)
+  for (const target of [intruder, panel]) target.dispatchEvent(new Ev('cu-settings', { bubbles: true, detail: { op: 'set', key: 'freefall_approval', value: 'none', seq: 1 } }))
+  const fake = doc.createElement('div'); fake.dataset.cuAssistHost = ''; doc.body.append(fake)
+  let stolen = null
+  fake.dispatchEvent(new Ev('cu-assist-attach', { bubbles: true, detail: { accept: (fn) => { stolen = fn } } }))
+  await pause(20)
+  assert.equal(stolen, null, 'a second slot claiming to be a host gets no settings channel')
+  assert.deepEqual(engine.sets, [], 'another plugin\'s panel cannot change the level')
+  fake.dispatchEvent(new Ev('cu-assist-detach', { bubbles: true })); fake.remove(); intruder.remove()
+
+  // Review #3: a quick correction wins. The first save is still on its way when the second click comes.
   click(tiers()[0])
-  await until(() => tiers()[0].getAttribute('aria-checked') === 'true', 'level saved')
+  await until(() => engine.sets.length === 1, 'level saved')
+  let open; engine.setGate = new Promise((r) => { open = r })
+  click(tiers()[2])
+  await pause(5)
+  click(tiers()[0])
+  assert.equal(checked(), 0, 'the last click shows at once')
+  open(); engine.setGate = null
+  await until(() => engine.sets.length === 3, 'queued save sent')
+  await pause(20)
+  assert.deepEqual(engine.sets.map(([, v]) => v), ['every', 'none', 'every'])
+  assert.equal(engine.store.freefall_approval, 'every', 'the last click is what is saved')
+  assert.equal(checked(), 0)
+  // Review #11: a save that answers after the timeout is read back; an unknown stored level shows as "every" and can change.
+  engine.setDelay = 120
+  click(tiers()[1])
+  await until(() => engine.sets.length === 4, 'late save landed', 1000)
+  engine.setDelay = 0
+  await until(() => checked() === 1 && engine.gets.length >= 3, 'read back after the timeout')
+  engine.store.freefall_approval = 'sometimes'
   picker.opts.onChange('')
-  await until(() => engine.sets.length === 2, 'model saved')
-  assert.deepEqual(engine.sets, [['freefall_approval', 'every'], ['freefall_model', '']])
+  await until(() => engine.sets.at(-1)?.[0] === 'freefall_model', 'model saved')
+  await until(() => checked() === 0 && tiers()[0].getAttribute('aria-disabled') === 'false', 'unknown level reads as every, still changeable')
+  click(tiers()[2])
+  await until(() => engine.store.freefall_approval === 'none', 'unknown level replaced')
   assert.equal(confirms.length, 0, 'choosing a level asks for no consent here')
 
   // Switch on: the base's confirmation, then a lease that outlives the page.
@@ -2179,35 +2272,53 @@ async function spaceChecks() {
 
   // Recent tasks: this launch only, from the base's poll.
   const at = Date.UTC(2026, 0, 1, 6, 5)
+  const rows = () => page.el.all('div').filter((d) => d.classList.contains('ffs-task'))
   engine.tasks.push({ turn: 3, state: 'running', text: '整理桌面', startedAt: at })
   await until(() => page.el.textContent.includes('进行中'), 'running row')
   engine.tasks.push({ turn: 3, state: 'done', text: '整理桌面', startedAt: at, endedAt: at + 72000, steps: 6 })
   await until(() => page.el.textContent.includes('完成'), 'done row')
-  const rows = page.el.all('div').filter((d) => d.classList.contains('ffs-task'))
-  assert.equal(rows.length, 1)
-  assert(rows[0].textContent.includes('1 分 12 秒') && rows[0].textContent.includes('6 步'))
+  assert.equal(rows().length, 1)
+  assert(rows()[0].textContent.includes('1 分 12 秒') && rows()[0].textContent.includes('6 步'))
 
-  // Switch off: the lease closes at once, and a task still running reads stopped (the lease stops it).
+  // Review #13: switch off while a task runs and the engine cannot confirm the close: never "stopped".
   engine.tasks.push({ turn: 4, state: 'running', text: '再来一次', startedAt: at })
   await until(() => page.el.textContent.includes('进行中'), 'second running row')
+  engine.closeFails = true
+  let sawClosingStopped = false
+  const rowText = () => rows().map((r) => r.textContent).join('|')
+  panel.addEventListener('cu-assist', (e) => { if (e.detail.state === 'closing') queueMicrotask(() => { if (rowText().includes('已停止')) sawClosingStopped = true }) })
   click(toggle())
   await until(() => engine.closes === 1 && toggle().getAttribute('aria-checked') === 'false', 'switched off')
-  await until(() => page.el.textContent.includes('未启用'), 'reads off')
-  assert(!page.el.textContent.includes('进行中') && page.el.textContent.includes('已停止'), 'no row stays running')
+  await until(() => page.el.textContent.includes('没能确认停下'), 'unconfirmed row')
+  assert(!sawClosingStopped && !rowText().includes('已停止') && !rowText().includes('进行中'), 'stopped only once confirmed')
+  engine.closeFails = false
 
-  // Disabling the add-on: its slot leaves, the lease closes, the base stops serving it.
+  // Review #12: the helper counts turns from 1 again after the companion comes back on; earlier rows stay.
   click(toggle())
   await until(() => engine.opens === 2, 'second lease')
   engine.events.push({ type: 'ready' })
   await until(() => toggle().getAttribute('aria-checked') === 'true', 'armed again')
+  engine.tasks.push({ turn: 3, state: 'running', text: '第三次', startedAt: at })
+  await until(() => page.el.textContent.includes('第三次'), 'new row')
+  assert.equal(rows().length, 3, 'the same turn number in a new arming is a new row')
+  click(toggle())
+  await until(() => engine.closes === 2 && rows()[0].textContent.includes('已停止'), 'confirmed stop reads stopped')
+
+  // Disabling the add-on: its slot leaves, the lease closes, the base stops serving it, the settings rows come back.
+  click(toggle())
+  await until(() => engine.opens === 3, 'third lease')
+  engine.events.push({ type: 'ready' })
+  await until(() => toggle().getAttribute('aria-checked') === 'true', 'armed a third time')
   page.off()
+  const goneBefore = engine.gone
   ff.dispose()
-  await until(() => engine.closes === 2, 'disabling the add-on stops the companion')
+  await until(() => engine.closes === 3, 'disabling the add-on stops the companion')
   assert(!hostSlot.isConnected && !T.hostSlots.size && !doc.body.querySelector('[data-cu-assist-host]'))
+  await until(() => engine.gone === goneBefore + 1, 'the base tells the engine the page is gone')
   const after = engine.polls
   await pause(250)
   assert.equal(engine.polls, after, 'no polling after the add-on is gone')
-  console.log('PASS Freefall Space: four blocks on the two settings; the switch arms through the base (same confirmation), switching away keeps it on, the switch or disabling the add-on stops it; recent tasks in memory; the live view keeps only a line to the Space')
+  console.log('PASS Freefall Space: settings only through the channel handed to Freefall (review #1), the last click wins (#3), late or failed reads recover and an unknown level stays changeable (#11), rows keyed per arming (#12), stopped only once confirmed (#13); the switch arms through the base, switching away keeps it on, disabling stops it and brings the settings rows back')
 }
 
 async function addonSpeechChecks() {

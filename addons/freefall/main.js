@@ -78,47 +78,80 @@ const unstyle = ctx.base.style(`
 .ff-moved button:focus-visible {outline:var(--focus-ring,2px) solid var(--accent-line);outline-offset:2px}
 .ff-marker {position:absolute;transform:translate(-50%,-50%);width:20px;height:20px;border:3px solid var(--accent);border-radius:50%;box-shadow:0 0 0 2px var(--bg-card);pointer-events:none}
 `)
-// Hosts that list an add-on's own Space also offer the chat model picker (same release): there Freefall gets its own
-// Space and the companion lives as long as this add-on runs. Older hosts and other platforms keep the panel in the live view.
-let spaced = mac && typeof ctx.registerView === 'function' && Array.isArray(ctx.ui?.modelPickerKinds) && ctx.ui.modelPickerKinds.includes('chat')
+// Freefall's own Space, only once the host lists it: its recipe needs this add-on's page view, so the view is
+// registered first and the panel stays in the live view until the Space shows up in ctx.spaces.list() (no other
+// flag tells a host that lists an add-on's Space). Not listed within LIST_WAIT = the old panel stays for this run.
+// The recipe id carries the add-on id, so a person's own Space called "freefall" is never taken for it.
+// A detached window gets a page that points back to the main window: the companion is served only there.
 const VIEW = 'page'
-// The Space recipe (spaces/freefall/space.json) names this view by the manifest id.
+const SPACE_ID = 'computer-use-freefall'
 const SPACE_VIEW = 'plugin:computer-use-freefall:' + VIEW
-let host, undo, unmark = () => {}
-if (spaced) {
-  // Kept in the main window, hidden, for as long as the add-on runs: the base serves this slot (attach / detach).
+const LIST_WAIT = 30000
+const inMain = (document.documentElement?.dataset?.window || 'main') === 'main'
+const viewable = mac && typeof ctx.registerView === 'function' && typeof ctx.spaces?.list === 'function'
+let spaced = false, host = null, channel = null, note = null, listTimer = null, unlisten = () => {}
+let undo = live.insert('[data-cu-assist-slot]', panel, { id: 'freefall' })
+let unmark = live.insert('.cu-live-viewport', marker, { id: 'freefall-point', optional: true })
+if (viewable && inMain && typeof ctx.spaces?.list === 'function') {
+  // Kept in the main window, hidden, for as long as the add-on runs: the base serves this slot (attach / detach)
+  // and hands the settings channel to this add-on only, through the attach event's own callback.
   host = document.createElement('div')
   host.dataset.cuAssistHost = ''
   host.hidden = true
-  host.append(panel)
   document.body.append(host)
   attach()
   // A base too old to serve it (it marks the slot while handling the event): the old panel, as on older hosts.
-  if (!('cuAssistServed' in host.dataset)) { host.remove(); host = null; spaced = false }
+  if (!('cuAssistServed' in host.dataset)) { host.remove(); host = null }
 }
-if (spaced) {
-  const note = document.createElement('div')
+if (host) {
+  try { const off = ctx.spaces.subscribe?.(listed); if (typeof off === 'function') unlisten = off } catch {}
+  listTimer = setTimeout(() => { if (!spaced) { listTimer = null; unlisten(); unlisten = () => {} } }, LIST_WAIT)
+  queueMicrotask(listed)
+}
+let switchWhenIdle = false
+function listed() {
+  if (spaced || !host || disposed) return
+  let ours = false
+  try { ours = ctx.spaces.list().some(space => space?.id === SPACE_ID) } catch {}
+  if (!ours || (!switchWhenIdle && !listTimer)) return
+  // Never while the companion or a task runs in the live view: moving the panel would end its lease.
+  if (recording || planning || task || armed || arming) { switchWhenIdle = true; return }
+  switchWhenIdle = false
+  clearTimeout(listTimer)
+  listTimer = null
+  unlisten()
+  unlisten = () => {}
+  spaced = true
+  undo()
+  unmark()
+  unmark = () => {}
+  host.append(panel)
+  note = document.createElement('div')
   note.className = 'ff-moved'
   make(note, 'span', t('Freefall 有了自己的空间。', 'Freefall now has its own Space.'))
-  const go = button(note, t('去 Freefall 管理', 'Manage in Freefall'))
-  go.onclick = () => openSpace()
+  button(note, t('去 Freefall 管理', 'Manage in Freefall')).onclick = () => openSpace()
   undo = live.insert('[data-cu-assist-slot]', note, { id: 'freefall' })
-} else {
-  undo = live.insert('[data-cu-assist-slot]', panel, { id: 'freefall' })
-  unmark = live.insert('.cu-live-viewport', marker, { id: 'freefall-point', optional: true })
+  for (const redraw of mounts) redraw()
+  warm()
 }
 function attach() {
-  if (host?.isConnected) host.dispatchEvent(new CustomEvent('cu-assist-attach', { bubbles: true }))
+  if (host?.isConnected) host.dispatchEvent(new CustomEvent('cu-assist-attach', { bubbles: true,
+    detail: Object.freeze({ accept: serve => { if (!channel && typeof serve === 'function') channel = serve } }) }))
 }
 async function openSpace() {
   let opened = false
-  try { opened = await ctx.app.openSpace?.('freefall') } catch {}
+  try { opened = await (ctx.spaces?.open ?? ctx.app.openSpace)?.(SPACE_ID) } catch {}
   if (!opened) ctx.app.openLink('forsion://open?view=' + encodeURIComponent(SPACE_VIEW))
+}
+function toMain() {
+  const showMain = window.tangu?.showMainPanel
+  if (typeof showMain === 'function') showMain({ spaceId: SPACE_ID, type: SPACE_VIEW })
+  else ctx.app.openLink('forsion://open?view=' + encodeURIComponent(SPACE_VIEW))
 }
 ctx.registerCommand({
   id: 'open-freefall', title: () => t('打开 Freefall 语音操控', 'Open Freefall Voice Control'),
   keywords: 'dictation talk 语音 电脑操作 freefall',
-  run: () => spaced ? openSpace() : ctx.app.openLink('forsion://open?view=plugin:' + encodeURIComponent(ctx.base.id) + ':live'),
+  run: () => !inMain && viewable ? toMain() : spaced ? openSpace() : ctx.app.openLink('forsion://open?view=plugin:' + encodeURIComponent(ctx.base.id) + ':live'),
 })
 
 let disposed = false
@@ -147,6 +180,8 @@ function render() {
     : task === 'pending' ? t('等待确认','Awaiting confirmation') : task ? t('执行中…','Running…')
     : armed ? t('桌面助手已启用','Companion on') : t('就绪','Ready')
   for (const page of pages) page()
+  // The Space showed up while something was running in the live view: move over once it is idle.
+  if (switchWhenIdle && !busy && !armed && !arming) queueMicrotask(listed)
 }
 function hideMark() {
   clearTimeout(markTimer)
@@ -536,12 +571,17 @@ panel.addEventListener('cu-assist', e => {
     }
     if (state === 'up') { if (activeTurn === e.detail.turn) release('talk'); return }
     arming = state === 'pending' || state === 'closing'
+    // Each time the companion comes on, its helper counts turns from the start again: rows are keyed by this too.
+    if (requested && state === 'ready' && !armed) generation++
     armed = requested && state === 'ready'
     if (!armed && state !== 'pending') {
       requested = false
       if (recording?.sourceId === 'talk') discard(recording)
-      // Closing the companion stops its voice task: no row stays "running".
-      for (const row of tasks) if (row.state === 'running') Object.assign(row, { state: 'stopped', endedAt: Date.now(), steps: null })
+      // Closing the companion stops its voice task, once the base confirms it closed: no row stays "running", and
+      // one that could not be confirmed says so instead of "stopped".
+      if (state !== 'closing') for (const row of tasks) if (row.state === 'running') {
+        Object.assign(row, { state: state === 'unconfirmed' ? 'unconfirmed' : 'stopped', endedAt: Date.now(), steps: null })
+      }
     }
     if (armed) pageNote = ''
     else if (state === 'failed') pageNote = t('桌面助手没能打开或已断开，请再打开一次。', 'The companion could not start or was disconnected. Turn it on again.')
@@ -566,43 +606,86 @@ panel.addEventListener('cu-assist', e => {
 // approval level are the base's settings freefall_model / freefall_approval, read and saved through the base.
 // Recent tasks are this launch's voice tasks, kept in memory only.
 const pages = new Set()
+const mounts = new Set()
 const tasks = []
 let pageNote = ''
+// Which arming of the companion a task belongs to (its helper restarts turn numbers each time).
+let generation = 0
 panel.addEventListener('cu-assist-task', e => {
   const d = e.detail || {}
   if (!Number.isSafeInteger(d.turn) || typeof d.text !== 'string') return
-  const at = tasks.findIndex(task => task.turn === d.turn)
-  const task = { turn: d.turn, state: String(d.state), text: d.text, startedAt: Number(d.startedAt) || Date.now(),
+  const key = generation + ':' + d.turn
+  const at = tasks.findIndex(task => task.key === key)
+  const task = { key, turn: d.turn, state: String(d.state), text: d.text, startedAt: Number(d.startedAt) || Date.now(),
     endedAt: Number(d.endedAt) || null, steps: Number.isSafeInteger(d.steps) ? d.steps : null }
   if (at >= 0) tasks.splice(at, 1)
   tasks.unshift(task)
   if (tasks.length > 20) tasks.length = 20
   render()
 })
-let settingSeq = 0
-const waiting = new Map()
-panel.addEventListener('cu-assist-settings', e => {
-  const d = e.detail || {}
-  const done = waiting.get(d.seq)
-  if (done) { waiting.delete(d.seq); done(d) }
-})
-// Unanswered (the base is too old or not running) = not known.
+// The two settings, kept here for every page of this run: a page opened later, or a read that succeeds only on the
+// startup retry, shows the same values. Answers older than the newest one applied are dropped.
+const saved = { model: null, approval: null, loaded: false }
+const wanted = new Map(), sending = new Set()
+let settingSeq = 0, appliedSeq = 0
+// Unanswered (the base is too old, not running, or slow) = not known.
 function askSettings(op, key, value) {
-  attach()
   const seq = ++settingSeq
+  if (!channel) return Promise.resolve({ error: 'unavailable', seq })
   return new Promise(resolve => {
-    const timer = setTimeout(() => { waiting.delete(seq); resolve({ error: 'unavailable' }) }, 5000)
-    waiting.set(seq, d => { clearTimeout(timer); resolve(d) })
-    panel.dispatchEvent(new CustomEvent('cu-settings', { bubbles: true, detail: { op, key, value, seq } }))
+    let late = false
+    const timer = setTimeout(() => { late = true; resolve({ error: 'timeout', seq }) }, 5000)
+    Promise.resolve().then(() => channel(op, key, value, spaced)).catch(() => ({ error: 'unavailable' }))
+      .then(d => {
+        clearTimeout(timer)
+        // A save that lands after its timeout: read again so the page shows what is stored now.
+        if (late && op === 'set' && !disposed) void askSettings('get').then(take)
+        resolve({ ...(d && typeof d === 'object' ? d : { error: 'unavailable' }), seq })
+      })
+  })
+}
+function take(d) {
+  if (!d || d.error || d.seq < appliedSeq) return false
+  appliedSeq = d.seq
+  Object.assign(saved, { model: d.model, approval: d.approval, loaded: true })
+  render()
+  return true
+}
+// The last choice wins: saves of one key go one at a time, and a choice made while one is on its way is sent next.
+// A save that times out may still land, so the value is read again rather than kept as it was.
+async function saveSetting(key, value) {
+  wanted.set(key, value)
+  render()
+  if (sending.has(key)) return
+  sending.add(key)
+  try {
+    while (wanted.has(key) && !disposed) {
+      const next = wanted.get(key)
+      const d = await askSettings('set', key, next)
+      if (wanted.get(key) === next) wanted.delete(key)
+      if (d.error === 'timeout') take(await askSettings('get'))
+      else take(d)
+    }
+  } finally { sending.delete(key); wanted.delete(key); render() }
+}
+const shown = key => wanted.has(key) ? wanted.get(key) : saved[key === 'freefall_model' ? 'model' : 'approval']
+let warmTries = 0, warmTimer = null
+// Reads once the Space is listed (which also tells the base's settings list), retried while unanswered.
+function warm() {
+  clearTimeout(warmTimer)
+  void askSettings('get').then(d => {
+    if (take(d) || disposed || !spaced) return
+    if (++warmTries < 20) warmTimer = setTimeout(warm, 3000)
   })
 }
 const TIERS = [
   ['every', t('每步都问', 'Ask every step'), t('每个会改东西的步骤都先问', 'Asks before each step that changes something')],
-  ['risky', t('只问要紧的', 'Ask what matters'), t('只在发送、删除、付款、输入密码前问', 'Asks only before sending, deleting, paying or entering a password')],
+  ['risky', t('只问要紧的', 'Ask what matters'), t('发送、删除、付款、输入密码前问；看不出要动哪里时也问', 'Asks before sending, deleting, paying or entering a password, and when it cannot tell what a step acts on')],
   ['none', t('全不问', 'Never ask'), t('不经询问就发送、删除、付款和输入密码；按两下 Esc 随时停', 'Sends, deletes, pays and enters passwords without asking. Press Esc twice to stop anytime')],
 ]
 const RESULT = { running: [t('进行中', 'Running'), ''], done: [t('完成', 'Done'), ''], stopped: [t('已停止', 'Stopped'), 'stop'],
-  timeout: [t('已超时', 'Timed out'), 'stop'], failed: [t('失败', 'Failed'), 'fail'] }
+  timeout: [t('已超时', 'Timed out'), 'stop'], failed: [t('失败', 'Failed'), 'fail'],
+  unconfirmed: [t('没能确认停下', 'Could not confirm it stopped'), 'fail'] }
 function took(ms) {
   const s = Math.max(0, Math.round(ms / 1000))
   if (s < 60) return t(s + ' 秒', s + ' s')
@@ -637,7 +720,31 @@ const pageCss = `
 .ffs-pick{flex:0 1 260px;display:flex;justify-content:flex-end}
 .ffs-pick input{box-sizing:border-box;width:100%;padding:6px 10px;border:none;border-radius:var(--radius-sm);background:var(--overlay-medium);color:inherit;font:inherit;font-size:var(--ui-font-meta,12px)}
 .ffs-pick input:focus-visible{outline:var(--focus-ring) solid var(--accent-line);outline-offset:1px}
+.ffs-go{all:unset;cursor:pointer;color:var(--accent-ink);font-weight:560;font-size:var(--ui-font-meta,12px)}
+.ffs-go:hover{text-decoration:underline}
+.ffs-go:focus-visible{outline:var(--focus-ring) solid var(--accent-line);outline-offset:2px}
 `
+// The view behind the Space: the page in the main window once the Space is listed; otherwise a line that says where
+// Freefall is (the live view, or the main window for a detached one). Redrawn when the Space shows up.
+function mountView(el) {
+  let off = () => {}
+  const draw = () => { off(); el.replaceChildren(); off = inMain && spaced ? mountPage(el) : mountNotice(el) }
+  mounts.add(draw)
+  draw()
+  return () => { mounts.delete(draw); off(); el.replaceChildren() }
+}
+function mountNotice(el) {
+  make(el, 'style').textContent = pageCss
+  const inner = make(make(el, 'div', null, 'ffs'), 'div', null, 'ffs-in')
+  const head = make(inner, 'div')
+  make(head, 'h1', 'Freefall')
+  make(head, 'p', inMain ? t('Freefall 的控制在「被操控的窗口」里。', 'Freefall controls are in the Controlled window view.')
+    : t('请在主窗口里打开 Freefall。', 'Open Freefall in the main window.'), 'ffs-sub')
+  const go = button(make(inner, 'div'), inMain ? t('打开被操控的窗口', 'Open Controlled window') : t('回到主窗口', 'Back to the main window'))
+  go.className = 'ffs-go'
+  go.onclick = () => inMain ? ctx.app.openLink('forsion://open?view=plugin:' + encodeURIComponent(ctx.base.id) + ':live') : toMain()
+  return () => {}
+}
 function mountPage(el) {
   const style = make(el, 'style')
   style.textContent = pageCss
@@ -669,10 +776,10 @@ function mountPage(el) {
   const autoHint = t('留空时优先用适合电脑操作的快模型，没有就用 Forsion 的缺省模型', 'When empty, a fast model suited to computer use is preferred, otherwise your Forsion default model')
   model.hint.textContent = autoHint
   const pick = make(model.line, 'div', null, 'ffs-pick')
-  let picker, input, current = { model: null, approval: null }, loaded = false
+  let picker, input
   function saveModel(value) {
-    if (!loaded || current.model === null || value === current.model) return
-    void askSettings('set', 'freefall_model', value).then(apply)
+    if (!saved.loaded || shown('freefall_model') === null || value === shown('freefall_model')) return
+    void saveSetting('freefall_model', value)
   }
   try {
     picker = ctx.ui.mountModelPicker(pick, { kind: 'chat', value: '', disabled: true, label: t('语音任务用的模型', 'Model for voice tasks'),
@@ -693,16 +800,18 @@ function mountPage(el) {
   const group = make(level, 'div', null, 'ffs-tiers')
   group.setAttribute('role', 'radiogroup')
   group.setAttribute('aria-label', t('审批档位', 'Approval level'))
+  // An unknown stored level is judged as "every" by the engine: shown so, and any choice replaces it.
+  const levelNow = () => saved.loaded ? (TIERS.some(([v]) => v === shown('freefall_approval')) ? shown('freefall_approval') : 'every') : null
   const tiers = TIERS.map(([value, name, detail]) => {
     const tier = make(group, 'button', null, 'ffs-tier')
     tier.type = 'button'
     tier.setAttribute('role', 'radio')
     make(tier, 'b', name)
     make(tier, 'span', detail)
-    // Only the setting changes here; the engine asks for consent when a task starts, as before.
+    // Only the setting changes here; leaving "never ask" withdraws its consent in the engine when it is saved.
     tier.onclick = () => {
-      if (!loaded || current.approval === null || current.approval === value) return
-      void askSettings('set', 'freefall_approval', value).then(apply)
+      if (!saved.loaded || shown('freefall_approval') === value) return
+      void saveSetting('freefall_approval', value)
     }
     return [value, tier]
   })
@@ -713,24 +822,19 @@ function mountPage(el) {
   const list = make(recent, 'div', null, 'ffs-card ffs-list')
   make(recent, 'p', t('只显示这次启动以来的任务', 'Only tasks since Forsion started'), 'ffs-foot')
 
-  let gone = false
-  function apply(d) {
-    if (gone) return
-    if (d && !d.error) { current = { model: d.model, approval: d.approval }; loaded = true }
-    else if (!loaded) current = { model: null, approval: null }
-    update()
-  }
   function update() {
-    const known = loaded && current.model !== null
-    if (picker) picker.update({ value: known ? current.model : '', disabled: !known })
-    if (input) { input.disabled = !known; if (document.activeElement !== input) input.value = known ? current.model : '' }
+    const current = shown('freefall_model')
+    const known = saved.loaded && current !== null
+    if (picker) picker.update({ value: known ? current : '', disabled: !known })
+    if (input) { input.disabled = !known; if (document.activeElement !== input) input.value = known ? current : '' }
     model.hint.textContent = known ? autoHint : t('读不到当前设置', 'Current setting unavailable')
+    const chosen = levelNow()
     for (const [value, tier] of tiers) {
-      tier.setAttribute('aria-checked', String(current.approval === value))
-      tier.setAttribute('aria-disabled', String(!loaded || current.approval === null))
+      tier.setAttribute('aria-checked', String(chosen === value))
+      tier.setAttribute('aria-disabled', String(!saved.loaded))
     }
-    levelNote.textContent = !loaded || current.approval === null ? t('读不到当前档位', 'Current level unavailable')
-      : current.approval === 'none' ? t('第一次用时会在 Forsion 里请你另外同意一次。', 'Forsion asks for your OK once the first time it is used.') : ''
+    levelNote.textContent = !saved.loaded ? t('读不到当前档位', 'Current level unavailable')
+      : chosen === 'none' ? t('第一次用时会在 Forsion 里请你另外同意一次。', 'Forsion asks for your OK once the first time it is used.') : ''
     levelNote.hidden = !levelNote.textContent
     toggle.setAttribute('aria-checked', String(armed))
     toggle.classList.toggle('active', armed)
@@ -751,22 +855,14 @@ function mountPage(el) {
   }
   pages.add(update)
   update()
-  void askSettings('get').then(apply)
+  if (!saved.loaded) void askSettings('get').then(take)
   return () => {
-    gone = true
     pages.delete(update)
     try { picker?.dispose() } catch {}
-    el.replaceChildren()
   }
 }
-if (spaced) {
-  ctx.registerView({ id: VIEW, title: 'Freefall', mount: el => mountPage(el) })
-  // Tells the base this launch has Freefall's page, so its settings list stops offering a second place for these two.
-  // Retried while unanswered (the engine may still be starting).
-  let tries = 0
-  const warm = () => void askSettings('get').then(d => { if (d.error && !disposed && ++tries < 20) setTimeout(warm, 3000) })
-  warm()
-}
+// Registered in every window where the Space can exist: the host lists the Space only once this view is there.
+if (viewable) ctx.registerView({ id: VIEW, title: 'Freefall', mount: el => mountView(el) })
 
 function reset() {
   activeTurn = null
@@ -786,6 +882,9 @@ window.addEventListener('pagehide', reset)
 render()
 return () => {
   disposed = true
+  clearTimeout(listTimer)
+  clearTimeout(warmTimer)
+  unlisten()
   observer.disconnect()
   window.removeEventListener('blur', blur)
   window.removeEventListener('pagehide', reset)

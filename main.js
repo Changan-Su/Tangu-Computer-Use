@@ -1332,7 +1332,23 @@ function mountAssist(root, stage, doc) {
 // the add-on dispatches `cu-assist-attach` from an element marked data-cu-assist-host, and `cu-assist-detach` before
 // removing it. A button outside the slot marked data-cu-assist-for="<panel name>" may arm or disarm the companion of
 // that panel (trusted clicks only, same confirmation). Nothing else crosses: still no engine handle or lease ID.
+// The settings of Freefall's page (freefall_model / freefall_approval, the engine accepts only those two) travel
+// only through a function handed to the attach event's own `accept` callback: never through DOM events, which any
+// other plugin's panel can synthesize. One holder at a time: a second slot claiming to be a host gets no channel.
 const hostSlots = new Map()
+let settingsHolder = null
+function settingsChannel(slot) {
+  return async (op, key, value, listed) => {
+    if (settingsHolder !== slot || !hostSlots.has(slot) || (op !== 'get' && op !== 'set')) return { error: 'unavailable' }
+    let result
+    try {
+      result = await ctx.tangu.request(ENGINE_ID, '/assist', { method: 'POST',
+        body: { op: op === 'get' ? 'settings-get' : 'settings-set', ...(op === 'set' ? { key, value } : {}), ...(listed === true ? { listed: true } : {}) } })
+    } catch { result = null }
+    if (!result || result.error) return { error: String(result?.error || 'unavailable') }
+    return { model: typeof result.model === 'string' ? result.model : null, approval: ['every', 'risky', 'none'].includes(result.approval) ? result.approval : null }
+  }
+}
 function attachHost(e) {
   const slot = e.target
   const doc = slot?.ownerDocument
@@ -1343,12 +1359,22 @@ function attachHost(e) {
   hostSlots.set(slot, dispose)
   // Read by the add-on right after it dispatches: unserved (an older base) = it keeps the old panel.
   slot.dataset.cuAssistServed = ''
+  const accept = e.detail?.accept
+  if (typeof accept === 'function' && !settingsHolder) {
+    settingsHolder = slot
+    try { accept(settingsChannel(slot)) } catch {}
+  }
 }
 function detachHost(e) {
   const dispose = hostSlots.get(e.target)
   if (!dispose) return
   hostSlots.delete(e.target)
   dispose()
+  if (settingsHolder === e.target) {
+    settingsHolder = null
+    // The add-on's page is gone: the settings list offers both rows again in this launch.
+    Promise.resolve(ctx.tangu.request(ENGINE_ID, '/assist', { method: 'POST', body: { op: 'settings-gone' } })).catch(() => {})
+  }
 }
 
 function serveAssist(slot, doc, remote = false) {
@@ -1514,19 +1540,6 @@ function serveAssist(slot, doc, remote = false) {
     const panel = [...slot.children].find(node => node.dataset?.cuPanel === button.dataset.cuAssistFor)
     if (panel && present(panel)) act(panel, 'talk')
   }
-  // The add-on's page reads and saves freefall_model / freefall_approval through here (the engine accepts only those two).
-  async function settings(e) {
-    const panel = e.target
-    const { op, key, value, seq } = e.detail || {}
-    if (!panel?.dataset || !('cuPanel' in panel.dataset) || !present(panel) || (op !== 'get' && op !== 'set')) return
-    let result
-    try {
-      result = await post({ op: op === 'get' ? 'settings-get' : 'settings-set', ...(op === 'set' ? { key, value } : {}) })
-    } catch { result = { error: 'unavailable' } }
-    const answer = result.error ? { error: String(result.error) }
-      : { model: typeof result.model === 'string' ? result.model : null, approval: ['every', 'risky', 'none'].includes(result.approval) ? result.approval : null }
-    panel.dispatchEvent(new win.CustomEvent('cu-assist-settings', { detail: { seq, ...answer } }))
-  }
   function act(panel, action) {
     const kind = action === 'talk' ? 'talk' : 'task'
     const lease = leases.get(kind)
@@ -1548,14 +1561,12 @@ function serveAssist(slot, doc, remote = false) {
   observer.observe(slot, { childList: true, subtree: true })
   slot.addEventListener('cu-companion', companion)
   slot.addEventListener('click', click)
-  slot.addEventListener('cu-settings', settings)
   if (remote) doc.addEventListener('click', remoteClick)
   win.addEventListener('pagehide', releaseAll)
   return () => {
     observer.disconnect()
     slot.removeEventListener('cu-companion', companion)
     slot.removeEventListener('click', click)
-    slot.removeEventListener('cu-settings', settings)
     if (remote) doc.removeEventListener('click', remoteClick)
     win.removeEventListener('pagehide', releaseAll)
     releaseAll()
