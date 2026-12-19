@@ -220,6 +220,30 @@ export interface PluginRunStart {
    *  all-level consent (its own host card); without it the run gets the standard level. Engines without levels treat
    *  'all' as no request at all. */
   preauthorizeOwnTools?: boolean | 'all';
+  /** Live control in a voice call: the one-time grant the engine handed your live-control provider (`task.grant`).
+   *  The run is created in that call's session, with the call's words as this turn's user message; `prompt` becomes an
+   *  extra instruction for this run. Newer engines only (older ones reject a start with an unknown session). */
+  voiceGrant?: string;
+}
+/** Voice call live control (newer local engines: `ctx.sdk.voice`). */
+export type LiveControlAvailability = 'ready' | 'companion-off' | 'unavailable';
+export interface LiveControlSink {
+  /** One short progress line in the user's language; lines that come too fast are dropped. */
+  progress(line: string): void;
+  /** The person hung up on your native surface: the call ends. */
+  hangUp(): void;
+}
+export interface LiveControlTask {
+  userId: string; callId: string; sessionId: string; task: string;
+  /** Pass to `runs.start({ voiceGrant })`. One-time, 60 s, until a run is created. */
+  grant: string;
+  locale?: 'zh' | 'en';
+}
+export interface LiveControlProvider {
+  availability(userId: string): Promise<LiveControlAvailability>;
+  start(task: LiveControlTask, sink: LiveControlSink): Promise<{ runId: string }>;
+  stop(userId: string, callId: string): Promise<boolean>;
+  callEnded(userId: string, callId: string): void;
 }
 /** Second argument of `capabilities.confirmRequired` (frozen snapshot, taken when the call is checked). */
 export interface ConfirmCallContext {
@@ -315,6 +339,8 @@ export interface TanguSdk {
     revokePreauthConsent?(userId: string, opts?: { level?: 'all' }): Promise<{ persisted: boolean }>;
   };
   engines: { list(): Array<{ id: string; name: string; available: boolean; reason?: string }> };
+  /** Voice calls (newer local engines only). One live-control provider per engine; removed when the plugin is disabled. */
+  voice?: { provideLiveControl(provider: LiveControlProvider): () => void };
   pluginStore: PluginStore;
   sendWechatMedia(
     userId: string,

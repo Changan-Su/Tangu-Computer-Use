@@ -189,6 +189,7 @@ try {
   await addonSpeechChecks()
   await speechModelChoiceChecks()
   await spaceChecks()
+  await liveControlChecks()
 } finally {
   rmSync(temp, { recursive: true, force: true })
 }
@@ -2611,4 +2612,109 @@ async function addonSpeechChecks() {
   assert.equal(both.result.type, 'failure')
   dispose()
   console.log('PASS add-on speech: the host stream shows words while the key is held and its final words start the turn; never ready, dropped or stalled streams fall back to one whole-utterance request with all the audio; stream-only models and failed fallbacks end on the bar; review #9 words pending at the end fall back; #10 the stall limit starts once the stream is ready')
+}
+
+// Voice call live control: the engine's call hands its tasks to the companion (same gate, model, bar), in the call's session.
+async function liveControlChecks() {
+  const dir = mkdtempSync(join(tmpdir(), 'cu-live-'))
+  const outfile = join(dir, 'assist.mjs')
+  await build({ entryPoints: ['src/assist.ts'], outfile, bundle: true, platform: 'node', format: 'esm' })
+  const A = await import(pathToFileURL(outfile))
+  const until = async (fn, label, ms = 3000) => {
+    const t0 = Date.now()
+    while (!fn()) {
+      if (Date.now() - t0 > ms) throw new Error('timeout: ' + label)
+      await new Promise((r) => setTimeout(r, 5))
+    }
+  }
+  const CALL_SESSION = '66666666-6666-4666-8666-666666666666'
+  const starts = [], native = [], stops = []
+  const runState = new Map()
+  const runs = {
+    async start(input) { starts.push(input); runState.set(input.requestId, { status: 'running', events: [], seq: 0 }); return { runId: input.requestId, sessionId: input.sessionId ?? CALL_SESSION } },
+    async status(id) { const s = runState.get(id); return { status: s.status, summary: s.summary ?? '', waiting: [], approvals: 0 } },
+    async events(id, _u, cursor) { return runState.get(id).events.filter((e) => e.seq >= cursor) },
+    async stop(id) { stops.push(id); runState.get(id).status = 'cancelled' },
+    async approvals() { return [] },
+    async answerApproval() { return true },
+    async preauthConsent() { return 'granted' },
+    async revokePreauthConsent() { return { persisted: true } },
+  }
+  let provider = null, removed = 0
+  const voice = { provideLiveControl(p) { provider = p; return () => { removed++; provider = null } } }
+  let settings = { freefall_model: 'my/voice-model', freefall_approval: 'risky' }
+  let installed = true
+  let route, press
+  const ctx = { sdk: { runs, voice }, paths: { dataDir: dir, pluginDir: dir }, log() {}, registerScopedRoutes: (fn) => fn({ post(_p, h) { route = h } }) }
+  const dispose = A.installAssist(ctx, (emit) => { press = emit; emit({ type: 'ready' }); return Object.assign(() => {}, { send: (m) => native.push(m) }) },
+    Date.now, { pollMs: 10, settings: () => { if (settings === 'throw') throw new Error('io'); return settings }, addonInstalled: async () => installed, toolNames: () => ['act_ui', 'jev_ui'] })
+  assert(provider, 'the provider is offered to the engine')
+  const post = (op, body) => route({ user: { userId: 'u' }, body: { ...body, op } }, { json: (r) => r })
+  const progress = [], hangUps = []
+  const sink = { progress: (l) => progress.push(l), hangUp: () => hangUps.push(1) }
+  const task = (over = {}) => ({ userId: 'u', callId: 'call-1', sessionId: CALL_SESSION, task: 'open music and play the third song', grant: 'grant-1', locale: 'zh', ...over })
+
+  // Availability: the add-on missing = unavailable; installed but companion off = companion-off; on = ready.
+  installed = false
+  assert.equal(await provider.availability('u'), 'unavailable')
+  installed = true
+  assert.equal(await provider.availability('u'), 'companion-off', 'no talk lease: the companion is off')
+  await assert.rejects(provider.start(task(), sink), /companion is off/)
+  const { id: lease } = await post('open', { kind: 'talk', locale: 'zh' })
+  assert(lease)
+  assert.equal(await provider.availability('u'), 'ready')
+  assert.equal(await provider.availability('someone-else'), 'companion-off', 'another user has no companion here')
+
+  // Start: the call's grant, no session of ours, the Freefall model, pre-authorization, jev_ui never offered.
+  const r1 = await provider.start(task(), sink)
+  assert.equal(starts.length, 1)
+  const s1 = starts[0]
+  assert.equal(r1.runId, s1.requestId)
+  assert.equal(s1.voiceGrant, 'grant-1')
+  assert.equal(s1.sessionId, undefined, 'never our own session')
+  assert.equal(s1.modelId, 'my/voice-model', 'the voice task model chosen in Freefall')
+  assert.equal(s1.preauthorizeOwnTools, true)
+  assert.deepEqual(s1.toolNames, ['act_ui'])
+  assert.match(s1.prompt, /voice call with live control on/)
+  assert.match(s1.prompt, /Request: open music and play the third song/)
+  await until(() => native.some((m) => m.type === 'task' && m.state === 'starting'), 'bar shows the task')
+  const turn1 = native.find((m) => m.state === 'starting').turn
+  assert.equal(turn1, 1, 'the next turn the bar would count')
+  // Progress goes to the bar and back to the call.
+  const st = runState.get(r1.runId)
+  st.events.push({ seq: ++st.seq, type: 'tool_call', payload: { name: 'ensure_app', args: {} } })
+  await until(() => progress.includes('正在打开应用…'), 'progress to the call')
+  assert(native.some((m) => m.status === '正在打开应用…'))
+
+  // A correction: the old run is stopped (confirmed) before the new one starts.
+  const r2 = await provider.start(task({ task: 'the second song instead', grant: 'grant-2' }), sink)
+  assert.deepEqual(stops, [r1.runId])
+  assert.equal(starts[1].voiceGrant, 'grant-2')
+  assert.notEqual(r2.runId, r1.runId)
+  assert(native.some((m) => m.state === 'steer'), 'the bar hears the change')
+  // stop / callEnded stop only this call's task.
+  assert.equal(await provider.stop('u', 'other-call'), true)
+  assert.deepEqual(stops, [r1.runId], 'another call: nothing stopped')
+  provider.callEnded('u', 'call-1')
+  await until(() => stops.includes(r2.runId), 'hang-up stops the task')
+  await until(() => native.some((m) => m.state === 'stopped'), 'bar says stopped')
+
+  // Unreadable settings fail the task; never another model.
+  settings = 'throw'
+  await assert.rejects(provider.start(task({ grant: 'grant-3' }), sink), /could not be read/)
+  settings = { freefall_model: 42 }
+  await assert.rejects(provider.start(task({ grant: 'grant-3' }), sink), /could not be read/)
+  assert.equal(starts.length, 2)
+  // "Auto" (no model chosen, no catalog match): no modelId, the engine's default applies.
+  settings = { freefall_approval: 'every' }
+  await provider.start(task({ grant: 'grant-4' }), sink)
+  assert.equal(starts[2].modelId, undefined)
+  assert.match(starts[2].prompt, /send one such step per act_ui call/, 'the Freefall level applies (every step)')
+  await assert.rejects(provider.start(task({ sessionId: 'not-a-uuid' }), sink), /Invalid call task/)
+
+  // Disposing withdraws the provider.
+  await dispose()
+  assert.equal(removed, 1)
+  rmSync(dir, { recursive: true, force: true })
+  console.log('PASS live control: availability (add-on, companion), call grant in the call session, Freefall model and level, progress to the call, a correction stops first, hang-up stops this call only, unreadable settings fail, withdrawn on dispose')
 }

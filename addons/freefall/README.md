@@ -9,6 +9,7 @@
 3. 第一次会在 Forsion 里请你同意一次。之后，发送、删除、付款、输入密码、看不清目标的那一步，都先在浮层上问你：只认你自己点的「允许」，出现后 0.6 秒内的点击不算；Forsion 里的卡片只能拒绝。设置里关掉「Freefall 说完就做：允许直接操作」即撤销同意，之后每一步按你的审批设置在 Forsion 里问。
 4. 再说一句就改口，旧任务先停下。说「向下滚动」「向上滚动」直接滚动当前窗口。你自己动鼠标或键盘时任务会停在这一步，浮层上点「继续」或再说一句接着做。说「停止」、连按两下 Esc 或点停止键结束；每个任务最长 10 分钟。
 5. **只指导**：输入条右侧的小开关切换。只在当前窗口标出该点哪里；「点这里」要你自己点，且只发这一次点击。
+6. **语音通话里的实时操控**（需要新版 Forsion）：在会话里打语音通话，通话小窗里打开「实时操控」（桌面助手要先开着，否则开关是灰的）。之后在通话里说要在电脑上做的事，小窗收起，进度显示在顶部的小条上，用 Freefall 空间里选的语音任务模型和审批档位；同意卡和审批卡出在这次通话的会话里。说「不对，换成…」改口，说「停」停下；挂断通话也会停下。开关每通电话都要重新打开。
 
 语音经 Forsion 听写服务转写，用 Freefall 空间里选的「语音识别模型」（留空跟随桌面的语音识别设置；选的模型用不了时直接报错，不换别的模型）。说完就做的任务用设置里的「Freefall 语音任务模型」（留空用目录里的 DS 4.1 Flash 1214，没有就用 Forsion 缺省模型）；只指导时，当前窗口的截图交给 Forsion 的图像识别模型。面板里的「执行…」是一个普通的 Tangu 任务，按常规工具权限问你。关闭父插件前请先停止任务。
 
@@ -25,6 +26,8 @@ Forsion asks for your consent once. After that, the bar asks you first before se
 Say it again to change course: the old task stops first. “Scroll down” and “scroll up” scroll the current window directly. If you use the mouse or keyboard yourself, the task waits at that step; click Continue on the bar or say something new. Say “stop”, press Esc twice or use the stop key to end. A task runs for up to 10 minutes.
 
 **Guide only** (the small switch in the bar) marks where to click in the current window. Click here sends that one click only after your own click.
+
+**Live control in voice calls** (newer Forsion): start a voice call in a chat and turn on Live control in the call window (the companion must be on, otherwise the switch is greyed out). Then ask for things to do on the computer in the call: the call window tucks away and progress shows on the bar at the top, using the voice task model and approval level chosen in the Freefall Space; consent and approval cards show in the call's chat. Say "no, make it …" to change course, "stop" to stop; hanging up stops it too. The switch is off again in every new call.
 
 Speech is transcribed by Forsion dictation with the speech recognition model chosen in the Freefall Space (empty = the desktop speech recognition setting; a chosen model that does not work fails instead of falling back to another). Act tasks use the “Freefall voice task model” setting (empty = DS 4.1 Flash 1214 when the catalog has it, otherwise the Forsion default model). Guide only sends a picture of the current window to Forsion's vision model. Run… in the panel starts a regular Tangu task with its usual permissions. Stop it before disabling the parent.
 
