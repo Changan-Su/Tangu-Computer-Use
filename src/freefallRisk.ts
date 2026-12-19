@@ -144,6 +144,9 @@ function named(target: RiskTarget): 'send' | 'delete' | 'pay' | undefined {
 const PRESSABLE = ['axbutton', 'axmenuitem', 'axcheckbox', 'axradiobutton', 'axpopupbutton', 'axlink', 'axcell', 'axrow', 'button', 'link', 'menuitem'];
 /** A control a click presses (a button, link, menu item, row). */
 export function isPressable(role: string | undefined): boolean { return PRESSABLE.includes(lower(role)); }
+/** A control whose whole face is one press (text or a picture on it is part of it); rows and cells are not. */
+const BUTTON_LIKE = ['axbutton', 'axlink', 'axmenuitem', 'axpopupbutton', 'axmenubutton', 'button', 'link', 'menuitem'];
+export function isButtonLike(role: string | undefined): boolean { return BUTTON_LIKE.includes(lower(role)); }
 
 /** Normalize one key chord: 'cmd+Return' → { mods: ['cmd'], key: 'return' }. */
 function chord(spec: string): { mods: Set<string>; key: string } {

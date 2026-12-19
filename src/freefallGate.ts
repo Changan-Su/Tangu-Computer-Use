@@ -3,7 +3,7 @@
 // Pre-authorization covers the whole screen: any app, only the high-risk steps and unknown targets ask.
 // Inactive (every check answers "no", nothing is recorded) unless a voice run that requested
 // pre-authorization is live, so Computer Use without the add-on behaves exactly as before.
-import { assessCall, assessStep, changesSomething, isPressable, riskSummary, stepChanges, stepSummary, type RiskReason, type RiskStep, type RiskTarget } from './freefallRisk.ts';
+import { assessCall, assessStep, changesSomething, isButtonLike, isPressable, riskSummary, stepChanges, stepSummary, type RiskReason, type RiskStep, type RiskTarget } from './freefallRisk.ts';
 
 interface Rect { x: number; y: number; w: number; h: number }
 interface OutlineNodeView {
@@ -93,7 +93,8 @@ interface Ask {
   window?: { pid?: number; windowId?: number; title: string };
   /** The saved screenshot's window frame on screen and its size: a point is placed on screen the way the native
    * click places it, then on the live tree (window points, or the live capture's pixels). */
-  frame?: { screen: Rect; image: { w: number; h: number } };
+  /** The saved screenshot's frame on screen (points), its size (pixels), and the window's own rect on it (pixels). */
+  frame?: { screen: Rect; image: { w: number; h: number }; root?: Rect };
   /** Managed-browser frame: the page address it was judged on. */
   browser?: { url: string };
   expects: Expect[];
@@ -328,7 +329,7 @@ function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
       expects.push({ point, hit: lite(under) });
       if (under && !holder(under)) {
         // Text or a picture inside a button: the button is pressed, judged by its name and what is written on it.
-        const press = isPressable(under.role) ? undefined : path!.slice(0, -1).reverse().find(n => isPressable(n.role));
+        const press = isPressable(under.role) ? undefined : path!.slice(0, -1).reverse().find(n => isButtonLike(n.role));
         if (press && obs) target = { ...toTarget(press, obs), name: [nameOf(press), nameOf(under)].filter(Boolean).join(' ').slice(0, 200) };
         else node = under;
       } else if (obs && (under || onImage(obs, root, point))) {
@@ -344,7 +345,7 @@ function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
       ...(Number.isFinite(count) && count > 1 ? { count } : {}) });
   }
   return { steps, appKnown: !!obs && (obs.kind === 'browser' || !!obs.target?.bundleId), stateId, screen: tool === 'act_ui', page: false, expects,
-    frame: obs?.kind === 'desktop' && obs.frame && obs.image ? { screen: obs.frame, image: obs.image } : undefined,
+    frame: obs?.kind === 'desktop' && obs.frame && obs.image ? { screen: obs.frame, image: obs.image, ...(root?.rect ? { root: root.rect } : {}) } : undefined,
     window: obs?.kind === 'desktop' && obs.target ? { pid: obs.target.pid, windowId: obs.target.windowId, title: obs.target.windowTitle } : undefined,
     browser: obs?.kind === 'browser' && typeof obs.url === 'string' ? { url: obs.url } : undefined };
 }
@@ -627,10 +628,18 @@ async function recheck(ask: Ask, live: LiveLookup, signal?: AbortSignal): Promis
     // Frames without geometry on either side (hand-made states): the same units.
     if (!a && !b) return p;
     if (!a || !b || !(a.image.w > 0 && a.image.h > 0)) throw new Error(changed);
-    const off = (u: number, v: number) => Math.abs(u - v) > 1;
-    if (off(a.screen.x, b.x) || off(a.screen.y, b.y) || off(a.screen.w, b.w) || off(a.screen.h, b.h)) throw new Error(changed);
-    const rx = Math.min(Math.max(p.x / a.image.w, 0), 1), ry = Math.min(Math.max(p.y / a.image.h, 0), 1);
     const k = fresh.scale && fresh.scale > 0 ? fresh.scale : 1;
+    // The window itself on screen, both times: the screenshot's frame can be wider than the window, and a live read
+    // without a screenshot reports the window's own frame, so compare the window's rect, not the two frames.
+    const sx = a.screen.w > 0 ? a.image.w / a.screen.w : 0, sy = a.screen.h > 0 ? a.image.h / a.screen.h : 0;
+    if (!(sx > 0 && sy > 0)) throw new Error(changed);
+    const ar = a.root, br = root?.rect;
+    const was = ar ? { x: a.screen.x + ar.x / sx, y: a.screen.y + ar.y / sy, w: ar.w / sx, h: ar.h / sy } : a.screen;
+    const is = br ? { x: b.x + br.x / k, y: b.y + br.y / k, w: br.w / k, h: br.h / k } : b;
+    const tol = Math.max(1, 1 / Math.min(sx, sy, k)) + 0.5;
+    const off = (u: number, v: number) => !(Math.abs(u - v) <= tol);
+    if (off(was.x, is.x) || off(was.y, is.y) || off(was.w, is.w) || off(was.h, is.h)) throw new Error(changed);
+    const rx = Math.min(Math.max(p.x / a.image.w, 0), 1), ry = Math.min(Math.max(p.y / a.image.h, 0), 1);
     return { x: (a.screen.x + a.screen.w * rx - b.x) * k, y: (a.screen.y + a.screen.h * ry - b.y) * k };
   };
   for (const x of ask.expects) {

@@ -1621,6 +1621,9 @@ async function reviewRoundChecks() {
   states.set('s1', { kind: 'desktop', target: notes, outline: { root: { ...node('e0', 'AXWindow', 'Groceries', Rc(0, 0, 800, 600)), children: [
     node('e1', 'AXButton', 'Bold', Rc(10, 10)), node('e2', 'AXButton', '发送', Rc(60, 10)), node('e4', 'AXTextArea', 'Body', Rc(10, 80, 400, 300)),
   ] } } })
+  states.set('chatlist', { kind: 'desktop', target: { appName: 'Messages', bundleId: 'com.example.chat', pid: 44, windowId: 8, windowTitle: 'Chats' },
+    outline: { root: { ...node('e0', 'AXWindow', 'Chats', Rc(0, 0, 800, 600)), children: [
+      { ...node('e1', 'AXCell', '', Rc(0, 100, 300, 40)), children: [node('e2', 'AXImage', '', Rc(10, 102, 30, 30))] }] } } })
   // No focus in the frame.
   states.set('nofocus', { kind: 'desktop', target: { ...notes, windowTitle: 'Order' }, outline: { root: { ...node('e0', 'AXWindow', 'Order', Rc(0, 0, 800, 600)) } } })
 
@@ -1659,6 +1662,8 @@ async function reviewRoundChecks() {
   await check('#14 text inside a button is judged with the button', () => {
     G.openVoiceGate('r14', true, { level: 'risky' })
     assert.match(reason('r14', 'act_ui', act('form', { action: 'click', x: 320, y: 310 })) ?? '', /^Pay or place an order/)
+    // Only a button-like parent takes over: an avatar inside an unnamed row of a chat list is not a send button.
+    assert.equal(reason('r14', 'act_ui', act('chatlist', { action: 'click', x: 20, y: 110 })), null, 'a picture inside a row')
     G.closeVoiceGate('r14')
   })
   await check('#5 keys sent with coordinates follow the focus, not the control under the point', () => {
@@ -1696,15 +1701,21 @@ async function reviewRoundChecks() {
     // Resized, the button moved with it: the screen point sent is no longer on it.
     const resized = { kind: 'desktop', target: notes, frame: Rc(100, 100, 600, 450),
       outline: { root: { ...node('e0', 'AXWindow', 'Groceries', Rc(0, 0, 600, 450)), children: [node('e1', 'AXButton', 'Send', Rc(300, 225, 60, 30))] } } }
+    // The screenshot's frame is wider than the window's own frame (here 10 points on each side); the live read, without
+    // a screenshot, reports the window's own frame: the same window, not a changed one.
+    const inset = { kind: 'desktop', target: notes, frame: Rc(90, 90, 420, 320), image: { w: 840, h: 640 },
+      outline: { root: { ...node('e0', 'AXWindow', 'Groceries', Rc(20, 20, 800, 600)), children: [node('e1', 'AXButton', 'Send', Rc(420, 320, 80, 40))] } } }
     const click = act('w', { action: 'click', x: 410, y: 310 })
-    for (const [label, now, ok] of [['same frame', same, true], ['resized', resized, false]]) {
+    for (const [label, before, at, now, ok] of [['same frame', saved, click, same, true], ['resized', saved, click, resized, false],
+      ['screenshot frame around the window', inset, act('w', { action: 'click', x: 430, y: 330 }), same, true],
+      ['inset, moved', inset, act('w', { action: 'click', x: 430, y: 330 }), { ...same, frame: Rc(140, 100, 400, 300) }, false]]) {
       G.openVoiceGate('r11', true, { level: 'risky' })
-      const text = G.confirmReason('act_ui', click, () => saved, { runId: 'r11' })
+      const text = G.confirmReason('act_ui', at, () => before, { runId: 'r11' })
       assert.match(text ?? '', /^Send/)
       G.bindCard('r11', 'card-11', text)
       G.markAnswered('r11', 'card-11', true)
-      const run = G.beginCall('act_ui', click, () => saved, async () => now, { runId: 'r11', userConfirmedCall: true })
-      if (ok) G.finishCall(await run, true)
+      const run = G.beginCall('act_ui', at, () => before, async () => now, { runId: 'r11', userConfirmedCall: true })
+      if (ok) G.finishCall(await run.catch((e) => { throw new Error(label + ': ' + e.message) }), true)
       else await assert.rejects(run, /window changed/, label)
       G.closeVoiceGate('r11')
     }
