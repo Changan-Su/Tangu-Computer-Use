@@ -942,17 +942,10 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       }
       if (disposed || item.closing || !companionOf(task.userId)) throw Error('The Freefall companion is off');
       if (seq !== item.voiceSeq || (callStopped.get(task.callId) ?? -1) > op) throw Error('Replaced or stopped before it started');
-      // The voice task model chosen in Freefall (read after the old task stopped: a correction always stops it).
-      // Unreadable or malformed settings fail the task: never another model in its place.
-      let chosen: unknown;
-      try {
-        const all = options.settings?.();
-        if (!all || typeof all !== 'object') throw Error('shape');
-        chosen = (all as Record<string, unknown>).freefall_model;
-      } catch { throw Error('Freefall settings could not be read'); }
-      if (chosen !== undefined && (typeof chosen !== 'string' || chosen.trim().length > 256)) throw Error('Freefall settings could not be read');
+      // No model of ours: a call task runs on the call's own chat model (the engine fills it in from the grant).
+      // The Freefall voice model is for the quick spoken path; tasks handed over from a call are often longer.
       // The bar only takes a turn at or after its own: the next one it would count.
-      const v = begin(item, text.slice(0, 4000), (item.turn ?? 0) + 1, undefined, pickVoiceModel(chosen, item.catalog), false, undefined,
+      const v = begin(item, text.slice(0, 4000), (item.turn ?? 0) + 1, undefined, undefined, false, undefined,
         { callId: task.callId, grant: task.grant, sink, sessionId: task.sessionId });
       await v.started;
       return { runId: v.runId };

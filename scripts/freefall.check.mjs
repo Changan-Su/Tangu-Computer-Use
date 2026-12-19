@@ -2665,14 +2665,14 @@ async function liveControlChecks() {
   assert.equal(await provider.availability('u'), 'ready')
   assert.equal(await provider.availability('someone-else'), 'companion-off', 'another user has no companion here')
 
-  // Start: the call's grant, no session of ours, the Freefall model, pre-authorization, jev_ui never offered.
+  // Start: the call's grant, no session of ours, no model of ours (the call's chat model), pre-authorization, jev_ui never offered.
   const r1 = await provider.start(task(), sink)
   assert.equal(starts.length, 1)
   const s1 = starts[0]
   assert.equal(r1.runId, s1.requestId)
   assert.equal(s1.voiceGrant, 'grant-1')
   assert.equal(s1.sessionId, undefined, 'never our own session')
-  assert.equal(s1.modelId, 'my/voice-model', 'the voice task model chosen in Freefall')
+  assert.equal(s1.modelId, undefined, "no model of ours: the call's chat model, not the Freefall voice model")
   assert.equal(s1.preauthorizeOwnTools, true)
   assert.deepEqual(s1.toolNames, ['act_ui'])
   assert.match(s1.prompt, /voice call with live control on/)
@@ -2699,13 +2699,8 @@ async function liveControlChecks() {
   await until(() => stops.includes(r2.runId), 'hang-up stops the task')
   await until(() => native.some((m) => m.state === 'stopped'), 'bar says stopped')
 
-  // Unreadable settings fail the task; never another model.
-  settings = 'throw'
-  await assert.rejects(provider.start(task({ grant: 'grant-3' }), sink), /could not be read/)
-  settings = { freefall_model: 42 }
-  await assert.rejects(provider.start(task({ grant: 'grant-3' }), sink), /could not be read/)
+  // The Freefall level applies (the model never comes from Freefall).
   assert.equal(starts.length, 2)
-  // "Auto" (no model chosen, no catalog match): no modelId, the engine's default applies.
   settings = { freefall_approval: 'every' }
   await provider.start(task({ grant: 'grant-4' }), sink)
   assert.equal(starts[2].modelId, undefined)
@@ -2728,9 +2723,6 @@ async function liveControlChecks() {
   await assert.rejects(pending, /stopped before it started|did not stop/)
   assert.equal(starts.length, before + 1, 'a stopped call starts nothing')
   runs.stop = slowStop
-  // Settings with an oversized model id are malformed, never "auto".
-  settings = { freefall_model: 'x'.repeat(300) }
-  await assert.rejects(provider.start(task({ grant: 'grant-9' }), sink), /could not be read/)
   // Approval asks go back to the call without the card's details.
   assert(!progress.some((l) => /「|Groceries|Notes/.test(l)), 'no card details in progress')
   // A lost helper is not ready.
@@ -2741,5 +2733,5 @@ async function liveControlChecks() {
   await dispose()
   assert.equal(removed, 1)
   rmSync(dir, { recursive: true, force: true })
-  console.log('PASS live control: availability (add-on, companion), call grant in the call session, Freefall model and level, progress to the call, a correction stops first, hang-up stops this call only, unreadable settings fail, withdrawn on dispose')
+  console.log('PASS live control: availability (add-on, companion), call grant in the call session, the call chat model (not the Freefall model), Freefall level, progress to the call, a correction stops first, hang-up stops this call only, withdrawn on dispose')
 }
