@@ -299,8 +299,9 @@ export function guardAssistTools(provider: ToolProvider, lookup: ObservationLook
   }; }) };
 }
 
-/** Set once a Freefall page of this launch reads or saves its settings here: the host has Freefall's own Space, so
- * the settings page stops offering a second place to change freefall_model / freefall_approval. Memory only. */
+/** Set once a Freefall page whose Space the host lists reads or saves its settings here (after the request passed),
+ * so the settings page stops offering a second place to change freefall_model / freefall_approval; cleared when the
+ * base reports the add-on gone. Memory only. */
 let spaceSeen = false;
 export const freefallSpaceSeen = () => spaceSeen;
 
@@ -880,20 +881,28 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       if (!user || disposed) return fail('unavailable');
       try {
         // The Freefall page's two settings. No lease: reading or saving them starts nothing. Only these two keys.
+        // The base reports that the add-on's page is gone (add-on stopped): the settings list offers both again.
+        if (op === 'settings-gone') { spaceSeen = false; return res.json({ ok: true }); }
         if (op === 'settings-get' || op === 'settings-set') {
           const installed = await (options.addonInstalled ?? (() => freefallInstalled(ctx.paths.pluginDir, ctx.paths.dataDir)))().catch(() => false);
           if (!installed || disposed) return fail('unavailable');
-          spaceSeen = true;
           if (op === 'settings-set') {
             const { key, value } = req.body;
             const valid = key === 'freefall_model' ? typeof value === 'string' && value.trim().length <= 256
               : key === 'freefall_approval' && ['every', 'risky', 'none'].includes(value);
             if (!valid || !options.writeSettings) return fail('invalid');
             await options.writeSettings({ [key]: typeof value === 'string' ? value.trim() : value });
+            // Leaving "never ask" withdraws the all level right away, not at the next task (which may never see the
+            // level in between). Same rules as at task start: level-only once read as granted-all, else nothing.
+            if (key === 'freefall_approval' && value !== 'none' && probePreauth(runs)) {
+              if ((await readConsent(user)) === 'granted-all') await revokeAll(user);
+            }
           }
           let values: Record<string, unknown>;
           try { values = options.settings?.() ?? {}; } catch { return fail('unreadable'); }
           if (!values || typeof values !== 'object') return fail('unreadable');
+          // Only a page the host lists as Freefall's own Space takes the two rows off the settings list.
+          if (req.body.listed === true) spaceSeen = true;
           const model = values.freefall_model;
           // Unreadable or unknown = not known (null): never shown as the default.
           return res.json({ model: model === undefined ? '' : typeof model === 'string' ? model : null,

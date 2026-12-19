@@ -1989,10 +1989,14 @@ async function spaceChecks() {
     assert.equal(keys(managed).length, keys(S.SETTINGS.fields).length - 2)
 
     const A = await import(pathToFileURL(join(dir, 'assist.mjs')))
-    let route, installed = true, unreadable = false
+    let route, installed = true, unreadable = false, consent = 'granted-all', revokeOk = true
+    const revokes = []
     const store = { freefall_model: 'my-model', freefall_approval: 'none', freefall_preauth: false, jev_api_key: 'k' }
     const writes = []
-    const dispose = A.installAssist({ sdk: { runs: { async start() { return {} }, async status() { return {} }, async stop() {} } }, paths: { dataDir: dir, pluginDir: dir }, log() {},
+    const runs = { async start() { return {} }, async status() { return {} }, async stop() {},
+      async preauthConsent() { return consent }, async approvals() { return [] }, async answerApproval() {},
+      async revokePreauthConsent(_u, opts) { revokes.push(opts ?? null); if (!revokeOk) throw new Error('io'); if (opts?.level === 'all') consent = 'granted'; return { persisted: true } } }
+    const dispose = A.installAssist({ sdk: { runs }, paths: { dataDir: dir, pluginDir: dir }, log() {},
       registerScopedRoutes: (fn) => fn({ post(_p, handler) { route = handler } }) }, undefined, Date.now, {
       addonInstalled: async () => installed,
       settings: () => { if (unreadable) throw new Error('locked'); return { ...store } },
@@ -2002,14 +2006,38 @@ async function spaceChecks() {
     assert.equal(A.freefallSpaceSeen(), false)
     assert.deepEqual(await post('settings-get'), { model: 'my-model', approval: 'none' }, 'values the person set are read as they are')
     assert.equal(writes.length, 0, 'reading writes nothing')
+    assert.equal(A.freefallSpaceSeen(), false, 'a page whose Space the host has not listed does not take the rows away')
+    assert.equal((await post('settings-set', { key: 'freefall_approval', value: 'all', listed: true })).error, 'invalid')
+    assert.equal(A.freefallSpaceSeen(), false, 'a refused write does not take the rows away')
+    unreadable = true
+    assert.equal((await post('settings-get', { listed: true })).error, 'unreadable')
+    assert.equal(A.freefallSpaceSeen(), false, 'a failed read does not take the rows away')
+    unreadable = false
+    await post('settings-get', { listed: true })
     assert.equal(A.freefallSpaceSeen(), true)
+    await post('settings-gone')
+    assert.equal(A.freefallSpaceSeen(), false, 'the add-on gone: both rows come back in the same launch')
+    await post('settings-get', { listed: true })
     for (const [key, value] of [['freefall_preauth', true], ['jev_api_key', 'x'], ['freefall_approval', 'all'], ['freefall_model', 'x'.repeat(257)], ['freefall_model', 3]]) {
       assert.equal((await post('settings-set', { key, value })).error, 'invalid', 'only the two keys: ' + key)
     }
     assert.equal(writes.length, 0)
+    assert.equal(revokes.length, 0)
+    // Leaving "never ask" withdraws the all level when the setting is written (no task needs to see the level in between).
     assert.deepEqual(await post('settings-set', { key: 'freefall_approval', value: 'every' }), { model: 'my-model', approval: 'every' })
+    assert.deepEqual(revokes, [{ level: 'all' }], 'leaving never ask withdraws the all level at once, level only')
     assert.deepEqual(await post('settings-set', { key: 'freefall_model', value: ' ' }), { model: '', approval: 'every' })
     assert.deepEqual(writes, [{ freefall_approval: 'every' }, { freefall_model: '' }])
+    // Ordinary consent only (never read as granted-all): nothing is sent; a withdrawal that fails leaves the all level untrusted.
+    await post('settings-set', { key: 'freefall_approval', value: 'risky' })
+    assert.equal(revokes.length, 1, 'no granted-all on record: no withdrawal')
+    consent = 'granted-all'; revokeOk = false
+    await post('settings-set', { key: 'freefall_approval', value: 'none' })
+    assert.equal(revokes.length, 1, 'choosing never ask withdraws nothing')
+    await post('settings-set', { key: 'freefall_approval', value: 'every' })
+    assert.deepEqual(revokes.at(-1), { level: 'all' })
+    revokeOk = true
+    store.freefall_approval = 'every'
     assert.equal(store.freefall_preauth, false)
     unreadable = true
     assert.equal((await post('settings-get')).error, 'unreadable', 'unreadable is not known, never the default')
