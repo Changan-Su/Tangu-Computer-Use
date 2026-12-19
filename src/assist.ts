@@ -34,11 +34,16 @@ export function parseFront(ev: Record<string, unknown>): Front | undefined {
   return { name: String(ev.app || '').slice(0, 100), bundle, pid: pid as number, title: String(ev.title || '').slice(0, 200) };
 }
 
-/** Forsion for the helper's 「去 Forsion 允许」: Electron's main process when this runs in it, and the app bundle this
- * runs from (the outermost .app of the executable). Never a guess from the process tree. */
-export function hostApp(proc: { pid: number; execPath: string; versions: Record<string, string | undefined>; type?: string } = process as any): Record<string, string> {
+/** Forsion for the helper's 「去 Forsion 允许」: Electron's main process when this runs in it; else, in the engine
+ * Forsion's desktop started (it names itself in TANGU_HOST_CLIENT, as `desktop/<version>`), its parent, which is that
+ * Forsion (in development the engine runs on plain Node, with no bundle to name); and the app bundle this runs from
+ * (the outermost .app of the executable). Never a guess from the process tree: without the host's own word, nothing. */
+export function hostApp(proc: { pid: number; ppid?: number; execPath: string; versions: Record<string, string | undefined>; type?: string;
+  env?: Record<string, string | undefined> } = process as any): Record<string, string> {
   const out: Record<string, string> = {};
-  if (proc.versions.electron && (proc.type === 'browser' || proc.type === undefined)) out.FORSION_HOST_PID = String(proc.pid);
+  if (proc.versions.electron && proc.type === 'browser') out.FORSION_HOST_PID = String(proc.pid);
+  else if (/^desktop\//.test(proc.env?.TANGU_HOST_CLIENT ?? '') && Number.isSafeInteger(proc.ppid) && proc.ppid! > 1) out.FORSION_HOST_PID = String(proc.ppid);
+  else if (proc.versions.electron && proc.type === undefined) out.FORSION_HOST_PID = String(proc.pid);
   const bundle = /^(.*?\.app)(?:\/|$)/.exec(proc.execPath ?? '')?.[1];
   if (bundle) out.FORSION_HOST_APP = bundle;
   return out;

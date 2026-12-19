@@ -148,7 +148,10 @@ precondition(ownerApp(hostPid: nil, hostBundle: nil, isApp: { _ in true }, runni
     && ownerApp(hostPid: 30, hostBundle: "/tmp/y/Other.app", isApp: { _ in false }, running: apps) == nil, "not found: nothing, never the terminal")
 // Not found or not brought forward: the bar says to switch to Forsion.
 companion.receive(["type": "consent", "turn": companion.turn, "id": "c-9"])
+let consentShownAt = companion.confirmShownAt
+companion.confirmShownAt -= 1
 companion.ownerNotOpened()
+precondition(companion.confirmShownAt == consentShownAt - 1, "redrawing the same card keeps its 600 ms guard where it was: a press right after still counts")
 precondition(companion.barState == "consent" && ["请切到 Forsion 窗口点「允许」。", "Switch to the Forsion window and click Allow."].contains(companion.consentHint.stringValue), "going to Forsion failed: said on the bar")
 companion.receive(["type": "consent", "turn": companion.turn, "id": "c-10"])
 precondition(!companion.ownerMissing && companion.consentId == "c-10", "a new card: its own id, the usual hint")

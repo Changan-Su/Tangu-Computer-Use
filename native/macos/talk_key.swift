@@ -16,6 +16,25 @@ private func publish(_ data: Message) {
     line.append(10)
     FileHandle.standardOutput.write(line)
 }
+/// Diagnostic trace, off unless asked for: FREEFALL_TRACE=<file>, or the marker file ~/Library/Logs/Freefall/trace
+/// (the host passes the helper no environment of its own) → ~/Library/Logs/Freefall/talk-key.log. Kept as an instrument.
+private let tracePath: String? = {
+    if let path = ProcessInfo.processInfo.environment["FREEFALL_TRACE"], !path.isEmpty { return path }
+    let dir = NSHomeDirectory() + "/Library/Logs/Freefall"
+    return FileManager.default.fileExists(atPath: dir + "/trace") ? dir + "/talk-key.log" : nil
+}()
+func trace(_ line: @autoclosure () -> String) {
+    guard let tracePath else { return }
+    let data = Data((String(format: "%.3f ", ProcessInfo.processInfo.systemUptime) + line() + "\n").utf8)
+    if let file = FileHandle(forWritingAtPath: tracePath) { file.seekToEndOfFile(); file.write(data); try? file.close() }
+    else { FileManager.default.createFile(atPath: tracePath, contents: data) }
+}
+func describe(_ event: NSEvent?) -> String {
+    guard let event else { return "nil" }
+    guard let cg = event.cgEvent else { return "type=\(event.type.rawValue) no-cg" }
+    return "type=\(event.type.rawValue) state=\(cg.getIntegerValueField(.eventSourceStateID)) user=\(String(cg.getIntegerValueField(.eventSourceUserData), radix: 16))"
+        + " pid=\(cg.getIntegerValueField(.eventSourceUnixProcessID)) ts=\(event.timestamp) human=\(isHumanInput(event))"
+}
 
 private final class Overlay: NSPanel {
     override var canBecomeKey: Bool { !ignoresMouseEvents }
@@ -39,6 +58,7 @@ private final class Overlay: NSPanel {
         if let cg = event.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == 0x5443554B { return }
         // A button acts on release; the 600 ms guard is measured from the press.
         if event.type == .leftMouseDown || event.type == .keyDown { companion.pressAt = isHumanInput(event) ? event.timestamp : -.infinity }
+        if tracePath != nil && (event.type == .leftMouseDown || event.type == .leftMouseUp) { companion.tracePress(self, event) }
         super.sendEvent(event)
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -292,6 +312,23 @@ private final class Companion: NSObject, NSTextFieldDelegate {
 
     override init() {
         super.init()
+        if tracePath != nil {
+            // A press that never reaches these windows: who owns the window under it while the bar shows.
+            NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let self, self.bar.isVisible else { return }
+                let at = NSEvent.mouseLocation
+                let top = (NSScreen.screens.first?.frame.height ?? 0) - at.y
+                let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [Message] ?? []
+                let under = rows.first { row in
+                    guard let rect = row[kCGWindowBounds as String] as? [String: Any],
+                          let bounds = CGRect(dictionaryRepresentation: rect as CFDictionary) else { return false }
+                    return bounds.contains(CGPoint(x: at.x, y: top))
+                }
+                trace("global \(describe(event)) at=\(at) bar=\(self.bar.frame) state=\(self.barState) under=\(under?[kCGWindowOwnerName as String] ?? "-")"
+                      + " pid=\(under?[kCGWindowOwnerPID as String] ?? "-") layer=\(under?[kCGWindowLayer as String] ?? "-")")
+            }
+            trace("start pid=\(getpid())")
+        }
         let card = NSVisualEffectView(frame: NSRect(origin: .zero, size: hud.frame.size))
         card.material = .popover
         card.state = .active
@@ -1190,9 +1227,10 @@ extension Companion {
         statusLabel.stringValue = t("Forsion 在等你决定，这期间不会动", "Forsion is waiting and will not act meanwhile")
         layoutBar()
     }
-    func presentConsent() {
+    /// fresh: the card has just appeared (its 600 ms guard starts now). Redrawing the card already on screen keeps it.
+    func presentConsent(fresh: Bool = true) {
+        if fresh || barState != "consent" { confirmShownAt = clock }
         barState = "consent"
-        confirmShownAt = clock
         barHideAt = .infinity
         // Only Forsion's own card can record the consent; this bar explains it, brings Forsion forward and can decline.
         consentText.stringValue = consentAll
@@ -1204,6 +1242,10 @@ extension Companion {
             : t("在 Forsion 里点「允许」就开始。", "Allow it in Forsion to begin.")
         statusLabel.stringValue = ""
         layoutBar()
+        if tracePath != nil {
+            trace("consent shown at=\(confirmShownAt) bar=\(bar.frame) primary=\(bar.convertToScreen(primary.convert(primary.bounds, to: nil)))"
+                  + " secondary=\(bar.convertToScreen(secondary.convert(secondary.bounds, to: nil))) level=\(bar.level.rawValue)")
+        }
     }
     func showAsk(_ msg: Message) {
         if msg["type"] as? String == "consent" {
@@ -1299,7 +1341,20 @@ extension Companion {
         workStatus = t("想一下…", "Thinking…")
         presentWork()
     }
+    func tracePress(_ window: NSWindow, _ event: NSEvent) {
+        let name = window === bar ? "bar" : window === hud ? "hud" : window === marker ? "marker" : "other"
+        let hit = window.contentView?.hitTest(event.locationInWindow)
+        let hitName = hit === primary ? "primary" : hit === secondary ? "secondary" : hit.map { String(describing: type(of: $0)) } ?? "nil"
+        trace("send \(name) \(describe(event)) hit=\(hitName) state=\(barState) pressAt=\(pressAt) shownAt=\(confirmShownAt) clock=\(clock)"
+              + " key=\(window.isKeyWindow) active=\(NSApp.isActive)")
+    }
+    func traceTap(_ name: String) {
+        let input = NSApp.currentEvent
+        trace("\(name) state=\(barState) cur=\(describe(input)) pressAt=\(pressAt) shownAt=\(confirmShownAt) clock=\(clock)"
+              + " counts=\(countsAsPress(human: isHumanInput(input), pressAt: pressAt, shownAt: confirmShownAt))")
+    }
     @objc func primaryTap() {
+        if tracePath != nil { traceTap("primaryTap") }
         switch barState {
         case "input": submitBar()
         case "working", "steer": stopAll()
@@ -1310,6 +1365,7 @@ extension Companion {
         }
     }
     @objc func secondaryTap() {
+        if tracePath != nil { traceTap("secondaryTap") }
         if barState == "confirm" { answer(false) } else if barState == "consent" { consentAnswer(false) } else if barState == "held" { stopAll() }
     }
     // Approve / deny only by a person's click, pressed no sooner than 600 ms after it appeared.
@@ -1344,8 +1400,9 @@ extension Companion {
     /// Forsion could not be brought forward: the bar says so instead of doing nothing.
     func ownerNotOpened() {
         guard barState == "consent" else { return }
+        trace("owner not opened")
         ownerMissing = true
-        presentConsent()
+        presentConsent(fresh: false)
     }
     #if FREEFALL_TEST
     func openOwner() { ownerOpened += 1 }
@@ -1356,14 +1413,20 @@ extension Companion {
         let running = NSWorkspace.shared.runningApplications.map { (pid: $0.processIdentifier, bundle: $0.bundleURL?.path ?? "", regular: $0.activationPolicy == .regular) }
         guard let pid = ownerApp(hostPid: env["FORSION_HOST_PID"].flatMap { Int32($0) }, hostBundle: env["FORSION_HOST_APP"],
                                  isApp: { NSRunningApplication(processIdentifier: $0)?.activationPolicy == .regular }, running: running),
-              let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL else { return ownerNotOpened() }
+              let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL else {
+            trace("owner not found host=\(env["FORSION_HOST_PID"] ?? "-") bundle=\(env["FORSION_HOST_APP"] ?? "-")")
+            return ownerNotOpened()
+        }
+        trace("owner open pid=\(pid) url=\(url.path)")
         // Opening a running app brings it forward (as the Dock does); a background helper cannot just activate it.
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
             // Judged by Forsion actually being in front shortly after, not only by the call's answer.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                if error != nil || NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { self?.ownerNotOpened() }
+                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                trace("owner opened error=\(error.map { String(describing: $0) } ?? "-") front=\(front ?? 0) want=\(pid)")
+                if error != nil || front != pid { self?.ownerNotOpened() }
             }
         }
     }

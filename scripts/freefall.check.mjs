@@ -1747,7 +1747,14 @@ async function reviewRoundChecks() {
       { FORSION_HOST_PID: '77', FORSION_HOST_APP: '/Applications/Forsion.app' })
     assert.deepEqual(A.hostApp({ pid: 78, execPath: '/x/Forsion.app/Contents/Frameworks/Forsion Helper.app/Contents/MacOS/Forsion Helper', versions: { electron: '39.0.0' }, type: 'utility' }),
       { FORSION_HOST_APP: '/x/Forsion.app' }, 'a utility process: only the bundle')
-    assert.deepEqual(A.hostApp({ pid: 79, execPath: '/usr/local/bin/node', versions: { node: '22' } }), {}, 'plain Node: nothing (the bar says to switch to Forsion)')
+    assert.deepEqual(A.hostApp({ pid: 79, ppid: 60, execPath: '/usr/local/bin/node', versions: { node: '22' }, env: {} }), {}, 'plain Node: nothing (the bar says to switch to Forsion)')
+    assert.deepEqual(A.hostApp({ pid: 79, ppid: 60, execPath: '/usr/local/bin/node', versions: { node: '22' }, env: { TANGU_HOST_CLIENT: 'tangu-cli/1' } }), {}, 'another host: nothing')
+    // The engine Forsion's desktop starts names that host in TANGU_HOST_CLIENT; Forsion is then its parent. In development
+    // that engine runs on plain Node, so without this the bar could never bring Forsion forward.
+    assert.deepEqual(A.hostApp({ pid: 80, ppid: 61, execPath: '/opt/homebrew/bin/node', versions: { node: '22' }, env: { TANGU_HOST_CLIENT: 'desktop/2.15.2' } }),
+      { FORSION_HOST_PID: '61' }, 'an engine of Forsion desktop on plain Node (development): its parent')
+    assert.deepEqual(A.hostApp({ pid: 81, ppid: 62, execPath: '/Applications/Forsion.app/Contents/MacOS/Forsion', versions: { electron: '39.0.0' }, env: { TANGU_HOST_CLIENT: 'desktop/2.15.2' } }),
+      { FORSION_HOST_PID: '62', FORSION_HOST_APP: '/Applications/Forsion.app' }, 'packaged: Forsion itself, and its bundle')
   })
 
   // Through the assist: what is requested and withdrawn, and which card a decline on the bar answers.
