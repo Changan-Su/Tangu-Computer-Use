@@ -2056,7 +2056,7 @@ async function spaceChecks() {
   const recipe = JSON.parse(readFileSync('addons/freefall/spaces/freefall/space.json', 'utf8'))
   assert.equal(recipe.layout.main[0].type, 'plugin:' + addon.id + ':page')
   assert.deepEqual(recipe.requires.views, ['plugin:' + addon.id + ':page'])
-  assert.equal(recipe.icon, 'mic')
+  assert.equal(recipe.icon, 'audio-lines')
   assert(readFileSync('scripts/pack-freefall.py', 'utf8').includes('spaces/freefall/space.json'), 'the recipe ships in the add-on zip')
   assert(!JSON.parse(readFileSync('package.json', 'utf8')).files.some((f) => /spaces/.test(f)), 'the parent package carries no Space')
   assert(!/被操控的窗口|Controlled window|最前面|app in front/.test(addon.description + addon.descriptionEn))
