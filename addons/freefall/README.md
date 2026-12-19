@@ -4,7 +4,7 @@
 
 需要本机桌面版、已开启「插件拓展」和电脑操作 0.10.0 或以上版本。退出应用，把拓展 ZIP 解压到 `~/.forsion/plugins/computer-use-freefall/`（开发版用 `~/.forsion-dev/plugins/`），与父插件同级。在设置 → 插件 → 电脑操作 → 拓展启用 Freefall，关闭「只跑原版」。
 
-1. macOS 14+：按钮不在设置里。打开命令面板，搜「Freefall」，选「打开 Freefall 语音操控」；在打开的「被操控的窗口」顶部点「启用桌面助手」，确认框里点「启用」。保留这个标签页，切到要操作的应用。第一次使用要允许麦克风、辅助功能和屏幕录制。
+1. macOS 14+：左栏点「Freefall」空间（或在命令面板搜「Freefall」，选「打开 Freefall 语音操控」），打开「桌面助手」开关，确认框里点「启用」。之后切到别的空间也一直开着，关掉开关或退出 Forsion 才停；下次启动要再打开一次。语音任务用的模型和审批档位也在这一页改。第一次使用要允许麦克风、辅助功能和屏幕录制。Forsion 版本较旧、没有这个空间时，照旧在「被操控的窗口」顶部点「启用桌面助手」，并保留那个标签页。
 2. **说完就做**（缺省）：按住 ⌃⌥空格说一句，松开就开始；或轻按 ⌃⌥空格，在屏幕顶部的输入条里打字，回车开始。Forsion 从你按下时（打字时是回车那一刻）最前面的那个应用开始，需要时也会在屏幕上别的应用里点击和输入，进度显示在顶部的小条上。
 3. 第一次会在 Forsion 里请你同意一次。之后，发送、删除、付款、输入密码、看不清目标的那一步，都先在浮层上问你：只认你自己点的「允许」，出现后 0.6 秒内的点击不算；Forsion 里的卡片只能拒绝。设置里关掉「Freefall 说完就做：允许直接操作」即撤销同意，之后每一步按你的审批设置在 Forsion 里问。
 4. 再说一句就改口，旧任务先停下。说「向下滚动」「向上滚动」直接滚动当前窗口。你自己动鼠标或键盘时任务会停在这一步，浮层上点「继续」或再说一句接着做。说「停止」、连按两下 Esc 或点停止键结束；每个任务最长 10 分钟。
@@ -16,7 +16,7 @@
 
 Requires local Forsion Desktop with Plugin add-ons enabled and Computer Use 0.10.0 or newer. Quit and extract the separate ZIP to `~/.forsion/plugins/computer-use-freefall/` (dev uses `~/.forsion-dev/plugins/`). Enable under Settings → Plugins → Computer Use → Add-ons, with Original only off.
 
-On macOS 14+ (the button is not in Settings): open the command palette, search “Freefall” and choose Open Freefall Voice Control. At the top of the Controlled window it opens, choose Enable companion, then Enable. Leave the tab open and switch to the app you want to use. The first time, allow microphone, Accessibility and Screen Recording.
+On macOS 14+, open the Freefall Space in the sidebar (or search “Freefall” in the command palette and choose Open Freefall Voice Control), turn on Desktop companion, then choose Enable. It stays on when you switch Spaces and stops when you turn it off or quit Forsion; turn it on again after the next launch. The model for voice tasks and the approval level are set on the same page. The first time, allow microphone, Accessibility and Screen Recording. On older Forsion versions without this Space, choose Enable companion at the top of the Controlled window and leave that tab open.
 
 **Act** (default): hold ⌃⌥Space, say what to do and release. Or tap ⌃⌥Space, type in the bar at the top of the screen and press Return. Forsion starts in the app that was in front when you pressed the key (for typing, when you pressed Return) and, when needed, clicks and types in other apps on the screen too. Progress shows in the small bar at the top.
 

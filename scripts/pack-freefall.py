@@ -14,7 +14,7 @@ out = Path(sys.argv[1]) if len(sys.argv) > 1 else root / 'dist'
 out.mkdir(parents=True, exist_ok=True)
 target = out / (manifest['id'] + '-' + manifest['version'] + '.zip')
 with ZipFile(target, 'w') as archive:
-    for name in ('manifest.json', 'main.js', 'README.md', 'LICENSE.freefall'):
+    for name in ('manifest.json', 'main.js', 'README.md', 'LICENSE.freefall', 'spaces/freefall/space.json'):
         entry = ZipInfo(name)
         entry.create_system = 3
         entry.external_attr = 0o100644 << 16

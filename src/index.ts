@@ -12,7 +12,7 @@ import { cliMain } from './setup.ts';
 import { liveObservation, savedObservation, shutdownComputerUseSession } from './vendor/bridge.ts';
 import { stopJevRuns } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
-import { freefallInstalledSync, guardAssistTools, installAssist } from './assist.ts';
+import { freefallInstalledSync, freefallSpaceSeen, guardAssistTools, installAssist } from './assist.ts';
 import { registerOverlayRoutes } from './overlayRoutes.ts';
 import { currentOverlayFill } from './overlayState.ts';
 
@@ -39,7 +39,7 @@ const plugin: TanguPlugin = {
       descriptionEn: 'Let the agent observe and control desktop apps (macOS / Windows / Linux): see the screen, click, type, scroll. macOS requires Accessibility + Screen Recording on first use.',
       defaultEnabled: false,
       scopes: ['global'],
-      settings: settingsSchema(() => freefallInstalledSync(ctx.paths.pluginDir, ctx.paths.dataDir)),
+      settings: settingsSchema(() => freefallInstalledSync(ctx.paths.pluginDir, ctx.paths.dataDir), freefallSpaceSeen),
       toolProvider: provider,
       promptSection: ({ execMode }) =>
         execMode === 'host'
@@ -75,6 +75,7 @@ const plugin: TanguPlugin = {
     disposeAssist = installAssist(ctx, undefined, Date.now, {
       toolNames: () => provider.tools().map(tool => tool.name),
       settings: () => ctx.sdk.pluginStore.getScopeSettings(PLUGIN_ID, 'global'),
+      writeSettings: patch => ctx.sdk.pluginStore.setScopeSettings(PLUGIN_ID, 'global', patch),
       accent: currentOverlayFill,
     });
 

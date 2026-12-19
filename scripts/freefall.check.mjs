@@ -187,6 +187,7 @@ try {
   await approvalLevelChecks()
   await reviewRoundChecks()
   await addonSpeechChecks()
+  await spaceChecks()
 } finally {
   rmSync(temp, { recursive: true, force: true })
 }
@@ -298,6 +299,16 @@ async function voiceChecks() {
   await until(() => starts.length === 2, 'rephrase start')
   assert.deepEqual(order.slice(-4), ['start', 'stop', 'stopped', 'start'])
   assert(native.some((m) => m.state === 'steer'))
+  // Recent tasks for the Freefall page: copies of what the bar is told (start, confirmed stop), polled with the
+  // lease, memory only. The bar's own messages are unchanged.
+  await until(() => native.filter((m) => m.state === 'starting').length >= 2, 'second start told')
+  const recent = (await post('poll', talk)).tasks
+  assert.deepEqual(recent.map((t) => [t.turn, t.state, t.text]), [[1, 'running', 'add milk'], [1, 'stopped', 'add milk'], [2, 'running', 'add oat milk instead']])
+  assert.equal(recent[1].steps, 1)
+  assert(recent[1].endedAt >= recent[1].startedAt)
+  assert.equal((await post('poll', talk)).tasks, undefined, 'each record is handed over once')
+  assert(!native.some((m) => 'steps' in m || 'startedAt' in m), 'the bar gets no task-list fields')
+  assert(!existsSync(join(dir, 'freefall-tasks.json')) && !readFileSync(join(dir, 'freefall-session.json'), 'utf8').includes('add milk'), 'nothing of the list on disk')
   assert.equal(starts[1].sessionId, first.sessionId)
   assert.notEqual(starts[1].requestId, first.requestId)
   stopFails = true
@@ -1875,6 +1886,282 @@ async function reviewRoundChecks() {
   rmSync(dir, { recursive: true, force: true })
   if (failures.length) throw new Error(`review round: ${failures.length} failed\n  ` + failures.join('\n  '))
   console.log('PASS review round: points with nothing to judge, trimmed refs, app / browser launches at every, double clicks, button text, keys follow the focus, Return at unknown focus, fresh secure-input samples, re-check through the saved window frame, level re-read when a call runs, consent requested whatever it reads, level revoke only after granted-all, unsaved revoke distrusted, off tightens first, decline by card id, host app named')
+}
+
+// Freefall's own Space (hosts that list an add-on's Space and offer the chat model picker), against a small DOM:
+// the base's real serveAssist and the add-on's real main.js, a stub engine route. The companion lives as long as the
+// add-on runs (switching away from the page keeps it; the switch or disabling the add-on stops it); the model and the
+// approval level live only in freefall_model / freefall_approval; the live view keeps no second set of controls; and
+// older hosts keep the old panel.
+function miniDom() {
+  const observers = new Set()
+  const changed = () => { for (const o of observers) queueMicrotask(() => o.fn([])) }
+  class Ev {
+    constructor(type, init = {}) { Object.assign(this, { type, detail: init.detail, bubbles: !!init.bubbles, isTrusted: !!init.trusted }) }
+  }
+  const match = (node, sel) => sel.split(',').some((part) => {
+    const m = /^\s*([a-z]*)((?:\.[\w-]+)*)(?:\[([\w-]+)(?:="([^"]*)")?\])?\s*$/.exec(part)
+    if (!m || !node.dataset) return false
+    if (m[1] && node.tagName !== m[1].toUpperCase()) return false
+    for (const cls of m[2].split('.').filter(Boolean)) if (!node.classList.contains(cls)) return false
+    if (m[3]) {
+      const key = m[3].replace(/^data-/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase())
+      if (!m[3].startsWith('data-') || !(key in node.dataset)) return false
+      if (m[4] !== undefined && node.dataset[key] !== m[4]) return false
+    }
+    return true
+  })
+  let doc
+  class Node {
+    constructor(tag) {
+      Object.assign(this, { tagName: tag.toUpperCase(), children: [], parentNode: null, dataset: {}, attrs: {}, style: {}, ls: {},
+        hidden: false, disabled: false, value: '', title: '', _text: '', ownerDocument: doc })
+      const classes = new Set()
+      this.classList = { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c),
+        toggle: (c, on) => (on ?? !classes.has(c)) ? classes.add(c) : classes.delete(c) }
+    }
+    set className(v) { for (const c of String(v).split(/\s+/).filter(Boolean)) this.classList.add(c) }
+    get textContent() { return this._text + this.children.map((c) => c.textContent).join('') }
+    set textContent(v) { this.children = []; this._text = v == null ? '' : String(v) }
+    get parentElement() { return this.parentNode }
+    get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === doc.documentElement }
+    append(...kids) { for (const k of kids) { k.parentNode?.removeChild(k); k.parentNode = this; this.children.push(k) } changed() }
+    insertBefore(k, ref) { k.parentNode?.removeChild(k); k.parentNode = this; this.children.splice(Math.max(0, this.children.indexOf(ref)), 0, k); changed() }
+    removeChild(k) { this.children = this.children.filter((c) => c !== k); k.parentNode = null; changed() }
+    remove() { this.parentNode?.removeChild(this) }
+    replaceChildren() { for (const c of [...this.children]) c.parentNode = null; this.children = []; this._text = ''; changed() }
+    contains(n) { while (n) { if (n === this) return true; n = n.parentNode } return false }
+    closest(sel) { let n = this; while (n && n.dataset) { if (match(n, sel)) return n; n = n.parentNode } return null }
+    all(sel) { const out = []; const walk = (n) => { for (const c of n.children) { if (match(c, sel)) out.push(c); walk(c) } }; walk(this); return out }
+    querySelector(sel) { return this.all(sel)[0] ?? null }
+    setAttribute(k, v) { this.attrs[k] = String(v) }
+    getAttribute(k) { return this.attrs[k] ?? null }
+    setPointerCapture() {}
+    focus() {}
+    addEventListener(type, f) { (this.ls[type] ||= []).push(f) }
+    removeEventListener(type, f) { this.ls[type] = (this.ls[type] || []).filter((x) => x !== f) }
+    dispatchEvent(e) {
+      e.target ??= this
+      for (let n = this; n; n = e.bubbles ? n.parentNode ?? (n === doc.documentElement ? doc : null) : null) {
+        if (n === this && typeof n['on' + e.type] === 'function') n['on' + e.type](e)
+        for (const f of [...(n.ls?.[e.type] || [])]) f(e)
+        if (n === doc) break
+      }
+      return true
+    }
+  }
+  doc = { ls: {}, activeElement: null, createElement: (tag) => new Node(tag) }
+  doc.addEventListener = Node.prototype.addEventListener.bind(doc)
+  doc.removeEventListener = Node.prototype.removeEventListener.bind(doc)
+  doc.documentElement = new Node('html')
+  doc.documentElement.dataset.window = 'main'
+  doc.body = new Node('body')
+  doc.documentElement.append(doc.body)
+  doc.querySelector = (sel) => doc.documentElement.querySelector(sel)
+  class MutationObserver { constructor(fn) { this.fn = fn } observe() { observers.add(this) } disconnect() { observers.delete(this) } }
+  const win = { tangu: {}, CustomEvent: Ev, MutationObserver, AbortController, setTimeout, clearTimeout,
+    ls: {}, addEventListener(type, f) { (this.ls[type] ||= []).push(f) }, removeEventListener(type, f) { this.ls[type] = (this.ls[type] || []).filter((x) => x !== f) } }
+  doc.defaultView = win
+  const click = (node) => node.dispatchEvent(new Ev('click', { bubbles: true, trusted: true }))
+  return { doc, win, Ev, MutationObserver, click }
+}
+
+async function spaceChecks() {
+  const pause = (ms = 0) => new Promise((r) => setTimeout(r, ms))
+  const until = async (fn, label, ms = 3000) => { const t0 = Date.now(); while (!fn()) { if (Date.now() - t0 > ms) throw new Error('timeout: ' + label); await pause(5) } }
+
+  // Settings: the schema keeps both rows until this launch has seen Freefall's page, then lists neither (one place);
+  // the route reads and saves only these two keys, never writes on reading, and unreadable is not a default.
+  const dir = mkdtempSync(join(tmpdir(), 'cu-space-'))
+  try {
+    for (const entry of ['src/assist.ts', 'src/settings.ts']) {
+      await build({ entryPoints: [entry], outfile: join(dir, entry.replace(/^src\/|\.ts$/g, '') + '.mjs'), bundle: true, platform: 'node', format: 'esm',
+        banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" } })
+    }
+    const S = await import(pathToFileURL(join(dir, 'settings.mjs')))
+    const keys = (fields) => fields.map((f) => f.key)
+    assert(keys(S.settingsSchema(() => true).fields).includes('freefall_model'), 'older hosts: the settings rows stay')
+    assert(!keys(S.settingsSchema(() => false, () => true).fields).some((k) => k.startsWith('freefall_')), 'no add-on: no Freefall rows')
+    const managed = S.settingsSchema(() => true, () => true).fields
+    assert(!keys(managed).includes('freefall_model') && !keys(managed).includes('freefall_approval'), 'no second control for the two settings')
+    const preauth = managed.find((f) => f.key === 'freefall_preauth')
+    assert(preauth.help.includes('Freefall 空间') && preauth.helpEn.includes('Freefall Space') && !preauth.helpEn.includes('below'), 'the remaining row says where they are')
+    assert.equal(keys(managed).length, keys(S.SETTINGS.fields).length - 2)
+
+    const A = await import(pathToFileURL(join(dir, 'assist.mjs')))
+    let route, installed = true, unreadable = false
+    const store = { freefall_model: 'my-model', freefall_approval: 'none', freefall_preauth: false, jev_api_key: 'k' }
+    const writes = []
+    const dispose = A.installAssist({ sdk: { runs: { async start() { return {} }, async status() { return {} }, async stop() {} } }, paths: { dataDir: dir, pluginDir: dir }, log() {},
+      registerScopedRoutes: (fn) => fn({ post(_p, handler) { route = handler } }) }, undefined, Date.now, {
+      addonInstalled: async () => installed,
+      settings: () => { if (unreadable) throw new Error('locked'); return { ...store } },
+      writeSettings: async (patch) => { writes.push(patch); Object.assign(store, patch) },
+    })
+    const post = (op, body = {}) => route({ user: { userId: 'u' }, body: { ...body, op } }, { json: (r) => r })
+    assert.equal(A.freefallSpaceSeen(), false)
+    assert.deepEqual(await post('settings-get'), { model: 'my-model', approval: 'none' }, 'values the person set are read as they are')
+    assert.equal(writes.length, 0, 'reading writes nothing')
+    assert.equal(A.freefallSpaceSeen(), true)
+    for (const [key, value] of [['freefall_preauth', true], ['jev_api_key', 'x'], ['freefall_approval', 'all'], ['freefall_model', 'x'.repeat(257)], ['freefall_model', 3]]) {
+      assert.equal((await post('settings-set', { key, value })).error, 'invalid', 'only the two keys: ' + key)
+    }
+    assert.equal(writes.length, 0)
+    assert.deepEqual(await post('settings-set', { key: 'freefall_approval', value: 'every' }), { model: 'my-model', approval: 'every' })
+    assert.deepEqual(await post('settings-set', { key: 'freefall_model', value: ' ' }), { model: '', approval: 'every' })
+    assert.deepEqual(writes, [{ freefall_approval: 'every' }, { freefall_model: '' }])
+    assert.equal(store.freefall_preauth, false)
+    unreadable = true
+    assert.equal((await post('settings-get')).error, 'unreadable', 'unreadable is not known, never the default')
+    unreadable = false
+    store.freefall_approval = 'sometimes'
+    assert.equal((await post('settings-get')).approval, null, 'an unknown stored level reads as not known')
+    delete store.freefall_approval
+    delete store.freefall_model
+    assert.deepEqual(await post('settings-get'), { model: '', approval: 'risky' }, 'never set = the defaults the engine uses')
+    installed = false
+    assert.equal((await post('settings-get')).error, 'unavailable')
+    await dispose()
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+  console.log('PASS settings: freefall_model / freefall_approval stay the only source (route takes only them, reading never writes, unreadable is not a default); the settings list drops their controls once the page is seen')
+
+  const recipe = JSON.parse(readFileSync('addons/freefall/spaces/freefall/space.json', 'utf8'))
+  assert.equal(recipe.layout.main[0].type, 'plugin:' + addon.id + ':page')
+  assert.deepEqual(recipe.requires.views, ['plugin:' + addon.id + ':page'])
+  assert.equal(recipe.icon, 'mic')
+  assert(readFileSync('scripts/pack-freefall.py', 'utf8').includes('spaces/freefall/space.json'), 'the recipe ships in the add-on zip')
+  assert(!JSON.parse(readFileSync('package.json', 'utf8')).files.some((f) => /spaces/.test(f)), 'the parent package carries no Space')
+  assert(!/被操控的窗口|Controlled window|最前面|app in front/.test(addon.description + addon.descriptionEn))
+
+  // The base's real slot service, loaded the way the host does, with a stub engine route.
+  const { doc, win, Ev, MutationObserver, click } = miniDom()
+  const engine = { opens: 0, closes: 0, polls: 0, events: [], tasks: [], store: { freefall_model: 'my-model', freefall_approval: 'none' }, sets: [] }
+  const confirms = []
+  const baseCtx = {
+    registerView() {}, getLocale: () => 'zh', ui: { confirm: async (o) => { confirms.push(o); return true } },
+    tangu: {
+      models: () => [{ id: 'm' }],
+      async request(_engine, path, { body }) {
+        assert.equal(path, '/assist')
+        if (body.op === 'open') { engine.opens++; return { id: 'L' + engine.opens } }
+        if (body.op === 'close') { engine.closes++; return { closed: true } }
+        if (body.op === 'poll') { engine.polls++; return { events: engine.events.splice(0).map((e) => ({ at: Date.now(), ...e })), ...(engine.tasks.length ? { tasks: engine.tasks.splice(0) } : {}) } }
+        if (body.op === 'settings-get') return { model: engine.store.freefall_model, approval: engine.store.freefall_approval }
+        if (body.op === 'settings-set') { engine.sets.push([body.key, body.value]); engine.store[body.key] = body.value; return { model: engine.store.freefall_model, approval: engine.store.freefall_approval } }
+        return { error: 'invalid' }
+      },
+    },
+  }
+  delete globalThis.__CU_LIVE_TEST__
+  new Function('ctx', readFileSync('main.js', 'utf8'))(baseCtx)
+  const T = globalThis.__CU_LIVE_TEST__
+  doc.addEventListener('cu-assist-attach', T.attachHost)
+  doc.addEventListener('cu-assist-detach', T.detachHost)
+
+  const navigator = { platform: 'MacIntel', mediaDevices: {} }
+  function loadAddon({ kinds, locale = 'zh' } = {}) {
+    const out = { views: [], commands: [], live: [], pickers: [], spaces: [], links: [] }
+    const ctx = {
+      base: { id: 'tangu-computer-use', view: () => ({ insert: (sel, node) => { out.live.push([sel, node]); return () => node.remove?.() } }), style: () => () => {} },
+      getLocale: () => locale, registerCommand: (c) => out.commands.push(c), registerView: (v) => out.views.push(v),
+      app: { openSpace: async (id) => { out.spaces.push(id); return true }, openLink: (l) => out.links.push(l) },
+      ui: { ...(kinds ? { modelPickerKinds: kinds } : {}),
+        mountModelPicker: (el, opts) => { const handle = { opts, update(p) { Object.assign(opts, p) }, dispose() { handle.gone = true } }; out.pickers.push(handle); return handle } },
+      tangu: {},
+    }
+    out.dispose = new Function('ctx', 'window', 'document', 'navigator', 'CustomEvent', 'MutationObserver', 'AudioContext',
+      readFileSync('addons/freefall/main.js', 'utf8'))(ctx, win, doc, navigator, Ev, MutationObserver, class {})
+    return out
+  }
+
+  // Older host (no chat picker kind): no Space, no view, the panel stays in the live view as before.
+  const old = loadAddon({ kinds: ['asr', 'translation'] })
+  assert.equal(old.views.length, 0)
+  assert.equal(old.live[0][1].dataset.cuPanel, 'freefall')
+  assert(!doc.body.querySelector('[data-cu-assist-host]'))
+  await old.commands[0].run()
+  assert.deepEqual([old.spaces.length, old.links[0]], [0, 'forsion://open?view=plugin:tangu-computer-use:live'])
+  old.dispose()
+  const older = loadAddon({})
+  assert.equal(older.views.length, 0)
+  older.dispose()
+  console.log('PASS older hosts: no Space, the panel stays in the live view, the command opens the live view')
+
+  const ff = loadAddon({ kinds: ['asr', 'translation', 'chat'] })
+  const hostSlot = doc.body.querySelector('[data-cu-assist-host]')
+  const panel = hostSlot.querySelector('[data-cu-panel]')
+  assert(hostSlot.hidden && panel && T.hostSlots.has(hostSlot), 'the base serves the add-on\'s slot, kept hidden in the main window')
+  const [[liveSel, moved]] = ff.live
+  assert.equal(liveSel, '[data-cu-assist-slot]')
+  assert(!moved.dataset.cuPanel && !moved.querySelector('[data-cu-action]') && !moved.all('textarea').length, 'the live view keeps no second set of controls')
+  assert(moved.textContent.includes('去 Freefall 管理'))
+  click(moved.querySelector('button'))
+  await ff.commands[0].run()
+  assert.deepEqual(ff.spaces, ['freefall', 'freefall'], 'the live view line and the command open the Space')
+  assert.equal(ff.views[0].id, 'page')
+  assert.equal(engine.opens, 0, 'loading arms nothing')
+
+  // The page: four blocks, values from the two settings.
+  const mountPage = () => { const el = doc.createElement('div'); doc.body.append(el); return { el, off: ff.views[0].mount(el) } }
+  let page = mountPage()
+  const picker = ff.pickers.at(-1)
+  assert.deepEqual([picker.opts.kind, picker.opts.followLabel], ['chat', '自动'])
+  await until(() => picker.opts.value === 'my-model' && !picker.opts.disabled, 'model read')
+  const tiers = () => page.el.all('button').filter((b) => b.getAttribute('role') === 'radio')
+  const toggle = () => page.el.querySelector('button[data-cu-assist-for]')
+  assert.deepEqual(tiers().map((b) => b.getAttribute('aria-checked')), ['false', 'false', 'true'])
+  assert(page.el.textContent.includes('还没有任务。按住 ⌃⌥空格说一句试试。'), 'empty, no demo rows')
+  click(tiers()[0])
+  await until(() => tiers()[0].getAttribute('aria-checked') === 'true', 'level saved')
+  picker.opts.onChange('')
+  await until(() => engine.sets.length === 2, 'model saved')
+  assert.deepEqual(engine.sets, [['freefall_approval', 'every'], ['freefall_model', '']])
+  assert.equal(confirms.length, 0, 'choosing a level asks for no consent here')
+
+  // Switch on: the base's confirmation, then a lease that outlives the page.
+  assert.equal(toggle().getAttribute('aria-checked'), 'false')
+  click(toggle())
+  await until(() => engine.opens === 1, 'lease opened')
+  assert.equal(confirms.length, 1)
+  engine.events.push({ type: 'ready' })
+  await until(() => toggle().getAttribute('aria-checked') === 'true', 'armed')
+  assert(page.el.textContent.includes('已启用 · 按住 ⌃⌥空格说话'))
+  page.off()
+  page.el.remove()
+  const polled = engine.polls
+  await pause(350)
+  assert(engine.polls > polled + 1 && engine.closes === 0 && panel.isConnected, 'switching away from the page keeps the companion on')
+  page = mountPage()
+  assert.equal(toggle().getAttribute('aria-checked'), 'true', 'back on the page it still reads on')
+
+  // Recent tasks: this launch only, from the base's poll.
+  const at = Date.UTC(2026, 0, 1, 6, 5)
+  engine.tasks.push({ turn: 3, state: 'running', text: '整理桌面', startedAt: at })
+  await until(() => page.el.textContent.includes('进行中'), 'running row')
+  engine.tasks.push({ turn: 3, state: 'done', text: '整理桌面', startedAt: at, endedAt: at + 72000, steps: 6 })
+  await until(() => page.el.textContent.includes('完成'), 'done row')
+  const rows = page.el.all('div').filter((d) => d.classList.contains('ffs-task'))
+  assert.equal(rows.length, 1)
+  assert(rows[0].textContent.includes('1 分 12 秒') && rows[0].textContent.includes('6 步'))
+
+  // Switch off: the lease closes at once.
+  click(toggle())
+  await until(() => engine.closes === 1 && toggle().getAttribute('aria-checked') === 'false', 'switched off')
+  await until(() => page.el.textContent.includes('未启用'), 'reads off')
+
+  // Disabling the add-on: its slot leaves, the lease closes, the base stops serving it.
+  click(toggle())
+  await until(() => engine.opens === 2, 'second lease')
+  engine.events.push({ type: 'ready' })
+  await until(() => toggle().getAttribute('aria-checked') === 'true', 'armed again')
+  page.off()
+  ff.dispose()
+  await until(() => engine.closes === 2, 'disabling the add-on stops the companion')
+  assert(!hostSlot.isConnected && !T.hostSlots.size && !doc.body.querySelector('[data-cu-assist-host]'))
+  const after = engine.polls
+  await pause(250)
+  assert.equal(engine.polls, after, 'no polling after the add-on is gone')
+  console.log('PASS Freefall Space: four blocks on the two settings; the switch arms through the base (same confirmation), switching away keeps it on, the switch or disabling the add-on stops it; recent tasks in memory; the live view keeps only a line to the Space')
 }
 
 async function addonSpeechChecks() {

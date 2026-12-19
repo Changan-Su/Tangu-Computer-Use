@@ -1,0 +1,8 @@
+{
+  "id": "freefall",
+  "name": { "zh": "Freefall", "en": "Freefall" },
+  "icon": "mic",
+  "version": "1.0.0",
+  "layout": { "main": [{ "type": "plugin:computer-use-freefall:page", "mainPage": true, "pinned": true }] },
+  "requires": { "views": ["plugin:computer-use-freefall:page"] }
+}

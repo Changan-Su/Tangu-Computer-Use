@@ -241,7 +241,23 @@ interface Lease {
   armed?: number;
   voice?: Voice;
   voiceSeq?: number;
+  /** Voice tasks of this lease by turn (words, start, the run for its step count), for the recent-task list. */
+  started?: Map<number, { text: string; at: number; v?: Voice }>;
+  /** Task records not yet polled by the renderer. Memory only, never written to disk. */
+  tasks?: TaskRecord[];
 }
+
+/** One line of the Freefall page's recent-task list: memory only, this launch only. */
+export interface TaskRecord {
+  turn: number;
+  state: 'running' | 'done' | 'failed' | 'stopped' | 'timeout';
+  text: string;
+  startedAt: number;
+  endedAt?: number;
+  steps?: number;
+  status?: string;
+}
+const RECORDED = new Set(['done', 'failed', 'stopped', 'timeout']);
 
 const terminal = new Set(['done', 'failed', 'interrupted', 'aborted', 'cancelled']);
 const leaseMs = 12_000;
@@ -283,6 +299,11 @@ export function guardAssistTools(provider: ToolProvider, lookup: ObservationLook
   }; }) };
 }
 
+/** Set once a Freefall page of this launch reads or saves its settings here: the host has Freefall's own Space, so
+ * the settings page stops offering a second place to change freefall_model / freefall_approval. Memory only. */
+let spaceSeen = false;
+export const freefallSpaceSeen = () => spaceSeen;
+
 export interface AssistOptions {
   /** Names of this plugin's currently registered tools (skips load_tools). */
   toolNames?: () => string[];
@@ -297,6 +318,8 @@ export interface AssistOptions {
   limitRetryMs?: number;
   /** Whether the Freefall add-on is installed. Default: its manifest next to this plugin's folder. */
   addonInstalled?: () => Promise<boolean>;
+  /** Saves a patch of this plugin's global settings (the Freefall page writes freefall_model / freefall_approval only). */
+  writeSettings?: (patch: Record<string, unknown>) => Promise<unknown>;
 }
 
 const ADDON_ID = 'computer-use-freefall';
@@ -389,8 +412,28 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
 
   // ---- Voice tasks: started from a native turn, stopped from native or by the lease.
   const tell = (item: Lease, msg: Record<string, unknown>) => {
+    note(item, msg);
     try { item.release?.send?.(msg); } catch { /* helper gone: the lease expires */ }
   };
+  /** Copies a voice task's start and end into the lease's recent-task queue (what the bar is told is unchanged). */
+  function note(item: Lease, msg: Record<string, unknown>) {
+    if (msg.type !== 'task' || !Number.isSafeInteger(msg.turn)) return;
+    const turn = msg.turn as number;
+    const state = String(msg.state);
+    const entry = item.started?.get(turn);
+    let record: TaskRecord;
+    if (state === 'starting') record = { turn, state: 'running', text: entry?.text ?? String(msg.text ?? ''), startedAt: entry?.at ?? now() };
+    else if (RECORDED.has(state) && (entry || typeof msg.text === 'string')) {
+      record = { turn, state: state as TaskRecord['state'], text: entry?.text ?? String(msg.text), startedAt: entry?.at ?? now(),
+        endedAt: now(), ...(entry?.v ? { steps: entry.v.tools } : {}),
+        ...(typeof msg.status === 'string' && msg.status ? { status: msg.status.slice(0, 160) } : {}) };
+      item.started?.delete(turn);
+    } else return;
+    record.text = record.text.slice(0, 800);
+    item.tasks ??= [];
+    item.tasks.push(record);
+    if (item.tasks.length > 20) item.tasks.splice(0, item.tasks.length - 20);
+  }
   // One "Computer Use" session per user. Unreadable is not empty: never
   // overwrite it, use a one-off session instead.
   async function voiceSession(user: string): Promise<{ id: string; replace: (id: string) => Promise<void> }> {
@@ -438,6 +481,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       return false;
     })().catch(() => false);
     const ok = await attempt;
+    // A confirmed stop ends its line in the recent-task list (the bar may be told under a later turn).
+    if (ok && item.started?.get(v.turn)?.v === v) note(item, { type: 'task', turn: v.turn, state: v.timedOut ? 'timeout' : 'stopped' });
     // Unconfirmed: its tools stay revoked (aborted scope); a later stop retries.
     if (!ok && v.stopping === attempt) v.stopping = undefined;
     return ok;
@@ -568,6 +613,9 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     owned.set(v.runId, v.scope);
     markVoiceRun(v.runId, true);
     item.voice = v;
+    item.started ??= new Map();
+    item.started.set(turn, { text, at: item.started.get(turn)?.at ?? v.startedAt, v });
+    for (const key of item.started.keys()) if (item.started.size > 8) item.started.delete(key);
     armLimit(item, v);
     v.started = (async () => {
       await mkdir(cwd, { recursive: true, mode: 0o700 });
@@ -831,6 +879,26 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       const fail = (code: string) => res.json({ error: code });
       if (!user || disposed) return fail('unavailable');
       try {
+        // The Freefall page's two settings. No lease: reading or saving them starts nothing. Only these two keys.
+        if (op === 'settings-get' || op === 'settings-set') {
+          const installed = await (options.addonInstalled ?? (() => freefallInstalled(ctx.paths.pluginDir, ctx.paths.dataDir)))().catch(() => false);
+          if (!installed || disposed) return fail('unavailable');
+          spaceSeen = true;
+          if (op === 'settings-set') {
+            const { key, value } = req.body;
+            const valid = key === 'freefall_model' ? typeof value === 'string' && value.trim().length <= 256
+              : key === 'freefall_approval' && ['every', 'risky', 'none'].includes(value);
+            if (!valid || !options.writeSettings) return fail('invalid');
+            await options.writeSettings({ [key]: typeof value === 'string' ? value.trim() : value });
+          }
+          let values: Record<string, unknown>;
+          try { values = options.settings?.() ?? {}; } catch { return fail('unreadable'); }
+          if (!values || typeof values !== 'object') return fail('unreadable');
+          const model = values.freefall_model;
+          // Unreadable or unknown = not known (null): never shown as the default.
+          return res.json({ model: model === undefined ? '' : typeof model === 'string' ? model : null,
+            approval: approvalChoice(() => values) ?? null });
+        }
         if (op === 'open') {
           if (kind !== 'talk' && kind !== 'task') return fail('invalid');
           // Without the Freefall add-on installed, nothing here starts (no helper, no shortcut, no task).
@@ -918,7 +986,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
             expire(item);
             return fail('shortcut');
           }
-          return res.json({ events });
+          const tasks = item.tasks?.splice(0);
+          return res.json(tasks?.length ? { events, tasks } : { events });
         }
         if (!item.starting) return fail('invalid');
         const run = await item.starting;

@@ -1325,6 +1325,31 @@ function mountAssist(root, stage, doc) {
   slot.dataset.cuAssistSlot = ''
   slot.style.cssText = 'flex:0 1 auto;min-height:0;max-height:60%;overflow:auto'
   root.insertBefore(slot, stage)
+  return serveAssist(slot, doc)
+}
+
+// The same service for a slot an add-on keeps in the main window for as long as it runs (Freefall's own Space):
+// the add-on dispatches `cu-assist-attach` from an element marked data-cu-assist-host, and `cu-assist-detach` before
+// removing it. A button outside the slot marked data-cu-assist-for="<panel name>" may arm or disarm the companion of
+// that panel (trusted clicks only, same confirmation). Nothing else crosses: still no engine handle or lease ID.
+const hostSlots = new Map()
+function attachHost(e) {
+  const slot = e.target
+  const doc = slot?.ownerDocument
+  if (!slot?.dataset || !('cuAssistHost' in slot.dataset) || hostSlots.has(slot) || !slot.isConnected) return
+  if (!isMainWindow(doc) || !doc.defaultView?.MutationObserver || !ctx.tangu?.request) return
+  const dispose = serveAssist(slot, doc, true)
+  if (dispose) hostSlots.set(slot, dispose)
+}
+function detachHost(e) {
+  const dispose = hostSlots.get(e.target)
+  if (!dispose) return
+  hostSlots.delete(e.target)
+  dispose()
+}
+
+function serveAssist(slot, doc, remote = false) {
+  const win = doc.defaultView
   const message = (zh, en) => ctx.getLocale?.() === 'en' ? en : zh
   const leases = new Map()
   const present = panel => slot.isConnected && slot.contains(panel)
@@ -1427,6 +1452,10 @@ function mountAssist(root, stage, doc) {
           if (event.type === 'scene') { void describe(lease, event); continue }
           report(panel, kind, event.type, { app: event.app, turn: event.turn })
         }
+        // Voice tasks of this launch for the add-on's recent-task list (its own event: older add-ons ignore it).
+        if (Array.isArray(r.tasks)) for (const task of r.tasks) {
+          if (task && typeof task === 'object') panel.dispatchEvent(new win.CustomEvent('cu-assist-task', { detail: { ...task } }))
+        }
       } else if (r.finished) {
         return close(lease, r.state === 'done' ? 'done' : 'failed', { summary: r.summary }, true)
       } else {
@@ -1473,7 +1502,29 @@ function mountAssist(root, stage, doc) {
     const button = e.target.closest?.('button[data-cu-action]')
     const panel = button?.closest('[data-cu-panel]')
     if (!e.isTrusted || !panel || button.disabled || !present(panel)) return
-    const action = button.dataset.cuAction
+    act(panel, button.dataset.cuAction)
+  }
+  // A switch on the add-on's own page, outside the slot: arms or disarms the companion only.
+  function remoteClick(e) {
+    const button = e.target?.closest?.('button[data-cu-assist-for]')
+    if (!e.isTrusted || !button || button.disabled || button.dataset.cuAction !== 'talk') return
+    const panel = [...slot.children].find(node => node.dataset?.cuPanel === button.dataset.cuAssistFor)
+    if (panel && present(panel)) act(panel, 'talk')
+  }
+  // The add-on's page reads and saves freefall_model / freefall_approval through here (the engine accepts only those two).
+  async function settings(e) {
+    const panel = e.target
+    const { op, key, value, seq } = e.detail || {}
+    if (!panel?.dataset || !('cuPanel' in panel.dataset) || !present(panel) || (op !== 'get' && op !== 'set')) return
+    let result
+    try {
+      result = await post({ op: op === 'get' ? 'settings-get' : 'settings-set', ...(op === 'set' ? { key, value } : {}) })
+    } catch { result = { error: 'unavailable' } }
+    const answer = result.error ? { error: String(result.error) }
+      : { model: typeof result.model === 'string' ? result.model : null, approval: ['every', 'risky', 'none'].includes(result.approval) ? result.approval : null }
+    panel.dispatchEvent(new win.CustomEvent('cu-assist-settings', { detail: { seq, ...answer } }))
+  }
+  function act(panel, action) {
     const kind = action === 'talk' ? 'talk' : 'task'
     const lease = leases.get(kind)
     if (lease && lease.panel !== panel) return
@@ -1494,11 +1545,15 @@ function mountAssist(root, stage, doc) {
   observer.observe(slot, { childList: true, subtree: true })
   slot.addEventListener('cu-companion', companion)
   slot.addEventListener('click', click)
+  slot.addEventListener('cu-settings', settings)
+  if (remote) doc.addEventListener('click', remoteClick)
   win.addEventListener('pagehide', releaseAll)
   return () => {
     observer.disconnect()
     slot.removeEventListener('cu-companion', companion)
     slot.removeEventListener('click', click)
+    slot.removeEventListener('cu-settings', settings)
+    if (remote) doc.removeEventListener('click', remoteClick)
     win.removeEventListener('pagehide', releaseAll)
     releaseAll()
   }
@@ -2167,6 +2222,17 @@ if (dockOpen) {
 // 经 ctx.tangu.request 交给自家引擎半身的 /overlay-style(契约 §1.6),引擎塞进之后每条 act。
 // 旧宿主没有 ctx.tangu.request → 什么都不做(helper 用柔蓝)。内容没变不重发;每一轮开始时强制重发一次。
 const teardown = []
+// Slots of add-ons that keep the companion for as long as they run (see attachHost).
+if (typeof document !== 'undefined' && document.addEventListener) {
+  document.addEventListener('cu-assist-attach', attachHost)
+  document.addEventListener('cu-assist-detach', detachHost)
+  teardown.push(() => {
+    document.removeEventListener('cu-assist-attach', attachHost)
+    document.removeEventListener('cu-assist-detach', detachHost)
+    for (const dispose of hostSlots.values()) dispose()
+    hostSlots.clear()
+  })
+}
 {
   const doc = globalThis.document
   const tg = ctx.tangu
@@ -2229,7 +2295,7 @@ globalThis.__CU_LIVE_TEST__ = {
   fracPoint, easeOut, tweenPoint, overlayPx, isMainWindow, tracksTurns, reducedMotionIn, ENGINE_ID, FALLBACK_FILL,
   DOING_MS, LOOKING_AFTER_MS, TWEEN_MS,
   CU_TOOLS, describeCall, tlClip, joinZh, keysText, labelForRef, appForState, appForRoot, appInResult, appBundles, learnBundle,
-  pipStageHeight, PIP_STAGE_DEFAULT, STOP_POLL_MS,
+  pipStageHeight, PIP_STAGE_DEFAULT, STOP_POLL_MS, serveAssist, attachHost, detachHost, hostSlots,
 }
 
 // 停用 / 重载插件:拆掉顶层的观察器、订阅、定时器(视图实例各自的清理在 mount 返回的函数里)。

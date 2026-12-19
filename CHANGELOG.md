@@ -4,6 +4,8 @@
 
 - 独立拓展 Freefall 0.3.0 加入 Gemini Live Duplex 全双工模式，支持持续发送语音和当前窗口、实时播放、插话打断、指向与逐次确认。原模式保留为「分句」。
 - Freefall 0.3.0 adds full-duplex microphone and window streaming, live playback, interruption, pointing and confirmed steps via Gemini Live Duplex. The previous mode remains available as Phrases.
+- Freefall 在新版 Forsion 上有了自己的空间（macOS 14+）：桌面助手开关、语音任务用的模型、审批档位和这次启动以来的最近任务都在一页里。打开后切到别的空间也一直在，关掉开关或退出 Forsion 才停。模型和审批档位仍存在原来的两个设置里，设置页里不再重复列出；「被操控的窗口」里只留一行去 Freefall 的入口。旧版 Forsion 照旧。
+- On current Forsion versions Freefall has its own Space (macOS 14+): the companion switch, the model for voice tasks, the approval level and this launch's recent tasks on one page. Once on, it stays on when you switch Spaces until you turn it off or quit Forsion. The model and level stay in the same two settings and are no longer listed twice; Controlled window keeps only a line that leads there. Older Forsion versions are unchanged.
 
 ## 0.9.0
 

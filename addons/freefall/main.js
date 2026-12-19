@@ -72,14 +72,49 @@ const unstyle = ctx.base.style(`
 .ff-controls small {color:var(--text-muted);font-size:var(--ui-font-xs,12px)}
 .ff-controls .ff-result {white-space:pre-wrap;word-break:break-word;user-select:text;max-height:10em;overflow:auto;line-height:1.55}
 .ff-controls .ff-result:empty {display:none}
+.ff-moved {display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;font-size:var(--ui-font-sm,13px);color:var(--text-muted)}
+.ff-moved button {all:unset;cursor:pointer;color:var(--accent-ink);font-weight:560}
+.ff-moved button:hover {text-decoration:underline}
+.ff-moved button:focus-visible {outline:var(--focus-ring,2px) solid var(--accent-line);outline-offset:2px}
 .ff-marker {position:absolute;transform:translate(-50%,-50%);width:20px;height:20px;border:3px solid var(--accent);border-radius:50%;box-shadow:0 0 0 2px var(--bg-card);pointer-events:none}
 `)
-const undo = live.insert('[data-cu-assist-slot]', panel, { id: 'freefall' })
-const unmark = live.insert('.cu-live-viewport', marker, { id: 'freefall-point', optional: true })
+// Hosts that list an add-on's own Space also offer the chat model picker (same release): there Freefall gets its own
+// Space and the companion lives as long as this add-on runs. Older hosts and other platforms keep the panel in the live view.
+const spaced = mac && typeof ctx.registerView === 'function' && Array.isArray(ctx.ui?.modelPickerKinds) && ctx.ui.modelPickerKinds.includes('chat')
+const VIEW = 'page'
+// The Space recipe (spaces/freefall/space.json) names this view by the manifest id.
+const SPACE_VIEW = 'plugin:computer-use-freefall:' + VIEW
+let host, undo, unmark = () => {}
+if (spaced) {
+  // Kept in the main window, hidden, for as long as the add-on runs: the base serves this slot (attach / detach).
+  host = document.createElement('div')
+  host.dataset.cuAssistHost = ''
+  host.hidden = true
+  host.append(panel)
+  document.body.append(host)
+  attach()
+  const note = document.createElement('div')
+  note.className = 'ff-moved'
+  make(note, 'span', t('Freefall 有了自己的空间。', 'Freefall now has its own Space.'))
+  const go = button(note, t('去 Freefall 管理', 'Manage in Freefall'))
+  go.onclick = () => openSpace()
+  undo = live.insert('[data-cu-assist-slot]', note, { id: 'freefall' })
+} else {
+  undo = live.insert('[data-cu-assist-slot]', panel, { id: 'freefall' })
+  unmark = live.insert('.cu-live-viewport', marker, { id: 'freefall-point', optional: true })
+}
+function attach() {
+  if (host?.isConnected) host.dispatchEvent(new CustomEvent('cu-assist-attach', { bubbles: true }))
+}
+async function openSpace() {
+  let opened = false
+  try { opened = await ctx.app.openSpace?.('freefall') } catch {}
+  if (!opened) ctx.app.openLink('forsion://open?view=' + encodeURIComponent(SPACE_VIEW))
+}
 ctx.registerCommand({
   id: 'open-freefall', title: () => t('打开 Freefall 语音操控', 'Open Freefall Voice Control'),
   keywords: 'dictation talk 语音 电脑操作 freefall',
-  run: () => ctx.app.openLink('forsion://open?view=plugin:' + encodeURIComponent(ctx.base.id) + ':live'),
+  run: () => spaced ? openSpace() : ctx.app.openLink('forsion://open?view=plugin:' + encodeURIComponent(ctx.base.id) + ':live'),
 })
 
 let disposed = false
@@ -107,6 +142,7 @@ function render() {
     : planning ? t('生成中…', 'Thinking…') : task === 'waiting' ? t('请打开任务处理请求','Open task to respond')
     : task === 'pending' ? t('等待确认','Awaiting confirmation') : task ? t('执行中…','Running…')
     : armed ? t('桌面助手已启用','Companion on') : t('就绪','Ready')
+  for (const page of pages) page()
 }
 function hideMark() {
   clearTimeout(markTimer)
@@ -516,6 +552,209 @@ panel.addEventListener('cu-assist', e => {
   }
   render()
 })
+// ---- Freefall's own Space (hosts with an add-on Space): one page, four blocks.
+// The switch arms the companion through the base (same confirmation, lease and checks); the model and the
+// approval level are the base's settings freefall_model / freefall_approval, read and saved through the base.
+// Recent tasks are this launch's voice tasks, kept in memory only.
+const pages = new Set()
+const tasks = []
+panel.addEventListener('cu-assist-task', e => {
+  const d = e.detail || {}
+  if (!Number.isSafeInteger(d.turn) || typeof d.text !== 'string') return
+  const at = tasks.findIndex(task => task.turn === d.turn)
+  const task = { turn: d.turn, state: String(d.state), text: d.text, startedAt: Number(d.startedAt) || Date.now(),
+    endedAt: Number(d.endedAt) || null, steps: Number.isSafeInteger(d.steps) ? d.steps : null }
+  if (at >= 0) tasks.splice(at, 1)
+  tasks.unshift(task)
+  if (tasks.length > 20) tasks.length = 20
+  render()
+})
+let settingSeq = 0
+const waiting = new Map()
+panel.addEventListener('cu-assist-settings', e => {
+  const d = e.detail || {}
+  const done = waiting.get(d.seq)
+  if (done) { waiting.delete(d.seq); done(d) }
+})
+// Unanswered (the base is too old or not running) = not known.
+function askSettings(op, key, value) {
+  attach()
+  const seq = ++settingSeq
+  return new Promise(resolve => {
+    const timer = setTimeout(() => { waiting.delete(seq); resolve({ error: 'unavailable' }) }, 5000)
+    waiting.set(seq, d => { clearTimeout(timer); resolve(d) })
+    panel.dispatchEvent(new CustomEvent('cu-settings', { bubbles: true, detail: { op, key, value, seq } }))
+  })
+}
+const TIERS = [
+  ['every', t('每步都问', 'Ask every step'), t('每个会改东西的步骤都先问', 'Asks before each step that changes something')],
+  ['risky', t('只问要紧的', 'Ask what matters'), t('只在发送、删除、付款、输入密码前问', 'Asks only before sending, deleting, paying or entering a password')],
+  ['none', t('全不问', 'Never ask'), t('不经询问就发送、删除、付款和输入密码；按两下 Esc 随时停', 'Sends, deletes, pays and enters passwords without asking. Press Esc twice to stop anytime')],
+]
+const RESULT = { running: [t('进行中', 'Running'), ''], done: [t('完成', 'Done'), ''], stopped: [t('已停止', 'Stopped'), 'stop'],
+  timeout: [t('已超时', 'Timed out'), 'stop'], failed: [t('失败', 'Failed'), 'fail'] }
+function took(ms) {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return t(s + ' 秒', s + ' s')
+  return t(Math.floor(s / 60) + ' 分 ' + (s % 60) + ' 秒', Math.floor(s / 60) + ' min ' + (s % 60) + ' s')
+}
+const pageCss = `
+.ffs{height:100%;overflow:auto;background:var(--bg);color:var(--text)}
+.ffs-in{max-width:840px;margin:0 auto;padding:36px 24px 48px;display:flex;flex-direction:column;gap:28px}
+.ffs h1{margin:0;font-size:20px;font-weight:650}
+.ffs-sub{margin:4px 0 0;color:var(--text-faint);font-size:var(--ui-font-meta,12px)}
+.ffs-card{border-radius:var(--radius-md);background:var(--overlay-light)}
+.ffs-card .settings-control-row{padding:12px 16px;min-height:60px}
+.ffs-h{display:block;color:var(--text);font-size:var(--ui-font-meta,12px);font-weight:620}
+.ffs-hs{display:block;margin:2px 0 10px;color:var(--text-faint);font-size:var(--ui-font-caption,11px)}
+.ffs-tiers{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.ffs-tier{all:unset;box-sizing:border-box;cursor:pointer;display:block;padding:14px 16px;border-radius:var(--radius-md);background:var(--overlay-light);color:var(--text)}
+.ffs-tier:hover{background:var(--overlay-medium)}
+.ffs-tier[aria-checked=true]{background:color-mix(in srgb, var(--accent-ink) 12%, transparent)}
+.ffs-tier[aria-checked=true] b{color:var(--accent-ink)}
+.ffs-tier:focus-visible{outline:var(--focus-ring) solid var(--accent-line);outline-offset:2px}
+.ffs-tier[aria-disabled=true]{cursor:default;opacity:.6}
+.ffs-tier b{display:block;font-size:var(--ui-font-meta,12px);font-weight:620}
+.ffs-tier span{display:block;margin-top:4px;color:var(--text-muted);font-size:var(--ui-font-caption,11px);line-height:1.5}
+.ffs-list{display:flex;flex-direction:column}
+.ffs-task{display:grid;grid-template-columns:1fr 64px 76px 56px 48px;gap:12px;align-items:center;padding:11px 16px;font-size:var(--ui-font-meta,12px)}
+.ffs-task+.ffs-task{border-top:var(--border-width) solid var(--border)}
+.ffs-task .q{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ffs-task .m{color:var(--text-faint);font-variant-numeric:tabular-nums;text-align:right}
+.ffs-task .r{font-weight:560}.ffs-task .r.stop{color:var(--text-muted)}.ffs-task .r.fail{color:var(--danger)}
+.ffs-empty{padding:16px;color:var(--text-muted);font-size:var(--ui-font-meta,12px)}
+.ffs-foot{margin:8px 2px 0;color:var(--text-faint);font-size:var(--ui-font-caption,11px)}
+.ffs-pick{flex:0 1 260px;display:flex;justify-content:flex-end}
+.ffs-pick input{box-sizing:border-box;width:100%;padding:6px 10px;border:none;border-radius:var(--radius-sm);background:var(--overlay-medium);color:inherit;font:inherit;font-size:var(--ui-font-meta,12px)}
+.ffs-pick input:focus-visible{outline:var(--focus-ring) solid var(--accent-line);outline-offset:1px}
+`
+function mountPage(el) {
+  const style = make(el, 'style')
+  style.textContent = pageCss
+  const root = make(el, 'div', null, 'ffs')
+  const inner = make(root, 'div', null, 'ffs-in')
+  const head = make(inner, 'div')
+  make(head, 'h1', 'Freefall')
+  make(head, 'p', t('按住快捷键说一句，Forsion 在你的电脑上替你操作。', 'Hold the shortcut and say it, and Forsion acts on your computer for you.'), 'ffs-sub')
+
+  function row(title) {
+    const card = make(inner, 'div', null, 'ffs-card')
+    const line = make(card, 'div', null, 'settings-control-row')
+    const copy = make(make(line, 'div', null, 'settings-control-copy'), 'span')
+    make(copy, 'strong', title)
+    return { line, hint: make(copy, 'small') }
+  }
+  const companion = row(t('桌面助手', 'Desktop companion'))
+  const toggle = button(companion.line, null, 'talk')
+  toggle.className = 'settings-switch'
+  toggle.dataset.cuAssistFor = 'freefall'
+  toggle.setAttribute('role', 'switch')
+  toggle.setAttribute('aria-label', t('桌面助手', 'Desktop companion'))
+  make(toggle, 'span')
+  toggle.onpointerdown = attach
+  // Same as the live view's button: only a trusted click asks the base, which confirms before arming.
+  toggle.onclick = e => { if (e.isTrusted) requested = !armed }
+
+  const model = row(t('语音任务用的模型', 'Model for voice tasks'))
+  const autoHint = t('留空时优先用适合电脑操作的快模型，没有就用 Forsion 的缺省模型', 'When empty, a fast model suited to computer use is preferred, otherwise your Forsion default model')
+  model.hint.textContent = autoHint
+  const pick = make(model.line, 'div', null, 'ffs-pick')
+  let picker, input, current = { model: null, approval: null }, loaded = false
+  function saveModel(value) {
+    if (!loaded || current.model === null || value === current.model) return
+    void askSettings('set', 'freefall_model', value).then(apply)
+  }
+  try {
+    picker = ctx.ui.mountModelPicker(pick, { kind: 'chat', value: '', disabled: true, label: t('语音任务用的模型', 'Model for voice tasks'),
+      followLabel: t('自动', 'Automatic'), onChange: saveModel })
+  } catch { picker = null }
+  if (!picker) {
+    input = make(pick, 'input')
+    input.placeholder = t('自动', 'Automatic')
+    input.maxLength = 256
+    input.disabled = true
+    input.setAttribute('aria-label', t('语音任务用的模型', 'Model for voice tasks'))
+    input.onchange = () => saveModel(input.value.trim())
+  }
+
+  const level = make(inner, 'div')
+  make(level, 'span', t('审批档位', 'Approval level'), 'ffs-h')
+  make(level, 'span', t('助手做事时，哪些步骤要先问你。', 'Which steps the companion asks you about first.'), 'ffs-hs')
+  const group = make(level, 'div', null, 'ffs-tiers')
+  group.setAttribute('role', 'radiogroup')
+  group.setAttribute('aria-label', t('审批档位', 'Approval level'))
+  const tiers = TIERS.map(([value, name, detail]) => {
+    const tier = make(group, 'button', null, 'ffs-tier')
+    tier.type = 'button'
+    tier.setAttribute('role', 'radio')
+    make(tier, 'b', name)
+    make(tier, 'span', detail)
+    // Only the setting changes here; the engine asks for consent when a task starts, as before.
+    tier.onclick = () => {
+      if (!loaded || current.approval === null || current.approval === value) return
+      void askSettings('set', 'freefall_approval', value).then(apply)
+    }
+    return [value, tier]
+  })
+  const levelNote = make(level, 'p', null, 'ffs-foot')
+
+  const recent = make(inner, 'div')
+  make(recent, 'span', t('最近任务', 'Recent tasks'), 'ffs-h').style.marginBottom = '10px'
+  const list = make(recent, 'div', null, 'ffs-card ffs-list')
+  make(recent, 'p', t('只显示这次启动以来的任务', 'Only tasks since Forsion started'), 'ffs-foot')
+
+  let gone = false
+  function apply(d) {
+    if (gone) return
+    if (d && !d.error) { current = { model: d.model, approval: d.approval }; loaded = true }
+    else if (!loaded) current = { model: null, approval: null }
+    update()
+  }
+  function update() {
+    const known = loaded && current.model !== null
+    if (picker) picker.update({ value: known ? current.model : '', disabled: !known })
+    if (input) { input.disabled = !known; if (document.activeElement !== input) input.value = known ? current.model : '' }
+    model.hint.textContent = known ? autoHint : t('读不到当前设置', 'Current setting unavailable')
+    for (const [value, tier] of tiers) {
+      tier.setAttribute('aria-checked', String(current.approval === value))
+      tier.setAttribute('aria-disabled', String(!loaded || current.approval === null))
+    }
+    levelNote.textContent = !loaded || current.approval === null ? t('读不到当前档位', 'Current level unavailable')
+      : current.approval === 'none' ? t('第一次用时会在 Forsion 里请你另外同意一次。', 'Forsion asks for your OK once the first time it is used.') : ''
+    levelNote.hidden = !levelNote.textContent
+    toggle.setAttribute('aria-checked', String(armed))
+    toggle.classList.toggle('active', armed)
+    toggle.disabled = arming || (!armed && !!(recording || planning || task))
+    companion.hint.textContent = armed ? t('已启用 · 按住 ⌃⌥空格说话', 'On · Hold ⌃⌥Space to talk')
+      : arming ? t('正在处理…', 'Working…') : output.textContent && !draft.value ? output.textContent : t('未启用', 'Off')
+    list.replaceChildren()
+    if (!tasks.length) make(list, 'div', t('还没有任务。按住 ⌃⌥空格说一句试试。', 'No tasks yet. Hold ⌃⌥Space and say something.'), 'ffs-empty')
+    for (const task of tasks) {
+      const line = make(list, 'div', null, 'ffs-task')
+      make(line, 'span', task.text, 'q').title = task.text
+      const [label, cls] = RESULT[task.state] || RESULT.failed
+      make(line, 'span', label, 'r' + (cls ? ' ' + cls : ''))
+      make(line, 'span', task.endedAt ? took(task.endedAt - task.startedAt) : '', 'm')
+      make(line, 'span', task.steps == null ? '' : t(task.steps + ' 步', task.steps + (task.steps === 1 ? ' step' : ' steps')), 'm')
+      make(line, 'span', new Date(task.startedAt).toLocaleTimeString(t('zh-CN', 'en-US'), { hour: '2-digit', minute: '2-digit', hour12: false }), 'm')
+    }
+  }
+  pages.add(update)
+  update()
+  void askSettings('get').then(apply)
+  return () => {
+    gone = true
+    pages.delete(update)
+    try { picker?.dispose() } catch {}
+    el.replaceChildren()
+  }
+}
+if (spaced) {
+  ctx.registerView({ id: VIEW, title: 'Freefall', mount: el => mountPage(el) })
+  // Tells the base this launch has Freefall's page, so its settings list stops offering a second place for these two.
+  void askSettings('get')
+}
+
 function reset() {
   activeTurn = null
   requested = armed = arming = false
@@ -538,6 +777,12 @@ return () => {
   window.removeEventListener('blur', blur)
   window.removeEventListener('pagehide', reset)
   reset()
+  // Leaving the slot releases the companion's lease; detaching stops the base serving it.
+  if (host) {
+    panel.remove()
+    host.dispatchEvent(new CustomEvent('cu-assist-detach', { bubbles: true }))
+    host.remove()
+  }
   undo()
   unmark()
   unstyle()

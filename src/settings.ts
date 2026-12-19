@@ -21,14 +21,27 @@ export const SETTINGS: PluginSettingsSchema = {
 };
 
 const FREEFALL_KEYS = new Set(['freefall_model', 'freefall_preauth', 'freefall_approval']);
+/** Changed on Freefall's own page when the host has it: one place to change them, the values stay in these keys. */
+export const SPACE_MANAGED_KEYS = new Set(['freefall_model', 'freefall_approval']);
+const MANAGED_NOTE = ' 语音任务用的模型和审批档位在左栏的 Freefall 空间里管理。';
+const MANAGED_NOTE_EN = ' The model for voice tasks and the approval level are managed in the Freefall Space in the sidebar.';
 /** The schema the host lists: the Freefall rows only while the add-on is installed (the same check as
- * /assist open). Read on every listing, so installing or removing the add-on shows or hides them without a restart. */
-export function settingsSchema(addonInstalled: () => boolean): PluginSettingsSchema {
+ * /assist open). Read on every listing, so installing or removing the add-on shows or hides them without a restart.
+ * Once Freefall's own page has been seen in this launch (inSpace), its two settings leave this list and the
+ * remaining Freefall row says where they are. Stored values are untouched either way. */
+export function settingsSchema(addonInstalled: () => boolean, inSpace: () => boolean = () => false): PluginSettingsSchema {
   return {
     get fields() {
       let installed = false;
       try { installed = addonInstalled(); } catch { /* unreadable = not installed */ }
-      return installed ? SETTINGS.fields : SETTINGS.fields.filter(field => !FREEFALL_KEYS.has(field.key));
+      if (!installed) return SETTINGS.fields.filter(field => !FREEFALL_KEYS.has(field.key));
+      let managed = false;
+      try { managed = inSpace(); } catch { /* unknown = old place */ }
+      if (!managed) return SETTINGS.fields;
+      return SETTINGS.fields.filter(field => !SPACE_MANAGED_KEYS.has(field.key)).map(field => field.key !== 'freefall_preauth' ? field
+        : { ...field,
+          help: String((field as { help?: string }).help).replace('按下面「哪些步骤先问你」', '按 Freefall 空间里的审批档位') + MANAGED_NOTE,
+          helpEn: String((field as { helpEn?: string }).helpEn).replace('as set in "which steps ask you first" below', 'as set by the approval level in the Freefall Space') + MANAGED_NOTE_EN });
     },
   };
 }
