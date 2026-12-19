@@ -2069,8 +2069,10 @@ async function spaceChecks() {
         mountModelPicker: (el, opts) => { const handle = { opts, update(p) { Object.assign(opts, p) }, dispose() { handle.gone = true } }; out.pickers.push(handle); return handle } },
       tangu: {},
     }
-    out.dispose = new Function('ctx', 'window', 'document', 'navigator', 'CustomEvent', 'MutationObserver', 'AudioContext',
-      readFileSync('addons/freefall/main.js', 'utf8'))(ctx, win, doc, navigator, Ev, MutationObserver, class {})
+    // The add-on's 3 s settings retry runs 100x faster.
+    const timer = (fn, ms = 0) => setTimeout(fn, ms === 3000 ? 30 : ms)
+    out.dispose = new Function('ctx', 'window', 'document', 'navigator', 'CustomEvent', 'MutationObserver', 'AudioContext', 'setTimeout',
+      readFileSync('addons/freefall/main.js', 'utf8'))(ctx, win, doc, navigator, Ev, MutationObserver, class {}, timer)
     return out
   }
 
@@ -2085,9 +2087,22 @@ async function spaceChecks() {
   const older = loadAddon({})
   assert.equal(older.views.length, 0)
   older.dispose()
+  // A current host with a base too old to serve the add-on's slot: the old panel too, never a dead switch.
+  doc.removeEventListener('cu-assist-attach', T.attachHost)
+  const unserved = loadAddon({ kinds: ['chat'] })
+  assert.equal(unserved.views.length, 0)
+  assert.equal(unserved.live[0][1].dataset.cuPanel, 'freefall')
+  assert(!doc.body.querySelector('[data-cu-assist-host]'))
+  unserved.dispose()
+  doc.addEventListener('cu-assist-attach', T.attachHost)
   console.log('PASS older hosts: no Space, the panel stays in the live view, the command opens the live view')
 
+  // The first settings read fails (engine still starting): retried, so the settings list still learns of the page.
+  let gets = 0
+  const request = baseCtx.tangu.request
+  baseCtx.tangu.request = async (e, path, opts) => (opts.body.op === 'settings-get' && ++gets === 1 ? { error: 'unavailable' } : request(e, path, opts))
   const ff = loadAddon({ kinds: ['asr', 'translation', 'chat'] })
+  await until(() => gets >= 2, 'settings read retried')
   const hostSlot = doc.body.querySelector('[data-cu-assist-host]')
   const panel = hostSlot.querySelector('[data-cu-panel]')
   assert(hostSlot.hidden && panel && T.hostSlots.has(hostSlot), 'the base serves the add-on\'s slot, kept hidden in the main window')
@@ -2144,10 +2159,13 @@ async function spaceChecks() {
   assert.equal(rows.length, 1)
   assert(rows[0].textContent.includes('1 分 12 秒') && rows[0].textContent.includes('6 步'))
 
-  // Switch off: the lease closes at once.
+  // Switch off: the lease closes at once, and a task still running reads stopped (the lease stops it).
+  engine.tasks.push({ turn: 4, state: 'running', text: '再来一次', startedAt: at })
+  await until(() => page.el.textContent.includes('进行中'), 'second running row')
   click(toggle())
   await until(() => engine.closes === 1 && toggle().getAttribute('aria-checked') === 'false', 'switched off')
   await until(() => page.el.textContent.includes('未启用'), 'reads off')
+  assert(!page.el.textContent.includes('进行中') && page.el.textContent.includes('已停止'), 'no row stays running')
 
   // Disabling the add-on: its slot leaves, the lease closes, the base stops serving it.
   click(toggle())

@@ -80,7 +80,7 @@ const unstyle = ctx.base.style(`
 `)
 // Hosts that list an add-on's own Space also offer the chat model picker (same release): there Freefall gets its own
 // Space and the companion lives as long as this add-on runs. Older hosts and other platforms keep the panel in the live view.
-const spaced = mac && typeof ctx.registerView === 'function' && Array.isArray(ctx.ui?.modelPickerKinds) && ctx.ui.modelPickerKinds.includes('chat')
+let spaced = mac && typeof ctx.registerView === 'function' && Array.isArray(ctx.ui?.modelPickerKinds) && ctx.ui.modelPickerKinds.includes('chat')
 const VIEW = 'page'
 // The Space recipe (spaces/freefall/space.json) names this view by the manifest id.
 const SPACE_VIEW = 'plugin:computer-use-freefall:' + VIEW
@@ -93,6 +93,10 @@ if (spaced) {
   host.append(panel)
   document.body.append(host)
   attach()
+  // A base too old to serve it (it marks the slot while handling the event): the old panel, as on older hosts.
+  if (!('cuAssistServed' in host.dataset)) { host.remove(); host = null; spaced = false }
+}
+if (spaced) {
   const note = document.createElement('div')
   note.className = 'ff-moved'
   make(note, 'span', t('Freefall 有了自己的空间。', 'Freefall now has its own Space.'))
@@ -536,7 +540,12 @@ panel.addEventListener('cu-assist', e => {
     if (!armed && state !== 'pending') {
       requested = false
       if (recording?.sourceId === 'talk') discard(recording)
+      // Closing the companion stops its voice task: no row stays "running".
+      for (const row of tasks) if (row.state === 'running') Object.assign(row, { state: 'stopped', endedAt: Date.now(), steps: null })
     }
+    if (armed) pageNote = ''
+    else if (state === 'failed') pageNote = t('桌面助手没能打开或已断开，请再打开一次。', 'The companion could not start or was disconnected. Turn it on again.')
+    else if (state === 'unconfirmed') pageNote = t('没能确认已停止，请检查 Tangu 任务。', 'Could not confirm it stopped. Check the Tangu task.')
     if (state === 'failed' || state === 'unconfirmed') output.textContent = t('快捷键不可用，请用按住说话。', 'Shortcut unavailable. Use Hold to talk.')
   } else {
     if (state === 'session-error') {
@@ -558,6 +567,7 @@ panel.addEventListener('cu-assist', e => {
 // Recent tasks are this launch's voice tasks, kept in memory only.
 const pages = new Set()
 const tasks = []
+let pageNote = ''
 panel.addEventListener('cu-assist-task', e => {
   const d = e.detail || {}
   if (!Number.isSafeInteger(d.turn) || typeof d.text !== 'string') return
@@ -726,7 +736,7 @@ function mountPage(el) {
     toggle.classList.toggle('active', armed)
     toggle.disabled = arming || (!armed && !!(recording || planning || task))
     companion.hint.textContent = armed ? t('已启用 · 按住 ⌃⌥空格说话', 'On · Hold ⌃⌥Space to talk')
-      : arming ? t('正在处理…', 'Working…') : output.textContent && !draft.value ? output.textContent : t('未启用', 'Off')
+      : arming ? t('正在处理…', 'Working…') : pageNote || t('未启用', 'Off')
     list.replaceChildren()
     if (!tasks.length) make(list, 'div', t('还没有任务。按住 ⌃⌥空格说一句试试。', 'No tasks yet. Hold ⌃⌥Space and say something.'), 'ffs-empty')
     for (const task of tasks) {
@@ -752,7 +762,10 @@ function mountPage(el) {
 if (spaced) {
   ctx.registerView({ id: VIEW, title: 'Freefall', mount: el => mountPage(el) })
   // Tells the base this launch has Freefall's page, so its settings list stops offering a second place for these two.
-  void askSettings('get')
+  // Retried while unanswered (the engine may still be starting).
+  let tries = 0
+  const warm = () => void askSettings('get').then(d => { if (d.error && !disposed && ++tries < 20) setTimeout(warm, 3000) })
+  warm()
 }
 
 function reset() {

@@ -1339,7 +1339,10 @@ function attachHost(e) {
   if (!slot?.dataset || !('cuAssistHost' in slot.dataset) || hostSlots.has(slot) || !slot.isConnected) return
   if (!isMainWindow(doc) || !doc.defaultView?.MutationObserver || !ctx.tangu?.request) return
   const dispose = serveAssist(slot, doc, true)
-  if (dispose) hostSlots.set(slot, dispose)
+  if (!dispose) return
+  hostSlots.set(slot, dispose)
+  // Read by the add-on right after it dispatches: unserved (an older base) = it keeps the old panel.
+  slot.dataset.cuAssistServed = ''
 }
 function detachHost(e) {
   const dispose = hostSlots.get(e.target)

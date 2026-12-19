@@ -412,7 +412,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
 
   // ---- Voice tasks: started from a native turn, stopped from native or by the lease.
   const tell = (item: Lease, msg: Record<string, unknown>) => {
-    note(item, msg);
+    try { note(item, msg); } catch { /* the list is a copy: never in the bar's way */ }
     try { item.release?.send?.(msg); } catch { /* helper gone: the lease expires */ }
   };
   /** Copies a voice task's start and end into the lease's recent-task queue (what the bar is told is unchanged). */
