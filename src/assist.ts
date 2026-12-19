@@ -891,7 +891,9 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
             const valid = key === 'freefall_model' || key === 'freefall_asr_model' ? typeof value === 'string' && value.trim().length <= 256
               : key === 'freefall_approval' && ['every', 'risky', 'none'].includes(value);
             if (!valid || !options.writeSettings) return fail('invalid');
-            await options.writeSettings({ [key]: typeof value === 'string' ? value.trim() : value });
+            const text = typeof value === 'string' ? value.trim() : value;
+            // Back to "follow the desktop setting": the key is dropped, the default is never written.
+            await options.writeSettings({ [key]: key === 'freefall_asr_model' && text === '' ? undefined : text });
             // Leaving "never ask" withdraws the all level right away, not at the next task (which may never see the
             // level in between). Same rules as at task start: level-only once read as granted-all, else nothing.
             if (key === 'freefall_approval' && value !== 'none' && probePreauth(runs)) {

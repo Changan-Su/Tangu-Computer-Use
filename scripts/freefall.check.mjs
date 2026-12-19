@@ -2031,7 +2031,10 @@ async function spaceChecks() {
     assert.deepEqual(revokes, [{ level: 'all' }], 'leaving never ask withdraws the all level at once, level only')
     assert.deepEqual(await post('settings-set', { key: 'freefall_model', value: ' ' }), { model: '', approval: 'every', asr: 'Bailian/asr' })
     assert.deepEqual(await post('settings-set', { key: 'freefall_asr_model', value: ' local ' }), { model: '', approval: 'every', asr: 'local' })
-    assert.deepEqual(writes, [{ freefall_approval: 'every' }, { freefall_model: '' }, { freefall_asr_model: 'local' }])
+    // Back to "follow the desktop setting": the key is dropped, '' is never written.
+    assert.deepEqual(await post('settings-set', { key: 'freefall_asr_model', value: '' }), { model: '', approval: 'every', asr: '' })
+    assert.deepEqual(writes, [{ freefall_approval: 'every' }, { freefall_model: '' }, { freefall_asr_model: 'local' }, { freefall_asr_model: undefined }])
+    assert(!('freefall_asr_model' in JSON.parse(JSON.stringify(writes.at(-1)))), 'nothing of it reaches the file')
     // Ordinary consent only (never read as granted-all): nothing is sent; a withdrawal that fails leaves the all level untrusted.
     await post('settings-set', { key: 'freefall_approval', value: 'risky' })
     assert.equal(revokes.length, 1, 'no granted-all on record: no withdrawal')
@@ -2369,7 +2372,8 @@ function speechRig(chan = null) {
   let panel
   const ctx = { base: { id: 'tangu-computer-use', view: () => ({ insert: (_s, node) => { panel ??= node; return () => {} } }), style: () => () => {} },
     getLocale: () => 'en', registerCommand() {}, app: { openLink() {} }, tangu: {},
-    ...(chan ? { registerView() {}, spaces: { list: () => [], subscribe: () => () => {} } } : {}) }
+    ...(chan ? { registerView() {}, spaces: { list: () => [], subscribe: () => () => {} }, ui: { modelPickerKinds: chan.kinds ?? ['asr', 'chat'] },
+      tangu: { modelCatalog: async (kind) => { assert.equal(kind, 'asr'); return chan.catalog } } } : {}) }
   const dispose = new Function('ctx', 'window', 'document', 'navigator', 'CustomEvent', 'MutationObserver', 'AudioContext', 'setTimeout',
     readFileSync('addons/freefall/main.js', 'utf8'))(ctx, win, document, navigator, CustomEvent, MutationObserver, AudioContext, timer)
   const huds = []
@@ -2391,7 +2395,8 @@ function speechRig(chan = null) {
     win.tangu.transcribeAudio = async (req) => { batches.push(req); return batch(req) }
     audioNode = undefined
     assist({ state: 'down', turn: ++turn, app: 'Notes' })
-    await until(() => audioNode?.onaudioprocess, label + ': recording')
+    // A refused speech setting ends the recording at once (the processor is let go): that is a result too.
+    await until(() => audioNode?.onaudioprocess || huds.some((h) => h.type === 'failure'), label + ': recording')
     await frames(before)
     await pause(held)
     await frames(after)
@@ -2413,12 +2418,17 @@ function speechRig(chan = null) {
 // that cannot be read records nothing.
 async function speechModelChoiceChecks() {
   const dropped = (_m, cb) => { setTimeout(() => cb({ type: 'closed' }), 5); return { write() {}, finish() {}, close() {} } }
-  const channel = (asr, fail = false) => {
-    const chan = { gets: 0, serve: async (op) => { chan.gets++; return fail ? { error: 'unreadable' } : { model: '', approval: 'risky', ...(asr === undefined ? {} : { asr }) } } }
+  const listed = { models: ['local', 'Bailian/qwen3-asr-flash-realtime', 'Bailian/off'].map((id) => ({ id, name: id, available: id !== 'Bailian/off' })), defaultModelId: '' }
+  const channel = (asr, { fail = false, delay = 0, kinds, catalog = listed } = {}) => {
+    const chan = { gets: 0, kinds, catalog, serve: async () => {
+      chan.gets++
+      if (delay) await new Promise((r) => setTimeout(r, delay))
+      return fail ? { error: 'unreadable' } : { model: '', approval: 'risky', ...(asr === undefined ? {} : { asr }) }
+    } }
     return chan
   }
   {
-    const chan = channel('', true)
+    const chan = channel('', { fail: true })
     const r = speechRig(chan)
     r.huds.length = 0
     r.assist({ state: 'down', turn: 1, app: 'Notes' })
@@ -2429,7 +2439,7 @@ async function speechModelChoiceChecks() {
   }
   for (const [asr, stream, batch] of [
     ['Bailian/qwen3-asr-flash-realtime', 'Bailian/qwen3-asr-flash-realtime', { modelId: 'Bailian/qwen3-asr-flash-realtime', backend: 'cloud' }],
-    ['local', 'local', { backend: 'local' }],
+    ['local', 'local', { modelId: 'local', backend: 'local' }],
     ['', undefined, {}],
     [undefined, undefined, {}],
   ]) {
@@ -2444,6 +2454,28 @@ async function speechModelChoiceChecks() {
       assert.deepEqual([broken.result.type, broken.batches.length], ['failure', 1], 'no second model tried')
       assert.match(broken.result.text, /chosen in Freefall/)
     }
+    r.dispose()
+  }
+  // Review #1/#2: a chosen model the host does not list now (a removed connection or model, a disabled one) records
+  // nothing, so it never reaches another service. Review #3: a host that cannot route a named model gets none.
+  for (const [label, chan, words] of [
+    ['gone', channel('Bailian/gone'), /not available/],
+    ['disabled', channel('Bailian/off'), /not available/],
+    ['no catalog', channel('local', { catalog: null }), /not available/],
+    ['older host', channel('local', { kinds: ['asr', 'translation'] }), /version of Forsion/],
+  ]) {
+    const r = speechRig(chan)
+    const got = await r.say('refused ' + label, dropped)
+    assert.deepEqual([got.result.type, got.models.length, got.batches.length], ['failure', 0, 0], label + ': nothing sent')
+    assert.match(got.result.text, words, label)
+    r.dispose()
+  }
+  {
+    // Review #10: the setting answers late and the key is already up: the recording is kept and transcribed with it.
+    const r = speechRig(channel('Bailian/qwen3-asr-flash-realtime', { delay: 120 }))
+    const got = await r.say('late setting', undefined, { before: 1, after: 0 })
+    assert.equal(got.result.type, 'transcript', 'not dropped as "microphone not ready"')
+    assert.deepEqual([got.batches.length, got.batches[0].modelId, got.batches[0].backend], [1, 'Bailian/qwen3-asr-flash-realtime', 'cloud'])
     r.dispose()
   }
   console.log('PASS speech model choice: the model chosen in Freefall reaches the stream and the same whole-utterance fallback (cloud by name, local on device, empty or an older base = desktop setting); a chosen model that fails says so; an unreadable setting records nothing')

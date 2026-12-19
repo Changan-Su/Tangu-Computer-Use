@@ -282,18 +282,31 @@ function wav(packets) {
 const speechError = t('未能转写。请检查语音模型，或直接输入。', 'Transcription failed. Check the speech model or type instead.')
 const speechModelError = t('在 Freefall 里选的语音识别模型用不了。换一个，或改回跟随桌面设置。', 'The speech recognition model chosen in Freefall is not available. Pick another, or follow the desktop setting.')
 const speechSettingError = t('读不到 Freefall 的语音识别设置，请稍后再试。', 'Could not read the speech recognition setting in Freefall. Try again shortly.')
+const speechHostError = t('这个版本的 Forsion 用不了在 Freefall 里选的语音识别模型。请更新 Forsion，或改回跟随桌面设置。', 'This version of Forsion cannot use the speech recognition model chosen in Freefall. Update Forsion, or follow the desktop setting.')
 // The speech model chosen on Freefall's page: '' follows the desktop setting, 'local' is on-device SenseVoice.
 // The stream and its whole-utterance fallback get the same choice; a choice that does not work fails, never another model.
 function speechRequest(id) {
   if (!id) return {}
-  return id === 'local' ? { backend: 'local' } : { modelId: id, backend: 'cloud' }
+  return id === 'local' ? { modelId: 'local', backend: 'local' } : { modelId: id, backend: 'cloud' }
 }
 // Without the page's channel (an older host or base) nothing can be chosen: the desktop setting applies.
 // With it, a value that cannot be read is not known (null), never taken as "follow the desktop".
+// Resolves to the model id ('' = desktop setting) or { error } with the words to show.
 async function speechChoice() {
   if (!channel) return ''
   if (!saved.loaded || saved.asr === null) take(await askSettings('get'))
-  return saved.loaded && typeof shown('freefall_asr_model') === 'string' ? shown('freefall_asr_model') : null
+  if (!saved.loaded || saved.asr === null) return { error: speechSettingError }
+  // The saved value only: a choice still being saved (and that may fail) never routes audio.
+  const id = saved.asr
+  if (!id) return ''
+  // A host that lists the chat kind also routes a named model in both the stream and the fallback (same release);
+  // an older one may use another model, so nothing is recorded there.
+  if (!(ctx.ui?.modelPickerKinds || []).includes('chat') || typeof ctx.tangu?.modelCatalog !== 'function') return { error: speechHostError }
+  // Only a model the host lists now: a removed connection or model would otherwise reach another service.
+  let catalog = null
+  try { catalog = await ctx.tangu.modelCatalog('asr') } catch {}
+  const found = Array.isArray(catalog?.models) && catalog.models.find(m => m?.id === id)
+  return found && found.available !== false ? id : { error: speechModelError }
 }
 function stopTracks(rec) {
   clearTimeout(rec.limit)
@@ -472,15 +485,12 @@ async function capture(sourceId, app = '', live = false) {
   if (sourceId === 'talk') keyHeartbeat(rec)
   rec.limit = setTimeout(() => live && !rec.voiced
     ? discard(rec, t('长时间没有说话，已关闭麦克风。', 'Idle. Microphone off.')) : release(sourceId), 45000)
-  const choice = speechChoice().catch(() => null)
+  const choice = speechChoice().catch(() => ({ error: speechSettingError }))
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
     if (recording !== rec || !panel.isConnected) { stream.getTracks().forEach(track => track.stop()); return }
     rec.stream = stream
     if (dictating()) return discard(rec, micBusy)
-    rec.asr = await choice
-    if (recording !== rec) return
-    if (rec.asr === null) return discard(rec, speechSettingError)
     for (const track of stream.getAudioTracks()) {
       track.onended = () => { if (recording === rec && !rec.released) recoverTranscript(rec) }
     }
@@ -494,12 +504,22 @@ async function capture(sourceId, app = '', live = false) {
         rec.connection = window.tangu.openVoiceInput?.(rec.asr || undefined, event => queueMicrotask(() => receive(rec, event)))
       } catch {}
       rec.batch = !rec.connection
+      // Released while the setting was still being read: no stream, so transcribe what was recorded.
+      if (rec.batch && rec.released) { void batch(rec); return }
       if (rec.batch || rec.sourceId !== 'talk') return
       rec.all = [...rec.packets]
       // Not ready in time (a model still loading, a slow network): transcribe the whole utterance instead.
       rec.handshake = setTimeout(() => streamFailed(rec), 4000)
     }
-    if (!live) connectSpeech()
+    // The microphone records while the speech setting is read; the speech service opens once it is known.
+    async function connectChosen() {
+      const chosen = await choice
+      if (recording !== rec) return
+      if (typeof chosen !== 'string') return discard(rec, chosen.error)
+      rec.asr = chosen
+      connectSpeech()
+    }
+    if (!live) void connectChosen()
     node.onaudioprocess = ({ inputBuffer }) => {
       if (rec !== recording || rec.released) return
       if (rec.sourceId === 'talk' && Date.now() - rec.lastKeyAt > 2200) return discard(rec)
@@ -515,7 +535,7 @@ async function capture(sourceId, app = '', live = false) {
         if (!rec.voiced && rec.streak >= 2) {
           rec.voiced = true
           hud('speech', t('正在聆听…', 'Listening…'), rec.turn)
-          connectSpeech()
+          void connectChosen()
         }
         if (!rec.voiced && rec.packets.length >= 5) rec.packets.shift()
         if (rec.voiced) {
@@ -644,7 +664,7 @@ panel.addEventListener('cu-assist-task', e => {
 })
 // The three settings, kept here for every page of this run: a page opened later, or a read that succeeds only on the
 // startup retry, shows the same values. Answers older than the newest one applied are dropped.
-const saved = { model: null, approval: null, asr: null, loaded: false }
+const saved = { model: null, approval: null, asr: null, asrSaves: false, loaded: false }
 const wanted = new Map(), sending = new Set()
 let settingSeq = 0, appliedSeq = 0
 // Unanswered (the base is too old, not running, or slow) = not known.
@@ -666,8 +686,9 @@ function askSettings(op, key, value) {
 function take(d) {
   if (!d || d.error || d.seq < appliedSeq) return false
   appliedSeq = d.seq
-  // An older base answers without `asr`: it cannot save one either, so the desktop setting applies ('').
-  Object.assign(saved, { model: d.model, approval: d.approval, asr: 'asr' in d ? d.asr : '', loaded: true })
+  // An older base answers without `asr`: it cannot save one either, so the desktop setting applies ('') and the
+  // row stays off.
+  Object.assign(saved, { model: d.model, approval: d.approval, asr: 'asr' in d ? d.asr : '', asrSaves: 'asr' in d, loaded: true })
   render()
   return true
 }
@@ -821,7 +842,7 @@ function mountPage(el) {
   const speechPick = make(speech.line, 'div', null, 'ffs-pick')
   let speechPicker, speechInput
   function saveSpeech(value) {
-    if (!saved.loaded || shown('freefall_asr_model') === null || value === shown('freefall_asr_model')) return
+    if (!saved.loaded || !saved.asrSaves || shown('freefall_asr_model') === null || value === shown('freefall_asr_model')) return
     void saveSetting('freefall_asr_model', value)
   }
   // Hosts older than the chat kind still have the speech kind; a host without a picker gets a text field.
@@ -873,10 +894,11 @@ function mountPage(el) {
     if (input) { input.disabled = !known; if (document.activeElement !== input) input.value = known ? current : '' }
     model.hint.textContent = known ? autoHint : t('读不到当前设置', 'Current setting unavailable')
     const speechNow = shown('freefall_asr_model')
-    const speechKnown = saved.loaded && speechNow !== null
+    const speechKnown = saved.loaded && speechNow !== null && saved.asrSaves
     if (speechPicker) speechPicker.update({ value: speechKnown ? speechNow : '', disabled: !speechKnown })
     if (speechInput) { speechInput.disabled = !speechKnown; if (document.activeElement !== speechInput) speechInput.value = speechKnown ? speechNow : '' }
-    speech.hint.textContent = speechKnown ? speechHint : t('读不到当前设置', 'Current setting unavailable')
+    speech.hint.textContent = speechKnown ? speechHint : saved.loaded && !saved.asrSaves
+      ? t('更新「电脑操作」插件后才能在这里选', 'Update the Computer Use plugin to choose it here') : t('读不到当前设置', 'Current setting unavailable')
     const chosen = levelNow()
     for (const [value, tier] of tiers) {
       tier.setAttribute('aria-checked', String(chosen === value))
@@ -908,6 +930,7 @@ function mountPage(el) {
   return () => {
     pages.delete(update)
     try { picker?.dispose() } catch {}
+    try { speechPicker?.dispose() } catch {}
   }
 }
 // Registered in every window where the Space can exist: the host lists the Space only once this view is there.
