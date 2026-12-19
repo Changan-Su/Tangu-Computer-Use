@@ -280,6 +280,21 @@ function wav(packets) {
   return btoa(binary)
 }
 const speechError = t('未能转写。请检查语音模型，或直接输入。', 'Transcription failed. Check the speech model or type instead.')
+const speechModelError = t('在 Freefall 里选的语音识别模型用不了。换一个，或改回跟随桌面设置。', 'The speech recognition model chosen in Freefall is not available. Pick another, or follow the desktop setting.')
+const speechSettingError = t('读不到 Freefall 的语音识别设置，请稍后再试。', 'Could not read the speech recognition setting in Freefall. Try again shortly.')
+// The speech model chosen on Freefall's page: '' follows the desktop setting, 'local' is on-device SenseVoice.
+// The stream and its whole-utterance fallback get the same choice; a choice that does not work fails, never another model.
+function speechRequest(id) {
+  if (!id) return {}
+  return id === 'local' ? { backend: 'local' } : { modelId: id, backend: 'cloud' }
+}
+// Without the page's channel (an older host or base) nothing can be chosen: the desktop setting applies.
+// With it, a value that cannot be read is not known (null), never taken as "follow the desktop".
+async function speechChoice() {
+  if (!channel) return ''
+  if (!saved.loaded || saved.asr === null) take(await askSettings('get'))
+  return saved.loaded && typeof shown('freefall_asr_model') === 'string' ? shown('freefall_asr_model') : null
+}
 function stopTracks(rec) {
   clearTimeout(rec.limit)
   clearTimeout(rec.keyTimer)
@@ -336,9 +351,9 @@ async function batch(rec) {
   try {
     const audioBase64 = wav(rec.packets)
     rec.packets.length = 0
-    const text = await window.tangu.transcribeAudio({ audioBase64, mime: 'audio/wav', dictation: true })
+    const text = await window.tangu.transcribeAudio({ audioBase64, mime: 'audio/wav', dictation: true, ...speechRequest(rec.asr) })
     accept(rec, text)
-  } catch { discard(rec, speechError) }
+  } catch { discard(rec, rec.asr ? speechModelError : speechError) }
 }
 function recoverTranscript(rec) {
   if (rec.sourceId === 'talk') return discard(rec, speechError)
@@ -457,11 +472,15 @@ async function capture(sourceId, app = '', live = false) {
   if (sourceId === 'talk') keyHeartbeat(rec)
   rec.limit = setTimeout(() => live && !rec.voiced
     ? discard(rec, t('长时间没有说话，已关闭麦克风。', 'Idle. Microphone off.')) : release(sourceId), 45000)
+  const choice = speechChoice().catch(() => null)
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
     if (recording !== rec || !panel.isConnected) { stream.getTracks().forEach(track => track.stop()); return }
     rec.stream = stream
     if (dictating()) return discard(rec, micBusy)
+    rec.asr = await choice
+    if (recording !== rec) return
+    if (rec.asr === null) return discard(rec, speechSettingError)
     for (const track of stream.getAudioTracks()) {
       track.onended = () => { if (recording === rec && !rec.released) recoverTranscript(rec) }
     }
@@ -472,7 +491,7 @@ async function capture(sourceId, app = '', live = false) {
     function connectSpeech() {
       // The same stream the Tangu composer uses, with the speech service chosen in Forsion.
       try {
-        rec.connection = window.tangu.openVoiceInput?.(undefined, event => queueMicrotask(() => receive(rec, event)))
+        rec.connection = window.tangu.openVoiceInput?.(rec.asr || undefined, event => queueMicrotask(() => receive(rec, event)))
       } catch {}
       rec.batch = !rec.connection
       if (rec.batch || rec.sourceId !== 'talk') return
@@ -602,8 +621,8 @@ panel.addEventListener('cu-assist', e => {
   render()
 })
 // ---- Freefall's own Space (hosts with an add-on Space): one page, four blocks.
-// The switch arms the companion through the base (same confirmation, lease and checks); the model and the
-// approval level are the base's settings freefall_model / freefall_approval, read and saved through the base.
+// The switch arms the companion through the base (same confirmation, lease and checks); the two models and the
+// approval level are the base's settings freefall_model / freefall_asr_model / freefall_approval, read and saved through the base.
 // Recent tasks are this launch's voice tasks, kept in memory only.
 const pages = new Set()
 const mounts = new Set()
@@ -623,9 +642,9 @@ panel.addEventListener('cu-assist-task', e => {
   if (tasks.length > 20) tasks.length = 20
   render()
 })
-// The two settings, kept here for every page of this run: a page opened later, or a read that succeeds only on the
+// The three settings, kept here for every page of this run: a page opened later, or a read that succeeds only on the
 // startup retry, shows the same values. Answers older than the newest one applied are dropped.
-const saved = { model: null, approval: null, loaded: false }
+const saved = { model: null, approval: null, asr: null, loaded: false }
 const wanted = new Map(), sending = new Set()
 let settingSeq = 0, appliedSeq = 0
 // Unanswered (the base is too old, not running, or slow) = not known.
@@ -647,7 +666,8 @@ function askSettings(op, key, value) {
 function take(d) {
   if (!d || d.error || d.seq < appliedSeq) return false
   appliedSeq = d.seq
-  Object.assign(saved, { model: d.model, approval: d.approval, loaded: true })
+  // An older base answers without `asr`: it cannot save one either, so the desktop setting applies ('').
+  Object.assign(saved, { model: d.model, approval: d.approval, asr: 'asr' in d ? d.asr : '', loaded: true })
   render()
   return true
 }
@@ -668,7 +688,8 @@ async function saveSetting(key, value) {
     }
   } finally { sending.delete(key); wanted.delete(key); render() }
 }
-const shown = key => wanted.has(key) ? wanted.get(key) : saved[key === 'freefall_model' ? 'model' : 'approval']
+const SAVED_AS = { freefall_model: 'model', freefall_asr_model: 'asr', freefall_approval: 'approval' }
+const shown = key => wanted.has(key) ? wanted.get(key) : saved[SAVED_AS[key]]
 let warmTries = 0, warmTimer = null
 // Reads once the Space is listed (which also tells the base's settings list), retried while unanswered.
 function warm() {
@@ -794,6 +815,29 @@ function mountPage(el) {
     input.onchange = () => saveModel(input.value.trim())
   }
 
+  const speech = row(t('语音识别模型', 'Speech recognition model'))
+  const speechHint = t('留空时跟随桌面的语音识别设置', 'When empty, follows the desktop speech recognition setting')
+  speech.hint.textContent = speechHint
+  const speechPick = make(speech.line, 'div', null, 'ffs-pick')
+  let speechPicker, speechInput
+  function saveSpeech(value) {
+    if (!saved.loaded || shown('freefall_asr_model') === null || value === shown('freefall_asr_model')) return
+    void saveSetting('freefall_asr_model', value)
+  }
+  // Hosts older than the chat kind still have the speech kind; a host without a picker gets a text field.
+  try {
+    speechPicker = ctx.ui.mountModelPicker(speechPick, { kind: 'asr', value: '', disabled: true, label: t('语音识别模型', 'Speech recognition model'),
+      followLabel: t('跟随桌面设置', 'Follow desktop setting'), onChange: saveSpeech })
+  } catch { speechPicker = null }
+  if (!speechPicker) {
+    speechInput = make(speechPick, 'input')
+    speechInput.placeholder = t('跟随桌面设置', 'Follow desktop setting')
+    speechInput.maxLength = 256
+    speechInput.disabled = true
+    speechInput.setAttribute('aria-label', t('语音识别模型', 'Speech recognition model'))
+    speechInput.onchange = () => saveSpeech(speechInput.value.trim())
+  }
+
   const level = make(inner, 'div')
   make(level, 'span', t('审批档位', 'Approval level'), 'ffs-h')
   make(level, 'span', t('助手做事时，哪些步骤要先问你。', 'Which steps the companion asks you about first.'), 'ffs-hs')
@@ -828,6 +872,11 @@ function mountPage(el) {
     if (picker) picker.update({ value: known ? current : '', disabled: !known })
     if (input) { input.disabled = !known; if (document.activeElement !== input) input.value = known ? current : '' }
     model.hint.textContent = known ? autoHint : t('读不到当前设置', 'Current setting unavailable')
+    const speechNow = shown('freefall_asr_model')
+    const speechKnown = saved.loaded && speechNow !== null
+    if (speechPicker) speechPicker.update({ value: speechKnown ? speechNow : '', disabled: !speechKnown })
+    if (speechInput) { speechInput.disabled = !speechKnown; if (document.activeElement !== speechInput) speechInput.value = speechKnown ? speechNow : '' }
+    speech.hint.textContent = speechKnown ? speechHint : t('读不到当前设置', 'Current setting unavailable')
     const chosen = levelNow()
     for (const [value, tier] of tiers) {
       tier.setAttribute('aria-checked', String(chosen === value))

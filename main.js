@@ -1332,7 +1332,7 @@ function mountAssist(root, stage, doc) {
 // the add-on dispatches `cu-assist-attach` from an element marked data-cu-assist-host, and `cu-assist-detach` before
 // removing it. A button outside the slot marked data-cu-assist-for="<panel name>" may arm or disarm the companion of
 // that panel (trusted clicks only, same confirmation). Nothing else crosses: still no engine handle or lease ID.
-// The settings of Freefall's page (freefall_model / freefall_approval, the engine accepts only those two) travel
+// The settings of Freefall's page (freefall_model / freefall_asr_model / freefall_approval, the engine accepts only those) travel
 // only through a function handed to the attach event's own `accept` callback: never through DOM events, which any
 // other plugin's panel can synthesize. One holder at a time: a second slot claiming to be a host gets no channel.
 const hostSlots = new Map()
@@ -1346,7 +1346,8 @@ function settingsChannel(slot) {
         body: { op: op === 'get' ? 'settings-get' : 'settings-set', ...(op === 'set' ? { key, value } : {}), ...(listed === true ? { listed: true } : {}) } })
     } catch { result = null }
     if (!result || result.error) return { error: String(result?.error || 'unavailable') }
-    return { model: typeof result.model === 'string' ? result.model : null, approval: ['every', 'risky', 'none'].includes(result.approval) ? result.approval : null }
+    return { model: typeof result.model === 'string' ? result.model : null, approval: ['every', 'risky', 'none'].includes(result.approval) ? result.approval : null,
+      asr: typeof result.asr === 'string' ? result.asr : null }
   }
 }
 function attachHost(e) {

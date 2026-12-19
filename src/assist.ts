@@ -319,7 +319,7 @@ export interface AssistOptions {
   limitRetryMs?: number;
   /** Whether the Freefall add-on is installed. Default: its manifest next to this plugin's folder. */
   addonInstalled?: () => Promise<boolean>;
-  /** Saves a patch of this plugin's global settings (the Freefall page writes freefall_model / freefall_approval only). */
+  /** Saves a patch of this plugin's global settings (the Freefall page writes freefall_model / freefall_asr_model / freefall_approval only). */
   writeSettings?: (patch: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -880,7 +880,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       const fail = (code: string) => res.json({ error: code });
       if (!user || disposed) return fail('unavailable');
       try {
-        // The Freefall page's two settings. No lease: reading or saving them starts nothing. Only these two keys.
+        // The Freefall page's three settings. No lease: reading or saving them starts nothing. Only these three keys.
         // The base reports that the add-on's page is gone (add-on stopped): the settings list offers both again.
         if (op === 'settings-gone') { spaceSeen = false; return res.json({ ok: true }); }
         if (op === 'settings-get' || op === 'settings-set') {
@@ -888,7 +888,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
           if (!installed || disposed) return fail('unavailable');
           if (op === 'settings-set') {
             const { key, value } = req.body;
-            const valid = key === 'freefall_model' ? typeof value === 'string' && value.trim().length <= 256
+            const valid = key === 'freefall_model' || key === 'freefall_asr_model' ? typeof value === 'string' && value.trim().length <= 256
               : key === 'freefall_approval' && ['every', 'risky', 'none'].includes(value);
             if (!valid || !options.writeSettings) return fail('invalid');
             await options.writeSettings({ [key]: typeof value === 'string' ? value.trim() : value });
@@ -903,10 +903,10 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
           if (!values || typeof values !== 'object') return fail('unreadable');
           // Only a page the host lists as Freefall's own Space takes the two rows off the settings list.
           if (req.body.listed === true) spaceSeen = true;
-          const model = values.freefall_model;
+          const model = values.freefall_model, asr = values.freefall_asr_model;
           // Unreadable or unknown = not known (null): never shown as the default.
-          return res.json({ model: model === undefined ? '' : typeof model === 'string' ? model : null,
-            approval: approvalChoice(() => values) ?? null });
+          const text = (v: unknown) => v === undefined ? '' : typeof v === 'string' ? v : null;
+          return res.json({ model: text(model), approval: approvalChoice(() => values) ?? null, asr: text(asr) });
         }
         if (op === 'open') {
           if (kind !== 'talk' && kind !== 'task') return fail('invalid');

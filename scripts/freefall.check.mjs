@@ -187,6 +187,7 @@ try {
   await approvalLevelChecks()
   await reviewRoundChecks()
   await addonSpeechChecks()
+  await speechModelChoiceChecks()
   await spaceChecks()
 } finally {
   rmSync(temp, { recursive: true, force: true })
@@ -1981,17 +1982,19 @@ async function spaceChecks() {
     const S = await import(pathToFileURL(join(dir, 'settings.mjs')))
     const keys = (fields) => fields.map((f) => f.key)
     assert(keys(S.settingsSchema(() => true).fields).includes('freefall_model'), 'older hosts: the settings rows stay')
+    assert(!keys(S.settingsSchema(() => true).fields).includes('freefall_asr_model') && keys(S.SETTINGS.fields).includes('freefall_asr_model'), 'the speech model is chosen only on Freefall\'s page')
     assert(!keys(S.settingsSchema(() => false, () => true).fields).some((k) => k.startsWith('freefall_')), 'no add-on: no Freefall rows')
     const managed = S.settingsSchema(() => true, () => true).fields
     assert(!keys(managed).includes('freefall_model') && !keys(managed).includes('freefall_approval'), 'no second control for the two settings')
     const preauth = managed.find((f) => f.key === 'freefall_preauth')
     assert(preauth.help.includes('Freefall 空间') && preauth.helpEn.includes('Freefall Space') && !preauth.helpEn.includes('below'), 'the remaining row says where they are')
-    assert.equal(keys(managed).length, keys(S.SETTINGS.fields).length - 2)
+    assert.equal(keys(managed).length, keys(S.SETTINGS.fields).length - 3)
+    assert(preauth.help.includes('语音识别模型') && preauth.helpEn.includes('speech recognition model'))
 
     const A = await import(pathToFileURL(join(dir, 'assist.mjs')))
     let route, installed = true, unreadable = false, consent = 'granted-all', revokeOk = true
     const revokes = []
-    const store = { freefall_model: 'my-model', freefall_approval: 'none', freefall_preauth: false, jev_api_key: 'k' }
+    const store = { freefall_model: 'my-model', freefall_asr_model: 'Bailian/asr', freefall_approval: 'none', freefall_preauth: false, jev_api_key: 'k' }
     const writes = []
     const runs = { async start() { return {} }, async status() { return {} }, async stop() {},
       async preauthConsent() { return consent }, async approvals() { return [] }, async answerApproval() {},
@@ -2004,7 +2007,7 @@ async function spaceChecks() {
     })
     const post = (op, body = {}) => route({ user: { userId: 'u' }, body: { ...body, op } }, { json: (r) => r })
     assert.equal(A.freefallSpaceSeen(), false)
-    assert.deepEqual(await post('settings-get'), { model: 'my-model', approval: 'none' }, 'values the person set are read as they are')
+    assert.deepEqual(await post('settings-get'), { model: 'my-model', approval: 'none', asr: 'Bailian/asr' }, 'values the person set are read as they are')
     assert.equal(writes.length, 0, 'reading writes nothing')
     assert.equal(A.freefallSpaceSeen(), false, 'a page whose Space the host has not listed does not take the rows away')
     assert.equal((await post('settings-set', { key: 'freefall_approval', value: 'all', listed: true })).error, 'invalid')
@@ -2018,16 +2021,17 @@ async function spaceChecks() {
     await post('settings-gone')
     assert.equal(A.freefallSpaceSeen(), false, 'the add-on gone: both rows come back in the same launch')
     await post('settings-get', { listed: true })
-    for (const [key, value] of [['freefall_preauth', true], ['jev_api_key', 'x'], ['freefall_approval', 'all'], ['freefall_model', 'x'.repeat(257)], ['freefall_model', 3]]) {
-      assert.equal((await post('settings-set', { key, value })).error, 'invalid', 'only the two keys: ' + key)
+    for (const [key, value] of [['freefall_preauth', true], ['jev_api_key', 'x'], ['freefall_approval', 'all'], ['freefall_model', 'x'.repeat(257)], ['freefall_model', 3], ['freefall_asr_model', 'x'.repeat(257)], ['freefall_asr_model', null]]) {
+      assert.equal((await post('settings-set', { key, value })).error, 'invalid', 'only the three keys: ' + key)
     }
     assert.equal(writes.length, 0)
     assert.equal(revokes.length, 0)
     // Leaving "never ask" withdraws the all level when the setting is written (no task needs to see the level in between).
-    assert.deepEqual(await post('settings-set', { key: 'freefall_approval', value: 'every' }), { model: 'my-model', approval: 'every' })
+    assert.deepEqual(await post('settings-set', { key: 'freefall_approval', value: 'every' }), { model: 'my-model', approval: 'every', asr: 'Bailian/asr' })
     assert.deepEqual(revokes, [{ level: 'all' }], 'leaving never ask withdraws the all level at once, level only')
-    assert.deepEqual(await post('settings-set', { key: 'freefall_model', value: ' ' }), { model: '', approval: 'every' })
-    assert.deepEqual(writes, [{ freefall_approval: 'every' }, { freefall_model: '' }])
+    assert.deepEqual(await post('settings-set', { key: 'freefall_model', value: ' ' }), { model: '', approval: 'every', asr: 'Bailian/asr' })
+    assert.deepEqual(await post('settings-set', { key: 'freefall_asr_model', value: ' local ' }), { model: '', approval: 'every', asr: 'local' })
+    assert.deepEqual(writes, [{ freefall_approval: 'every' }, { freefall_model: '' }, { freefall_asr_model: 'local' }])
     // Ordinary consent only (never read as granted-all): nothing is sent; a withdrawal that fails leaves the all level untrusted.
     await post('settings-set', { key: 'freefall_approval', value: 'risky' })
     assert.equal(revokes.length, 1, 'no granted-all on record: no withdrawal')
@@ -2044,14 +2048,17 @@ async function spaceChecks() {
     unreadable = false
     store.freefall_approval = 'sometimes'
     assert.equal((await post('settings-get')).approval, null, 'an unknown stored level reads as not known')
+    store.freefall_asr_model = 7
+    assert.equal((await post('settings-get')).asr, null, 'an unknown stored speech model reads as not known')
     delete store.freefall_approval
     delete store.freefall_model
-    assert.deepEqual(await post('settings-get'), { model: '', approval: 'risky' }, 'never set = the defaults the engine uses')
+    delete store.freefall_asr_model
+    assert.deepEqual(await post('settings-get'), { model: '', approval: 'risky', asr: '' }, 'never set = the defaults the engine uses')
     installed = false
     assert.equal((await post('settings-get')).error, 'unavailable')
     await dispose()
   } finally { rmSync(dir, { recursive: true, force: true }) }
-  console.log('PASS settings: freefall_model / freefall_approval stay the only source (route takes only them, reading never writes, unreadable is not a default); the settings list drops their controls once the page is seen')
+  console.log('PASS settings: freefall_model / freefall_asr_model / freefall_approval stay the only source (route takes only them, reading never writes, unreadable is not a default); the settings list drops their controls once the page is seen')
 
   const recipe = JSON.parse(readFileSync('addons/freefall/spaces/freefall/space.json', 'utf8'))
   assert.equal(recipe.layout.main[0].type, 'plugin:' + addon.id + ':page')
@@ -2065,7 +2072,7 @@ async function spaceChecks() {
   const { doc, win, Ev, MutationObserver, click } = miniDom()
   const engine = { opens: 0, closes: 0, polls: 0, events: [], tasks: [], store: { freefall_model: 'my-model', freefall_approval: 'none' }, sets: [], gets: [], gone: 0,
     closeFails: false, hangGet: 0, setDelay: 0, setGate: null }
-  const answer = () => ({ model: engine.store.freefall_model, approval: engine.store.freefall_approval })
+  const answer = () => ({ model: engine.store.freefall_model, approval: engine.store.freefall_approval, asr: engine.store.freefall_asr_model ?? '' })
   const confirms = []
   const baseCtx = {
     registerView() {}, getLocale: () => 'zh', ui: { confirm: async (o) => { confirms.push(o); return true } },
@@ -2204,9 +2211,14 @@ async function spaceChecks() {
   click(moved.querySelector('button'))
   await ff.commands[0].run()
   assert.deepEqual(ff.spaces, ['computer-use-freefall', 'computer-use-freefall'], 'the live view line and the command open Freefall\'s own Space')
-  const picker = ff.pickers.at(-1)
-  assert.deepEqual([picker.opts.kind, picker.opts.followLabel], ['chat', '自动'])
+  const picker = ff.pickers.findLast((p) => p.opts.kind === 'chat')
+  const speechPicker = ff.pickers.findLast((p) => p.opts.kind === 'asr')
+  assert.deepEqual([picker.opts.followLabel, speechPicker.opts.followLabel, speechPicker.opts.label], ['自动', '跟随桌面设置', '语音识别模型'])
   await until(() => picker.opts.value === 'my-model' && !picker.opts.disabled, 'the retry brings the page back after a read timed out')
+  assert.deepEqual([speechPicker.opts.value, speechPicker.opts.disabled], ['', false], 'never set = follow the desktop setting')
+  speechPicker.opts.onChange('local')
+  await until(() => engine.store.freefall_asr_model === 'local' && speechPicker.opts.value === 'local', 'speech model saved')
+  assert.deepEqual(engine.sets.splice(0), [['freefall_asr_model', 'local']])
   assert(engine.gets.every(Boolean), 'reads say the Space is listed')
   const tiers = () => page.el.all('button').filter((b) => b.getAttribute('role') === 'radio')
   const checked = () => tiers().map((b) => b.getAttribute('aria-checked')).indexOf('true')
@@ -2321,7 +2333,7 @@ async function spaceChecks() {
   console.log('PASS Freefall Space: settings only through the channel handed to Freefall (review #1), the last click wins (#3), late or failed reads recover and an unknown level stays changeable (#11), rows keyed per arming (#12), stopped only once confirmed (#13); the switch arms through the base, switching away keeps it on, disabling stops it and brings the settings rows back')
 }
 
-async function addonSpeechChecks() {
+function speechRig(chan = null) {
   const made = []
   const events = (o) => {
     const ls = {}
@@ -2333,11 +2345,13 @@ async function addonSpeechChecks() {
   const el = (tag) => {
     const node = events({ tagName: tag.toUpperCase(), dataset: {}, style: {}, attrs: {}, hidden: false, disabled: false, textContent: '', value: '', isConnected: true,
       append(...kids) { for (const k of kids) k.parentElement = this }, setAttribute(k, v) { this.attrs[k] = String(v) }, getAttribute(k) { return this.attrs[k] ?? null },
-      closest: () => null, contains: () => false, querySelector: () => null, setPointerCapture() {}, focus() {} })
+      closest: () => null, contains: () => false, querySelector: () => null, setPointerCapture() {}, focus() {}, remove() { this.isConnected = false } })
     made.push(node)
     return node
   }
-  const document = { createElement: el, querySelector: () => null, documentElement: el('html') }
+  // With a settings channel (Freefall's page in the host): the hidden slot is served and handed the fake channel.
+  const body = { append(node) { node.isConnected = true; node.addEventListener('cu-assist-attach', (e) => { node.dataset.cuAssistServed = ''; e.detail.accept(chan.serve) }) } }
+  const document = { createElement: el, querySelector: () => null, documentElement: el('html'), ...(chan ? { body } : {}) }
   const win = events({ tangu: {} })
   class CustomEvent { constructor(type, init = {}) { this.type = type; this.detail = init.detail } }
   class MutationObserver { observe() {} disconnect() {} }
@@ -2354,7 +2368,8 @@ async function addonSpeechChecks() {
   const timer = (fn, ms = 0) => setTimeout(fn, ms >= 4000 && ms <= 30000 ? ms / 40 : ms)
   let panel
   const ctx = { base: { id: 'tangu-computer-use', view: () => ({ insert: (_s, node) => { panel ??= node; return () => {} } }), style: () => () => {} },
-    getLocale: () => 'en', registerCommand() {}, app: { openLink() {} }, tangu: {} }
+    getLocale: () => 'en', registerCommand() {}, app: { openLink() {} }, tangu: {},
+    ...(chan ? { registerView() {}, spaces: { list: () => [], subscribe: () => () => {} } } : {}) }
   const dispose = new Function('ctx', 'window', 'document', 'navigator', 'CustomEvent', 'MutationObserver', 'AudioContext', 'setTimeout',
     readFileSync('addons/freefall/main.js', 'utf8'))(ctx, win, document, navigator, CustomEvent, MutationObserver, AudioContext, timer)
   const huds = []
@@ -2371,7 +2386,8 @@ async function addonSpeechChecks() {
   async function say(label, stream, { before = 3, held = 0, after = 2, batch = async () => 'batch words' } = {}) {
     huds.length = 0
     const batches = []
-    win.tangu.openVoiceInput = stream
+    const models = []
+    win.tangu.openVoiceInput = stream && ((m, cb) => { models.push(m); return stream(m, cb) })
     win.tangu.transcribeAudio = async (req) => { batches.push(req); return batch(req) }
     audioNode = undefined
     assist({ state: 'down', turn: ++turn, app: 'Notes' })
@@ -2386,9 +2402,55 @@ async function addonSpeechChecks() {
     const up = huds.findIndex((h) => h.type === 'UP')
     assert(!huds.slice(up).some((h) => h.type === 'partial'), label + ': words show only while the key is held')
     assert(huds.every((h) => h.type === 'UP' || h.turn === turn), label + ': this turn only')
-    return { huds: [...huds], batches, result: huds.find((h) => h.type === 'transcript' || h.type === 'failure') }
+    return { huds: [...huds], batches, models, result: huds.find((h) => h.type === 'transcript' || h.type === 'failure') }
   }
   const audioBytes = (req) => Buffer.from(req.audioBase64, 'base64').length - 44
+  return { say, dispose, huds, assist, pause, until, message, audioBytes, frames, turnNow: () => turn }
+}
+
+// Freefall's own speech model (freefall_asr_model, read through the page's settings channel): the stream and its
+// whole-utterance fallback get the same choice; a choice that fails says so and tries no other model; a setting
+// that cannot be read records nothing.
+async function speechModelChoiceChecks() {
+  const dropped = (_m, cb) => { setTimeout(() => cb({ type: 'closed' }), 5); return { write() {}, finish() {}, close() {} } }
+  const channel = (asr, fail = false) => {
+    const chan = { gets: 0, serve: async (op) => { chan.gets++; return fail ? { error: 'unreadable' } : { model: '', approval: 'risky', ...(asr === undefined ? {} : { asr }) } } }
+    return chan
+  }
+  {
+    const chan = channel('', true)
+    const r = speechRig(chan)
+    r.huds.length = 0
+    r.assist({ state: 'down', turn: 1, app: 'Notes' })
+    await r.until(() => r.huds.some((h) => h.type === 'failure'), 'unreadable setting fails')
+    assert.match(r.huds.find((h) => h.type === 'failure').text, /speech recognition setting/)
+    assert(chan.gets >= 1, 'asked the engine')
+    r.dispose()
+  }
+  for (const [asr, stream, batch] of [
+    ['Bailian/qwen3-asr-flash-realtime', 'Bailian/qwen3-asr-flash-realtime', { modelId: 'Bailian/qwen3-asr-flash-realtime', backend: 'cloud' }],
+    ['local', 'local', { backend: 'local' }],
+    ['', undefined, {}],
+    [undefined, undefined, {}],
+  ]) {
+    const r = speechRig(channel(asr))
+    const got = await r.say('choice ' + asr, dropped)
+    assert.deepEqual(got.models, [stream], 'stream model for ' + asr)
+    const { audioBase64, mime, dictation, ...rest } = got.batches[0]
+    assert.deepEqual([mime, dictation, rest], ['audio/wav', true, batch], 'fallback request for ' + asr)
+    assert.equal(got.result.type, 'transcript')
+    if (asr) {
+      const broken = await r.say('choice fails ' + asr, dropped, { batch: async () => { throw new Error('not ready') } })
+      assert.deepEqual([broken.result.type, broken.batches.length], ['failure', 1], 'no second model tried')
+      assert.match(broken.result.text, /chosen in Freefall/)
+    }
+    r.dispose()
+  }
+  console.log('PASS speech model choice: the model chosen in Freefall reaches the stream and the same whole-utterance fallback (cloud by name, local on device, empty or an older base = desktop setting); a chosen model that fails says so; an unreadable setting records nothing')
+}
+
+async function addonSpeechChecks() {
+  const { say, dispose, message, audioBytes, turnNow } = speechRig()
 
   // Streaming works: partial words while held (the latest one too), the final words start the turn, no batch.
   const ok = await say('stream', (_m, cb) => {
@@ -2397,7 +2459,8 @@ async function addonSpeechChecks() {
     return { write() { message(cb, 'conversation.item.input_audio_transcription.text', { item_id: 'i1', text: '', stash: 'words ' + ++n }) },
       finish() { message(cb, 'conversation.item.input_audio_transcription.completed', { item_id: 'i1', transcript: 'final words' }); message(cb, 'session.finished') }, close() {} }
   }, { before: 5, held: 260, after: 0 })
-  assert.deepEqual(ok.result, { type: 'transcript', text: 'final words', turn }, 'final words start the turn')
+  assert.deepEqual(ok.result, { type: 'transcript', text: 'final words', turn: turnNow() }, 'final words start the turn')
+  assert.deepEqual(ok.models, [undefined], 'no settings channel: the desktop setting, nothing named')
   const partials = ok.huds.filter((h) => h.type === 'partial').map((h) => h.text)
   assert(partials.length >= 2 && partials.at(-1) === 'words 5', 'partials while held, the latest kept: ' + partials.join(' | '))
   assert.equal(ok.batches.length, 0)
@@ -2429,6 +2492,7 @@ async function addonSpeechChecks() {
   // No stream in this host: whole-utterance transcription from the start.
   const none = await say('no stream', undefined)
   assert.deepEqual([none.result.type, none.result.text, none.batches.length], ['transcript', 'batch words', 1])
+  assert(!('modelId' in none.batches[0]) && !('backend' in none.batches[0]), 'no settings channel: the fallback names no model either')
 
   // A stream-only model that drops: no whole-utterance request (it would be refused), the bar says so.
   const only = await say('stream only', (_m, cb) => {
