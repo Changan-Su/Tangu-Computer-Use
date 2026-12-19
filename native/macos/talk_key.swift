@@ -26,7 +26,7 @@ private let tracePath: String? = {
 func trace(_ line: @autoclosure () -> String) {
     guard let tracePath else { return }
     let data = Data((String(format: "%.3f ", ProcessInfo.processInfo.systemUptime) + line() + "\n").utf8)
-    if let file = FileHandle(forWritingAtPath: tracePath) { file.seekToEndOfFile(); file.write(data); try? file.close() }
+    if let file = FileHandle(forWritingAtPath: tracePath) { _ = try? file.seekToEnd(); try? file.write(contentsOf: data); try? file.close() }
     else { FileManager.default.createFile(atPath: tracePath, contents: data) }
 }
 func describe(_ event: NSEvent?) -> String {
@@ -99,14 +99,15 @@ func isHumanInput(_ event: NSEvent?) -> Bool {
 func countsAsPress(human: Bool, pressAt: Double, shownAt: Double) -> Bool {
     human && pressAt - shownAt >= 0.6
 }
-/// The app this helper runs for (Forsion), as its host named it: the host's own process when that is a regular app,
-/// else a running regular app at the host's bundle path. Never just any ancestor (a terminal or launcher started it
-/// in development). nil = not found: the bar says to switch to Forsion.
+/// The app this helper runs for (Forsion), as its host named it: the host's process when that is a regular app (and,
+/// when the host also named its bundle, runs from it), else a running regular app at the host's bundle path. Never just
+/// any ancestor (a terminal or launcher started it in development). nil = not found: the bar says to switch to Forsion.
 func ownerApp(hostPid: pid_t?, hostBundle: String?, isApp: (pid_t) -> Bool, running: [(pid: pid_t, bundle: String, regular: Bool)]) -> pid_t? {
-    if let pid = hostPid, pid > 1, isApp(pid) { return pid }
-    guard let path = hostBundle, !path.isEmpty else { return nil }
-    let want = URL(fileURLWithPath: path).standardizedFileURL.path
-    return running.first { $0.regular && URL(fileURLWithPath: $0.bundle).standardizedFileURL.path == want }?.pid
+    let want = hostBundle.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).standardizedFileURL.path }
+    func atWant(_ bundle: String) -> Bool { URL(fileURLWithPath: bundle).standardizedFileURL.path == want }
+    if let pid = hostPid, pid > 1, isApp(pid), want == nil || running.contains(where: { $0.pid == pid && atWant($0.bundle) }) { return pid }
+    guard want != nil else { return nil }
+    return running.first { $0.regular && atWant($0.bundle) }?.pid
 }
 
 
@@ -315,7 +316,8 @@ private final class Companion: NSObject, NSTextFieldDelegate {
         if tracePath != nil {
             // A press that never reaches these windows: who owns the window under it while the bar shows.
             NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-                guard let self, self.bar.isVisible else { return }
+                // Only while a card asks for a press (consent or confirmation), not while the person works elsewhere.
+                guard let self, self.bar.isVisible, self.barState == "consent" || self.barState == "confirm" else { return }
                 let at = NSEvent.mouseLocation
                 let top = (NSScreen.screens.first?.frame.height ?? 0) - at.y
                 let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [Message] ?? []
@@ -1421,12 +1423,14 @@ extension Companion {
         // Opening a running app brings it forward (as the Dock does); a background helper cannot just activate it.
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
+        let card = consentId
         NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
-            // Judged by Forsion actually being in front shortly after, not only by the call's answer.
+            // Judged by Forsion actually being in front shortly after, not only by the call's answer; only for the card
+            // the press was on (one that replaced it meanwhile keeps its own hint).
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
                 trace("owner opened error=\(error.map { String(describing: $0) } ?? "-") front=\(front ?? 0) want=\(pid)")
-                if error != nil || front != pid { self?.ownerNotOpened() }
+                if (error != nil || front != pid) && self?.consentId == card { self?.ownerNotOpened() }
             }
         }
     }

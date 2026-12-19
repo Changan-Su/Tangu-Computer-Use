@@ -146,6 +146,9 @@ precondition(ownerApp(hostPid: 20, hostBundle: nil, isApp: { $0 == 20 }, running
 precondition(ownerApp(hostPid: 30, hostBundle: "/tmp/x/./Forsion.app", isApp: { _ in false }, running: apps) == 20, "a host process that is not an app: its bundle")
 precondition(ownerApp(hostPid: nil, hostBundle: nil, isApp: { _ in true }, running: apps) == nil
     && ownerApp(hostPid: 30, hostBundle: "/tmp/y/Other.app", isApp: { _ in false }, running: apps) == nil, "not found: nothing, never the terminal")
+precondition(ownerApp(hostPid: 10, hostBundle: "/tmp/x/Forsion.app", isApp: { _ in true }, running: apps) == 20,
+    "a named process that runs from another bundle than the one named (the terminal): the named bundle wins")
+precondition(ownerApp(hostPid: 20, hostBundle: "/tmp/x/Forsion.app", isApp: { $0 == 20 }, running: apps) == 20, "process and bundle agree")
 // Not found or not brought forward: the bar says to switch to Forsion.
 companion.receive(["type": "consent", "turn": companion.turn, "id": "c-9"])
 let consentShownAt = companion.confirmShownAt

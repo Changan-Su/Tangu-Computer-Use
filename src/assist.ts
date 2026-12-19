@@ -42,7 +42,7 @@ export function hostApp(proc: { pid: number; ppid?: number; execPath: string; ve
   env?: Record<string, string | undefined> } = process as any): Record<string, string> {
   const out: Record<string, string> = {};
   if (proc.versions.electron && proc.type === 'browser') out.FORSION_HOST_PID = String(proc.pid);
-  else if (/^desktop\//.test(proc.env?.TANGU_HOST_CLIENT ?? '') && Number.isSafeInteger(proc.ppid) && proc.ppid! > 1) out.FORSION_HOST_PID = String(proc.ppid);
+  else if (/^desktop\/\S/.test(proc.env?.TANGU_HOST_CLIENT ?? '') && Number.isSafeInteger(proc.ppid) && proc.ppid! > 1) out.FORSION_HOST_PID = String(proc.ppid);
   else if (proc.versions.electron && proc.type === undefined) out.FORSION_HOST_PID = String(proc.pid);
   const bundle = /^(.*?\.app)(?:\/|$)/.exec(proc.execPath ?? '')?.[1];
   if (bundle) out.FORSION_HOST_APP = bundle;
