@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.forsion.tangu-computer-use.talk-key</string>
+<key>CFBundleName</key><string>Freefall</string>
+<key>NSMicrophoneUsageDescription</key><string>Freefall Live sends your voice to Gemini while sharing the selected window. 持续语音对话期间，Freefall 会把你的声音发送给 Gemini。</string>
+</dict></plist>

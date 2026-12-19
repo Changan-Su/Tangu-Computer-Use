@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AgentToolResult, AgentToolUpdateCallback, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { canRetryInForeground, followsFocus, isBackgroundPointer, keysFollow, needsFrontmostProbe, backgroundPointerOutcome, outcomeAfterCheck, outcomeAfterObservedValues, prepareAction, validateKeyboardTarget, targetIsFrontmost, type ActionState, type PreparedAction } from "./actions.ts";
-import { cdpClickForContext, cdpDragForContext, cdpEvaluateForContext, cdpKeypressForContext, cdpMouseForContext, cdpNavigateContext, cdpScrollForContext, cdpSnapshotForContext, cdpViewportForContext, cdpViewportStamp, cdpTabForWindow, cdpTypeFocusedForContext, cdpTypeForContext, disconnectCdp, listCdpPageContexts, type CdpConsoleEntry, type CdpPageSnapshot } from "./cdp.ts";
+import { matchBrowserRefs, cdpClickForContext, cdpDragForContext, cdpEvaluateForContext, cdpKeypressForContext, cdpMouseForContext, cdpNavigateContext, cdpScrollForContext, cdpSnapshotForContext, cdpViewportForContext, cdpViewportStamp, cdpTabForWindow, cdpTypeFocusedForContext, cdpTypeForContext, disconnectCdp, listCdpPageContexts, type CdpConsoleEntry, type CdpPageSnapshot } from "./cdp.ts";
 import { getComputerUseConfig, isBrowserUseEnabled, isHeadlessMode, loadComputerUseConfig, operationConfig } from "./config.ts";
 import { applyWheelFix, wheelFix } from "../wheel.ts"; // Forsion patch, see UPSTREAM.md
 import { noteContact, webContentWait } from "../webContent.ts"; // Forsion patch, see UPSTREAM.md
@@ -28,6 +28,7 @@ import { ResourceScheduler } from "./runtime.ts";
 import { scoreWindow, shouldPreferForegroundModalWindow } from "./root-selection.ts";
 import { SavedStates, type CurrentCapture, type CurrentTarget, type OperationState } from "./state.ts";
 import { changesBetween, pictureChangedNear, renderChanges, stabilizeRefs, webContentChanged } from "./view.ts";
+import { voiceGateJudging } from "../freefallGate.ts";
 export type { ActParams, EvaluateBrowserParams, ExpandUiParams, ImageMode, InspectUiParams, LaunchBrowserParams, FindParams, MouseButtonName, NavigateBrowserParams, ObserveParams, ObserveTargetParams, ReadTextParams, RootSelector, SearchUiParams, StateTargetParams, UiAction, WaitForParams } from "./contract.ts";
 
 interface ActivationFlags {
@@ -325,6 +326,8 @@ const ACTION_SETTLE_MS = 280;
 
 const BROWSER_CONTEXT_PREFIX = "browser:";
 const AUTO_IMAGE_MAX_DIMENSION = 900;
+/** Forsion patch: a window whose accessibility tree has at most this many nodes is read for text in judged voice tasks. */
+const SPARSE_TREE_NODES = 4;
 /** Forsion patch, see UPSTREAM.md. How long a covered page takes to paint again once activated: 0.9-1.3 s measured on macOS 27. */
 const COVERED_PAGE_REPAINT_MS = 2_000;
 const EXPLICIT_IMAGE_MAX_DIMENSION = 1_600;
@@ -352,6 +355,47 @@ export function pixelBinding(id: string, owner: string, byView: boolean) {
 	if (record.value.kind !== "browser" || !record.value.snapshot.pixelsOnly) return undefined;
 	if (record.value.snapshot.owner !== owner) throw new Error("Browser state belongs to another conversation.");
 	return { stateId: record.stateId, root: storeBrowserRootRef(record.value.snapshot.contextId), detail: !!record.value.snapshot.viewport?.origin };
+}
+/** Read-only view of a saved observation (Freefall's per-call risk check runs synchronously). */
+export function savedObservation(stateId: string) {
+	const record = typeof stateId === "string" ? savedStates.get(stateId.trim()) : undefined;
+	if (!record) return undefined;
+	const value = record.value;
+	// Desktop: the window frame the screenshot was taken with (the native click is placed through it) and its size.
+	const frame = value.kind === "desktop" ? value.look?.window?.framePoints : undefined;
+	return { kind: value.kind, target: value.kind === "desktop" ? value.target : undefined,
+		url: value.kind === "browser" ? value.snapshot.url : undefined, outline: value.outline,
+		...(value.kind === "desktop" && frame ? { frame: { ...frame }, image: { w: value.capture.width, h: value.capture.height } } : {}) };
+}
+/** Freefall's re-check of a confirmed step: the saved frame's window (or managed-browser page) read again now, its
+ * refs matched to the saved frame. Nothing is adopted (the saved state stays current). undefined = it cannot be read. */
+export async function liveObservation(stateId: string, signal?: AbortSignal) {
+	const record = typeof stateId === "string" ? savedStates.get(stateId.trim()) : undefined;
+	if (record?.value.kind === "browser") {
+		const saved = record.value.snapshot;
+		if (saved.pixelsOnly) return undefined;
+		signal?.throwIfAborted();
+		const fresh = await cdpSnapshotForContext(saved.contextId, false);
+		// Another tab, or a page read only as pixels, cannot be compared.
+		if (!fresh || fresh.pixelsOnly || fresh.targetId !== saved.targetId) return undefined;
+		return { kind: "browser" as const, url: fresh.url, outline: matchBrowserRefs(record.value.outline, fresh.outline) };
+	}
+	if (!record || record.value.kind !== "desktop") return undefined;
+	const { target, capture, outline } = record.value;
+	const windows = await listWindows(target.pid, signal);
+	const window = target.windowId > 0 ? windows.find(w => w.windowId === target.windowId)
+		: target.nativeWindowRef ? windows.find(w => w.windowRef === target.nativeWindowRef) : undefined;
+	if (!window) return undefined;
+	const look = await currentPlatformBackend.observe({
+		target: nativeWindowRequest(target), readText: "never", includeImage: false,
+		maxDimension: Math.max(capture.width, capture.height) || undefined, flushWeb: false as const,
+	}, { signal, timeoutMs: LOOK_TIMEOUT_MS });
+	if (!look.parsedOutline) return undefined;
+	const now = serializeOutline(stabilizeRefs(restoreOutline(outline), look.parsedOutline));
+	// The live tree's rects are relative to this frame, in its units per point (window points without a capture).
+	const frame = look.window?.framePoints;
+	return { kind: "desktop" as const, target: { ...target, windowTitle: window.title ?? "" }, outline: now,
+		...(frame ? { frame: { ...frame }, scale: Number.isFinite(look.window.scaleFactor) && look.window.scaleFactor > 0 ? look.window.scaleFactor : 1 } : {}) };
 }
 let resourceScheduler = new ResourceScheduler();
 let sessionLifetime = new AbortController();
@@ -1032,6 +1076,9 @@ async function performLook(target: ResolvedTarget, options: { readText: "auto" |
 		target: nativeWindowRequest(target),
 		baseLookId: options.baseLookId,
 		readText: options.readText,
+		// Forsion patch: in a judged voice task a click by coordinates is judged by the text under it, so a window
+		// with almost no accessibility tree also gets its text read (src/freefallGate.ts).
+		...(options.readText === "auto" && options.includeImage !== false && voiceGateJudging() ? { readTextIfSparse: SPARSE_TREE_NODES } : {}),
 		scopeRef: options.scopeRef,
 		maxDimension: options.maxDimension,
 		includeImage: options.includeImage,

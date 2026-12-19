@@ -95,7 +95,7 @@ try {
 
   const info = path.join(installed, 'Contents/Info.plist');
   const packageVersion = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8')).version;
-  await fs.writeFile(info, (await fs.readFile(info, 'utf8')).replaceAll(packageVersion, '0.0.0'));
+  await fs.writeFile(info, (await fs.readFile(info, 'utf8')).replaceAll(bundledMacosApp(root).metadata.version, '0.0.0'));
   check(10); install(); check(0);
   console.log('PASS same-protocol old app upgraded');
 
@@ -116,6 +116,12 @@ try {
     await fs.cp(path.join(root, rel), path.join(bad, rel), { recursive: true });
   }
   const badBundle = bundledMacosApp(bad);
+  const badPkg = path.join(bad, 'package.json');
+  const original = await fs.readFile(badPkg);
+  await fs.writeFile(badPkg, JSON.stringify({ private: true, version: '0.0.0',
+    previewMacosHelper: { version: badBundle.metadata.version, manifests: {} } }));
+  assert.throws(() => bundledMacosApp(bad), /metadata is invalid/);
+  await fs.writeFile(badPkg, original);
   await fs.appendFile(badBundle.archive, 'corruption');
   const corrupted = run(['--runtime'], bad);
   assert.notEqual(corrupted.status, 0); assert.match(corrupted.stderr, /archive is damaged/);
@@ -153,6 +159,8 @@ try {
   for (const rel of ['scripts', 'src/vendor/platform/macos', 'package.json']) {
     await fs.cp(path.join(root, rel), path.join(adhoc, rel), { recursive: true });
   }
+  // The negative fixture is built from scratch, never from pinned preview metadata.
+  await fs.writeFile(path.join(adhoc, 'package.json'), JSON.stringify({ type: 'module', version: packageVersion }));
   await packageMacosApp(path.join(root, 'prebuilt/macos', process.arch, 'bridge'), path.join(adhoc, 'prebuilt/macos', process.arch),
     packageVersion, ['--force', '-i', bundleId, '--timestamp=none', '--sign', '-']);
   assert.equal(await releaseSignedApp(adhoc), false);

@@ -43,6 +43,11 @@ export function setOverlayStyle(style: OverlayStyle, reducedMotion?: boolean): v
   if (typeof reducedMotion === 'boolean') cachedReducedMotion = reducedMotion;
 }
 
+/** 当前主题填色(没交过 = undefined,用的人自己落回柔蓝)。Freefall 浮层用它取强调色。 */
+export function currentOverlayFill(): string | undefined {
+  return cachedStyle?.fill;
+}
+
 /** 测试用:回到「没交过配色」。 */
 export function resetOverlayStyle(): void {
   cachedStyle = undefined;
