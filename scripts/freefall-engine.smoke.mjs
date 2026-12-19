@@ -34,7 +34,7 @@ const until = async (fn, label, ms = 10_000) => {
 try {
   // This plugin's code, one bundle (the gate state is shared by assist and the tool wrapper).
   const entry = path.join(temp, 'entry.ts'), outfile = path.join(temp, 'cu.mjs')
-  writeFileSync(entry, `export { installAssist, guardAssistTools, engineHasLevels } from ${JSON.stringify(path.join(root, 'src/assist.ts'))}
+  writeFileSync(entry, `export { installAssist, guardAssistTools } from ${JSON.stringify(path.join(root, 'src/assist.ts'))}
 export { buildToolProvider } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}
 export * as G from ${JSON.stringify(path.join(root, 'src/freefallGate.ts'))}
 `)
@@ -188,7 +188,6 @@ export * as G from ${JSON.stringify(path.join(root, 'src/freefallGate.ts'))}
   // (f) "Never ask" on an engine with consent levels: the run requests 'all'; its first must-confirm call brings the
   // all-level consent card (its own text on the bar); agreed in Forsion, that call runs with no card of its own.
   // Switching away withdraws only the all level at the next task.
-  assert(CU.engineHasLevels(runs), '(f) the runs API this plugin gets has consent levels')
   settingsNow = { freefall_approval: 'none' }
   script.push({ step: tool(5, { stateId: 's1', actions: [{ action: 'press', ref: 'e2' }] }) })
   const ranBefore = ran.length

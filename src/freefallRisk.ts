@@ -38,6 +38,8 @@ export interface RiskStep {
   keys?: string[];
   /** null / undefined = the step's target could not be resolved. */
   target?: RiskTarget | null;
+  /** Clicks of one pointer step (2 = a double click written as `click` with a count). */
+  count?: number;
 }
 
 export interface RiskVerdict { ask: boolean; reason?: RiskReason }
@@ -140,6 +142,8 @@ function named(target: RiskTarget): 'send' | 'delete' | 'pay' | undefined {
   return undefined;
 }
 const PRESSABLE = ['axbutton', 'axmenuitem', 'axcheckbox', 'axradiobutton', 'axpopupbutton', 'axlink', 'axcell', 'axrow', 'button', 'link', 'menuitem'];
+/** A control a click presses (a button, link, menu item, row). */
+export function isPressable(role: string | undefined): boolean { return PRESSABLE.includes(lower(role)); }
 
 /** Normalize one key chord: 'cmd+Return' → { mods: ['cmd'], key: 'return' }. */
 function chord(spec: string): { mods: Set<string>; key: string } {
@@ -189,6 +193,8 @@ function keyRisk(keys: string[], target: RiskTarget | null | undefined): RiskVer
       if (focusOnly(target)) {
         if (isMessaging(target!)) return { ask: true, reason: 'send' };
         if (target!.secureInput === true) return { ask: true, reason: 'secret' };
+        // Secure input not known now: a password field may have the keyboard and Return would submit it.
+        if (target!.secureInput === undefined) return { ask: true, reason: 'unknown' };
         moved = true;
         continue;
       }
@@ -276,17 +282,17 @@ export function assessCall(tool: string, steps: RiskStep[]): RiskVerdict {
   return { ask: false };
 }
 
-/** The "every step" level: does this call change anything? Reading, opening an app or the browser, scrolling and
- * moving the pointer do not; page scripts, page loads and any other step do. */
+/** The "every step" level: does this call change anything? Reading, scrolling and moving the pointer do not;
+ * launching or raising an app, opening the browser, page loads, page scripts and any other step do. */
 export function changesSomething(tool: string, steps: RiskStep[]): boolean {
-  if (READ_ONLY.has(tool) || tool === 'ensure_app' || tool === 'launch_browser') return false;
+  if (READ_ONLY.has(tool)) return false;
   if (!steps.length) return true;
   return steps.some(step => stepChanges(step));
 }
 export function stepChanges(step: RiskStep): boolean { return !SAFE_KINDS.has(lower(step.kind)); }
 
 /** The "every step" card: what this step does (where it clicks, what it types), never the raw arguments. */
-export function stepSummary(step: RiskStep | undefined, zh: boolean, page?: { url?: string; script?: boolean }): string {
+export function stepSummary(step: RiskStep | undefined, zh: boolean, page?: { url?: string; script?: boolean; app?: string; browser?: boolean }): string {
   const t = (cn: string, en: string) => zh ? cn : en;
   const q = (s: string) => zh ? `「${s}」` : `“${s}”`;
   const cut = (s: string, n: number) => s.length > n ? s.slice(0, n) + '…' : s;
@@ -295,12 +301,13 @@ export function stepSummary(step: RiskStep | undefined, zh: boolean, page?: { ur
   // The window itself under the point is "a spot in the window", not a control named after it.
   const name = /window/.test(lower(target?.role)) ? '' : cut((target?.name ?? '').replace(/\s+/g, ' ').trim(), 40);
   let head: string;
+  let host = '';
+  try { host = page?.url ? new URL(page.url).host : ''; } catch { host = ''; }
   if (page?.script) head = t('在网页里运行一段脚本', 'Run a script in the web page');
-  else if (page) {
-    let host = '';
-    try { host = page.url ? new URL(page.url).host : ''; } catch { host = ''; }
-    head = t('打开网页', 'Open the web page') + (host ? ' ' + host : '');
-  } else if (!step) head = t('做下一步操作', 'Take the next step');
+  else if (page?.app !== undefined) head = t('打开应用', 'Open the app') + (page.app.trim() ? ' ' + q(cut(page.app.trim(), 40)) : '');
+  else if (page?.browser) head = t('打开浏览器', 'Open the browser') + (host ? t(' ', ' at ') + host : '');
+  else if (page) head = t('打开网页', 'Open the web page') + (host ? ' ' + host : '');
+  else if (!step) head = t('做下一步操作', 'Take the next step');
   else if (INPUT_KINDS.has(kind)) {
     // A field that may be a password one never shows what is typed.
     const text = target && isSecure(target) ? '' : cut((step.text ?? '').replace(/\s+/g, ' ').trim(), 40);
@@ -308,7 +315,7 @@ export function stepSummary(step: RiskStep | undefined, zh: boolean, page?: { ur
   } else if (KEY_KINDS.has(kind)) head = t('按', 'Press') + ' ' + cut((step.keys ?? []).join(' '), 30);
   else if (kind === 'drag') head = t('拖动', 'Drag') + (name ? ' ' + q(name) : '');
   else {
-    const verb = kind === 'double_click' ? t('双击', 'Double-click') : t('点击', 'Click');
+    const verb = kind === 'double_click' || (step.count ?? 1) >= 2 ? t('双击', 'Double-click') : t('点击', 'Click');
     head = verb + ' ' + (name ? q(name) : t('窗口里的一处', 'a spot in the window'));
   }
   const where = (target?.window ?? '').trim().slice(0, 60);

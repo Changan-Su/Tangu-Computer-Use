@@ -33,12 +33,21 @@ export function parseFront(ev: Record<string, unknown>): Front | undefined {
   return { name: String(ev.app || '').slice(0, 100), bundle, pid: pid as number, title: String(ev.title || '').slice(0, 200) };
 }
 
+/** Forsion for the helper's 「去 Forsion 允许」: Electron's main process when this runs in it, and the app bundle this
+ * runs from (the outermost .app of the executable). Never a guess from the process tree. */
+export function hostApp(proc: { pid: number; execPath: string; versions: Record<string, string | undefined>; type?: string } = process as any): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (proc.versions.electron && (proc.type === 'browser' || proc.type === undefined)) out.FORSION_HOST_PID = String(proc.pid);
+  const bundle = /^(.*?\.app)(?:\/|$)/.exec(proc.execPath ?? '')?.[1];
+  if (bundle) out.FORSION_HOST_APP = bundle;
+  return out;
+}
 function macKey(dir: string): StartKey {
   return (send, zh) => {
     if (process.platform !== 'darwin' || !['arm64', 'x64'].includes(process.arch)) throw Error('unsupported');
     const exe = path.resolve(dir, '../../prebuilt/macos', process.arch, 'talk-key');
     const child = spawn(exe, zh ? ['--zh'] : [], { stdio: ['pipe', 'pipe', 'ignore'], env: {
-      PATH: '/usr/bin:/bin', TANGU_HARNESS_QUIET: process.env.TANGU_HARNESS_QUIET === '1' ? '1' : '0',
+      PATH: '/usr/bin:/bin', TANGU_HARNESS_QUIET: process.env.TANGU_HARNESS_QUIET === '1' ? '1' : '0', ...hostApp(),
     } });
     const lines = createInterface({ input: child.stdout });
     let closed = false;
@@ -72,7 +81,7 @@ function macKey(dir: string): StartKey {
           // A person's click on the native bar, checked there (600 ms, physical input only).
           send({ type: ev.type, turn, id: ev.id });
         } else if (ev.type === 'consent' && (ev.answer === 'yes' || ev.answer === 'no')) {
-          send({ type: 'consent', turn, answer: ev.answer });
+          send({ type: 'consent', turn, answer: ev.answer, ...(typeof ev.id === 'string' && /^[\w.:-]{1,128}$/.test(ev.id) ? { id: ev.id } : {}) });
         } else if (ev.type === 'secure' && typeof ev.on === 'boolean') {
           // Whether a password field has the keyboard (system secure input) and which app is in front. Stays in Node.
           send({ type: 'secure', turn, on: ev.on, ...(Number.isSafeInteger(ev.front) && ev.front > 0 ? { frontPid: ev.front as number } : {}) });
@@ -170,13 +179,6 @@ export function describeStep(name: string, rawArgs: unknown, zh: boolean): strin
 export function probePreauth(runs: unknown): boolean {
   const r = runs as Record<string, unknown> | undefined;
   return !!r && ['preauthConsent', 'approvals', 'answerApproval'].every(name => typeof r[name] === 'function');
-}
-/** The engine has consent levels ('all'): its revoke takes the level option. An engine without them treats
- * `preauthorizeOwnTools: 'all'` as no request and its revoke withdraws everything, so neither is sent to it
- * ("never ask" is then judged as "risky"). A wrapped function that hides its parameters reads as without. */
-export function engineHasLevels(runs: unknown): boolean {
-  const revoke = (runs as Record<string, unknown> | undefined)?.revokePreauthConsent;
-  return probePreauth(runs) && typeof revoke === 'function' && revoke.length >= 2;
 }
 
 type OwnedRun = { user: string; abort: AbortController };
@@ -444,8 +446,38 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
   function setting(key: string): unknown {
     try { return options.settings?.()?.[key]; } catch { return undefined; }
   }
-  /** Off in settings = withdraw the consent. Unreadable = not granted. Any level but "never ask" withdraws the
-   * all-level consent (switching back asks for it again); "never ask" requests it only from an engine that has it. */
+  /** Users this process has read 'granted-all' for: only after that is a level-only withdrawal sent (it tells an
+   * engine with consent levels; one without them would withdraw the whole consent). */
+  const seenAll = new Set<string>();
+  /** An all-level withdrawal that was not saved (or failed): 1 = the all level on record is not trusted; 2 = and a
+   * read since showed it gone, so the next 'granted-all' is a new consent. */
+  const distrust = new Map<string, 1 | 2>();
+  async function readConsent(user: string): Promise<string> {
+    let consent: string;
+    try { consent = String(await runs.preauthConsent!(user)); } catch { consent = 'unknown'; }
+    if (consent === 'granted-all') {
+      seenAll.add(user);
+      if (distrust.get(user) === 2) distrust.delete(user);
+    } else if ((consent === 'granted' || consent === 'none') && distrust.get(user) === 1) distrust.set(user, 2);
+    return consent;
+  }
+  /** Withdraw only the all level. True = withdrawn and saved (or never read as granted here: nothing to withdraw). */
+  async function revokeAll(user: string): Promise<boolean> {
+    if (!seenAll.has(user) || !runs.revokePreauthConsent) return true;
+    let saved = false;
+    try { saved = (await runs.revokePreauthConsent(user, { level: 'all' }))?.persisted !== false; } catch { saved = false; }
+    if (saved) distrust.delete(user); else distrust.set(user, 1);
+    return saved;
+  }
+  /** The level as set now for the gate: switched off makes "never ask" at least "risky". */
+  function levelNow(): ApprovalLevel {
+    const level = approvalLevel(options.settings);
+    return level === 'none' && setting('freefall_preauth') === false ? 'risky' : level;
+  }
+  /** Pre-authorization is requested (and every call of the run judged by the gate) whatever the consent reads as:
+   * granted, none, unknown or unreadable. Only an engine without it, one whose checks come without the call context,
+   * or the setting switched off leave the run to the user's own approval setting in Forsion. Off in settings =
+   * withdraw the consent. Any level but "never ask" withdraws the all level; "never ask" always requests it. */
   async function preauthFor(item: Lease): Promise<{ preauth: 'granted' | 'ask' | 'off'; level: ApprovalLevel; all: boolean }> {
     const level = approvalLevel(options.settings);
     // An engine whose checks come without the call context cannot keep the risk gate per run: never request.
@@ -454,16 +486,17 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       await runs.revokePreauthConsent?.(item.user).catch(() => undefined);
       return { preauth: 'off', level, all: false };
     }
-    const levels = engineHasLevels(runs);
-    let consent: string = await runs.preauthConsent!(item.user).catch(() => 'unknown');
-    // Only a setting read as another level withdraws it; an unreadable one is judged as "every" and writes nothing.
+    let consent = await readConsent(item.user);
+    // Only a setting read as another level withdraws it (an unreadable one is judged as "every" and writes nothing);
+    // "never ask" withdraws an all level that is not trusted, so that a new consent is asked for.
     const chosen = approvalChoice(options.settings);
-    if (chosen !== undefined && chosen !== 'none' && levels && consent === 'granted-all') {
-      await runs.revokePreauthConsent!(item.user, { level: 'all' }).catch(() => undefined);
-      consent = 'granted';
+    const leave = chosen !== undefined && chosen !== 'none';
+    if (consent === 'granted-all' && (leave || (level === 'none' && distrust.has(item.user)))) {
+      if (await revokeAll(item.user)) consent = 'granted';
     }
-    const preauth = consent === 'granted' || consent === 'granted-all' ? 'granted' : consent === 'none' ? 'ask' : 'off';
-    const all = level === 'none' && levels && preauth !== 'off';
+    const preauth = consent === 'granted' || consent === 'granted-all' ? 'granted' : 'ask';
+    // Not trusted and still on record: the engine would skip the cards the gate requires, so the all level is not requested.
+    const all = level === 'none' && !(distrust.has(item.user) && consent === 'granted-all');
     return { preauth, level: level === 'none' && !all ? 'risky' : level, all };
   }
   async function launch(item: Lease, v: Voice, session: { id: string; replace: (id: string) => Promise<void> }) {
@@ -477,8 +510,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     const user = item.user;
     // Judged per call only when pre-authorization is requested; the user-input hold applies to every voice run.
     // "Never ask": a call the engine let through runs only while the all-level consent reads as on record.
-    openVoiceGate(v.runId, v.preauth !== 'off', { level: v.level,
-      ...(v.wantAll ? { allNow: async () => (await runs.preauthConsent!(user)) === 'granted-all' } : {}) });
+    openVoiceGate(v.runId, v.preauth !== 'off', { level: v.level, levelNow,
+      ...(v.wantAll ? { allNow: async () => (await readConsent(user)) === 'granted-all' && !distrust.has(user) } : {}) });
     // 'ask' also requests it: the engine then asks for consent once, on a card in Forsion.
     const input = { userId: item.user, cwd, requestId: v.runId, sessionId: session.id, title: 'Computer Use',
       prompt: voicePrompt(v.text, v.front, setting('jev_enabled') === true, v.preauth !== 'off' && v.level === 'every'),
@@ -589,20 +622,19 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       const listed = probePreauth(runs);
       if (line && !v.stopping && !(asked && listed)) tell(item, { type: 'task', turn: v.turn, state: 'working', status: line });
       const info = await within(runs.status(v.runId, item.user), 10_000);
-      // Switched off in settings while running: withdraw now; the engine re-reads consent at the next call.
+      // The level changed while running: a stricter one applies now (the gate also reads it when a call runs).
+      // Switched off: the gate is made stricter first, then the consent is withdrawn (the engine re-reads it).
+      tightenVoiceGate(v.runId, levelNow());
       if (v.preauth !== 'off' && setting('freefall_preauth') === false) {
         v.preauth = 'off';
         void runs.revokePreauthConsent?.(item.user).catch(() => undefined);
       }
-      // The level changed while running: a stricter one applies now; leaving "never ask" withdraws the all level.
-      if (v.preauth !== 'off') {
-        const level = approvalLevel(options.settings);
-        tightenVoiceGate(v.runId, level);
-        const chosen = approvalChoice(options.settings);
-        if (v.wantAll && chosen !== undefined && chosen !== 'none') {
-          v.wantAll = false;
-          void runs.revokePreauthConsent?.(item.user, { level: 'all' }).catch(() => undefined);
-        }
+      // Leaving "never ask" withdraws the all level, once it reads as granted (a level-only withdrawal is sent only then).
+      const chosen = approvalChoice(options.settings);
+      if (v.wantAll && chosen !== undefined && chosen !== 'none') {
+        v.wantAll = false;
+        const user = item.user;
+        void (async () => { if ((await readConsent(user)) === 'granted-all') await revokeAll(user); })().catch(() => undefined);
       }
       if (v.stopping) return;
       if (!terminal.has(info.status)) {
@@ -653,7 +685,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       // The all-level card (send, delete, pay and passwords without asking) has its own text on the bar.
       const key = consent.previewI18n?.key;
       const all = key ? /ConsentAll$/.test(key) : !!v.wantAll;
-      return tell(item, { type: 'consent', turn: v.turn, ...(all ? { level: 'all' } : {}) });
+      return tell(item, { type: 'consent', turn: v.turn, id: consent.approvalId, ...(all ? { level: 'all' } : {}) });
     }
     // Must-confirm cards of our tools always ask here: in a run that requested pre-authorization Forsion
     // can only reject them, consented or not (canApprove says so). Other cards only when granted.
@@ -745,8 +777,9 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     if (event.type === 'stop') { void userStop(item); return true; }
     if (event.type === 'approve' || event.type === 'deny') { void answer(item, event.id, event.type === 'approve' ? 'approve' : 'reject'); return true; }
     if (event.type === 'consent') {
-      // The plugin may only decline the consent card; agreeing happens on the card in Forsion.
-      if (event.answer === 'no') void answer(item, item.voice?.asking, 'decline');
+      // The plugin may only decline the consent card; agreeing happens on the card in Forsion. Only the card the
+      // bar showed (its id) is declined, never one that replaced it meanwhile.
+      if (event.answer === 'no' && event.id) void answer(item, event.id, 'decline');
       return true;
     }
     if (event.type === 'submit') {

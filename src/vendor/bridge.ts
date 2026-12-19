@@ -361,8 +361,11 @@ export function savedObservation(stateId: string) {
 	const record = typeof stateId === "string" ? savedStates.get(stateId.trim()) : undefined;
 	if (!record) return undefined;
 	const value = record.value;
+	// Desktop: the window frame the screenshot was taken with (the native click is placed through it) and its size.
+	const frame = value.kind === "desktop" ? value.look?.window?.framePoints : undefined;
 	return { kind: value.kind, target: value.kind === "desktop" ? value.target : undefined,
-		url: value.kind === "browser" ? value.snapshot.url : undefined, outline: value.outline };
+		url: value.kind === "browser" ? value.snapshot.url : undefined, outline: value.outline,
+		...(value.kind === "desktop" && frame ? { frame: { ...frame }, image: { w: value.capture.width, h: value.capture.height } } : {}) };
 }
 /** Freefall's re-check of a confirmed step: the saved frame's window (or managed-browser page) read again now, its
  * refs matched to the saved frame. Nothing is adopted (the saved state stays current). undefined = it cannot be read. */
@@ -389,7 +392,10 @@ export async function liveObservation(stateId: string, signal?: AbortSignal) {
 	}, { signal, timeoutMs: LOOK_TIMEOUT_MS });
 	if (!look.parsedOutline) return undefined;
 	const now = serializeOutline(stabilizeRefs(restoreOutline(outline), look.parsedOutline));
-	return { kind: "desktop" as const, target: { ...target, windowTitle: window.title ?? "" }, outline: now };
+	// The live tree's rects are relative to this frame, in its units per point (window points without a capture).
+	const frame = look.window?.framePoints;
+	return { kind: "desktop" as const, target: { ...target, windowTitle: window.title ?? "" }, outline: now,
+		...(frame ? { frame: { ...frame }, scale: Number.isFinite(look.window.scaleFactor) && look.window.scaleFactor > 0 ? look.window.scaleFactor : 1 } : {}) };
 }
 let resourceScheduler = new ResourceScheduler();
 let sessionLifetime = new AbortController();

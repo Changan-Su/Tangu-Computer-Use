@@ -3,7 +3,7 @@
 // Pre-authorization covers the whole screen: any app, only the high-risk steps and unknown targets ask.
 // Inactive (every check answers "no", nothing is recorded) unless a voice run that requested
 // pre-authorization is live, so Computer Use without the add-on behaves exactly as before.
-import { assessCall, assessStep, changesSomething, riskSummary, stepChanges, stepSummary, type RiskReason, type RiskStep, type RiskTarget } from './freefallRisk.ts';
+import { assessCall, assessStep, changesSomething, isPressable, riskSummary, stepChanges, stepSummary, type RiskReason, type RiskStep, type RiskTarget } from './freefallRisk.ts';
 
 interface Rect { x: number; y: number; w: number; h: number }
 interface OutlineNodeView {
@@ -18,6 +18,13 @@ export interface ObservationView {
   target?: { appName: string; bundleId?: string; pid?: number; windowId?: number; windowTitle: string };
   /** Browser pages: the page address when the frame was taken. */
   url?: string;
+  /** Desktop windows: the window frame on screen (points) the tree's rects are placed by — saved: when the screenshot
+   * was taken (a click is sent through it); live: now. */
+  frame?: Rect;
+  /** The saved screenshot's size in pixels (coordinates outside it are refused by the executor). */
+  image?: { w: number; h: number };
+  /** Live: the tree's units per screen point (1 = window points). */
+  scale?: number;
   outline: { root: OutlineNodeView };
 }
 export type ObservationLookup = (stateId: string) => ObservationView | undefined;
@@ -35,20 +42,26 @@ export const UNSEEN_MS = 10_000;
 
 type Lite = { role: string; subrole: string; name: string; secure?: boolean };
 interface Expect { ref?: string; point?: { x: number; y: number }; focused?: boolean; node?: Lite; hit?: Lite }
-/** The system's secure keyboard input and the app in front, as the native helper last reported them. */
-let secure: { on: boolean; front?: number } | undefined;
+let clock: () => number = Date.now;
+/** Checks only: the gate's clock. */
+export function setGateClock(now: (() => number) | undefined): void { clock = now ?? Date.now; }
+/** The system's secure keyboard input and the app in front, as the native helper last reported them (and when). */
+let secure: { on: boolean; front?: number; at: number } | undefined;
+/** The helper reports every 100 ms: an "off" older than this is not used to let typing through. */
+export const SECURE_FRESH_MS = 300;
 /** The native helper reports the system's secure keyboard input and the frontmost app's pid
  * (undefined: the helper is gone, nothing is known). */
 export function setSecureInput(on: boolean | undefined, front?: number): void {
-  secure = typeof on === 'boolean' ? { on, front: Number.isSafeInteger(front) ? front : undefined } : undefined;
+  secure = typeof on === 'boolean' ? { on, front: Number.isSafeInteger(front) ? front : undefined, at: clock() } : undefined;
 }
 /** What the helper last reported (checks). */
-export function secureInputState(): { on: boolean; front?: number } | undefined { return secure && { ...secure }; }
-/** Secure input for keys sent to this app: on anywhere = a password field may have them; off counts only for the
- * app in front (an app in the background turns its secure input off); else not known. */
+export function secureInputState(): { on: boolean; front?: number } | undefined { return secure && { on: secure.on, front: secure.front }; }
+/** Secure input for keys sent to this app now: on anywhere = a password field may have them; off counts only for the
+ * app in front (an app in the background turns its secure input off) and only from a fresh sample; else not known. */
 function secureFor(pid: number | undefined): boolean | undefined {
   if (!secure) return undefined;
   if (secure.on) return true;
+  if (clock() - secure.at > SECURE_FRESH_MS) return undefined;
   return pid !== undefined && secure.front === pid ? false : undefined;
 }
 /** `freefall_approval`: every = each step that changes something asks; risky = only the four kinds and unknown
@@ -78,9 +91,9 @@ interface Ask {
   /** evaluate_browser: the page must still be the one it was judged on. */
   page: boolean;
   window?: { pid?: number; windowId?: number; title: string };
-  /** The saved frame's root rect: points are mapped onto the live root (the live re-read has no screenshot,
-   * so its rects are window points while the saved frame's are screenshot pixels). */
-  frame?: Rect;
+  /** The saved screenshot's window frame on screen and its size: a point is placed on screen the way the native
+   * click places it, then on the live tree (window points, or the live capture's pixels). */
+  frame?: { screen: Rect; image: { w: number; h: number } };
   /** Managed-browser frame: the page address it was judged on. */
   browser?: { url: string };
   expects: Expect[];
@@ -99,6 +112,8 @@ interface Gate {
   level: ApprovalLevel;
   /** 'none': the user's all-level consent is on record right now (read from the engine every time it matters). */
   allNow?: () => Promise<boolean>;
+  /** The level as set right now (read when a call is judged and when it runs; only a stricter one applies). */
+  levelNow?: () => ApprovalLevel;
   entries: Entry[]; texts: Map<string, Ask>; seq: number;
   /** The user is using the mouse or keyboard: calls wait, running ones are stopped. */
   userHold?: { release: Promise<void>; resolve: () => void };
@@ -114,17 +129,29 @@ export function isVoiceRun(runId: unknown): boolean { return typeof runId === 's
 
 /** A voice run begins. With pre-authorization requested (`judge`) every acting call is judged,
  * in any app on the screen; otherwise only the user-input hold applies. */
-export function openVoiceGate(runId: string, judge = true, opts: { level?: ApprovalLevel; allNow?: () => Promise<boolean> } = {}): void {
+export function openVoiceGate(runId: string, judge = true,
+  opts: { level?: ApprovalLevel; allNow?: () => Promise<boolean>; levelNow?: () => ApprovalLevel } = {}): void {
   closeAll();
   // "Never ask" without a way to read the all-level consent is judged as "risky".
   const level = opts.level === 'none' && !opts.allNow ? 'risky' : opts.level ?? 'risky';
-  gate = { runId, judge, level, ...(level === 'none' ? { allNow: opts.allNow } : {}), entries: [], texts: new Map(), seq: 0, inflight: new Set() };
+  gate = { runId, judge, level, ...(level === 'none' ? { allNow: opts.allNow } : {}), ...(opts.levelNow ? { levelNow: opts.levelNow } : {}),
+    entries: [], texts: new Map(), seq: 0, inflight: new Set() };
+}
+function tighten(g: Gate, level: ApprovalLevel): void {
+  if (STRICTNESS[level] <= STRICTNESS[g.level]) return;
+  g.level = level;
+  if (level !== 'none') g.allNow = undefined;
+}
+/** The level read now (an unreadable one is "every"): only a stricter one applies. */
+function tightenNow(g: Gate): void {
+  if (!g.levelNow) return;
+  let level: ApprovalLevel = 'every';
+  try { level = g.levelNow(); } catch { level = 'every'; }
+  tighten(g, STRICTNESS[level] === undefined ? 'every' : level);
 }
 /** The setting changed while the run is going: only a stricter level takes effect. */
 export function tightenVoiceGate(runId: string, level: ApprovalLevel): void {
-  if (gate?.runId !== runId || STRICTNESS[level] <= STRICTNESS[gate.level]) return;
-  gate.level = level;
-  if (level !== 'none') gate.allNow = undefined;
+  if (gate?.runId === runId) tighten(gate, level);
 }
 /** The live gate's level (checks). */
 export function voiceGateLevel(): ApprovalLevel | undefined { return gate?.level; }
@@ -172,16 +199,27 @@ function find(node: OutlineNodeView | undefined, test: (n: OutlineNodeView) => b
   }
   return undefined;
 }
-/** Deepest accessibility node under a point (text read off the picture is not one); a later sibling is drawn on top. */
-function hitAt(node: OutlineNodeView | undefined, p: { x: number; y: number }, depth = 0): OutlineNodeView | undefined {
+/** The nodes from the root down to the deepest accessibility node under a point (text read off the picture is not
+ * one); a later sibling is drawn on top. */
+function hitPath(node: OutlineNodeView | undefined, p: { x: number; y: number }, depth = 0): OutlineNodeView[] | undefined {
   if (!node || depth > 64 || node.pictureOnly) return undefined;
   const r = node.rect;
   const inside = !!r && p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h;
   for (const child of [...(node.children ?? [])].reverse()) {
-    const deeper = hitAt(child, p, depth + 1);
-    if (deeper) return deeper;
+    const deeper = hitPath(child, p, depth + 1);
+    if (deeper) return [node, ...deeper];
   }
-  return inside ? node : undefined;
+  return inside ? [node] : undefined;
+}
+function hitAt(node: OutlineNodeView | undefined, p: { x: number; y: number }): OutlineNodeView | undefined {
+  return hitPath(node, p)?.at(-1);
+}
+function nameOf(node: OutlineNodeView): string { return node.title || node.description || ownText(node); }
+/** A point on the saved screenshot (without its size: within the root's far corner). */
+function onImage(obs: ObservationView, root: OutlineNodeView, p: { x: number; y: number }): boolean {
+  const w = obs.image?.w ?? (root.rect ? root.rect.x + root.rect.w : 0);
+  const h = obs.image?.h ?? (root.rect ? root.rect.y + root.rect.h : 0);
+  return p.x >= 0 && p.y >= 0 && p.x < w && p.y < h;
 }
 function inside(r: Rect | undefined, p: { x: number; y: number }, pad = 0): boolean {
   return !!r && p.x >= r.x - pad && p.y >= r.y - pad && p.x < r.x + r.w + pad && p.y < r.y + r.h + pad;
@@ -239,7 +277,7 @@ function movesFocus(kind: string, step: any): boolean {
 }
 
 interface Resolved { steps: RiskStep[]; /** The app (or browser page) the call acts in can be told. */ appKnown: boolean;
-  stateId?: string; screen: boolean; page: boolean; window?: Ask['window']; frame?: Rect; browser?: Ask['browser']; expects: Expect[] }
+  stateId?: string; screen: boolean; page: boolean; window?: Ask['window']; frame?: Ask['frame']; browser?: Ask['browser']; expects: Expect[] }
 function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
   const a = args && typeof args === 'object' ? args : {};
   if (tool === 'ensure_app') {
@@ -266,7 +304,8 @@ function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
     const kind = String(step?.action ?? step?.kind ?? '').toLowerCase();
     let node: OutlineNodeView | undefined;
     let target: RiskTarget | null = null;
-    const ref = typeof step?.ref === 'string' ? step.ref.replace(/^@/, '') : '';
+    // The executor trims the ref before it looks it up: so does the check.
+    const ref = typeof step?.ref === 'string' ? step.ref.trim().replace(/^@/, '') : '';
     const byPoint = Number.isFinite(step?.x) && Number.isFinite(step?.y);
     if (root && ref) {
       node = find(root, n => n.ref === ref || n.ref === '@' + ref);
@@ -274,28 +313,38 @@ function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
       // Browser frames have no geometry: their controls are checked by ref only.
       const center = r && r.w > 0 && r.h > 0 ? { x: r.x + r.w / 2, y: r.y + r.h / 2 } : undefined;
       expects.push({ ref, node: lite(node), ...(center ? { point: center, hit: lite(hitAt(root, center)) } : {}) });
-    } else if (root && byPoint) {
-      // Coordinates are screenshot pixels, the same as the saved frame's rects.
-      const point = { x: Number(step.x), y: Number(step.y) };
-      const under = hitAt(root, point);
-      expects.push({ point, hit: lite(under) });
-      // The control under the point is judged; a holder (the window, an unnamed group) by the text read there.
-      // Outside every node (off the window): cannot be told.
-      if (under && !holder(under)) node = under;
-      else if (under && obs) target = { role: '', name: textAt(root, point), unresolved: 'point', ...where(obs) };
     } else if (root && KEYBOARD.has(kind)) {
-      // Keys follow the live focus: after a click, Tab or Return earlier in this call it is unknown.
+      // Keys follow the live focus (coordinates only send them to the window, they never click or focus a field):
+      // after a click, Tab or Return earlier in this call it is unknown.
       if (!focusMoved) node = find(root, n => n.focused);
       expects.push({ focused: true, node: lite(node) });
       // No focus in the frame (and none moved in this call): judged by its window, app and the system's secure input.
       if (!node && !focusMoved && obs?.kind === 'desktop') target = { role: '', name: '', unresolved: 'focus', secureInput: secureFor(obs.target?.pid), ...where(obs) };
+    } else if (root && byPoint) {
+      // Coordinates are screenshot pixels, the same as the saved frame's rects.
+      const point = { x: Number(step.x), y: Number(step.y) };
+      const path = hitPath(root, point);
+      const under = path?.at(-1);
+      expects.push({ point, hit: lite(under) });
+      if (under && !holder(under)) {
+        // Text or a picture inside a button: the button is pressed, judged by its name and what is written on it.
+        const press = isPressable(under.role) ? undefined : path!.slice(0, -1).reverse().find(n => isPressable(n.role));
+        if (press && obs) target = { ...toTarget(press, obs), name: [nameOf(press), nameOf(under)].filter(Boolean).join(' ').slice(0, 200) };
+        else node = under;
+      } else if (obs && (under || onImage(obs, root, point))) {
+        // No control to judge there (a holder, a window drawn as one picture, a spot on the screenshot outside every
+        // accessibility rect): the text read there, else the window title. Off the screenshot: cannot be told.
+        target = { role: '', name: textAt(root, point), unresolved: 'point', ...where(obs) };
+      }
     }
     if (movesFocus(kind, step)) focusMoved = true;
+    const count = Number(step?.clickCount ?? step?.count);
     steps.push({ kind, text: typeof step?.text === 'string' ? step.text : undefined,
-      keys: Array.isArray(step?.keys) ? step.keys.map(String) : undefined, target: node && obs ? toTarget(node, obs) : target });
+      keys: Array.isArray(step?.keys) ? step.keys.map(String) : undefined, target: node && obs ? toTarget(node, obs) : target,
+      ...(Number.isFinite(count) && count > 1 ? { count } : {}) });
   }
   return { steps, appKnown: !!obs && (obs.kind === 'browser' || !!obs.target?.bundleId), stateId, screen: tool === 'act_ui', page: false, expects,
-    frame: obs?.kind === 'desktop' ? root?.rect : undefined,
+    frame: obs?.kind === 'desktop' && obs.frame && obs.image ? { screen: obs.frame, image: obs.image } : undefined,
     window: obs?.kind === 'desktop' && obs.target ? { pid: obs.target.pid, windowId: obs.target.windowId, title: obs.target.windowTitle } : undefined,
     browser: obs?.kind === 'browser' && typeof obs.url === 'string' ? { url: obs.url } : undefined };
 }
@@ -333,7 +382,9 @@ function judge(tool: string, args: unknown, lookup: ObservationLookup, level: Ap
   if (!verdict.ask && level === 'every' && changesSomething(tool, r.steps)) {
     const step = r.steps.find(stepChanges);
     const a = args && typeof args === 'object' ? args as Record<string, unknown> : {};
-    const page = tool === 'navigate_browser' ? { url: typeof a.url === 'string' ? a.url : undefined } : undefined;
+    const url = typeof a.url === 'string' ? a.url : undefined;
+    const page = tool === 'navigate_browser' ? { url } : tool === 'launch_browser' ? { url, browser: true }
+      : tool === 'ensure_app' ? { app: String((typeof a.app === 'string' && a.app.trim()) || (typeof a.bundleId === 'string' && a.bundleId.trim()) || '') } : undefined;
     return { ask: { reason: 'step', en: stepSummary(step, false, page), zh: stepSummary(step, true, page),
       stateId: r.stateId, screen: r.screen, page: r.page, window: r.window, frame: r.frame, browser: r.browser, expects: r.expects } };
   }
@@ -357,6 +408,7 @@ export function confirmReason(tool: string, args: unknown, lookup: ObservationLo
   const g = gate;
   contextless = typeof call?.runId !== 'string';
   if (!g || !g.judge || (!contextless && call!.runId !== g.runId)) return null;
+  tightenNow(g);
   // "Never ask" is judged as "risky": the engine itself skips the card only while the all-level consent is on record.
   const { ask, split } = judge(tool, args, lookup, g.level);
   // A batch with a step to confirm is refused before it runs (see beginCall): no card for it.
@@ -462,9 +514,10 @@ export async function beginCall(tool: string, args: unknown, lookup: Observation
     g.inflight.add(plain.controller);
     return plain;
   }
-  // Judged again now: a call that needs a person runs only on its own approved record (fail closed when the
-  // engine skipped the check or the call id does not match).
-  const verdict = judge(tool, args, lookup, g.level);
+  // Judged again now, at the level set now: a call that needs a person runs only on its own approved record (fail
+  // closed when the engine skipped the check or the call id does not match).
+  tightenNow(g);
+  let verdict = judge(tool, args, lookup, g.level);
   const id = callId(context);
   const key = argsKey(tool, args);
   const matches = g.entries.filter(e => e.state !== 'running' && (id && e.byId ? e.key === id : !e.byId && e.key === key));
@@ -475,8 +528,12 @@ export async function beginCall(tool: string, args: unknown, lookup: Observation
   // "Never ask": a call the engine let through without a card runs only while the user's all-level consent is on
   // record, read now (unreadable, an error or any other answer = refused below, as at the "risky" level).
   if (!context.userConfirmedCall && g.level === 'none' && g.allNow && (verdict.split || verdict.ask || entry?.ask)) {
-    if (await allGranted(g.allNow, context.signal)) {
-      if (gate !== g) throw new Error('The voice task ended. Nothing was sent.');
+    const granted = await allGranted(g.allNow, context.signal);
+    if (gate !== g) throw new Error('The voice task ended. Nothing was sent.');
+    // The level may have become stricter while the consent was read: then it is judged at that level.
+    tightenNow(g);
+    if (g.level !== 'none') verdict = judge(tool, args, lookup, g.level);
+    else if (granted) {
       // Its own record and asks never shown (the engine skips them at this level) no longer hold the run.
       for (const e of [...g.entries]) if (e === entry || (e.ask && e.state === 'pending' && !e.card && !e.seen)) g.entries.splice(g.entries.indexOf(e), 1);
       if (g.userHold) throw new Error(TAKEN_OVER);
@@ -562,12 +619,19 @@ async function recheck(ask: Ask, live: LiveLookup, signal?: AbortSignal): Promis
     if (now.target.pid !== w.pid || (w.windowId && now.target.windowId && now.target.windowId !== w.windowId) || !sameTitle(now.target.windowTitle, w.title)) throw new Error(changed);
   }
   const root = now.outline.root;
-  // A point of the saved frame, placed on the live root (same window, possibly another unit or size).
+  // A point of the saved screenshot, placed on screen as the native click places it (through the saved window frame),
+  // then on the live tree. A window that moved or was resized gets the click somewhere else: changed.
+  const fresh = now;
   const onLive = (p: { x: number; y: number }): { x: number; y: number } => {
-    const a = ask.frame, b = root.rect;
-    if (!a) return p;
-    if (!b || !(a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0)) throw new Error(changed);
-    return { x: b.x + (p.x - a.x) * b.w / a.w, y: b.y + (p.y - a.y) * b.h / a.h };
+    const a = ask.frame, b = fresh.frame;
+    // Frames without geometry on either side (hand-made states): the same units.
+    if (!a && !b) return p;
+    if (!a || !b || !(a.image.w > 0 && a.image.h > 0)) throw new Error(changed);
+    const off = (u: number, v: number) => Math.abs(u - v) > 1;
+    if (off(a.screen.x, b.x) || off(a.screen.y, b.y) || off(a.screen.w, b.w) || off(a.screen.h, b.h)) throw new Error(changed);
+    const rx = Math.min(Math.max(p.x / a.image.w, 0), 1), ry = Math.min(Math.max(p.y / a.image.h, 0), 1);
+    const k = fresh.scale && fresh.scale > 0 ? fresh.scale : 1;
+    return { x: (a.screen.x + a.screen.w * rx - b.x) * k, y: (a.screen.y + a.screen.h * ry - b.y) * k };
   };
   for (const x of ask.expects) {
     if (x.ref !== undefined && !same(x.node, lite(find(root, n => n.ref === x.ref || n.ref === '@' + x.ref)))) throw new Error(changed);

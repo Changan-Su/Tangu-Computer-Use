@@ -79,22 +79,14 @@ func isHumanInput(_ event: NSEvent?) -> Bool {
 func countsAsPress(human: Bool, pressAt: Double, shownAt: Double) -> Bool {
     human && pressAt - shownAt >= 0.6
 }
-/// The app this helper runs for (Forsion): the nearest ancestor process that is a regular app.
-func ownerApp(from pid: pid_t, parent: (pid_t) -> pid_t?, isApp: (pid_t) -> Bool) -> pid_t? {
-    var current = pid
-    for _ in 0..<16 {
-        guard let up = parent(current), up > 1, up != current else { return nil }
-        if isApp(up) { return up }
-        current = up
-    }
-    return nil
-}
-func parentPid(_ pid: pid_t) -> pid_t? {
-    var info = kinfo_proc()
-    var size = MemoryLayout<kinfo_proc>.stride
-    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
-    return info.kp_eproc.e_ppid
+/// The app this helper runs for (Forsion), as its host named it: the host's own process when that is a regular app,
+/// else a running regular app at the host's bundle path. Never just any ancestor (a terminal or launcher started it
+/// in development). nil = not found: the bar says to switch to Forsion.
+func ownerApp(hostPid: pid_t?, hostBundle: String?, isApp: (pid_t) -> Bool, running: [(pid: pid_t, bundle: String, regular: Bool)]) -> pid_t? {
+    if let pid = hostPid, pid > 1, isApp(pid) { return pid }
+    guard let path = hostBundle, !path.isEmpty else { return nil }
+    let want = URL(fileURLWithPath: path).standardizedFileURL.path
+    return running.first { $0.regular && URL(fileURLWithPath: $0.bundle).standardizedFileURL.path == want }?.pid
 }
 
 
@@ -288,6 +280,10 @@ private final class Companion: NSObject, NSTextFieldDelegate {
     var reportedSecure: (on: Bool, front: Int32)?
     /// The consent card shown is the all-level one ("never ask"): it says what will no longer ask.
     var consentAll = false
+    /// The engine card the consent bar shows: a decline answers only that card.
+    var consentId = ""
+    /// 「去 Forsion 允许」 could not bring Forsion forward: the bar says to switch to it.
+    var ownerMissing = false
     #if FREEFALL_TEST
     var published: [Message] = []
     var fixtureFront: Message?
@@ -1204,12 +1200,16 @@ extension Companion {
                 "Forsion will click and type by itself on your computer, and will send messages, delete, pay and type into password fields without asking you first. Press Esc twice or use the mouse or keyboard to stop it.")
             : t("Forsion 会在你的电脑上自己点击和输入。发送、删除、付款、输入密码之前会先问你。",
                 "Forsion will click and type by itself on your computer. It asks you before sending, deleting, paying or entering a password.")
-        consentHint.stringValue = t("在 Forsion 里点「允许」就开始。", "Allow it in Forsion to begin.")
+        consentHint.stringValue = ownerMissing ? t("请切到 Forsion 窗口点「允许」。", "Switch to the Forsion window and click Allow.")
+            : t("在 Forsion 里点「允许」就开始。", "Allow it in Forsion to begin.")
         statusLabel.stringValue = ""
         layoutBar()
     }
     func showAsk(_ msg: Message) {
-        if msg["type"] as? String == "consent" { shownAsk = msg; consentAll = msg["level"] as? String == "all"; return presentConsent() }
+        if msg["type"] as? String == "consent" {
+            shownAsk = msg; consentAll = msg["level"] as? String == "all"; consentId = msg["id"] as? String ?? ""; ownerMissing = false
+            return presentConsent()
+        }
         guard let id = msg["id"] as? String, let summary = msg["summary"] as? String else { return }
         shownAsk = msg
         presentConfirm(id, summary, msg["label"] as? String, deny: msg["deny"] as? String)
@@ -1324,8 +1324,9 @@ extension Companion {
     }
     func consentAnswer(_ yes: Bool, event input: NSEvent? = NSApp.currentEvent) {
         guard barState == "consent", countsAsPress(human: isHumanInput(input), pressAt: pressAt, shownAt: confirmShownAt) else { return }
-        event("consent", ["answer": yes ? "yes" : "no"])
+        event("consent", ["answer": yes ? "yes" : "no", "id": consentId])
         shownAsk = nil
+        consentId = ""
         hideBar()
     }
     /// 「去 Forsion 允许」: brings Forsion's window forward, where its own card records the answer. Records nothing here.
@@ -1333,22 +1334,36 @@ extension Companion {
         guard barState == "consent", countsAsPress(human: isHumanInput(input), pressAt: pressAt, shownAt: confirmShownAt) else { return }
         openOwner()
     }
+    /// Forsion could not be brought forward: the bar says so instead of doing nothing.
+    func ownerNotOpened() {
+        guard barState == "consent" else { return }
+        ownerMissing = true
+        presentConsent()
+    }
     #if FREEFALL_TEST
     func openOwner() { ownerOpened += 1 }
     #else
     func openOwner() {
+        // The host (Forsion's main process, or the app bundle it runs from) as the plugin named it when it started this helper.
+        let env = ProcessInfo.processInfo.environment
+        let running = NSWorkspace.shared.runningApplications.map { (pid: $0.processIdentifier, bundle: $0.bundleURL?.path ?? "", regular: $0.activationPolicy == .regular) }
+        guard let pid = ownerApp(hostPid: env["FORSION_HOST_PID"].flatMap { Int32($0) }, hostBundle: env["FORSION_HOST_APP"],
+                                 isApp: { NSRunningApplication(processIdentifier: $0)?.activationPolicy == .regular }, running: running),
+              let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL else { return ownerNotOpened() }
         // Opening a running app brings it forward (as the Dock does); a background helper cannot just activate it.
-        guard let pid = ownerApp(from: getpid(), parent: parentPid, isApp: { NSRunningApplication(processIdentifier: $0)?.activationPolicy == .regular }),
-              let url = NSRunningApplication(processIdentifier: pid)?.bundleURL else { return }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
-        NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
+            // Judged by Forsion actually being in front shortly after, not only by the call's answer.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                if error != nil || NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { self?.ownerNotOpened() }
+            }
+        }
     }
     #endif
-    /// The system's secure keyboard input (a password field has the keyboard) and the app in front, sent on change.
-    /// Forsion asks before typing where it cannot tell the focus only while it is on.
+    /// The system's secure keyboard input (a password field has the keyboard) and the app in front, sent on every tick:
+    /// Forsion lets typing where it cannot tell the focus through only on a fresh "off" for the app in front.
     func secureTick(on: Bool = IsSecureEventInputEnabled(), front: Int32 = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0) {
-        if let last = reportedSecure, last.on == on, last.front == front { return }
         reportedSecure = (on, front)
         event("secure", ["on": on, "front": Int(front)])
     }
@@ -1488,6 +1503,6 @@ DispatchQueue.global().async {
 }
 Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in companion.tick() }
 Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in companion.escTick() }
-Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in companion.secureTick() }
+Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in companion.secureTick() }
 publish(["type": "ready"])
 NSApplication.shared.run()
