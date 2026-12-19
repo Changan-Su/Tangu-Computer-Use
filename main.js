@@ -1483,9 +1483,10 @@ function serveAssist(slot, doc, remote = false) {
           report(panel, kind, event.type, { app: event.app, turn: event.turn })
         }
         // 「去 Forsion 允许」 on the bar: the consent card is drawn only in the voice run's session, opened here so it
-        // lands in this Forsion (a forsion:// link from outside may reach another install).
-        if (typeof r.open === 'string' && /^[\w-]{1,128}$/.test(r.open)) {
-          try { ctx.app?.openLink?.('forsion://session/' + r.open) } catch {}
+        // lands in this Forsion (a forsion:// link from outside may reach another install). Only from the add-on's
+        // hidden slot: a lease held by the Controlled window view could lose its view (and its run) to the chat tab.
+        if (remote && typeof r.open === 'string' && /^[\w-]{1,128}$/.test(r.open) && typeof ctx.app?.openLink === 'function') {
+          Promise.resolve().then(() => ctx.app.openLink('forsion://session/' + r.open)).catch(() => false)
         }
         // Voice tasks of this launch for the add-on's recent-task list (its own event: older add-ons ignore it).
         if (Array.isArray(r.tasks)) for (const task of r.tasks) {

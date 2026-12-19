@@ -230,7 +230,7 @@ type Turn = { mode: Mode; front?: Front; up?: boolean };
 interface Lease {
   id: string;
   /** A session the base opens on its next poll (the one holding the consent card the bar asked to show). */
-  open?: string;
+  open?: { session: string; card: string };
   user: string;
   kind: 'talk' | 'task';
   expires: number;
@@ -839,7 +839,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       // 「去 Forsion 允许」: the card is drawn only in the run's session, so that session is opened in this Forsion.
       // Only for the consent card the bar shows; nothing is answered.
       const v = item.voice;
-      if (event.answer === 'open' && event.id && v && v.asking === event.id && v.askingConsent && v.sessionId) item.open = v.sessionId;
+      if (event.answer === 'open' && event.id && v && v.asking === event.id && v.askingConsent && v.sessionId) item.open = { session: v.sessionId, card: event.id };
       return true;
     }
     if (event.type === 'submit') {
@@ -1009,8 +1009,10 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
             return fail('shortcut');
           }
           const tasks = item.tasks?.splice(0);
-          const open = item.open;
+          // Handed over only while that card still waits: one settled meanwhile opens nothing.
+          const asked = item.open, v = item.voice;
           item.open = undefined;
+          const open = asked && v && !v.ended && v.asking === asked.card && v.askingConsent && v.sessionId === asked.session ? asked.session : undefined;
           return res.json({ events, ...(tasks?.length ? { tasks } : {}), ...(open ? { open } : {}) });
         }
         if (!item.starting) return fail('invalid');

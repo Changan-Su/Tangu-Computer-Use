@@ -1905,7 +1905,12 @@ async function reviewRoundChecks() {
     assert(!r.events.some((e) => e.type === 'consent'), 'the bar\'s answer is not relayed as an event')
     assert.equal((await poll()).open, undefined, 'opened once')
     assert.deepEqual(answers, [], 'opening answers nothing')
+    // Review: a card settled before the next poll opens nothing.
+    press({ type: 'consent', turn, answer: 'open', id: 'c5' })
     pending.set(input.requestId, [])
+    s.events.push({ seq: ++s.seq, type: 'approval_result', payload: {} })
+    await until(() => native.some((m) => m.type === 'settled'), 'settled')
+    assert.equal((await poll()).open, undefined, 'settled meanwhile: nothing opens')
     await stop(input)
   })
   runs.stop = async () => {}
@@ -2103,16 +2108,21 @@ async function spaceChecks() {
   const engine = { opens: 0, closes: 0, polls: 0, events: [], tasks: [], store: { freefall_model: 'my-model', freefall_approval: 'none' }, sets: [], gets: [], gone: 0,
     closeFails: false, hangGet: 0, setDelay: 0, setGate: null }
   const answer = () => ({ model: engine.store.freefall_model, approval: engine.store.freefall_approval, asr: engine.store.freefall_asr_model ?? '' })
-  const confirms = []
+  const confirms = [], opened = []
   const baseCtx = {
     registerView() {}, getLocale: () => 'zh', ui: { confirm: async (o) => { confirms.push(o); return true } },
+    app: { openLink: async (url) => { opened.push(url); return true } },
     tangu: {
       models: () => [{ id: 'm' }],
       async request(_engine, path, { body }) {
         assert.equal(path, '/assist')
         if (body.op === 'open') { engine.opens++; return { id: 'L' + engine.opens } }
         if (body.op === 'close') { engine.closes++; if (engine.closeFails) throw new Error('io'); return { closed: true } }
-        if (body.op === 'poll') { engine.polls++; return { events: engine.events.splice(0).map((e) => ({ at: Date.now(), ...e })), ...(engine.tasks.length ? { tasks: engine.tasks.splice(0) } : {}) } }
+        if (body.op === 'poll') {
+          engine.polls++
+          const open = engine.open; engine.open = undefined
+          return { events: engine.events.splice(0).map((e) => ({ at: Date.now(), ...e })), ...(engine.tasks.length ? { tasks: engine.tasks.splice(0) } : {}), ...(open ? { open } : {}) }
+        }
         if (body.op === 'settings-gone') { engine.gone++; return { ok: true } }
         if (body.op === 'settings-get') {
           engine.gets.push(body.listed === true)
@@ -2311,6 +2321,12 @@ async function spaceChecks() {
   assert(engine.polls > polled + 1 && engine.closes === 0 && panel.isConnected, 'switching away from the page keeps the companion on')
   page = mountPage()
   assert.equal(toggle().getAttribute('aria-checked'), 'true', 'back on the page it still reads on')
+  // 「去 Forsion 允许」: the session the engine hands over is opened in this Forsion, from the add-on's slot.
+  engine.open = 'bad id!'
+  await pause(150)
+  engine.open = 'sess-1'
+  await until(() => opened.length === 1, 'session opened')
+  assert.deepEqual(opened, ['forsion://session/sess-1'], 'only a well-formed session id, once')
 
   // Recent tasks: this launch only, from the base's poll.
   const at = Date.UTC(2026, 0, 1, 6, 5)
