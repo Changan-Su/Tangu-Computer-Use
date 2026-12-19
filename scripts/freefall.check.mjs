@@ -2712,6 +2712,31 @@ async function liveControlChecks() {
   assert.match(starts[2].prompt, /send one such step per act_ui call/, 'the Freefall level applies (every step)')
   await assert.rejects(provider.start(task({ sessionId: 'not-a-uuid' }), sink), /Invalid call task/)
 
+  // Review round: two corrections at once start only the newest; a stop while a start waits stops it from starting.
+  settings = { freefall_model: 'my/voice-model' }
+  await provider.start(task({ grant: 'grant-5' }), sink)
+  const before = starts.length
+  const slowStop = runs.stop
+  runs.stop = async (id) => { await new Promise((r) => setTimeout(r, 30)); return slowStop(id) }
+  const [a, b] = await Promise.allSettled([provider.start(task({ grant: 'grant-6', task: 'second song' }), sink), provider.start(task({ grant: 'grant-7', task: 'first song' }), sink)])
+  assert.equal(starts.length, before + 1, 'only one replacement starts')
+  assert.equal(a.status, 'rejected')
+  assert.equal(b.status, 'fulfilled')
+  assert.equal(starts.at(-1).voiceGrant, 'grant-7')
+  const pending = provider.start(task({ grant: 'grant-8', task: 'third song' }), sink)
+  await provider.stop('u', 'call-1')
+  await assert.rejects(pending, /stopped before it started|did not stop/)
+  assert.equal(starts.length, before + 1, 'a stopped call starts nothing')
+  runs.stop = slowStop
+  // Settings with an oversized model id are malformed, never "auto".
+  settings = { freefall_model: 'x'.repeat(300) }
+  await assert.rejects(provider.start(task({ grant: 'grant-9' }), sink), /could not be read/)
+  // Approval asks go back to the call without the card's details.
+  assert(!progress.some((l) => /「|Groceries|Notes/.test(l)), 'no card details in progress')
+  // A lost helper is not ready.
+  press({ type: 'lost' })
+  assert.equal(await provider.availability('u'), 'companion-off', 'helper lost: not ready')
+
   // Disposing withdraws the provider.
   await dispose()
   assert.equal(removed, 1)

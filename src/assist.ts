@@ -238,6 +238,9 @@ type Turn = { mode: Mode; front?: Front; up?: boolean };
 
 interface Lease {
   id: string;
+  /** The native helper said it is ready and has not been lost since (live control is offered only then). */
+  helperReady?: boolean;
+
   /** A session the base opens on its next poll (the one holding the consent card the bar asked to show). */
   open?: { session: string; card: string };
   user: string;
@@ -598,7 +601,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
         await session.replace(fresh);
         v.sessionId = fresh;
         await start({ ...input, sessionId: fresh });
-      } else if (v.modelId && v.modelSource === 'auto' && isModelRejection(error)) {
+      } else if (!v.call && v.modelId && v.modelSource === 'auto' && isModelRejection(error)) {
         v.modelId = undefined;
         v.modelSource = undefined;
         v.retried = true;
@@ -723,7 +726,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       // same words, Forsion's default model, same deadline. Without events (older engines) never.
       // A model the person chose is never swapped: the task fails and says so.
       const rejected = info.status === 'failed' && !!v.modelId && isModelRejection(info.error);
-      const retry = rejected && v.modelSource === 'auto' && !v.retried
+      // A call's task: its grant is spent once the run exists, so it never retries (the call hears the failure).
+      const retry = rejected && !v.call && v.modelSource === 'auto' && !v.retried
         && (await readEvents(item, v).catch(() => ({ complete: false }))).complete && v.tools === 0;
       owned.delete(v.runId);
       ended(item, v);
@@ -775,7 +779,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       if (mine.reason?.kind === 'confirm') bindCard(v.runId, mine.approvalId, String(detail));
       v.asking = mine.approvalId;
       v.askingDetail = String(detail);
-      report(v, item.zh ? `有一步要你在屏幕上确认：${text?.summary ?? String(detail || mine.preview || '').slice(0, 80)}` : `A step needs your OK on screen: ${text?.summary ?? String(detail || mine.preview || '').slice(0, 80)}`);
+      // Never the card's details (typed text, window titles): they would reach the voice model before any approval.
+      report(v, item.zh ? '有一步要你在屏幕上确认' : 'A step needs your OK on screen');
       return tell(item, { type: 'confirm', turn: v.turn, id: mine.approvalId,
         summary: text?.summary ?? String(detail || mine.preview || '').slice(0, 160), ...(text ? { label: text.label, deny: text.deny } : {}) });
     }
@@ -909,36 +914,43 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
   // Only with the Freefall add-on installed and its companion on (the talk lease and its native bar, which shows the
   // task like a spoken one). Same gate, approval level and voice task model as Freefall's own voice tasks.
   const companionOf = (user: unknown) => typeof user === 'string' && user
-    ? [...active.values()].find(l => l.kind === 'talk' && l.user === user && !l.closing && !!l.release && l.expires > now()) : undefined;
+    ? [...active.values()].find(l => l.kind === 'talk' && l.user === user && !l.closing && !!l.release && l.helperReady === true && l.expires > now()) : undefined;
+  const addonHere = () => (options.addonInstalled ?? (() => freefallInstalled(ctx.paths.pluginDir, ctx.paths.dataDir)))().catch(() => false);
+  // Order of starts and stops: a stop of a call wins over every start of that call that began before it.
+  let liveOps = 0;
+  const callStopped = new Map<string, number>();
   const liveControl: LiveControlProvider = {
     async availability(user): Promise<LiveControlAvailability> {
       if (disposed || typeof user !== 'string' || !user) return 'unavailable';
-      const installed = await (options.addonInstalled ?? (() => freefallInstalled(ctx.paths.pluginDir, ctx.paths.dataDir)))().catch(() => false);
-      if (!installed || disposed) return 'unavailable';
+      if (!(await addonHere()) || disposed) return 'unavailable';
       return companionOf(user) ? 'ready' : 'companion-off';
     },
     async start(task, sink) {
+      const op = ++liveOps;
       const item = companionOf(task?.userId);
-      if (disposed || !item) throw Error('The Freefall companion is off');
+      if (disposed || !item || !(await addonHere())) throw Error('The Freefall companion is off');
       const text = typeof task.task === 'string' ? task.task.trim() : '';
       if (!text || typeof task.grant !== 'string' || !task.grant || typeof task.callId !== 'string' || !task.callId
         || typeof task.sessionId !== 'string' || !UUID.test(task.sessionId)) throw Error('Invalid call task');
-      // The voice task model chosen in Freefall. Unreadable settings fail the task: never another model in its place.
+      // Any new submission stops the acting task first (a spoken one too); a native turn waiting on it never starts,
+      // nor an earlier start of this call still waiting here (the newest wins).
+      const seq = item.voiceSeq = (item.voiceSeq ?? 0) + 1;
+      const previous = item.voice;
+      if (previous) {
+        tell(item, { type: 'task', turn: previous.turn, state: 'steer' });
+        if (!(await stopVoice(item, previous))) throw Error('The previous task did not stop');
+      }
+      if (disposed || item.closing || !companionOf(task.userId)) throw Error('The Freefall companion is off');
+      if (seq !== item.voiceSeq || (callStopped.get(task.callId) ?? -1) > op) throw Error('Replaced or stopped before it started');
+      // The voice task model chosen in Freefall (read after the old task stopped: a correction always stops it).
+      // Unreadable or malformed settings fail the task: never another model in its place.
       let chosen: unknown;
       try {
         const all = options.settings?.();
         if (!all || typeof all !== 'object') throw Error('shape');
         chosen = (all as Record<string, unknown>).freefall_model;
       } catch { throw Error('Freefall settings could not be read'); }
-      if (chosen !== undefined && typeof chosen !== 'string') throw Error('Freefall settings could not be read');
-      // Any new submission stops the acting task first (a spoken one too); a native turn waiting on it never starts.
-      item.voiceSeq = (item.voiceSeq ?? 0) + 1;
-      const previous = item.voice;
-      if (previous) {
-        tell(item, { type: 'task', turn: previous.turn, state: 'steer' });
-        if (!(await stopVoice(item, previous))) throw Error('The previous task did not stop');
-      }
-      if (disposed || item.closing) throw Error('The Freefall companion is off');
+      if (chosen !== undefined && (typeof chosen !== 'string' || chosen.trim().length > 256)) throw Error('Freefall settings could not be read');
       // The bar only takes a turn at or after its own: the next one it would count.
       const v = begin(item, text.slice(0, 4000), (item.turn ?? 0) + 1, undefined, pickVoiceModel(chosen, item.catalog), false, undefined,
         { callId: task.callId, grant: task.grant, sink, sessionId: task.sessionId });
@@ -946,9 +958,13 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       return { runId: v.runId };
     },
     async stop(user, callId) {
-      const item = companionOf(user);
-      const v = item?.voice;
-      if (!item || !v || v.call?.callId !== callId) return true;
+      // Any companion of this user (ready or not): a start of this call still waiting must not go on.
+      callStopped.set(callId, ++liveOps);
+      if (callStopped.size > 32) callStopped.delete(callStopped.keys().next().value!);
+      const item = typeof user === 'string' ? [...active.values()].find(l => l.kind === 'talk' && l.user === user) : undefined;
+      if (!item) return true;
+      const v = item.voice;
+      if (!v || v.call?.callId !== callId) return true;
       item.voiceSeq = (item.voiceSeq ?? 0) + 1;
       const ok = await stopVoice(item, v);
       tell(item, { type: 'task', turn: v.turn, state: ok ? 'stopped' : 'unconfirmed' });
@@ -1015,6 +1031,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
               if (ids.length) item.catalog = ids.map(id => ({ id }));
             }
             item.release = keys(event => {
+              if (event.type === 'ready') item.helperReady = true;
+              if (event.type === 'lost') item.helperReady = false;
               if (item.closing || native(item, event)) return;
               if (event.type === 'cancel') item.queued = item.queued.filter(e => e.type === 'ready');
               if (event.type === 'cancel' || event.type === 'scene') item.frame = event.frame;
