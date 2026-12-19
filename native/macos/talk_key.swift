@@ -1329,9 +1329,16 @@ extension Companion {
         consentId = ""
         hideBar()
     }
-    /// 「去 Forsion 允许」: brings Forsion's window forward, where its own card records the answer. Records nothing here.
+    /// 「去 Forsion 允许」: brings Forsion's window forward and asks it to open the run's session, where its own card
+    /// records the answer (the card is drawn only there). Records nothing here.
     func showForsion(event input: NSEvent? = NSApp.currentEvent) {
         guard barState == "consent", countsAsPress(human: isHumanInput(input), pressAt: pressAt, shownAt: confirmShownAt) else { return }
+        goToForsion()
+    }
+    /// After a person's press: Forsion opens the session that holds this card, and comes forward.
+    func goToForsion() {
+        guard barState == "consent" else { return }
+        if !consentId.isEmpty { event("consent", ["answer": "open", "id": consentId]) }
         openOwner()
     }
     /// Forsion could not be brought forward: the bar says so instead of doing nothing.

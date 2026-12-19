@@ -1781,7 +1781,8 @@ async function reviewRoundChecks() {
   const ctx = { sdk: { runs }, paths: { dataDir: dir, pluginDir: dir }, log() {}, registerScopedRoutes: (fn) => fn({ post(_p, h) { route = h } }) }
   const dispose = A.installAssist(ctx, (emit) => { press = emit; emit({ type: 'ready' }); return Object.assign(() => {}, { send: (m) => native.push(m) }) },
     Date.now, { pollMs: 10, settings: () => settings(), addonInstalled: async () => true })
-  await route({ user: { userId: 'u' }, body: { op: 'open', kind: 'talk', locale: 'zh' } }, { json: (r) => r })
+  const { id: leaseId } = await route({ user: { userId: 'u' }, body: { op: 'open', kind: 'talk', locale: 'zh' } }, { json: (r) => r })
+  const poll = () => route({ user: { userId: 'u' }, body: { op: 'poll', id: leaseId } }, { json: (r) => r })
   const front = { name: 'Notes', bundle: 'com.example.notes', pid: 42, title: 'Groceries' }
   let turn = 0
   const run = async (label) => {
@@ -1881,12 +1882,38 @@ async function reviewRoundChecks() {
     pending.set(input.requestId, [])
     await stop(input)
   })
+  // Reported 12-19: "never ask" still stopped and no consent card was anywhere. The card is drawn only in the voice
+  // run's session, and 「去 Forsion 允许」 only brought the window forward. Now the bar's button opens that session
+  // in this Forsion (the base gets it on its next poll); it answers nothing, and only for the card the bar shows.
+  await check('consent: 去 Forsion 允许 opens the run\'s session, where the card is', async () => {
+    consent = 'none'
+    settings = () => ({ freefall_approval: 'none' })
+    native.length = 0
+    answers.length = 0
+    const input = await run('open the card')
+    assert(input.sessionId, 'the run has a session')
+    pending.set(input.requestId, [{ approvalId: 'c5', tool: 'act_ui', preview: 'x', previewI18n: { key: 'approval.preview.pluginPreauthConsentAll' }, reason: { kind: 'consent' }, canApprove: false, canReject: true }])
+    const s = runState.get(input.requestId)
+    s.events.push({ seq: ++s.seq, type: 'approval_request', payload: {} })
+    await until(() => native.some((m) => m.type === 'consent' && m.id === 'c5'), 'consent shown')
+    await poll()
+    press({ type: 'consent', turn, answer: 'open', id: 'c4' })
+    assert.equal((await poll()).open, undefined, 'another card: nothing opens')
+    press({ type: 'consent', turn, answer: 'open', id: 'c5' })
+    const r = await poll()
+    assert.equal(r.open, input.sessionId, 'the session that holds the card')
+    assert(!r.events.some((e) => e.type === 'consent'), 'the bar\'s answer is not relayed as an event')
+    assert.equal((await poll()).open, undefined, 'opened once')
+    assert.deepEqual(answers, [], 'opening answers nothing')
+    pending.set(input.requestId, [])
+    await stop(input)
+  })
   runs.stop = async () => {}
   await dispose()
 
   rmSync(dir, { recursive: true, force: true })
   if (failures.length) throw new Error(`review round: ${failures.length} failed\n  ` + failures.join('\n  '))
-  console.log('PASS review round: points with nothing to judge, trimmed refs, app / browser launches at every, double clicks, button text, keys follow the focus, Return at unknown focus, fresh secure-input samples, re-check through the saved window frame, level re-read when a call runs, consent requested whatever it reads, level revoke only after granted-all, unsaved revoke distrusted, off tightens first, decline by card id, host app named')
+  console.log('PASS review round: points with nothing to judge, trimmed refs, app / browser launches at every, double clicks, button text, keys follow the focus, Return at unknown focus, fresh secure-input samples, re-check through the saved window frame, level re-read when a call runs, consent requested whatever it reads, level revoke only after granted-all, unsaved revoke distrusted, off tightens first, decline by card id, 去 Forsion 允许 opens the card\'s session, host app named')
 }
 
 // Freefall's own Space (hosts that list an add-on's Space and offer the chat model picker), against a small DOM:

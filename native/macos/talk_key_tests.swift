@@ -119,8 +119,14 @@ precondition(companion.barState == "consent" && !companion.primary.isHidden && !
 precondition(companion.secondary.frame.maxX < companion.primary.frame.minX && companion.secondary.frame.minX <= 20, "declining sits at the left edge")
 companion.primaryTap()
 precondition(companion.published.isEmpty && companion.ownerOpened == 0, "no agreeing from the native bar; synthetic input does not even open Forsion")
-companion.openOwner()
-precondition(companion.published.isEmpty && companion.barState == "consent" && companion.ownerOpened == 1, "going to Forsion records nothing")
+companion.goToForsion()
+precondition(companion.published.isEmpty && companion.barState == "consent" && companion.ownerOpened == 1, "a card without an id: Forsion comes forward, nothing is sent")
+companion.receive(["type": "consent", "turn": companion.turn, "id": "c-8"])
+companion.goToForsion()
+precondition(companion.published.count == 1 && companion.published[0]["type"] as? String == "consent" && companion.published[0]["answer"] as? String == "open"
+    && companion.published[0]["id"] as? String == "c-8" && companion.barState == "consent" && companion.ownerOpened == 2,
+    "去 Forsion 允许 asks Forsion to open the card's session and records nothing; the card stays until answered there")
+companion.published.removeAll()
 companion.consentAnswer(false, event: NSEvent(cgEvent: posted))
 precondition(companion.published.isEmpty && companion.barState == "consent", "posted input cannot decline either")
 companion.consentAnswer(false, event: nil)

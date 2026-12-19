@@ -1482,6 +1482,11 @@ function serveAssist(slot, doc, remote = false) {
           if (event.type === 'scene') { void describe(lease, event); continue }
           report(panel, kind, event.type, { app: event.app, turn: event.turn })
         }
+        // 「去 Forsion 允许」 on the bar: the consent card is drawn only in the voice run's session, opened here so it
+        // lands in this Forsion (a forsion:// link from outside may reach another install).
+        if (typeof r.open === 'string' && /^[\w-]{1,128}$/.test(r.open)) {
+          try { ctx.app?.openLink?.('forsion://session/' + r.open) } catch {}
+        }
         // Voice tasks of this launch for the add-on's recent-task list (its own event: older add-ons ignore it).
         if (Array.isArray(r.tasks)) for (const task of r.tasks) {
           if (task && typeof task === 'object') panel.dispatchEvent(new win.CustomEvent('cu-assist-task', { detail: { ...task } }))

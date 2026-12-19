@@ -18,8 +18,9 @@ type KeyEvent = {
   type: 'ready' | 'up' | 'lost' | 'down' | 'cancel' | 'live' | 'scene' | 'submit' | 'stop' | 'approve' | 'deny' | 'consent' | 'user' | 'resume' | 'secure';
   turn?: number; frame?: number; app?: string; text?: string; prior?: string; image?: string; step?: number;
   mode?: Mode; front?: Front;
-  /** approve / deny: the approval shown on the native bar. consent: 'no' declines the engine's consent card. */
-  id?: string; answer?: 'yes' | 'no';
+  /** approve / deny: the approval shown on the native bar. consent: 'no' declines the engine's consent card;
+   *  'open' asks to show it (the run's session, where Forsion draws it). */
+  id?: string; answer?: 'yes' | 'no' | 'open';
   /** secure: the system's secure keyboard input, and the pid of the app in front. */
   on?: boolean; frontPid?: number;
 };
@@ -80,7 +81,7 @@ function macKey(dir: string): StartKey {
         } else if ((ev.type === 'approve' || ev.type === 'deny') && typeof ev.id === 'string' && /^[\w.:-]{1,128}$/.test(ev.id)) {
           // A person's click on the native bar, checked there (600 ms, physical input only).
           send({ type: ev.type, turn, id: ev.id });
-        } else if (ev.type === 'consent' && (ev.answer === 'yes' || ev.answer === 'no')) {
+        } else if (ev.type === 'consent' && (ev.answer === 'yes' || ev.answer === 'no' || ev.answer === 'open')) {
           send({ type: 'consent', turn, answer: ev.answer, ...(typeof ev.id === 'string' && /^[\w.:-]{1,128}$/.test(ev.id) ? { id: ev.id } : {}) });
         } else if (ev.type === 'secure' && typeof ev.on === 'boolean') {
           // Whether a password field has the keyboard (system secure input) and which app is in front. Stays in Node.
@@ -219,6 +220,8 @@ interface Voice {
   /** The approval shown on the native bar (only that id can be answered). */
   asking?: string;
   askingConsent?: boolean;
+  /** The session the run is in: where Forsion draws its cards. */
+  sessionId?: string;
   /** A card of this run waits in Forsion: clicks there answer it and never hold the run. */
   inForsion?: boolean;
 }
@@ -226,6 +229,8 @@ type Turn = { mode: Mode; front?: Front; up?: boolean };
 
 interface Lease {
   id: string;
+  /** A session the base opens on its next poll (the one holding the consent card the bar asked to show). */
+  open?: string;
   user: string;
   kind: 'talk' | 'task';
   expires: number;
@@ -568,6 +573,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       if (disposed || item.closing || v.scope.abort.signal.aborted) throw Error('expired');
       await runs.start(body);
     };
+    v.sessionId = input.sessionId;
     try {
       await start(input);
     } catch (error) {
@@ -575,6 +581,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       if (/not owned by this plugin/i.test(String((error as Error)?.message))) {
         const fresh = randomUUID();
         await session.replace(fresh);
+        v.sessionId = fresh;
         await start({ ...input, sessionId: fresh });
       } else if (v.modelId && v.modelSource === 'auto' && isModelRejection(error)) {
         v.modelId = undefined;
@@ -829,6 +836,10 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       // The plugin may only decline the consent card; agreeing happens on the card in Forsion. Only the card the
       // bar showed (its id) is declined, never one that replaced it meanwhile.
       if (event.answer === 'no' && event.id) void answer(item, event.id, 'decline');
+      // 「去 Forsion 允许」: the card is drawn only in the run's session, so that session is opened in this Forsion.
+      // Only for the consent card the bar shows; nothing is answered.
+      const v = item.voice;
+      if (event.answer === 'open' && event.id && v && v.asking === event.id && v.askingConsent && v.sessionId) item.open = v.sessionId;
       return true;
     }
     if (event.type === 'submit') {
@@ -998,7 +1009,9 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
             return fail('shortcut');
           }
           const tasks = item.tasks?.splice(0);
-          return res.json(tasks?.length ? { events, tasks } : { events });
+          const open = item.open;
+          item.open = undefined;
+          return res.json({ events, ...(tasks?.length ? { tasks } : {}), ...(open ? { open } : {}) });
         }
         if (!item.starting) return fail('invalid');
         const run = await item.starting;
