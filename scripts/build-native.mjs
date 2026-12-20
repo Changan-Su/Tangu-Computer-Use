@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildTalkKey } from "./build-talk-key.mjs";
 import { packageMacosApp } from "./package-macos-app.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -124,6 +125,7 @@ async function packageApp(binary, arch) {
 	// build-time ad-hoc fallback never discovers or creates a private key.
 	const sign = hasArg('--no-sign') || process.env.PI_COMPUTER_USE_NO_SIGN === '1'
 		? ['--force', '-i', defaultCodeSignIdentifier, '--timestamp=none', '--sign', '-'] : signingArgs();
+	if (arch === 'arm64' || arch === 'x64') buildTalkKey(arch, sign);
 	await packageMacosApp(binary, path.join(rootDir, 'prebuilt/macos', arch), version, sign);
 }
 

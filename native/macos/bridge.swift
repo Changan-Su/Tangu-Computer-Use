@@ -1922,6 +1922,8 @@ final class Bridge {
 		let windowRef = optionalStringArg(request, "windowRef")
 		let maxDimension = optionalIntArg(request, "maxDimension").map { max(1, $0) }
 		let readText = optionalStringArg(request, "readText") ?? "auto"
+		// Forsion patch: with "auto", also read the text off a window whose tree has at most this many nodes (best effort).
+		let readTextIfSparse = optionalIntArg(request, "readTextIfSparse") ?? 0
 		let baseLookId = optionalStringArg(request, "baseLookId")
 		let includeImage = boolArg(request, "includeImage") ?? true
 		let publishTarget = !(boolArg(request, "preserveLiveTarget") ?? false)
@@ -2056,6 +2058,15 @@ final class Bridge {
 			let textStart = Date()
 			let boxes = try recognizeText(in: capture.image, outputWidth: imageWidth, outputHeight: imageHeight)
 			attachOCR(boxes, to: outline, overlays: capture.overlays.map(transform))
+			readTextMs = elapsedMs(textStart)
+		} else if let capture, readText == "auto", readTextIfSparse > 0, lookNodeCount(outline, limit: readTextIfSparse) <= readTextIfSparse {
+			// A window with (almost) no accessibility tree: what is drawn is all there is to judge a click by.
+			// Best effort: a failed or slow read leaves the outline as it is.
+			let textStart = Date()
+			if let boxes = try? recognizeText(in: capture.image, outputWidth: imageWidth, outputHeight: imageHeight) {
+				readTextExecuted = true
+				attachOCR(boxes, to: outline, overlays: capture.overlays.map(transform))
+			}
 			readTextMs = elapsedMs(textStart)
 		}
 
@@ -2332,6 +2343,16 @@ final class Bridge {
 	/// overlays:叠在上面、一起画进截图的窗口(图上的框)。那里的字属于上面那扇窗口,不是它下面被盖住的控件:
 	/// 只当图上的字挂在根下(点它按坐标点,落到的是上面那扇),不挂进下面的节点、也不和下面的无障碍文字去重 ——
 	/// 否则被盖住的那一行会带上弹层里的名字,按 ref 点就点到了被盖住的那一行。
+	/// Nodes in the tree, counted up to just past `limit`.
+	private func lookNodeCount(_ node: LookNode, limit: Int) -> Int {
+		var count = 1
+		for child in node.children {
+			count += lookNodeCount(child, limit: limit - count)
+			if count > limit { break }
+		}
+		return count
+	}
+
 	private func attachOCR(_ boxes: [OCRBox], to root: LookNode, overlays: [CGRect] = []) {
 		var pictureOnlyIndex = 0
 		for box in boxes {

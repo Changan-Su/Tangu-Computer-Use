@@ -17,6 +17,7 @@ const required = [
   'tangu-plugins/computer-use/tangu-plugin.json', 'tangu-plugins/computer-use/dist/index.js',
   'scripts/setup-helper.mjs', 'scripts/verify-macos-bundles.mjs',
   ...['arm64', 'x64'].flatMap((arch) => [
+    `prebuilt/macos/${arch}/talk-key`,
     `prebuilt/macos/${arch}/tangu-computer-use.app.zip`,
     `prebuilt/macos/${arch}/tangu-computer-use.app.json`,
   ]),
@@ -25,6 +26,8 @@ const required = [
   'prebuilt/linux/arm64/linux-bridge',
 ];
 const errors = [
+  ...[...files].filter(f => f.startsWith('addons/')).map(f => `unexpected add-on ${f}`),
+  ...(pkg.previewMacosHelper ? ['a preview package cannot be published'] : []),
   ...required.filter((f) => !files.has(f)).map((f) => `missing ${f}`),
   ...[...files].filter((f) => /(^|\/)target\/|\.map$|(^|\/)\.env/.test(f)).map((f) => `must not ship ${f}`),
 ];
@@ -51,6 +54,14 @@ else for (const arch of ['arm64', 'x64']) {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'cu-verify-signing-'));
   try {
     execFileSync('/usr/bin/ditto', ['-x', '-k', `prebuilt/macos/${arch}/${appName}.zip`, temp]);
+    const talk = `prebuilt/macos/${arch}/talk-key`;
+    execFileSync('/usr/bin/lipo', [talk, '-verify_arch', arch === 'x64' ? 'x86_64' : 'arm64']);
+    const requirement = releaseDesignatedRequirement.replace('tangu-computer-use"', 'tangu-computer-use.talk-key"');
+    execFileSync('/usr/bin/codesign', ['--verify', '--strict', '-R', '=' + requirement, talk]);
+    const talkInfo = spawnSync('/usr/bin/codesign', ['-d', '-vv', talk], { encoding: 'utf8' }).stderr;
+    if (!/^CodeDirectory .*flags=.*runtime/m.test(talkInfo) || !/^Timestamp=/m.test(talkInfo)) {
+      errors.push(`macOS ${arch} talk-key requires hardened runtime and secure timestamp`);
+    }
     const app = path.join(temp, appName);
     // Compare the exact requirement text: a substring match would pass a crafted requirement with an `or` branch.
     const shown = spawnSync('/usr/bin/codesign', ['-d', '-vv', '-r-', app], { encoding: 'utf8' });
