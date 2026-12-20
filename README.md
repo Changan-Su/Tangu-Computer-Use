@@ -59,12 +59,16 @@ the pinned version in `Forsion-Genesis/desktop`. A copy is only replaced when th
 forgetting the bump means the update silently never lands. Declare `minAppVersion` in `manifest.json` whenever a
 version needs a newer desktop; older desktops then skip it instead of loading something they cannot run.
 
-**First publish (once).** npm only lets you register a trusted publisher for a package that already exists:
+**First publish (once).** npm only lets you register a trusted publisher for a package that already exists. Run these commands from the repository root at the matching tag, replacing `<version>` with the release version.
 
 ```bash
 gh release download v<version> -R Changan-Su/Tangu-Computer-Use -p 'forsion-tangu-computer-use-*.tgz'
-npm publish forsion-tangu-computer-use-<version>.tgz --access public
+npm publish forsion-tangu-computer-use-<version>.tgz --access public && node .release/sync-mirror.mjs <version> forsion-tangu-computer-use-<version>.tgz
 ```
+
+The mirror can lag by several minutes. If verification fails after publication, run only
+`node .release/sync-mirror.mjs <version> forsion-tangu-computer-use-<version>.tgz` from that checkout.
+For automated releases retry the failed `verify-mirror` job alone.
 
 Then on npmjs.com open the package → Settings → Trusted publishing → GitHub Actions, with owner `Changan-Su`,
 repository `Tangu-Computer-Use`, workflow `release.yml` (or `npm trust github @forsion/tangu-computer-use
@@ -72,7 +76,7 @@ repository `Tangu-Computer-Use`, workflow `release.yml` (or `npm trust github @f
 
 发版 = 两处 version 一起升 + CHANGELOG + 推 `v<version>` tag,CI 构建全部 helper、校验包内容、挂 Release、经 trusted
 publishing 发 npm(仓库里没有 npm 令牌)。桌面端两路拿到新版:在跑的桌面后台从 npm 下载、下次启动换上;新桌面版由
-Dependabot 提 PR 升级内置版本。首个版本需按上面两条命令人工发一次,再到 npm 包设置里登记 trusted publisher。
+Dependabot 提 PR 升级内置版本。首个版本需在对应标签的仓库根目录按上面两条命令人工发一次,再到 npm 包设置里登记 trusted publisher。
 
 ## What's in the bundle
 
