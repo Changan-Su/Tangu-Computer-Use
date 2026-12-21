@@ -297,6 +297,11 @@ export function guardAssistTools(provider: ToolProvider, lookup: ObservationLook
       if (tool.name === 'jev_ui' && isVoiceRun(context.runId)) {
         throw new Error('jev_ui is not available in voice tasks. Use observe_ui and act_ui instead.');
       }
+      // Keep the user-turn denial at the outer gate. Never forward an
+      // arbitrary abort reason from a revoked turn as a tool result.
+      if (acts && context.userTurnSignal?.aborted) {
+        throw new Error('The user turn has changed. Observe the current state before requesting another Computer Use action.');
+      }
       const scope = context.runId && owned.get(context.runId);
       const signals = [acts ? context.userTurnSignal : undefined, scope ? scope.abort.signal : undefined, context.signal].filter((s): s is AbortSignal => !!s);
       const ticket = acts ? await beginCall(tool.name, args, lookup, live, { ...context, signal: signals.length ? AbortSignal.any(signals) : undefined }) : undefined;
