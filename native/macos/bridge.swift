@@ -2631,6 +2631,7 @@ final class Bridge {
 		let delivery = !onDesktop || policy == "background" ? "pid" : ((params["delivery"] as? String) == "pid" ? "pid" : "hid")
 		// pid 投递的坐标点击 / 滚轮投完看画面:变了多少像素(-1 = 截不到图),nil = 没走这条路。
 		var pixelsChanged: Int?
+		var clickCompleted: TimeInterval?
 		func acquirePhysicalInputIfNeeded() throws {
 			if delivery == "hid" && !holdsPhysicalInput {
 				physicalInputLock.lock(); ForegroundActivity.shared.enter(targetPid: pid, runId: overlay.runId)
@@ -2823,7 +2824,8 @@ final class Bridge {
 		let beforeSelected = committedText ? nil : element.flatMap { stringAttribute($0, attribute: kAXSelectedTextAttribute as CFString) }
 		func finish(_ response: [String: Any]) -> [String: Any] {
 			if deferRootDelta { return response }
-			return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature)
+			let duration = Self.rootObservationDuration(clickCompleted: clickCompleted, pixels: pixelsChanged, now: ProcessInfo.processInfo.systemUptime)
+			return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature, duration: duration)
 		}
 
 		func coordinatePoint() throws -> CGPoint {
@@ -3006,6 +3008,10 @@ final class Bridge {
 					}
 				}
 				try postMouseClick(at: point, pid: pid, client: client, button: mouseButton(params["button"] as? String ?? "left"), clickCount: clickCount, delivery: delivery, window: window, beforeDown: verifyClickTarget)
+				if eventsLive, action == "click", delivery == "pid", clickCount == 1, (params["button"] as? String ?? "left") == "left",
+				   onDesktop, window?.id == record.windowId, optionalIntArg(request, "expectedWindowId") == Int(record.windowId) {
+					clickCompleted = ProcessInfo.processInfo.systemUptime
+				}
 			case "moveMouse":
 				cue(.move, at: point)
 				try checkCaller()
@@ -3459,12 +3465,20 @@ final class Bridge {
 		return item
 	}
 
+	// Only when the root observer was armed before dispatch, count the same-window
+	// pixel check toward its observation interval, retaining a final poll
+	// window for delayed sheets. A window-set change has its own sentinel.
+	static func rootObservationDuration(clickCompleted: TimeInterval?, pixels: Int?, now: TimeInterval) -> TimeInterval {
+		guard let start = clickCompleted, let changed = pixels, changed > pixelChangeThreshold, changed != Int.max else { return 0.40 }
+		return max(0.12, 0.40 - max(0, now - start))
+	}
+
 	// The AX snapshot diff is authoritative: macOS emits no AXObserver
 	// notification at all when a sheet appears (verified on macOS 26), so
 	// events can only accelerate the decision, never make it. A cheap
 	// CGWindowList id-set poll detects real-window appearance/closure early;
 	// the AX diff runs once at the first signal or at timeout.
-	private func attachRootDelta(to response: [String: Any], before: [String: [String: Any]], beforeFrontmostPid: pid_t?, pid: Int32, eventsLive: Bool, eventCursor: UInt64, beforeCgSignature: Set<UInt32>) -> [String: Any] {
+	private func attachRootDelta(to response: [String: Any], before: [String: [String: Any]], beforeFrontmostPid: pid_t?, pid: Int32, eventsLive: Bool, eventCursor: UInt64, beforeCgSignature: Set<UInt32>, duration: TimeInterval = 0.40) -> [String: Any] {
 		var output = response
 		var performed = output["performed"] as? [String: Any] ?? [:]
 
@@ -3472,7 +3486,7 @@ final class Bridge {
 		// rebuilt list row; a genuinely closed root also leaves the CG set.
 		let signalNotifications: Set<String> = ["AXWindowCreated", "AXSheetCreated", "AXMenuOpened", "AXMenuClosed", "AXFocusedWindowChanged"]
 		var source = "snapshot"
-		let deadline = Date().addingTimeInterval(0.40)
+		let deadline = Date().addingTimeInterval(duration)
 		while Date() < deadline {
 			if cgRootSignature(pid: pid) != beforeCgSignature { source = "cg-poll"; break }
 			if let beforeFrontmostPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != beforeFrontmostPid { source = "cg-poll"; break }

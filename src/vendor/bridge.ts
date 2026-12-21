@@ -42,7 +42,12 @@ type ActionDelivery = "ax" | NativeInputDelivery;
 type DeliveryPolicy = "ax_only" | "background" | "default" | "foreground";
 type ActOutcome = "worked" | "didnt" | "unknown";
 
+// Retain the original helper acknowledgement only for scheduling. Symbols
+// stay out of the serialized trace, where picture-only evidence is unknown.
+const pixelAcknowledged = Symbol("pixelAcknowledged");
+
 interface ExecutionTrace {
+	[pixelAcknowledged]?: boolean;
 	strategy:
 		| "look"
 		| "act"
@@ -1310,6 +1315,7 @@ function modelRefForRootDelta(delta: NonNullable<HelperActResult["rootDelta"]>[n
 function executionTraceFromAct(result: HelperActResult, policy = currentDeliveryPolicy()): ExecutionTrace {
 	const rootDelta = result.rootDelta?.map((delta) => ({ ...delta, ref: modelRefForRootDelta(delta) }));
 	return executionTrace("act", result.performed?.delivery === "ax" ? "stealth" : "default", {
+		[pixelAcknowledged]: result.outcome === "worked" && result.performed?.verification === "pixels",
 		// Repainting alone cannot establish whether the intended control handled the input.
 		outcome: result.performed?.verification === "pixels" && result.outcome === "worked" ? "unknown" : result.outcome,
 		performed: result.performed,
@@ -2956,31 +2962,41 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			// still runs and no picture alone upgrades a delivery receipt.
 			const settle = condition && !execution.error ? 0 : settleMsForExecution(execution);
 			const first = executedActions[0];
+			const step = execution.steps?.[0] ?? execution;
 			const early = state.pixelsOnly && currentPlatformBackend.name === "macos" && settle > 90
-				&& !execution.error && execution.outcome === "worked" && executedActions.length === 1
-				&& first.action === "click" && (first.clickCount ?? 1) === 1 && (first.button ?? "left") === "left"
-				&& (execution.steps?.[0]?.performed?.delivery ?? execution.performed?.delivery) === "pid";
+				&& !condition && !execution.error && !execution.rootDelta?.length && !execution.escalatedToForeground
+				&& actions.length === 1 && first?.action === "click" && first.x !== undefined && first.y !== undefined
+				&& (first.clickCount ?? 1) === 1 && (first.button ?? "left") === "left"
+				&& step.performed?.delivery === "pid" && !step.performed.inputDispatch
+				&& (step.outcome === "worked" || step[pixelAcknowledged])
+				&& target.isOnscreen && exactObservedWindow(look, target);
 			const until = performance.now() + settle;
 			await sleep(early ? 70 : settle, signal);
 			let capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
 			if (early) {
 				const a = look.image, b = capture.look.image;
-				if (!a || !b || look.window.windowId !== capture.look.window.windowId || a.width !== b.width || a.height !== b.height
-					|| !pictureChangedNear(a.grid, b.grid, { x: 0, y: 0, w: a.width, h: a.height }, 0)) {
+				if (!a || !b || capture.target.pid !== target.pid || !exactObservedWindow(capture.look, target)
+					|| a.width !== b.width || a.height !== b.height
+					|| !pictureChangedNear(a.grid, b.grid, { x: first.x!, y: first.y!, w: 1, h: 1 })) {
 					await sleep(Math.max(0, until - performance.now()), signal);
 					capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
 				}
 			}
 			// A native zoom or slide can still be animating when input returns. Only observe again; never repeat the input.
 			if (state.pixelsOnly) {
-				const deadline = Date.now() + 650;
+				let deadline = performance.now() + 650;
 				do {
 					await sleep(90, signal);
 					const next = await captureCurrentTarget(signal, "never", EXPLICIT_IMAGE_MAX_DIMENSION, target);
-					const settled = next.look.image?.jpegBase64 === capture.look.image?.jpegBase64;
+					const settled = !!next.look.image && next.look.image.jpegBase64 === capture.look.image?.jpegBase64;
 					capture = next;
-					if (settled) break;
-				} while (Date.now() < deadline);
+					if (early && performance.now() < until && (!settled || next.target.pid !== target.pid || !exactObservedWindow(next.look, target))) {
+						await sleep(until - performance.now(), signal);
+						capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
+						// A slow fallback gets the same stability budget as a normal first frame.
+						deadline = performance.now() + 650;
+					} else if (settled) break;
+				} while (performance.now() < deadline);
 				recordScreenshotFeedback(state, look, capture, executedActions[0], execution);
 				// Forsion patch, see UPSTREAM.md. A page that is not the key window can keep its old picture after an input acted;
 				// its accessibility tree still shows the change. Do not call that "similar".
