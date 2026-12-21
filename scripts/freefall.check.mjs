@@ -202,8 +202,77 @@ try {
   await speechModelChoiceChecks()
   await spaceChecks()
   await liveControlChecks()
+  await realtimeAssistChecks()
 } finally {
   rmSync(temp, { recursive: true, force: true })
+}
+
+async function realtimeAssistChecks() {
+  const dir = mkdtempSync(join(tmpdir(), 'cu-realtime-assist-'))
+  const outfile = join(dir, 'assist.mjs')
+  await build({ entryPoints: ['src/assist.ts'], outfile, bundle: true, platform: 'node', format: 'esm' })
+  const { installAssist } = await import(pathToFileURL(outfile) + `?${Date.now()}`)
+  let route, press, status = 'running', seq = 0, attached = 0, closed = 0, enabledCalls = 0
+  let unsubscribe
+  const runs = {
+    async start(input) { return { runId: input.requestId, sessionId: input.sessionId || 'session' } },
+    async status() { return { status, waiting: [], summary: '' } },
+    async events() { return [] },
+    async subscribe(_runId, _user, onChange) { unsubscribe = onChange; return () => { unsubscribe = undefined } },
+    async stop() { status = 'cancelled'; unsubscribe?.() },
+  }
+  const dispose = installAssist({
+    sdk: { runs }, paths: { dataDir: dir, pluginDir: dir }, log() {},
+    registerScopedRoutes: (fn) => fn({ post(_path, handler) { route = handler } }),
+  }, (emit) => { press = emit; emit({ type: 'ready' }); return Object.assign(() => {}, { send() {} }) }, Date.now, {
+    addonInstalled: async () => true,
+    realtime: {
+      enabled: () => { enabledCalls++; return true },
+      attach(input) {
+        attached++
+        assert.equal(input.task, 'use the isolated fixture')
+        assert.equal(typeof input.events, 'function')
+        assert.equal(typeof input.subscribe, 'function')
+        assert.equal(input.signal.aborted, false)
+        return { close() { closed++ } }
+      },
+    },
+  })
+  const post = (op, body) => route({ user: { userId: 'u' }, body: { ...body, op } }, { json: (r) => r })
+  const lease = await post('open', { kind: 'talk', locale: 'en' })
+  press({ type: 'submit', turn: 1, text: 'use the isolated fixture', mode: 'act' })
+  const deadline = Date.now() + 2_000
+  while (attached < 1) {
+    if (Date.now() > deadline) throw new Error('realtime adapter was not attached')
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(enabledCalls, 1)
+  status = 'done'
+  await post('poll', lease)
+  const stopDeadline = Date.now() + 2_000
+  while (closed < 1) {
+    if (Date.now() > stopDeadline) throw new Error('realtime adapter was not closed')
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  await dispose()
+
+  let disabledAttached = 0
+  const disabled = installAssist({
+    sdk: { runs }, paths: { dataDir: dir, pluginDir: dir }, log() {},
+    registerScopedRoutes: (fn) => fn({ post(_path, handler) { route = handler } }),
+  }, (emit) => { press = emit; emit({ type: 'ready' }); return Object.assign(() => {}, { send() {} }) }, Date.now, {
+    addonInstalled: async () => true,
+    realtime: { enabled: () => false, attach() { disabledAttached++; return { close() {} } } },
+  })
+  const second = await post('open', { kind: 'talk', locale: 'en' })
+  press({ type: 'submit', turn: 1, text: 'legacy path', mode: 'act' })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(disabledAttached, 0, 'legacy Freefall stays unchanged when the feature flag is false')
+  status = 'done'
+  await post('poll', second)
+  await disabled()
+  rmSync(dir, { recursive: true, force: true })
+  console.log('PASS Assist attaches the host-owned bridge only when explicitly enabled and closes it on stop')
 }
 
 async function voiceChecks() {

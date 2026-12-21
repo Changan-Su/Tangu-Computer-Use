@@ -105,3 +105,4 @@ const plugin: TanguPlugin = {
 export default plugin;
 
 export * from './realtime/index.ts';
+export type { AssistOptions, AssistRealtimeAdapter, AssistRealtimeEvent, AssistRealtimeHandle } from './assist.ts';

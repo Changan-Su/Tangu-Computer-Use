@@ -41,7 +41,7 @@ const sendFixture = command => { child.stdin.write(command + '\n') }
 try {
   execFileSync('xcrun', ['swiftc', '-target', triple, '-O', swift, '-o', fixture], { stdio: 'inherit', timeout: 180000 })
   await build({ entryPoints: [join(root, 'src/realtime/index.ts')], outfile: module, bundle: true, platform: 'node', format: 'esm', write: true })
-  const { RealtimeActionStream, RealtimeLiveController } = await import(pathToFileURL(module).href + `?${Date.now()}`)
+  const { RealtimeActionStream, RealtimeLiveController, RealtimeLiveBridge } = await import(pathToFileURL(module).href + `?${Date.now()}`)
 
   child = execFile(fixture, [], { stdio: ['pipe', 'pipe', 'pipe'] })
   child.stdout.setEncoding('utf8')
@@ -219,7 +219,65 @@ try {
   assert.equal(fallback, 1)
   console.log('PASS policy-ineligible action stays on ordinary Freefall fallback')
 
-  console.log(JSON.stringify({ cases: 10, fastDispatches: fast, ordinaryDispatches: fallback, reviews: review, fixtureLines: fixtureLines.length, inputSent: sent }))
+  let bridgeFallbacks = 0
+  const bridgeRuntime = {
+    ...runtime,
+    async isFastPathAllowed(action) { return action.action.action === 'click' && action.action.x === 60 },
+    async executeFast(_, context) { context.assertCanDispatch(); sent++; return { status: 'worked', inputSent: true } },
+    async observeSuccessor(previous) { return { frame: { ...previous, stateId: 'fixture-similar', sequence: previous.sequence + 1, capturedAt: Date.now() }, status: 'similar' } },
+    async reviewFallback(_, context) { assert.equal(context.allowInput, false); assert.throws(() => context.assertCanDispatch(), /cannot dispatch/); return { status: 'unknown', inputSent: false } },
+  }
+  const bridge = new RealtimeLiveBridge({
+    runtime: bridgeRuntime,
+    fallback: async ({ task, text, reason }) => {
+      bridgeFallbacks++
+      assert.equal(task.taskId, 'bridge-task')
+      assert.equal(text, 'play the third item')
+      assert.match(reason, /Freefall review/)
+    },
+  })
+  bridge.start({ taskId: 'bridge-task', windowKey: 'fixture-window', frame: { stateId: 'fixture-0', windowKey: 'fixture-window', sequence: 0, capturedAt: Date.now() } }, 'play the third item')
+  const bridgeSent = sent
+  const bridgeLine = JSON.stringify({ type: 'action', complete: true, taskId: 'bridge-task', windowKey: 'fixture-window', stateId: 'fixture-0', sequence: 0, actions: [{ action: 'click', x: 60, y: 60 }] }) + '\n'
+  const bridgeEvents = await bridge.feed(bridgeLine)
+  assert.equal(bridgeEvents.filter(e => e.type === 'fallback_started').length, 1)
+  assert.equal(bridgeFallbacks, 1)
+  assert.equal(sent, bridgeSent + 1, 'bridge review never sends a second input')
+  await bridge.feed(bridgeLine)
+  assert.equal(bridgeFallbacks, 1, 'one uncertain successor starts one Freefall fallback only')
+  bridge.stop()
+  await bridge.feed(bridgeLine)
+  assert.equal(bridgeFallbacks, 1, 'stop clears the bridge before a later candidate')
+  console.log('PASS bridge routes one uncertain successor to Freefall once and blocks duplicate/late input')
+
+  let cancelledFallbacks = 0
+  const cancelledBridge = new RealtimeLiveBridge({
+    runtime: { ...bridgeRuntime, async executeFast(_, context) { await new Promise(resolve => setTimeout(resolve, 50)); context.assertCanDispatch(); return { status: 'worked', inputSent: true } } },
+    fallback: async () => { cancelledFallbacks++ },
+  })
+  cancelledBridge.start({ taskId: 'bridge-task', windowKey: 'fixture-window', frame: { stateId: 'fixture-0', windowKey: 'fixture-window', sequence: 0, capturedAt: Date.now() } }, 'play')
+  const pendingBridge = cancelledBridge.feed(bridgeLine)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  cancelledBridge.rephrase()
+  await pendingBridge
+  assert.equal(cancelledFallbacks, 0)
+  cancelledBridge.userTakeover()
+  await cancelledBridge.feed(bridgeLine)
+  assert.equal(cancelledFallbacks, 0)
+  console.log('PASS bridge rephrase and user takeover cancel fallback work without reviving the old task')
+
+  let windowFallbacks = 0
+  const windowBridge = new RealtimeLiveBridge({
+    runtime: { ...bridgeRuntime, async observeSuccessor(previous) { return { frame: { ...previous, windowKey: 'other-window', stateId: 'other-state' }, status: 'changed' } } },
+    fallback: async ({ reason }) => { windowFallbacks++; assert.match(reason, /another window/) },
+  })
+  windowBridge.start({ taskId: 'bridge-task', windowKey: 'fixture-window', frame: { stateId: 'fixture-0', windowKey: 'fixture-window', sequence: 0, capturedAt: Date.now() } }, 'window changed')
+  const windowEvents = await windowBridge.feed(bridgeLine)
+  assert.equal(windowEvents.filter(e => e.type === 'fallback_started').length, 1)
+  assert.equal(windowFallbacks, 1, 'a successor from another window goes to ordinary review once')
+  console.log('PASS bridge treats a successor from another window as a single Freefall review')
+
+  console.log(JSON.stringify({ cases: 13, fastDispatches: fast, ordinaryDispatches: fallback, reviews: review, bridgeFallbacks, windowFallbacks, fixtureLines: fixtureLines.length, inputSent: sent }))
 } finally {
   try { child?.stdin.end('quit\n') } catch {}
   try { child?.kill() } catch {}

@@ -233,6 +233,9 @@ interface Voice {
   inForsion?: boolean;
   /** Started by a voice call with live control on: the run lives in the call's session; progress goes back to the call. */
   call?: { callId: string; grant: string; sink: LiveControlSink };
+  /** Host-owned optional real-time bridge. Absent unless AssistOptions.realtime is explicitly enabled. */
+  realtime?: AssistRealtimeHandle;
+  realtimePending?: Promise<void>;
 }
 type Turn = { mode: Mode; front?: Front; up?: boolean };
 
@@ -343,6 +346,40 @@ export interface AssistOptions {
   addonInstalled?: () => Promise<boolean>;
   /** Saves a patch of this plugin's global settings (the Freefall page writes freefall_model / freefall_asr_model / freefall_approval only). */
   writeSettings?: (patch: Record<string, unknown>) => Promise<unknown>;
+  /**
+   * Optional host-owned MiniSkydive-style bridge. It is deliberately opt-in.
+   * The adapter receives the existing run event source and must keep approval,
+   * user-turn cancellation and the native executor in the host. This plugin
+   * never constructs a synthetic ToolContext or dispatches input by itself.
+   */
+  realtime?: AssistRealtimeAdapter;
+}
+
+export interface AssistRealtimeEvent {
+  seq: number;
+  type: string;
+  payload: Record<string, unknown>;
+}
+
+export interface AssistRealtimeHandle {
+  close(): void | Promise<void>;
+}
+
+export interface AssistRealtimeAdapter {
+  /** Returning false keeps the legacy Freefall path byte-for-byte in use. */
+  enabled(): boolean | Promise<boolean>;
+  /** Attach to one already-started run. The adapter owns candidate parsing and native execution. */
+  attach(input: {
+    runId: string;
+    userId: string;
+    sessionId: string;
+    task: string;
+    signal: AbortSignal;
+    events?: (cursor: number) => Promise<AssistRealtimeEvent[]>;
+    subscribe?: (onChange: () => void) => Promise<() => void>;
+    /** Existing Freefall/Agent route remains the fallback when native review is needed. */
+    fallback: (reason: string) => Promise<void>;
+  }): AssistRealtimeHandle | void | Promise<AssistRealtimeHandle | void>;
 }
 
 const ADDON_ID = 'computer-use-freefall';
@@ -490,6 +527,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     // Never rejects: a refused or failing stop (e.g. a disposed SDK) is "unconfirmed".
     const attempt = v.stopping ??= (async () => {
       v.scope.abort.abort();
+      await closeRealtime(v);
       clearInterval(v.watch);
       // Closing the gate first releases a held step and stops input of this run at once.
       closeVoiceGate(v.runId);
@@ -618,10 +656,58 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       } else throw error;
     }
   }
+  async function closeRealtime(v: Voice): Promise<void> {
+    const handle = v.realtime;
+    v.realtime = undefined;
+    if (!handle) return;
+    try { await within(Promise.resolve(handle.close()), 2_000); } catch { /* a host adapter must not hold up stop */ }
+  }
+  async function attachRealtime(item: Lease, v: Voice): Promise<void> {
+    const adapter = options.realtime;
+    // The bridge is disabled unless the host explicitly opts in and says it is ready.
+    if (!adapter?.attach || !adapter.enabled) return;
+    let enabled = false;
+    try { enabled = await adapter.enabled(); } catch { return; }
+    if (!enabled || v.ended || v.scope.abort.signal.aborted || !v.sessionId) return;
+    const eventSource = runs.events
+      ? (cursor: number) => within(runs.events!(v.runId, item.user, Math.max(0, cursor)), 5_000)
+      : undefined;
+    const subscription = runs.subscribe
+      ? (onChange: () => void) => runs.subscribe!(v.runId, item.user, onChange)
+      : undefined;
+    let handle: AssistRealtimeHandle | void;
+    try {
+      handle = await adapter.attach({
+        runId: v.runId,
+        userId: item.user,
+        sessionId: v.sessionId,
+        task: v.text,
+        signal: v.scope.abort.signal,
+        events: eventSource,
+        subscribe: subscription,
+        fallback: async (reason) => {
+          if (v.ended || v.scope.abort.signal.aborted) return;
+          const line = item.zh ? `实时动作转普通复核：${reason}` : `Real-time action moved to ordinary review: ${reason}`;
+          tell(item, { type: 'task', turn: v.turn, state: 'working', status: line.slice(0, 240) });
+          report(v, line);
+        },
+      });
+    } catch (error) {
+      ctx.log(`Native real-time bridge was not attached: ${(error as Error)?.message ?? error}`);
+      return;
+    }
+    if (!handle) return;
+    if (v.ended || v.scope.abort.signal.aborted || item.voice !== v) {
+      try { await within(Promise.resolve(handle.close()), 2_000); } catch { /* adapter cleanup is best effort */ }
+      return;
+    }
+    v.realtime = handle;
+  }
   function ended(item: Lease, v: Voice) {
     v.ended = true;
     clearInterval(v.watch);
     clearTimeout(v.limit);
+    void closeRealtime(v);
     closeVoiceGate(v.runId);
     markVoiceRun(v.runId, false);
     if (item.voice === v) item.voice = undefined;
@@ -660,6 +746,8 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     })();
     v.started.then(() => {
       if (v.stopping || v.ended) return;
+      v.realtimePending = attachRealtime(item, v).finally(() => { v.realtimePending = undefined; });
+      void v.realtimePending.catch(() => undefined);
       v.told = true;
       tell(item, { type: 'task', turn, state: 'starting', text, preauth: v.preauth === 'granted', consent: v.preauth === 'ask' });
       v.watch = setInterval(() => void pump(item, v), options.pollMs ?? 700);
