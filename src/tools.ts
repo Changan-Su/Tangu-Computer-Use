@@ -25,7 +25,7 @@ import type { ExtensionContext, AgentToolResult } from './pi-compat.ts';
 import {
   executeFind, executeObserve, executeSearchUi, executeExpandUi, executeInspectUi,
   executeAct, executeReadText, executeWaitFor, executeLaunchBrowser, executeNavigateBrowser,
-  executeEvaluateBrowser, ensureComputerUseSetup, toolSurface, pixelBinding,
+  executeEvaluateBrowser, ensureComputerUseSetup, toolSurface, pixelBinding, savedObservation,
 } from './vendor/bridge.ts';
 import { getComputerUseConfig } from './vendor/config.ts';
 import { currentPlatformBackend } from './vendor/platform/index.ts';
@@ -37,6 +37,7 @@ import { isVoiceRun } from './freefallGate.ts';
 import { supportsJev } from './jev.ts';
 import { inspectScreenshot } from './pixelInspection.ts';
 import { reportLaunchForeground, watchRunAbort, withOverlayRun } from './overlayState.ts';
+import { isActionFormatError } from './actionFormat.ts';
 
 const execFileP = promisify(execFile);
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -189,7 +190,7 @@ const toolSpecs = (compact: boolean, panels = false): ToolSpec[] => [
   {
     name: 'act_ui', exec: executeAct as PiExecute, sideEffect: 'system', approval: 'command', timeoutMs: 120_000,
     description: 'Perform one or more precisely targeted checked actions and return the successor state. '
-      + 'For a single left click on a native Screenshot only image received in this user turn, use its stateId and click:[x,y] once. Use actions instead when carrying observedFacts or using an earlier turn’s image. Inspect the returned image and use its new stateId directly. If the result is unclear, observe without clicking again. '
+      + 'For a single left click on a native Screenshot only image received in this user turn, use its stateId and click:[x,y] once. Use actions instead when carrying observedFacts or using an earlier turn’s image. Inspect the returned image and use its new stateId directly. If the result is unclear, observe without clicking again. If a CU_ACTION_FORMAT_ERROR is returned, no input was sent; use the fresh recovery observation and plan a complete new action, never replay the rejected payload. '
       + (compact ? 'For a single left click in a browser screenshot, pass click:[x,y] and its view or stateId. ' : '')
       + (panels ? 'For an unfamiliar icon on a live page, hover:[x,y] can reveal its tooltip or status text before you click. ' : '')
       + (process.platform === 'win32' ? 'For a known URL in the foreground Chrome window in pixels mode, use separate Mod+L, complete URL and Return actions. Wait for address_focus and address_value before the next steps. Return after address_pending only checks status. ' : '')
@@ -277,6 +278,28 @@ const targets = new Map<string, { app?: string; bundleId?: string }>();
 /** 「窗口不在了」的报错补上原因和出路(见 goneHint),目标按这次调用带的 stateId 查;查不到就只说工具名。 */
 export function explainGone(e: unknown, args?: Record<string, any>): void {
   if (e instanceof Error && process.platform === 'darwin') e.message = goneHint(e.message, targets.get(String(args?.stateId ?? '')));
+}
+
+/** A format rejection is safe to recover only by observing a new frame.
+ * No action from the rejected call is ever reused or replayed. */
+async function recoverAfterActionFormat(args: Record<string, any>, tcx: ToolContext, pctx: ExtensionContext): Promise<string> {
+  const stateId = typeof args.stateId === 'string' ? args.stateId.trim() : '';
+  const saved = stateId ? savedObservation(stateId) : undefined;
+  const target = saved?.target as { pid?: number; windowId?: number; bundleId?: string; appName?: string } | undefined;
+  if (!target) return 'Safe recovery could not locate the old observation. Call find_roots, then observe_ui, and plan a new action.';
+  const query = target.bundleId ? { bundleId: target.bundleId } : Number.isFinite(target.pid) ? { pid: target.pid } : { app: target.appName };
+  try {
+    const found = await executeFind('', query, tcx.signal, undefined, pctx);
+    const details = found.details as { windows?: Array<{ pid?: number; windowId?: number; windowRef?: string; isOnscreen?: boolean }> } | undefined;
+    const window = details?.windows?.find((w) => w.pid === target.pid && (!target.windowId || w.windowId === target.windowId))
+      ?? details?.windows?.find((w) => w.pid === target.pid)
+      ?? details?.windows?.[0];
+    if (!window?.windowRef) return 'Safe recovery found no matching observable window. Call find_roots again and wait for the target window.';
+    const fresh = await executeObserve('', { root: window.windowRef, mode: 'pixels' }, tcx.signal, undefined, pctx);
+    return `Safe recovery observed a fresh frame for ${target.bundleId || target.appName || 'the target window'}. Re-plan from this frame; the rejected action was not sent.\n${render(fresh, tcx, { root: window.windowRef })}`;
+  } catch (recoveryError) {
+    return `Safe recovery did not obtain a fresh frame. Call observe_ui again before acting. (${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)})`;
+  }
 }
 
 /** AgentToolResult → 返回给模型的 string;image block(截图)经 collectImage 回灌;末尾附几行 vendor 只写进 details 的事实:
@@ -764,6 +787,14 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
         if (spec.name === 'act_ui') reconcileActResult((result.details as {execution?: {verification?: {status?: string}}})?.execution);
       } catch (e: any) {
         explainGone(e, args);
+        if (spec.name === 'act_ui' && isActionFormatError(e)) {
+          // An empty call has no frame-bound candidate to recover. Preserve the
+          // ordinary rejection so callers can fix the payload before observing.
+          if (Array.isArray(args.actions) && args.actions.length === 0) throw e;
+          const code = e instanceof Error ? (e.message.match(/^CU_ACTION_FORMAT_ERROR:([a-z_]+)/)?.[1] ?? 'unknown') : 'unknown';
+          const recovery = await recoverAfterActionFormat(args, tcx, pctx);
+          return prefix + presentLiveViewOnce(spec.name, tcx, `Action rejected before input. format=${code}.\n${e instanceof Error ? e.message : String(e)}\n${recovery}`);
+        }
         throw e;
       }
       let detail: ReturnType<typeof inspectScreenshot> | undefined;
