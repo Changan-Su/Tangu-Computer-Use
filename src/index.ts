@@ -7,12 +7,15 @@
  */
 import type { TanguPlugin } from '@forsion/tangu-agent';
 import { buildToolProvider, PLUGIN_ID } from './tools.ts';
-import { SETTINGS } from './settings.ts';
+import { settingsSchema } from './settings.ts';
 import { cliMain } from './setup.ts';
-import { shutdownComputerUseSession } from './vendor/bridge.ts';
+import { liveObservation, savedObservation, shutdownComputerUseSession } from './vendor/bridge.ts';
 import { stopJevRuns } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
+import { freefallInstalledSync, freefallSpaceSeen, guardAssistTools, installAssist } from './assist.ts';
 import { registerOverlayRoutes } from './overlayRoutes.ts';
+import { currentOverlayFill } from './overlayState.ts';
+import { createToolStreamReservationAdapter } from './realtime/toolStreamAdapter.ts';
 
 // helper 惰性启动后常驻;进程退出时收口(无 pi 的 session_shutdown 钩子)。
 // stop 放模块级、引用唯一:宿主热插拔时会在同一个模块对象上反复 activate / deactivate(启动时每个插件先 activate、
@@ -22,8 +25,13 @@ import { registerOverlayRoutes } from './overlayRoutes.ts';
 const EXIT_EVENTS = ['exit', 'SIGTERM', 'SIGINT'] as const;
 const stop = (): void => { stopJevRuns(); void shutdownComputerUseSession(); };
 
+let disposeAssist: ReturnType<typeof installAssist> | undefined;
+
 const plugin: TanguPlugin = {
   activate(ctx) {
+    const provider = guardAssistTools(buildToolProvider(ctx.sdk.pluginStore, ctx.sdk.validateBrowserUrl), savedObservation, liveObservation);
+    // jev_ui is named only while Jev is on (voice tasks never get it: their tool list leaves it out).
+    const jevOn = (): boolean => supportsJev() && ctx.sdk.pluginStore.getScopeSettings(PLUGIN_ID, 'global').jev_enabled === true;
     ctx.registerPlugin({
       id: PLUGIN_ID,
       name: '电脑操作',
@@ -32,15 +40,15 @@ const plugin: TanguPlugin = {
       descriptionEn: 'Let the agent observe and control desktop apps (macOS / Windows / Linux): see the screen, click, type, scroll. macOS requires Accessibility + Screen Recording on first use.',
       defaultEnabled: false,
       scopes: ['global'],
-      settings: SETTINGS,
-      toolProvider: buildToolProvider(ctx.sdk.pluginStore, ctx.sdk.validateBrowserUrl),
+      settings: settingsSchema(() => freefallInstalledSync(ctx.paths.pluginDir, ctx.paths.dataDir), freefallSpaceSeen),
+      toolProvider: provider,
       promptSection: ({ execMode }) =>
         execMode === 'host'
           ? [
               'Computer Use tools in your tool list are already available and directly callable. Do not load them with load_tools unless they appear in the Additional Tools catalog. Reading a skill does not enable a disabled plugin.',
               'After the first observation, use its state or root directly to act.',
-              ...(process.platform === 'darwin' ? ['Keep macOS app activation and clicks inside Computer Use. Start with ensure_app and act_ui or jev_ui. Check newly opened windows before repeating a click. The native helper signals permitted foreground input to Mini. When the requested task result is visible, reply immediately. Desktop returns to the originating chat automatically as the run ends if the user stayed in the target app. A request to return to chat is fulfilled by finishing the turn. Do not locate, raise or click Forsion or Mini for handback. Never activate the app with a shell command.'] : []),
-              ...(supportsJev() && ctx.sdk.pluginStore.getScopeSettings(PLUGIN_ID, 'global').jev_enabled === true ? ['Jev experimental acceleration is enabled. For work inside one native window, you plan and Jev executes: decide the whole on-screen sequence first, then send it to jev_ui in one call. Steps: click, double_click, fill (native text fields), type (clicks the field, then types; add keys, e.g. ["return"], to press them right after the text in the same input, for a search box or a form, never to send a message; use it on canvas, CEF and web windows, where fill is refused), key (e.g. ["return"]; give it the field as target unless that window is already in front) and scroll (Jev scrolls a list until the item you name in until is in view, at most maxScrolls times: 12 by default, up to 30 for a long list such as all contacts; click it in the same call). Use act_ui only to drag, or after Jev has rejected the same target twice, described differently each time. Give every other step that changes the screen an expect; Jev acts, checks the new screenshot itself (waiting up to 4 s for loads) and moves on, so you are not called back per step. Describe targets by what is drawn, never by pixel coordinates; for a row in a list, target its title text, not the whole row. Write expect only from what will certainly appear: do not guess text you have not seen (a page heading, a playlist name), and when similar items are on screen, word it so it excludes them ("header reads exactly Anna, not Anna Lee"). Jev returns early with the latest screenshot when a target, an expect or an until is not found: read the report, then continue only the unconfirmed steps. A stopped step does not mean Jev cannot do it: read the returned screenshot, work out what is really on screen (an expect that never appeared usually means the control does not lead there, or expect described the screen differently) and send the corrected step to jev_ui again. Before telling the user a name is not on screen, scroll for it or ask Jev with preview=true. Return in a message field sends: end the call before an irreversible step (send, pay, delete), check the returned screenshot yourself, then send that step alone. Do not second-guess its point against your own screenshot: it is in Jev\'s capture, compare pointFraction instead. For a user-requested speed comparison, use mode=elements or vision explicitly; preview=true measures one target without clicking.'] : []),
+              ...(process.platform === 'darwin' ? ['Keep macOS app activation and clicks inside Computer Use. Start with ensure_app and act_ui' + (jevOn() ? ' or jev_ui' : '') + '. Check newly opened windows before repeating a click. The native helper signals permitted foreground input to Mini. When the requested task result is visible, reply immediately. Desktop returns to the originating chat automatically as the run ends if the user stayed in the target app. A request to return to chat is fulfilled by finishing the turn. Do not locate, raise or click Forsion or Mini for handback. Never activate the app with a shell command.'] : []),
+              ...(jevOn() ? ['Jev experimental acceleration is enabled. For work inside one native window, you plan and Jev executes: decide the whole on-screen sequence first, then send it to jev_ui in one call. Steps: click, double_click, fill (native text fields), type (clicks the field, then types; add keys, e.g. ["return"], to press them right after the text in the same input, for a search box or a form, never to send a message; use it on canvas, CEF and web windows, where fill is refused), key (e.g. ["return"]; give it the field as target unless that window is already in front) and scroll (Jev scrolls a list until the item you name in until is in view, at most maxScrolls times: 12 by default, up to 30 for a long list such as all contacts; click it in the same call). Use act_ui only to drag, or after Jev has rejected the same target twice, described differently each time. Give every other step that changes the screen an expect; Jev acts, checks the new screenshot itself (waiting up to 4 s for loads) and moves on, so you are not called back per step. Describe targets by what is drawn, never by pixel coordinates; for a row in a list, target its title text, not the whole row. Write expect only from what will certainly appear: do not guess text you have not seen (a page heading, a playlist name), and when similar items are on screen, word it so it excludes them ("header reads exactly Anna, not Anna Lee"). Jev returns early with the latest screenshot when a target, an expect or an until is not found: read the report, then continue only the unconfirmed steps. A stopped step does not mean Jev cannot do it: read the returned screenshot, work out what is really on screen (an expect that never appeared usually means the control does not lead there, or expect described the screen differently) and send the corrected step to jev_ui again. Before telling the user a name is not on screen, scroll for it or ask Jev with preview=true. Return in a message field sends: end the call before an irreversible step (send, pay, delete), check the returned screenshot yourself, then send that step alone. Do not second-guess its point against your own screenshot: it is in Jev\'s capture, compare pointFraction instead. For a user-requested speed comparison, use mode=elements or vision explicitly; preview=true measures one target without clicking.'] : []),
               'These control ANY on-screen application through its accessibility tree + OCR + screenshots — use them when the task needs a desktop app rather than an API/CLI/file.',
               process.platform === 'darwin'
                 ? 'On macOS start a named desktop task with ensure_app({app: the user’s name for the app}). It resolves localized names, recovers stale windows and returns the first screenshot and state. Use that state directly; do not rediscover the app via shell or repeat the observation.'
@@ -63,6 +71,16 @@ const plugin: TanguPlugin = {
 
     // 叠层配色 / 一轮结束的两条路由(插件视图调;老引擎没有 registerScopedRoutes → 不挂,helper 用缺省柔蓝)。
     registerOverlayRoutes(ctx);
+    void disposeAssist?.();
+    // Lazy: tool names and settings are read only when a voice task starts.
+    disposeAssist = installAssist(ctx, undefined, Date.now, {
+      toolNames: () => provider.tools().map(tool => tool.name),
+      settings: () => ctx.sdk.pluginStore.getScopeSettings(PLUGIN_ID, 'global'),
+      writeSettings: patch => ctx.sdk.pluginStore.setScopeSettings(PLUGIN_ID, 'global', patch),
+      accent: currentOverlayFill,
+      realtime: createToolStreamReservationAdapter(() => typeof ctx.sdk?.runs?.reserveActUi === 'function'
+        && typeof ctx.sdk?.runs?.events === 'function'),
+    });
 
     // CLI 子命令(老宿主无 registerCommand → 守卫降级):tangu computer-use setup/doctor/stop
     if (typeof ctx.registerCommand === 'function') {
@@ -80,9 +98,15 @@ const plugin: TanguPlugin = {
   async deactivate() {
     // 只摘本模块自己的 stop(新一代模块与宿主的监听不动),helper 照旧收口。
     for (const ev of EXIT_EVENTS) process.off(ev, stop);
+    const pending = disposeAssist?.();
+    disposeAssist = undefined;
     stopJevRuns();
-    await shutdownComputerUseSession();
+    await Promise.all([pending, shutdownComputerUseSession()]);
   },
 };
 
 export default plugin;
+
+export * from './realtime/index.ts';
+export { createToolStreamReservationAdapter } from './realtime/toolStreamAdapter.ts';
+export type { AssistOptions, AssistRealtimeAdapter, AssistRealtimeEvent, AssistRealtimeHandle, AssistRealtimeReservationResult } from './assist.ts';

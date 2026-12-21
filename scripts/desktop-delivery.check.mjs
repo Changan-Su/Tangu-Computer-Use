@@ -115,6 +115,45 @@ try {
   }
   const act = (stateId, actions) => executeAct('', { stateId, actions }, undefined, undefined, pctx);
 
+  for (const scenario of ['instant', 'unchanged', 'uncertain', 'snapshot', 'double', 'unrelated', 'slow-fallback']) {
+    await check('PID click sample timing and unknown pixel evidence ' + scenario, async () => {
+      const image = data => ({width:100,height:100,jpegBase64:data.toString('base64'),grid:{cols:10,rows:10,cell:10,data:data.toString('base64')}});
+      fixture.waitImage = image(Buffer.alloc(100));
+      const {stateId} = await observe('test.local', 'pixels');
+      const performed = {delivery:'pid',verification:'pixels',...(scenario === 'snapshot' ? {deltaSource:'snapshot'} : {})};
+      fixture.replies = [{outcome:scenario === 'uncertain' ? 'unknown' : 'worked',performed}];
+      const waits = [];
+      let samples = 0;
+      const timer = globalThis.setTimeout;
+      if (scenario === 'slow-fallback') fixture.blockObservation = async () => {
+        samples++;
+        if (samples === 2) fixture.waitImage = image(Buffer.alloc(100, 170));
+        if (samples === 3) await new Promise(resolve => timer(resolve, 710));
+      };
+      try {
+        fixture.receive = () => {
+          const next = Buffer.alloc(100);
+          if (scenario !== 'unchanged') next.fill(255, scenario === 'unrelated' ? 90 : 0);
+          fixture.waitImage = image(next);
+          globalThis.setTimeout = (fn, ms, ...rest) => {
+            if (ms > 0 && ms < 400) waits.push(ms);
+            return timer(fn, ms, ...rest);
+          };
+        };
+        const result = await act(stateId, [{...click, clickCount:scenario === 'double' ? 2 : 1}]);
+        assert.equal(result.details.execution.outcome, 'unknown', scenario);
+        assert.equal(fixture.requests.length, 1, scenario);
+        assert.equal(waits[0], ['instant','unchanged','unrelated','slow-fallback'].includes(scenario) ? 70 : scenario === 'snapshot' ? 35 : 280, scenario);
+        if (scenario === 'unchanged' || scenario === 'unrelated') assert.ok(waits.length >= 3, scenario);
+        assert.equal(waits.at(-1), scenario === 'snapshot' ? 35 : 90, 'always check stability');
+        if (scenario === 'slow-fallback') assert.ok(samples >= 4, 'slow fallback also needs another sample');
+      } finally {
+        globalThis.setTimeout = timer;
+        fixture.blockObservation = fixture.waitImage = fixture.receive = fixture.replies = undefined;
+      }
+    });
+  }
+
   await check('a compact repaint returns its exact pixels enlarged for reading small identifiers', async () => {
     const png = new PNG({width:240, height:140});
     png.data.fill(255);

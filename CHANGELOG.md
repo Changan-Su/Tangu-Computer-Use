@@ -1,5 +1,27 @@
 # 更新日志
 
+## Unreleased
+
+- Freefall：语音通话里打开「实时操控」后，通话里交给 Tangu 的事由桌面助手在电脑上做（新版 Forsion）：任务落在这次通话的会话里，用这段对话的模型（不是 Freefall 的语音任务模型）和 Freefall 的审批档位，进度回到通话并显示在顶部小条上；改口先停旧任务，挂断即停。
+- Freefall: with Live control on in a voice call (newer Forsion), tasks handed to Tangu in the call are done on this computer by the companion, in the call's chat, with that chat's model (not the Freefall voice task model) and the approval level chosen in Freefall; progress goes back to the call and shows on the bar; a correction stops the old task first, hanging up stops it.
+
+## 0.10.0
+
+- 独立拓展 Freefall 0.3.0 加入 Gemini Live Duplex 全双工模式，支持持续发送语音和当前窗口、实时播放、插话打断、指向与逐次确认。原模式保留为「分句」。
+- Freefall 0.3.0 adds full-duplex microphone and window streaming, live playback, interruption, pointing and confirmed steps via Gemini Live Duplex. The previous mode remains available as Phrases.
+- Freefall 在新版 Forsion 上有了自己的空间（macOS 14+）：桌面助手开关、语音任务用的模型、审批档位和这次启动以来的最近任务都在一页里。打开后切到别的空间也一直在，关掉开关或退出 Forsion 才停。模型和审批档位仍存在原来的两个设置里，设置页里不再重复列出；「被操控的窗口」里只留一行去 Freefall 的入口。旧版 Forsion 照旧。
+- On current Forsion versions Freefall has its own Space (macOS 14+): the companion switch, the model for voice tasks, the approval level and this launch's recent tasks on one page. Once on, it stays on when you switch Spaces until you turn it off or quit Forsion. The model and level stay in the same two settings and are no longer listed twice; Controlled window keeps only a line that leads there. Older Forsion versions are unchanged.
+
+## 0.9.0
+
+- 通过独立的 Freefall 0.2.0 拓展启用 macOS 桌面浮层。支持看屏问答、本地文字定位、连续语音追问、朗读、逐步确认和打断。
+- Freefall 0.2.0 adds an optional macOS overlay with window questions, local text recognition, voice follow-ups, read-aloud, step confirmation and interruption.
+
+## 0.8.0
+
+- 「被操控的窗口」支持单独安装的 Freefall 语音操控拓展。默认不装拓展、不注册全局快捷键、不启用麦克风。可在拓展里按住说话，编辑后预演、获取文字指导或确认并发起本机 Tangu 任务。
+- Controlled window now supports the separately installed Freefall add-on. Microphone and shortcut are opt-in. Edit a voice draft, preview, ask for guidance or confirm a local Tangu task.
+
 ## 0.7.11
 
 - 后台填网页表单后点真正的提交按钮,不再被误拦成「上一次可能的提交还没确认」:整页可按的外层分组、正在编辑的输入框本身(连同紧挨着它画出的标签块)都不再算作提交按钮;真正的发送控件仍防重复,包括整行宽的发送条和压在输入框上的发送键。被拦下时的提示改为请用户自己查看窗口里的结果,不再要求再观察一次。

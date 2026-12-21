@@ -46,7 +46,15 @@ trap cleanup EXIT
 rm -rf "$STAGING"
 mkdir -p "$STAGING"
 # node_modules / .git 不进 bundle(运行时零依赖,dist 是单文件)
-tar -C "$HERE" --exclude='./node_modules' --exclude='./.git' --exclude='./.idea' --exclude='.DS_Store' -cf - . | tar -C "$STAGING" -xf -
+# The add-on source and the top-level pack output stay out. tar exclusions also match nested paths, so
+# './dist' would drop tangu-plugins/computer-use/dist too: leave them out by listing the top level instead.
+set --
+for ENTRY in "$HERE"/* "$HERE"/.[!.]*; do
+  [ -e "$ENTRY" ] || continue
+  case "$(basename "$ENTRY")" in addons|dist|node_modules|.git|.idea|.DS_Store) continue ;; esac
+  set -- "$@" "./$(basename "$ENTRY")"
+done
+tar -C "$HERE" --exclude='./node_modules' --exclude='./.git' --exclude='./.idea' --exclude='.DS_Store' -cf - "$@" | tar -C "$STAGING" -xf -
 # 校验:关键三件缺一件就当拷贝失败,旧的原样留着
 for REQUIRED in manifest.json main.js tangu-plugins/computer-use/dist/index.js; do
   if [ ! -f "$STAGING/$REQUIRED" ]; then

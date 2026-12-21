@@ -10,7 +10,9 @@ import WebSocket from "ws";
 import { browserRegions, type BrowserRegion } from "./contract.ts";
 import { browserOwner, browserPort, managedPixelsOnly } from "../managedBrowser.ts";
 import { randomUUID } from "node:crypto";
-import { parseLookResponse, serializeOutline, type SerializedOutline } from "./outline.ts";
+import { parseLookResponse, restoreOutline, serializeOutline, type SerializedOutline } from "./outline.ts";
+import { stabilizeRefs } from "./view.ts";
+import { voiceGateJudging } from "../freefallGate.ts";
 
 export interface CdpConsoleEntry {
 	level: string;
@@ -246,6 +248,17 @@ export class CdpTab {
 	async accessibilityTree(): Promise<unknown[]> {
 		const result = await this.send("Accessibility.getFullAXTree");
 		return Array.isArray(result?.nodes) ? result.nodes : [];
+	}
+
+	/** Input types of this page's own document (shadow roots and same-origin frames included): every node it
+	 * holds and the fields whose text is secret. undefined = the document could not be read. */
+	async inputKinds(): Promise<CdpInputKinds | undefined> {
+		try {
+			const result = await this.send("DOM.getDocument", { depth: -1, pierce: true });
+			return result?.root ? collectInputKinds(result.root) : undefined;
+		} catch {
+			return undefined;
+		}
 	}
 
 	async navigate(url: string): Promise<void> {
@@ -645,12 +658,15 @@ export async function cdpSnapshotForContext(contextId: string, pixelsOnly = mana
 				title: "", url: "", text: "", ...cdpSnapshotOutline(snapshotId, []), pixelsOnly: true,
 				viewport: image.geometry, pixelImage: image.data, diagnostics: { cdp: "connected", targetCount: 0 } };
 		}
-		const [documentInfo, nodes] = await Promise.all([
+		const judging = voiceGateJudging();
+		const [documentInfo, nodes, inputs] = await Promise.all([
 			tab.evaluate("({text:document.body?.innerText ?? '',title:document.title,url:location.href})") as Promise<{text:string; title:string; url:string}>,
 			tab.accessibilityTree(),
+			// Only Freefall's pre-authorized voice tasks judge fields by their type; other runs see the page as before.
+			judging ? tab.inputKinds() : Promise.resolve(undefined),
 		]);
 		const snapshotId = randomUUID();
-		const { targets, outline } = cdpSnapshotOutline(snapshotId, nodes);
+		const { targets, outline } = cdpSnapshotOutline(snapshotId, nodes, judging ? inputs ?? null : undefined);
 		return {
 			owner: browserOwner(),
 			contextId,
@@ -707,7 +723,42 @@ function axString(raw: any): string {
 	return typeof value === "string" ? value.trim() : "";
 }
 
-function cdpSnapshotOutline(snapshotId: string, nodes: unknown[]): { targets: CdpSnapshotTarget[]; outline: SerializedOutline } {
+export interface CdpInputKinds { seen: Set<number>; secret: Set<number> }
+const SECRET_AUTOCOMPLETE = /(^|\s)(current-password|new-password|one-time-code|cc-csc|cc-number)(\s|$)/;
+/** Walks a DOM.getDocument tree: every backend node id, and inputs of type password (or marked as a password,
+ * one-time code or card number by autocomplete). */
+export function collectInputKinds(root: any): CdpInputKinds {
+	const seen = new Set<number>(), secret = new Set<number>();
+	const stack: any[] = [root];
+	while (stack.length) {
+		const node = stack.pop();
+		if (!node || typeof node !== "object") continue;
+		const id = Number.isFinite(node.backendNodeId) ? Math.trunc(node.backendNodeId) : undefined;
+		if (id) seen.add(id);
+		if (id && String(node.nodeName ?? "").toUpperCase() === "INPUT" && Array.isArray(node.attributes)) {
+			const attrs = new Map<string, string>();
+			for (let i = 0; i + 1 < node.attributes.length; i += 2) attrs.set(String(node.attributes[i]).toLowerCase(), String(node.attributes[i + 1]).toLowerCase().trim());
+			if (attrs.get("type") === "password" || SECRET_AUTOCOMPLETE.test(attrs.get("autocomplete") ?? "")) secret.add(id);
+		}
+		for (const child of node.children ?? []) stack.push(child);
+		for (const child of node.shadowRoots ?? []) stack.push(child);
+		if (node.contentDocument) stack.push(node.contentDocument);
+		if (node.templateContent) stack.push(node.templateContent);
+	}
+	return { seen, secret };
+}
+const TEXT_ENTRY_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
+/** While a Freefall voice task is judged, text fields carry their input type the way desktop fields do: a password
+ * field is AXSecureTextField; a field whose type could not be read (the document was unreadable, or it lives in a
+ * cross-origin frame) is AXUnreadableInput, and typing into it asks. `inputs` undefined = not judged (unchanged);
+ * null = judged but the document could not be read. */
+function inputSubrole(role: string, backendNodeId: number | undefined, inputs: CdpInputKinds | null | undefined): string {
+	if (inputs === undefined || !TEXT_ENTRY_ROLES.has(role.toLowerCase())) return "";
+	if (!inputs || !backendNodeId || !inputs.seen.has(backendNodeId)) return "AXUnreadableInput";
+	return inputs.secret.has(backendNodeId) ? "AXSecureTextField" : "";
+}
+
+export function cdpSnapshotOutline(snapshotId: string, nodes: unknown[], inputs?: CdpInputKinds | null): { targets: CdpSnapshotTarget[]; outline: SerializedOutline } {
 	const records = new Map<string, any>();
 	for (const raw of nodes as any[]) {
 		const nodeId = String(raw?.nodeId ?? "");
@@ -730,7 +781,7 @@ function cdpSnapshotOutline(snapshotId: string, nodes: unknown[]): { targets: Cd
 		return {
 			ref: wireRef,
 			role,
-			subrole: "",
+			subrole: inputSubrole(role, backendNodeId, inputs),
 			identifier: "",
 			title: name,
 			description: axString(raw?.description),
@@ -778,6 +829,12 @@ function cdpSnapshotOutline(snapshotId: string, nodes: unknown[]): { targets: Cd
 	const modelRefByWire = parsed.wireRefToRef;
 	for (const target of targets) target.ref = modelRefByWire.get(target.ref) ?? target.ref;
 	return { targets, outline: serializeOutline(parsed) };
+}
+
+/** A page read again matched to a saved frame: a control keeps its saved ref when it is the same accessibility node
+ * (or the only structural match); anything new gets a fresh ref. Nothing is adopted. */
+export function matchBrowserRefs(saved: SerializedOutline, fresh: SerializedOutline): SerializedOutline {
+	return serializeOutline(stabilizeRefs(restoreOutline(saved), restoreOutline(fresh)));
 }
 
 function browserActionsForAxRole(role: string): string[] {

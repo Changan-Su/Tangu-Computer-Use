@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AgentToolResult, AgentToolUpdateCallback, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { canRetryInForeground, followsFocus, isBackgroundPointer, keysFollow, needsFrontmostProbe, backgroundPointerOutcome, outcomeAfterCheck, outcomeAfterObservedValues, prepareAction, validateKeyboardTarget, targetIsFrontmost, type ActionState, type PreparedAction } from "./actions.ts";
-import { cdpClickForContext, cdpDragForContext, cdpEvaluateForContext, cdpKeypressForContext, cdpMouseForContext, cdpNavigateContext, cdpScrollForContext, cdpSnapshotForContext, cdpViewportForContext, cdpViewportStamp, cdpTabForWindow, cdpTypeFocusedForContext, cdpTypeForContext, disconnectCdp, listCdpPageContexts, type CdpConsoleEntry, type CdpPageSnapshot } from "./cdp.ts";
+import { matchBrowserRefs, cdpClickForContext, cdpDragForContext, cdpEvaluateForContext, cdpKeypressForContext, cdpMouseForContext, cdpNavigateContext, cdpScrollForContext, cdpSnapshotForContext, cdpViewportForContext, cdpViewportStamp, cdpTabForWindow, cdpTypeFocusedForContext, cdpTypeForContext, disconnectCdp, listCdpPageContexts, type CdpConsoleEntry, type CdpPageSnapshot } from "./cdp.ts";
 import { getComputerUseConfig, isBrowserUseEnabled, isHeadlessMode, loadComputerUseConfig, operationConfig } from "./config.ts";
 import { applyWheelFix, wheelFix } from "../wheel.ts"; // Forsion patch, see UPSTREAM.md
 import { noteContact, webContentWait } from "../webContent.ts"; // Forsion patch, see UPSTREAM.md
@@ -28,6 +28,8 @@ import { ResourceScheduler } from "./runtime.ts";
 import { scoreWindow, shouldPreferForegroundModalWindow } from "./root-selection.ts";
 import { SavedStates, type CurrentCapture, type CurrentTarget, type OperationState } from "./state.ts";
 import { changesBetween, pictureChangedNear, renderChanges, stabilizeRefs, webContentChanged } from "./view.ts";
+import { voiceGateJudging } from "../freefallGate.ts";
+import { ActionFormatError, classifyActArgs, throwActionFormat } from "../actionFormat.ts";
 export type { ActParams, EvaluateBrowserParams, ExpandUiParams, ImageMode, InspectUiParams, LaunchBrowserParams, FindParams, MouseButtonName, NavigateBrowserParams, ObserveParams, ObserveTargetParams, ReadTextParams, RootSelector, SearchUiParams, StateTargetParams, UiAction, WaitForParams } from "./contract.ts";
 
 interface ActivationFlags {
@@ -41,7 +43,12 @@ type ActionDelivery = "ax" | NativeInputDelivery;
 type DeliveryPolicy = "ax_only" | "background" | "default" | "foreground";
 type ActOutcome = "worked" | "didnt" | "unknown";
 
+// Retain the original helper acknowledgement only for scheduling. Symbols
+// stay out of the serialized trace, where picture-only evidence is unknown.
+const pixelAcknowledged = Symbol("pixelAcknowledged");
+
 interface ExecutionTrace {
+	[pixelAcknowledged]?: boolean;
 	strategy:
 		| "look"
 		| "act"
@@ -322,9 +329,17 @@ const COMMAND_TIMEOUT_MS = 15_000;
 const LOOK_TIMEOUT_MS = 33_000;
 
 const ACTION_SETTLE_MS = 280;
+// A native pixel snapshot already waited for the input to reach the target and
+// checked that the same window changed.  One short successor check is enough
+// for the common static-control case.  We still fall back to the normal 90 ms
+// polling as soon as that check differs, so animations and delayed paints keep
+// their existing observation budget.
+const PIXEL_ACK_SUCCESSOR_CONFIRM_MS = 35;
 
 const BROWSER_CONTEXT_PREFIX = "browser:";
 const AUTO_IMAGE_MAX_DIMENSION = 900;
+/** Forsion patch: a window whose accessibility tree has at most this many nodes is read for text in judged voice tasks. */
+const SPARSE_TREE_NODES = 4;
 /** Forsion patch, see UPSTREAM.md. How long a covered page takes to paint again once activated: 0.9-1.3 s measured on macOS 27. */
 const COVERED_PAGE_REPAINT_MS = 2_000;
 const EXPLICIT_IMAGE_MAX_DIMENSION = 1_600;
@@ -352,6 +367,47 @@ export function pixelBinding(id: string, owner: string, byView: boolean) {
 	if (record.value.kind !== "browser" || !record.value.snapshot.pixelsOnly) return undefined;
 	if (record.value.snapshot.owner !== owner) throw new Error("Browser state belongs to another conversation.");
 	return { stateId: record.stateId, root: storeBrowserRootRef(record.value.snapshot.contextId), detail: !!record.value.snapshot.viewport?.origin };
+}
+/** Read-only view of a saved observation (Freefall's per-call risk check runs synchronously). */
+export function savedObservation(stateId: string) {
+	const record = typeof stateId === "string" ? savedStates.get(stateId.trim()) : undefined;
+	if (!record) return undefined;
+	const value = record.value;
+	// Desktop: the window frame the screenshot was taken with (the native click is placed through it) and its size.
+	const frame = value.kind === "desktop" ? value.look?.window?.framePoints : undefined;
+	return { kind: value.kind, target: value.kind === "desktop" ? value.target : undefined,
+		url: value.kind === "browser" ? value.snapshot.url : undefined, outline: value.outline,
+		...(value.kind === "desktop" && frame ? { frame: { ...frame }, image: { w: value.capture.width, h: value.capture.height } } : {}) };
+}
+/** Freefall's re-check of a confirmed step: the saved frame's window (or managed-browser page) read again now, its
+ * refs matched to the saved frame. Nothing is adopted (the saved state stays current). undefined = it cannot be read. */
+export async function liveObservation(stateId: string, signal?: AbortSignal) {
+	const record = typeof stateId === "string" ? savedStates.get(stateId.trim()) : undefined;
+	if (record?.value.kind === "browser") {
+		const saved = record.value.snapshot;
+		if (saved.pixelsOnly) return undefined;
+		signal?.throwIfAborted();
+		const fresh = await cdpSnapshotForContext(saved.contextId, false);
+		// Another tab, or a page read only as pixels, cannot be compared.
+		if (!fresh || fresh.pixelsOnly || fresh.targetId !== saved.targetId) return undefined;
+		return { kind: "browser" as const, url: fresh.url, outline: matchBrowserRefs(record.value.outline, fresh.outline) };
+	}
+	if (!record || record.value.kind !== "desktop") return undefined;
+	const { target, capture, outline } = record.value;
+	const windows = await listWindows(target.pid, signal);
+	const window = target.windowId > 0 ? windows.find(w => w.windowId === target.windowId)
+		: target.nativeWindowRef ? windows.find(w => w.windowRef === target.nativeWindowRef) : undefined;
+	if (!window) return undefined;
+	const look = await currentPlatformBackend.observe({
+		target: nativeWindowRequest(target), readText: "never", includeImage: false,
+		maxDimension: Math.max(capture.width, capture.height) || undefined, flushWeb: false as const,
+	}, { signal, timeoutMs: LOOK_TIMEOUT_MS });
+	if (!look.parsedOutline) return undefined;
+	const now = serializeOutline(stabilizeRefs(restoreOutline(outline), look.parsedOutline));
+	// The live tree's rects are relative to this frame, in its units per point (window points without a capture).
+	const frame = look.window?.framePoints;
+	return { kind: "desktop" as const, target: { ...target, windowTitle: window.title ?? "" }, outline: now,
+		...(frame ? { frame: { ...frame }, scale: Number.isFinite(look.window.scaleFactor) && look.window.scaleFactor > 0 ? look.window.scaleFactor : 1 } : {}) };
 }
 let resourceScheduler = new ResourceScheduler();
 let sessionLifetime = new AbortController();
@@ -436,7 +492,15 @@ function executionTrace(
 function settleMsForExecution(execution: ExecutionTrace): number {
 	// Any deltaSource means the helper already awaited UI quiescence; the
 	// bridge must not double-pay with its own settle sleep.
-	if (execution.performed?.deltaSource || execution.steps?.at(-1)?.performed?.deltaSource) return 0;
+	const lastStep = execution.steps?.at(-1);
+	const performed = execution.performed?.deltaSource ? execution.performed : lastStep?.performed ?? execution.performed;
+	const hasDeltaSource = Boolean(performed?.deltaSource);
+	const pixelAck = Boolean(execution[pixelAcknowledged] || lastStep?.[pixelAcknowledged]);
+	// A pixel verifier that did not observe a changed frame is not a reason to
+	// skip the conservative settle.  This covers delayed paints and synthetic
+	// helper replies that report a root snapshot without visual evidence.
+	if (hasDeltaSource && (performed?.verification !== "pixels" || pixelAck)) return 0;
+	if (hasDeltaSource && performed?.verification === "pixels" && !pixelAck) return ACTION_SETTLE_MS;
 	if (execution.variant === "stealth") {
 		switch (execution.strategy) {
 			case "browser_open_location":
@@ -1032,6 +1096,9 @@ async function performLook(target: ResolvedTarget, options: { readText: "auto" |
 		target: nativeWindowRequest(target),
 		baseLookId: options.baseLookId,
 		readText: options.readText,
+		// Forsion patch: in a judged voice task a click by coordinates is judged by the text under it, so a window
+		// with almost no accessibility tree also gets its text read (src/freefallGate.ts).
+		...(options.readText === "auto" && options.includeImage !== false && voiceGateJudging() ? { readTextIfSparse: SPARSE_TREE_NODES } : {}),
 		scopeRef: options.scopeRef,
 		maxDimension: options.maxDimension,
 		includeImage: options.includeImage,
@@ -1061,6 +1128,25 @@ async function captureCurrentTarget(signal?: AbortSignal, readText: "auto" | "al
 	target = await ensureTargetWindowId(target, signal);
 	const look = await performLook(target, state.pixelsOnly ? { maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION, readText: "never", includeImage: true } : { maxDimension, readText, includeImage }, signal);
 	return adoptWindowCapture(target, look, previousTarget);
+}
+
+/**
+ * A pixel-only successor poll does not need a new AX tree.  macOS can return
+ * the exact target window image through the transient sample path, which keeps
+ * the final actionable observation from the first full read while avoiding a
+ * second accessibility traversal on every stability tick.
+ */
+async function sampleCurrentTargetImage(target: ResolvedTarget, signal?: AbortSignal): Promise<LookResponse | undefined> {
+	if (currentPlatformBackend.name !== "macos") return undefined;
+	const sampled = await currentPlatformBackend.observe({
+		target: nativeWindowRequest(target),
+		sampleOnly: true,
+		readText: "never",
+		includeImage: true,
+		maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION,
+	}, { signal, timeoutMs: LOOK_TIMEOUT_MS });
+	if (!sampled.image || sampled.window.windowId !== target.windowId) return undefined;
+	return sampled;
 }
 
 function adoptWindowCapture(target: ResolvedTarget, look: LookResponse, baseTarget: CurrentTarget | undefined): CaptureResult {
@@ -1227,7 +1313,7 @@ function ensurePointIsInLookImage(x: number, y: number, look: LookResponse, erro
 		throw new Error(`${errorPrefix} must be finite numbers.`);
 	}
 	if (x < 0 || y < 0 || x >= look.image.width || y >= look.image.height) {
-		throw new Error(`${errorPrefix} (${Math.round(x)},${Math.round(y)}) are outside the latest look image bounds (${look.image.width}x${look.image.height}). Call observe_ui again and retry.`);
+		throwActionFormat("coordinate_out_of_range", `${errorPrefix} (${Math.round(x)},${Math.round(y)}) are outside the latest look image bounds (${look.image.width}x${look.image.height}). Call observe_ui again for a fresh coordinate space.`);
 	}
 }
 
@@ -1263,6 +1349,7 @@ function modelRefForRootDelta(delta: NonNullable<HelperActResult["rootDelta"]>[n
 function executionTraceFromAct(result: HelperActResult, policy = currentDeliveryPolicy()): ExecutionTrace {
 	const rootDelta = result.rootDelta?.map((delta) => ({ ...delta, ref: modelRefForRootDelta(delta) }));
 	return executionTrace("act", result.performed?.delivery === "ax" ? "stealth" : "default", {
+		[pixelAcknowledged]: result.outcome === "worked" && result.performed?.verification === "pixels",
 		// Repainting alone cannot establish whether the intended control handled the input.
 		outcome: result.performed?.verification === "pixels" && result.outcome === "worked" ? "unknown" : result.outcome,
 		performed: result.performed,
@@ -2515,6 +2602,7 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 		const textLength = actions.reduce((sum, action) => sum + (action.text?.length ?? 0), 0);
 		const result = await guardNativeDraft(requests, () => {
 			beginActDispatch();
+			throwIfAborted(signal);
 			return batch(requests, { signal, timeoutMs: Math.max(COMMAND_TIMEOUT_MS, textLength * 25 + 6_000) });
 		});
 		if (!result.steps || result.steps.length === 0) throw new Error("Native action transaction returned no checked steps.");
@@ -2547,6 +2635,7 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 	const actionState: ActionState = { currentFocus: false, frontmost };
 	const pressedInCall = new Map<string, "accessibility" | "real">(); // Forsion patch, see helperAct
 	for (const [index, action] of actions.entries()) {
+		throwIfAborted(signal);
 		actionState.keysFollow = keysFollow(actions, index);
 		const step = await dispatchUiAction(action, target, look, headless, actionState, signal, pressedInCall);
 		steps.push(step);
@@ -2787,8 +2876,8 @@ function recordScreenshotFeedback(state: OperationState, before: LookResponse, a
 async function performDesktopTransaction(params: ActParams, actions: UiAction[], signal?: AbortSignal): Promise<AgentToolResult<ComputerUseDetails | TerminalDesktopActionDetails>> {
 	const state = operationState();
 	state.currentImageMode = state.pixelsOnly ? "always" : "auto";
-	if (state.pixelsOnly && actions.length !== 1) throw new Error("No input was sent. Keep this stateId and send only the first action in the array. Inspect the next screenshot before sending another action.");
-	if (state.pixelsOnly && (params.expect || actions.some(a => a.ref || a.action === "setText" || a.action === "press"))) throw new Error("Screenshot-only actions use image coordinates. No input was sent. Pass stateId at the top level and omit ref from the action. Verify on the returned image.");
+	if (state.pixelsOnly && actions.length !== 1) throwActionFormat("multiple_actions", "Screenshot-only state accepts exactly one action. Keep this stateId and send only the first action in the array. Inspect the successor screenshot before sending another action.");
+	if (state.pixelsOnly && (params.expect || actions.some(a => a.ref || a.action === "setText" || a.action === "press"))) throwActionFormat("wrong_action_shape", "Screenshot-only actions use one coordinate action. Omit refs, setText, press and expect, then verify the returned screenshot.");
 	validateStateId(params.stateId);
 	const look = currentLookOrThrow();
 	const baseView = { stateId: state.currentCapture!.stateId, outline: state.currentOutline! };
@@ -2861,6 +2950,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 		// down cannot leave it standing while this action changes the page.
 		unconfirmedPress = undefined;
 		pressActedSince(actions, target, look, baseView);
+		throwIfAborted(signal);
 		const execution = await dispatchUiTransaction(dispatchedActions, target, look, headless, signal, checkedFrontmost);
 		const executedActions = actions.slice(0, execution.actionCount ?? actions.length);
 		// Forsion patch, see UPSTREAM.md (pressBaseline). Before anything below can throw: the page as it was before the
@@ -2900,20 +2990,77 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 						message: `The action was delivered but its postcondition was not satisfied within ${timeoutMs}ms.`,
 					};
 				}
-			} else {
-				await sleep(settleMsForExecution(execution), signal);
 			}
+			// Sample a single background click early. Only a changed frame of the
+			// same window can replace the initial wait. The stability check below
+			// still runs and no picture alone upgrades a delivery receipt.
+			const settle = condition && !execution.error ? 0 : settleMsForExecution(execution);
+			const first = executedActions[0];
+			const step = execution.steps?.[0] ?? execution;
+			const early = state.pixelsOnly && currentPlatformBackend.name === "macos" && settle > 90
+				&& !condition && !execution.error && !execution.rootDelta?.length && !execution.escalatedToForeground
+				&& actions.length === 1 && first?.action === "click" && first.x !== undefined && first.y !== undefined
+				&& (first.clickCount ?? 1) === 1 && (first.button ?? "left") === "left"
+				&& step.performed?.delivery === "pid" && !step.performed.inputDispatch
+				&& (step.outcome === "worked" || step[pixelAcknowledged])
+				&& target.isOnscreen && exactObservedWindow(look, target);
+			const until = performance.now() + settle;
+			await sleep(early ? 70 : settle, signal);
 			let capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
+			if (early) {
+				const a = look.image, b = capture.look.image;
+				if (!a || !b || capture.target.pid !== target.pid || !exactObservedWindow(capture.look, target)
+					|| a.width !== b.width || a.height !== b.height
+					|| !pictureChangedNear(a.grid, b.grid, { x: first.x!, y: first.y!, w: 1, h: 1 })) {
+					await sleep(Math.max(0, until - performance.now()), signal);
+					capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
+				}
+			}
 			// A native zoom or slide can still be animating when input returns. Only observe again; never repeat the input.
 			if (state.pixelsOnly) {
-				const deadline = Date.now() + 650;
+				let deadline = performance.now() + 650;
+				const helperPixelAck = Boolean(step[pixelAcknowledged]);
+				const snapshotAck = helperPixelAck && step.performed?.deltaSource === "snapshot";
+				const nativePixelSnapshot = step.performed?.deltaSource === "snapshot"
+					&& step.performed.verification === "pixels"
+					&& helperPixelAck
+					&& !execution.rootDelta?.length
+					&& target.isOnscreen
+					&& exactObservedWindow(capture.look, target)
+					&& !!look.image && !!capture.look.image
+					&& pictureChangedNear(look.image.grid, capture.look.image.grid, { x: 0, y: 0, w: look.image.width, h: look.image.height }, 0) === true;
+				let pollMs = nativePixelSnapshot ? PIXEL_ACK_SUCCESSOR_CONFIRM_MS : 90;
 				do {
-					await sleep(90, signal);
-					const next = await captureCurrentTarget(signal, "never", EXPLICIT_IMAGE_MAX_DIMENSION, target);
-					const settled = next.look.image?.jpegBase64 === capture.look.image?.jpegBase64;
-					capture = next;
-					if (settled) break;
-				} while (Date.now() < deadline);
+					await sleep(pollMs, signal);
+					const previousImage = capture.look.image;
+					const sampled = await sampleCurrentTargetImage(target, signal);
+					let next: CaptureResult | undefined;
+					let nextImage: NonNullable<LookResponse["image"]> | undefined;
+					if (sampled?.image && capture.look.image && sampled.image.width === capture.look.image.width && sampled.image.height === capture.look.image.height) {
+						nextImage = sampled.image;
+						// Keep the first full observation's outline and state identity,
+						// while replacing only its transient image with the newest sample.
+					} else {
+						next = await captureCurrentTarget(signal, "never", EXPLICIT_IMAGE_MAX_DIMENSION, target);
+						nextImage = next.look.image;
+						capture = next;
+					}
+					const settled = !!nextImage && !!previousImage && nextImage.jpegBase64 === previousImage.jpegBase64;
+					if (sampled?.image && nextImage) {
+						capture.look.image = nextImage;
+						capture.capture.timestamp = Date.now();
+					}
+					if (early && performance.now() < until && (!settled || (next && (next.target.pid !== target.pid || !exactObservedWindow(next.look, target))))) {
+						await sleep(until - performance.now(), signal);
+						capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
+						// A slow fallback gets the same stability budget as a normal first frame.
+						deadline = performance.now() + 650;
+					} else if (settled && (!snapshotAck || nativePixelSnapshot || performance.now() >= deadline - 370)) break;
+					// The first short confirmation is only a fast path for a stable
+					// native snapshot.  Once it differs, use the conservative poll
+					// interval for the rest of the animation budget.
+					pollMs = 90;
+				} while (performance.now() < deadline);
 				recordScreenshotFeedback(state, look, capture, executedActions[0], execution);
 				// Forsion patch, see UPSTREAM.md. A page that is not the key window can keep its old picture after an input acted;
 				// its accessibility tree still shows the change. Do not call that "similar".
@@ -3095,24 +3242,27 @@ function normalizeActionPath(path: UiAction["path"]): Array<{ x: number; y: numb
 }
 
 function validateActionTarget(action: UiAction): void {
+	if (!action || typeof action !== "object" || typeof action.action !== "string") throwActionFormat("wrong_action_shape", "Every action object needs one action name.");
+	if (!new Set(["press", "click", "setText", "typeText", "keypress", "scroll", "drag", "moveMouse"]).has(action.action)) throwActionFormat("unsupported_action", `The action '${String(action.action)}' is not supported.`);
 	const hasRef = Boolean(trimOrUndefined(action.ref));
 	const hasX = Number.isFinite(action.x);
 	const hasY = Number.isFinite(action.y);
-	if (hasX !== hasY) throw new Error(`${action.action} coordinates require both x and y.`);
+	if (hasX !== hasY) throwActionFormat("coordinate_out_of_range", `${action.action} coordinates require both x and y.`);
 	const hasPoint = hasX && hasY;
 	if ((action.action === "click" || action.action === "moveMouse") && hasRef === hasPoint) {
-		throw new Error(`${action.action} requires exactly one target: ref or x/y coordinates.`);
+		throwActionFormat("wrong_action_shape", `${action.action} requires exactly one target: ref or x/y coordinates.`);
 	}
-	if (action.action === "press" && !hasRef) throw new Error("press requires an actionable ref.");
-	if (action.action === "scroll" && toFiniteNumber(action.scrollX, 0) === 0 && toFiniteNumber(action.scrollY, 0) === 0) throw new Error("scroll requires a non-zero scrollX or scrollY delta.");
-	if (action.clickCount !== undefined && (!Number.isInteger(action.clickCount) || action.clickCount < 1 || action.clickCount > 3)) throw new Error("clickCount must be an integer from 1 to 3.");
+	if (action.action === "press" && !hasRef) throwActionFormat("wrong_action_shape", "press requires an actionable ref.");
+	if (action.action === "scroll" && toFiniteNumber(action.scrollX, 0) === 0 && toFiniteNumber(action.scrollY, 0) === 0) throwActionFormat("wrong_action_shape", "scroll requires a non-zero scrollX or scrollY delta.");
+	if (action.clickCount !== undefined && (!Number.isInteger(action.clickCount) || action.clickCount < 1 || action.clickCount > 3)) throwActionFormat("wrong_action_shape", "clickCount must be an integer from 1 to 3.");
 }
 
 async function performAct(params: ActParams, signal?: AbortSignal): Promise<AgentToolResult<ComputerUseDetails | TerminalDesktopActionDetails | BrowserObservationDetails>> {
-	const actions = Array.isArray(params.actions) ? params.actions : [];
+	const format = classifyActArgs(params);
+	if (format) throw new ActionFormatError(format.code, format.detail);
+	const actions = params.actions;
 	expectActSteps(actions.length);
-	if (actions.length === 0) throw new Error("act_ui.actions must contain at least one action.");
-	if (actions.length > 20) throw new Error("act_ui supports at most 20 actions per transaction.");
+	if (actions.length > 20) throwActionFormat("multiple_actions", "A single act_ui call may contain at most 20 actions.");
 	for (const action of actions) validateActionTarget(action);
 	if (operationState().contextId) return await performBrowserTransaction(params, actions, signal);
 	return await performDesktopTransaction(params, actions, signal);

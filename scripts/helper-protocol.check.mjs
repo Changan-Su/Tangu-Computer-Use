@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { build } from 'esbuild';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -17,8 +17,22 @@ const dir = mkdtempSync(path.join(tmpdir(), 'cu-wire-protocol-'));
 try {
   const probe = path.join(dir, 'main.swift');
   const binary = path.join(dir, 'protocol-check');
+  const swift = readFileSync('native/macos/bridge.swift', 'utf8');
+  const budget = swift.match(/static func rootObservationDuration[^]*?\n\t}/)?.[0];
+  const threshold = swift.match(/static let pixelChangeThreshold = \d+/)?.[0];
+  assert(budget && threshold);
   writeFileSync(probe, `
     import Foundation
+    enum Probe {
+        ${threshold}
+        ${budget}
+    }
+    for pixels in [nil, -2, -1, 0, 12, Int.max] as [Int?] {
+        precondition(Probe.rootObservationDuration(clickCompleted: 1, pixels: pixels, now: 1.5) == 0.40)
+    }
+    precondition(Probe.rootObservationDuration(clickCompleted: nil, pixels: 30, now: 1.5) == 0.40)
+    precondition(abs(Probe.rootObservationDuration(clickCompleted: 1, pixels: 30, now: 1.15) - 0.25) < 0.0001)
+    precondition(Probe.rootObservationDuration(clickCompleted: 1, pixels: 30, now: 2) == 0.12)
     let requests: [[String: Any]] = [
         ["cmd": "diagnostics"], ["cmd": "look"], ["cmd": "act"],
         ["cmd": "diagnostics", "protocolVersion": ${runtimeProtocolVersion()}],

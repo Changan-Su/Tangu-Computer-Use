@@ -123,6 +123,7 @@ export const macosBackend: Pick<ComputerUsePlatformBackend, "listApps" | "listRo
 			windowRef: request.target.windowRef ?? request.target.rootRef,
 			maxDimension: request.maxDimension,
 			readText: request.readText,
+			...(request.readTextIfSparse ? { readTextIfSparse: request.readTextIfSparse } : {}),
 			scopeRef: request.scopeRef,
 			includeImage: request.includeImage,
 			flushWeb: request.flushWeb,

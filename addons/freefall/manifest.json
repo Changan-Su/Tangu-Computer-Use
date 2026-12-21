@@ -1,0 +1,12 @@
+{
+  "id": "computer-use-freefall",
+  "name": "Freefall 语音操控",
+  "nameEn": "Freefall Voice Control",
+  "version": "0.3.0",
+  "apiVersion": 2,
+  "extends": { "id": "tangu-computer-use", "minVersion": "0.10.0" },
+  "description": "Freefall 有自己的空间（macOS 14+）：在那里打开桌面助手，按住 ⌃⌥空格说一句，或轻按后打字回车，Forsion 就在你的电脑上替你操作；发送、删除、付款、输入密码前先在浮层上问你。切到「只指导」只标出该点哪里。",
+  "descriptionEn": "Freefall has its own Space (macOS 14+). Turn on the companion there, hold ⌃⌥Space and say it, or tap and type, and Forsion acts on your computer. It asks on the bar before sending, deleting, paying or entering a password. Guide only just marks where to click.",
+  "main": "main.js",
+  "capabilities": ["spaces"]
+}

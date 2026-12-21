@@ -150,6 +150,9 @@ export interface PlatformObserveRequest {
 	/** Existing immutable look whose untouched refs/coordinate geometry survive a scoped refresh. */
 	baseLookId?: string;
 	readText: "auto" | "always" | "never";
+	/** Forsion patch, macOS: with readText "auto", also read the text off a window whose tree has at most this many
+	 * nodes (best effort; older helpers ignore it). Set only while a pre-authorized voice task is judged. */
+	readTextIfSparse?: number;
 	scopeRef?: string;
 	maxDimension?: number;
 	includeImage?: boolean;
