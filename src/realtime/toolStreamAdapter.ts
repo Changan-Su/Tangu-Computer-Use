@@ -101,7 +101,7 @@ export function createToolStreamReservationAdapter(isAvailable: () => boolean): 
             }
             if (!fresh || events.length < 100) break
           }
-        })().finally(() => { pumping = undefined })
+        })().catch(() => undefined).finally(() => { pumping = undefined })
         return pumping
       }
 
@@ -119,7 +119,7 @@ export function createToolStreamReservationAdapter(isAvailable: () => boolean): 
         if (closed) return
         closed = true
         input.signal.removeEventListener('abort', close)
-        unsubscribe?.()
+        try { unsubscribe?.() } catch { /* a disposed host may already have removed the listener */ }
         unsubscribe = undefined
         for (const timer of timers) clearTimeout(timer)
         timers.clear()
