@@ -15,6 +15,7 @@ import { supportsJev } from './jev.ts';
 import { freefallInstalledSync, freefallSpaceSeen, guardAssistTools, installAssist } from './assist.ts';
 import { registerOverlayRoutes } from './overlayRoutes.ts';
 import { currentOverlayFill } from './overlayState.ts';
+import { createToolStreamReservationAdapter } from './realtime/toolStreamAdapter.ts';
 
 // helper 惰性启动后常驻;进程退出时收口(无 pi 的 session_shutdown 钩子)。
 // stop 放模块级、引用唯一:宿主热插拔时会在同一个模块对象上反复 activate / deactivate(启动时每个插件先 activate、
@@ -77,6 +78,8 @@ const plugin: TanguPlugin = {
       settings: () => ctx.sdk.pluginStore.getScopeSettings(PLUGIN_ID, 'global'),
       writeSettings: patch => ctx.sdk.pluginStore.setScopeSettings(PLUGIN_ID, 'global', patch),
       accent: currentOverlayFill,
+      realtime: createToolStreamReservationAdapter(() => typeof ctx.sdk?.runs?.reserveActUi === 'function'
+        && typeof ctx.sdk?.runs?.events === 'function'),
     });
 
     // CLI 子命令(老宿主无 registerCommand → 守卫降级):tangu computer-use setup/doctor/stop
@@ -105,4 +108,5 @@ const plugin: TanguPlugin = {
 export default plugin;
 
 export * from './realtime/index.ts';
+export { createToolStreamReservationAdapter } from './realtime/toolStreamAdapter.ts';
 export type { AssistOptions, AssistRealtimeAdapter, AssistRealtimeEvent, AssistRealtimeHandle, AssistRealtimeReservationResult } from './assist.ts';
