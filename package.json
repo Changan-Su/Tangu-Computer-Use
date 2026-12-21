@@ -100,7 +100,8 @@
     "check:vision-fixtures": "node scripts/vision-fixtures.smoke.mjs",
     "calibrate:jev": "node scripts/jev-calibrate.mjs",
     "check:overlay-routes": "node scripts/overlay-routes.check.mjs",
-    "check:page-change-notes": "node scripts/page-change-notes.check.mjs"
+    "check:page-change-notes": "node scripts/page-change-notes.check.mjs",
+    "check:action-format": "node scripts/action-format.check.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
