@@ -298,12 +298,12 @@ export function guardAssistTools(provider: ToolProvider, lookup: ObservationLook
         throw new Error('jev_ui is not available in voice tasks. Use observe_ui and act_ui instead.');
       }
       const scope = context.runId && owned.get(context.runId);
-      const signals = [scope ? scope.abort.signal : undefined, context.signal].filter((s): s is AbortSignal => !!s);
+      const signals = [acts ? context.userTurnSignal : undefined, scope ? scope.abort.signal : undefined, context.signal].filter((s): s is AbortSignal => !!s);
       const ticket = acts ? await beginCall(tool.name, args, lookup, live, { ...context, signal: signals.length ? AbortSignal.any(signals) : undefined }) : undefined;
       if (ticket) signals.push(ticket.controller.signal);
       let ok = false;
       try {
-        if (!scope && !ticket) return await tool.execute(args, context);
+        if (!scope && !ticket && !(acts && context.userTurnSignal)) return await tool.execute(args, context);
         const signal = AbortSignal.any(signals);
         signal.throwIfAborted();
         const result = await tool.execute(args, { ...context, signal });
@@ -571,6 +571,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     const names = (options.toolNames?.() ?? []).filter(name => name !== 'jev_ui');
     // Pre-authorization covers the whole screen, so it does not depend on the frontmost app being known.
     const asked = await preauthFor(item);
+    v.scope.abort.signal.throwIfAborted();
     v.preauth = asked.preauth;
     v.level = asked.level;
     v.wantAll = asked.all;
@@ -917,8 +918,7 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     ? [...active.values()].find(l => l.kind === 'talk' && l.user === user && !l.closing && !!l.release && l.helperReady === true && l.expires > now()) : undefined;
   const addonHere = () => (options.addonInstalled ?? (() => freefallInstalled(ctx.paths.pluginDir, ctx.paths.dataDir)))().catch(() => false);
   // Order of starts and stops: a stop of a call wins over every start of that call that began before it.
-  let liveOps = 0;
-  const callStopped = new Map<string, number>();
+  const pendingCall = new WeakMap<Lease, { id: string; seq: number }>();
   const liveControl: LiveControlProvider = {
     async availability(user): Promise<LiveControlAvailability> {
       if (disposed || typeof user !== 'string' || !user) return 'unavailable';
@@ -926,22 +926,28 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
       return companionOf(user) ? 'ready' : 'companion-off';
     },
     async start(task, sink) {
-      const op = ++liveOps;
       const item = companionOf(task?.userId);
-      if (disposed || !item || !(await addonHere())) throw Error('The Freefall companion is off');
+      if (disposed || !item) throw Error('The Freefall companion is off');
       const text = typeof task.task === 'string' ? task.task.trim() : '';
       if (!text || typeof task.grant !== 'string' || !task.grant || typeof task.callId !== 'string' || !task.callId
         || typeof task.sessionId !== 'string' || !UUID.test(task.sessionId)) throw Error('Invalid call task');
       // Any new submission stops the acting task first (a spoken one too); a native turn waiting on it never starts,
       // nor an earlier start of this call still waiting here (the newest wins).
       const seq = item.voiceSeq = (item.voiceSeq ?? 0) + 1;
-      const previous = item.voice;
-      if (previous) {
-        tell(item, { type: 'task', turn: previous.turn, state: 'steer' });
-        if (!(await stopVoice(item, previous))) throw Error('The previous task did not stop');
+      pendingCall.set(item, { id: task.callId, seq });
+      try {
+        if (!(await addonHere()) || disposed || item.closing || item !== companionOf(task.userId)) throw Error('The Freefall companion is off');
+        if (seq !== item.voiceSeq) throw Error('Replaced or stopped before it started');
+        const previous = item.voice;
+        if (previous) {
+          tell(item, { type: 'task', turn: previous.turn, state: 'steer' });
+          if (!(await stopVoice(item, previous))) throw Error('The previous task did not stop');
+        }
+        if (disposed || item.closing || !companionOf(task.userId)) throw Error('The Freefall companion is off');
+        if (seq !== item.voiceSeq) throw Error('Replaced or stopped before it started');
+      } finally {
+        if (pendingCall.get(item)?.seq === seq) pendingCall.delete(item);
       }
-      if (disposed || item.closing || !companionOf(task.userId)) throw Error('The Freefall companion is off');
-      if (seq !== item.voiceSeq || (callStopped.get(task.callId) ?? -1) > op) throw Error('Replaced or stopped before it started');
       // No model of ours: a call task runs on the call's own chat model (the engine fills it in from the grant).
       // The Freefall voice model is for the quick spoken path; tasks handed over from a call are often longer.
       // The bar only takes a turn at or after its own: the next one it would count.
@@ -952,13 +958,15 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     },
     async stop(user, callId) {
       // Any companion of this user (ready or not): a start of this call still waiting must not go on.
-      callStopped.set(callId, ++liveOps);
-      if (callStopped.size > 32) callStopped.delete(callStopped.keys().next().value!);
       const item = typeof user === 'string' ? [...active.values()].find(l => l.kind === 'talk' && l.user === user) : undefined;
       if (!item) return true;
       const v = item.voice;
+      const pending = pendingCall.get(item);
+      if (pending && pending.id === callId && pending.seq === item.voiceSeq) {
+        pendingCall.delete(item);
+        item.voiceSeq = (item.voiceSeq ?? 0) + 1;
+      }
       if (!v || v.call?.callId !== callId) return true;
-      item.voiceSeq = (item.voiceSeq ?? 0) + 1;
       const ok = await stopVoice(item, v);
       tell(item, { type: 'task', turn: v.turn, state: ok ? 'stopped' : 'unconfirmed' });
       return ok;

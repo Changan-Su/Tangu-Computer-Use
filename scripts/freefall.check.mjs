@@ -16,6 +16,18 @@ assert(!existsSync('addons/freefall/tangu-plugins'))
 new Function('ctx', readFileSync('addons/freefall/main.js', 'utf8'))
 const temp = mkdtempSync(join(tmpdir(), 'cu-assist-'))
 try {
+  const short = join(temp, 'point.mjs')
+  await build({ entryPoints: ['src/nativePoint.ts'], outfile: short, platform: 'node', format: 'esm' })
+  const points = (await import(pathToFileURL(short))).createNativePoints()
+  const point = { stateId: 's1', click: [6, 9] }
+  points.remember('s1', 'turn', 10, 10)
+  for (const click of [[-1, 2], [10, 0], [0, 10], [1.5, 2], [0, 0, 0]]) {
+    assert.throws(() => points.take({ ...point, click }, 'turn'))
+  }
+  assert.throws(() => points.take({ ...point, actions: [] }, 'turn'))
+  assert.throws(() => points.take(point, 'other'))
+  assert.deepEqual(points.take(point, 'turn'), { stateId: 's1', actions: [{ action: 'click', x: 6, y: 9 }] })
+  assert.throws(() => points.take(point, 'turn'))
   const outfile = join(temp, 'assist.mjs')
   await build({ entryPoints: ['src/assist.ts'], outfile, bundle: true, platform: 'node', format: 'esm' })
   const { installAssist, guardAssistTools } = await import(pathToFileURL(outfile))
@@ -905,6 +917,17 @@ async function preauthChecks() {
   assert.equal(observe.capabilities.confirmRequired, undefined)
   const call = (runId) => ({ runId, sessionId: 's', preauthorized: true })
   const ctxOf = (runId, extra = {}) => ({ userId: 'u', sessionId: 's', appId: 'a', runId, ...extra })
+  const turn = new AbortController()
+  const revoked = actTool.execute(bold, ctxOf('ordinary', { userTurnSignal: turn.signal }))
+  turn.abort()
+  await assert.rejects(revoked, /abort/i, 'ordinary input cancelled while crossing the tool boundary')
+  G.markVoiceRun('expired', true)
+  G.openVoiceGate('expired')
+  G.closeVoiceGate('expired')
+  G.markVoiceRun('expired', false)
+  for (let i = 0; i < 1025; i++) { G.openVoiceGate('later-' + i); G.closeVoiceGate('later-' + i) }
+  await assert.rejects(actTool.execute(bold, ctxOf('expired')), /ended/, 'a closed voice task cannot fall through to ordinary CU')
+  assert.equal(calls.length, 0)
   assert.equal(actTool.capabilities.confirmRequired(send, call('run-c')), null)
   G.openVoiceGate('run-c')
   assert.match(actTool.capabilities.confirmRequired(send, call('run-c')), /^Send/)
@@ -1408,7 +1431,7 @@ async function approvalLevelChecks() {
         assert.match(reason('run-n', 'act_ui', send), /^Send/)
         const stopRun = new AbortController()
         setTimeout(() => stopRun.abort(new Error('stopped')), 20)
-        await assert.rejects(begin('run-n', 'act_ui', send, { signal: stopRun.signal }), /confirm/)
+        await assert.rejects(begin('run-n', 'act_ui', send, { signal: stopRun.signal }), /stopped/)
         G.closeVoiceGate('run-n')
         return
       }
@@ -2718,9 +2741,9 @@ async function liveControlChecks() {
   assert.equal(a.status, 'rejected')
   assert.equal(b.status, 'fulfilled')
   assert.equal(starts.at(-1).voiceGrant, 'grant-7')
-  const pending = provider.start(task({ grant: 'grant-8', task: 'third song' }), sink)
+  const pending = assert.rejects(provider.start(task({ grant: 'grant-8', task: 'third song' }), sink), /stopped before it started|did not stop/)
   await provider.stop('u', 'call-1')
-  await assert.rejects(pending, /stopped before it started|did not stop/)
+  await pending
   assert.equal(starts.length, before + 1, 'a stopped call starts nothing')
   runs.stop = slowStop
   // Approval asks go back to the call without the card's details.
