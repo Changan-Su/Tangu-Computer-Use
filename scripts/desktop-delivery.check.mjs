@@ -143,9 +143,9 @@ try {
         const result = await act(stateId, [{...click, clickCount:scenario === 'double' ? 2 : 1}]);
         assert.equal(result.details.execution.outcome, 'unknown', scenario);
         assert.equal(fixture.requests.length, 1, scenario);
-        assert.equal(waits[0], ['instant','unchanged','unrelated','slow-fallback'].includes(scenario) ? 70 : scenario === 'snapshot' ? 90 : 280, scenario);
+        assert.equal(waits[0], ['instant','unchanged','unrelated','slow-fallback'].includes(scenario) ? 70 : scenario === 'snapshot' ? 35 : 280, scenario);
         if (scenario === 'unchanged' || scenario === 'unrelated') assert.ok(waits.length >= 3, scenario);
-        assert.equal(waits.at(-1), 90, 'always check stability');
+        assert.equal(waits.at(-1), scenario === 'snapshot' ? 35 : 90, 'always check stability');
         if (scenario === 'slow-fallback') assert.ok(samples >= 4, 'slow fallback also needs another sample');
       } finally {
         globalThis.setTimeout = timer;

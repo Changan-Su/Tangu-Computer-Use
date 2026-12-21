@@ -329,6 +329,12 @@ const COMMAND_TIMEOUT_MS = 15_000;
 const LOOK_TIMEOUT_MS = 33_000;
 
 const ACTION_SETTLE_MS = 280;
+// A native pixel snapshot already waited for the input to reach the target and
+// checked that the same window changed.  One short successor check is enough
+// for the common static-control case.  We still fall back to the normal 90 ms
+// polling as soon as that check differs, so animations and delayed paints keep
+// their existing observation budget.
+const PIXEL_ACK_SUCCESSOR_CONFIRM_MS = 35;
 
 const BROWSER_CONTEXT_PREFIX = "browser:";
 const AUTO_IMAGE_MAX_DIMENSION = 900;
@@ -486,7 +492,15 @@ function executionTrace(
 function settleMsForExecution(execution: ExecutionTrace): number {
 	// Any deltaSource means the helper already awaited UI quiescence; the
 	// bridge must not double-pay with its own settle sleep.
-	if (execution.performed?.deltaSource || execution.steps?.at(-1)?.performed?.deltaSource) return 0;
+	const lastStep = execution.steps?.at(-1);
+	const performed = execution.performed?.deltaSource ? execution.performed : lastStep?.performed ?? execution.performed;
+	const hasDeltaSource = Boolean(performed?.deltaSource);
+	const pixelAck = Boolean(execution[pixelAcknowledged] || lastStep?.[pixelAcknowledged]);
+	// A pixel verifier that did not observe a changed frame is not a reason to
+	// skip the conservative settle.  This covers delayed paints and synthetic
+	// helper replies that report a root snapshot without visual evidence.
+	if (hasDeltaSource && (performed?.verification !== "pixels" || pixelAck)) return 0;
+	if (hasDeltaSource && performed?.verification === "pixels" && !pixelAck) return ACTION_SETTLE_MS;
 	if (execution.variant === "stealth") {
 		switch (execution.strategy) {
 			case "browser_open_location":
@@ -1114,6 +1128,25 @@ async function captureCurrentTarget(signal?: AbortSignal, readText: "auto" | "al
 	target = await ensureTargetWindowId(target, signal);
 	const look = await performLook(target, state.pixelsOnly ? { maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION, readText: "never", includeImage: true } : { maxDimension, readText, includeImage }, signal);
 	return adoptWindowCapture(target, look, previousTarget);
+}
+
+/**
+ * A pixel-only successor poll does not need a new AX tree.  macOS can return
+ * the exact target window image through the transient sample path, which keeps
+ * the final actionable observation from the first full read while avoiding a
+ * second accessibility traversal on every stability tick.
+ */
+async function sampleCurrentTargetImage(target: ResolvedTarget, signal?: AbortSignal): Promise<LookResponse | undefined> {
+	if (currentPlatformBackend.name !== "macos") return undefined;
+	const sampled = await currentPlatformBackend.observe({
+		target: nativeWindowRequest(target),
+		sampleOnly: true,
+		readText: "never",
+		includeImage: true,
+		maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION,
+	}, { signal, timeoutMs: LOOK_TIMEOUT_MS });
+	if (!sampled.image || sampled.window.windowId !== target.windowId) return undefined;
+	return sampled;
 }
 
 function adoptWindowCapture(target: ResolvedTarget, look: LookResponse, baseTarget: CurrentTarget | undefined): CaptureResult {
@@ -2986,17 +3019,47 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			// A native zoom or slide can still be animating when input returns. Only observe again; never repeat the input.
 			if (state.pixelsOnly) {
 				let deadline = performance.now() + 650;
+				const helperPixelAck = Boolean(step[pixelAcknowledged]);
+				const snapshotAck = helperPixelAck && step.performed?.deltaSource === "snapshot";
+				const nativePixelSnapshot = step.performed?.deltaSource === "snapshot"
+					&& step.performed.verification === "pixels"
+					&& helperPixelAck
+					&& !execution.rootDelta?.length
+					&& target.isOnscreen
+					&& exactObservedWindow(capture.look, target)
+					&& !!look.image && !!capture.look.image
+					&& pictureChangedNear(look.image.grid, capture.look.image.grid, { x: 0, y: 0, w: look.image.width, h: look.image.height }, 0) === true;
+				let pollMs = nativePixelSnapshot ? PIXEL_ACK_SUCCESSOR_CONFIRM_MS : 90;
 				do {
-					await sleep(90, signal);
-					const next = await captureCurrentTarget(signal, "never", EXPLICIT_IMAGE_MAX_DIMENSION, target);
-					const settled = !!next.look.image && next.look.image.jpegBase64 === capture.look.image?.jpegBase64;
-					capture = next;
-					if (early && performance.now() < until && (!settled || next.target.pid !== target.pid || !exactObservedWindow(next.look, target))) {
+					await sleep(pollMs, signal);
+					const previousImage = capture.look.image;
+					const sampled = await sampleCurrentTargetImage(target, signal);
+					let next: CaptureResult | undefined;
+					let nextImage: NonNullable<LookResponse["image"]> | undefined;
+					if (sampled?.image && capture.look.image && sampled.image.width === capture.look.image.width && sampled.image.height === capture.look.image.height) {
+						nextImage = sampled.image;
+						// Keep the first full observation's outline and state identity,
+						// while replacing only its transient image with the newest sample.
+					} else {
+						next = await captureCurrentTarget(signal, "never", EXPLICIT_IMAGE_MAX_DIMENSION, target);
+						nextImage = next.look.image;
+						capture = next;
+					}
+					const settled = !!nextImage && !!previousImage && nextImage.jpegBase64 === previousImage.jpegBase64;
+					if (sampled?.image && nextImage) {
+						capture.look.image = nextImage;
+						capture.capture.timestamp = Date.now();
+					}
+					if (early && performance.now() < until && (!settled || (next && (next.target.pid !== target.pid || !exactObservedWindow(next.look, target))))) {
 						await sleep(until - performance.now(), signal);
 						capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
 						// A slow fallback gets the same stability budget as a normal first frame.
 						deadline = performance.now() + 650;
-					} else if (settled) break;
+					} else if (settled && (!snapshotAck || nativePixelSnapshot || performance.now() >= deadline - 370)) break;
+					// The first short confirmation is only a fast path for a stable
+					// native snapshot.  Once it differs, use the conservative poll
+					// interval for the rest of the animation budget.
+					pollMs = 90;
 				} while (performance.now() < deadline);
 				recordScreenshotFeedback(state, look, capture, executedActions[0], execution);
 				// Forsion patch, see UPSTREAM.md. A page that is not the key window can keep its old picture after an input acted;
