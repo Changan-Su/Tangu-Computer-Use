@@ -363,6 +363,19 @@ export interface AssistRealtimeEvent {
 
 export interface AssistRealtimeHandle {
   close(): void | Promise<void>;
+  /** Optional semantic cancellation hooks. `close` remains the required final cleanup. */
+  stop?(): void | Promise<void>;
+  rephrase?(): void | Promise<void>;
+  userTakeover?(): void | Promise<void>;
+}
+
+export interface AssistRealtimeReservationResult {
+  callId: string;
+  status: 'executed' | 'rejected' | 'stopped' | 'unavailable';
+  isError?: boolean;
+  result?: string;
+  metadata?: Record<string, unknown>;
+  reason?: string;
 }
 
 export interface AssistRealtimeAdapter {
@@ -377,6 +390,10 @@ export interface AssistRealtimeAdapter {
     signal: AbortSignal;
     events?: (cursor: number) => Promise<AssistRealtimeEvent[]>;
     subscribe?: (onChange: () => void) => Promise<() => void>;
+    /** Host-owned shared approval/execution seam. The adapter calls this only
+     * after a complete act_ui argument object has been assembled from the
+     * parameter stream. */
+    reserveActUi?: (callId: string, args: Record<string, unknown>) => Promise<AssistRealtimeReservationResult>;
     /** Existing Freefall/Agent route remains the fallback when native review is needed. */
     fallback: (reason: string) => Promise<void>;
   }): AssistRealtimeHandle | void | Promise<AssistRealtimeHandle | void>;
@@ -685,6 +702,9 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
         signal: v.scope.abort.signal,
         events: eventSource,
         subscribe: subscription,
+        reserveActUi: typeof runs.reserveActUi === 'function'
+          ? (callId, args) => runs.reserveActUi!(v.runId, item.user, callId, args)
+          : undefined,
         fallback: async (reason) => {
           if (v.ended || v.scope.abort.signal.aborted) return;
           const line = item.zh ? `实时动作转普通复核：${reason}` : `Real-time action moved to ordinary review: ${reason}`;
@@ -971,7 +991,13 @@ export function installAssist(ctx: TanguPluginContext, startKey?: StartKey, now 
     // The person used the mouse or keyboard (hardware only, checked natively): the run's input waits for them.
     if (event.type === 'user') {
       const v = item.voice;
-      if (v && !v.ended && !v.stopping && !v.asking && !v.inForsion && holdForUser(v.runId)) tell(item, { type: 'task', turn: v.turn, state: 'held' });
+      if (v && !v.ended && !v.stopping && !v.asking && !v.inForsion) {
+        // Cancel the realtime controller before the ordinary hold gate. This
+        // closes its generation so a parameter chunk already in flight cannot
+        // become a late host reservation while the user is typing or clicking.
+        void Promise.resolve(v.realtime?.userTakeover?.()).catch(() => undefined);
+        if (holdForUser(v.runId)) tell(item, { type: 'task', turn: v.turn, state: 'held' });
+      }
       return true;
     }
     if (event.type === 'resume') {

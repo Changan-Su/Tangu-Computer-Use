@@ -212,13 +212,19 @@ async function realtimeAssistChecks() {
   const outfile = join(dir, 'assist.mjs')
   await build({ entryPoints: ['src/assist.ts'], outfile, bundle: true, platform: 'node', format: 'esm' })
   const { installAssist } = await import(pathToFileURL(outfile) + `?${Date.now()}`)
-  let route, press, status = 'running', seq = 0, attached = 0, closed = 0, enabledCalls = 0
+  let route, press, status = 'running', seq = 0, attached = 0, closed = 0, enabledCalls = 0, reservations = 0
   let unsubscribe
   const runs = {
     async start(input) { return { runId: input.requestId, sessionId: input.sessionId || 'session' } },
     async status() { return { status, waiting: [], summary: '' } },
     async events() { return [] },
     async subscribe(_runId, _user, onChange) { unsubscribe = onChange; return () => { unsubscribe = undefined } },
+    async reserveActUi(_runId, _user, callId, args) {
+      reservations++
+      assert.equal(callId, 'stream-call')
+      assert.deepEqual(args, { stateId: 'fixture-0', actions: [{ action: 'click', x: 60, y: 60 }] })
+      return { callId, status: 'executed', isError: false, result: 'ok' }
+    },
     async stop() { status = 'cancelled'; unsubscribe?.() },
   }
   const dispose = installAssist({
@@ -228,12 +234,14 @@ async function realtimeAssistChecks() {
     addonInstalled: async () => true,
     realtime: {
       enabled: () => { enabledCalls++; return true },
-      attach(input) {
+      async attach(input) {
         attached++
         assert.equal(input.task, 'use the isolated fixture')
         assert.equal(typeof input.events, 'function')
         assert.equal(typeof input.subscribe, 'function')
+        assert.equal(typeof input.reserveActUi, 'function')
         assert.equal(input.signal.aborted, false)
+        await input.reserveActUi('stream-call', { stateId: 'fixture-0', actions: [{ action: 'click', x: 60, y: 60 }] })
         return { close() { closed++ } }
       },
     },
@@ -247,6 +255,7 @@ async function realtimeAssistChecks() {
     await new Promise(resolve => setTimeout(resolve, 5))
   }
   assert.equal(enabledCalls, 1)
+  assert.equal(reservations, 1)
   status = 'done'
   await post('poll', lease)
   const stopDeadline = Date.now() + 2_000

@@ -288,6 +288,14 @@ export interface PluginRunStatus {
   /** Number of pending approvals in this run (newer engines). */
   approvals?: number;
 }
+export interface RealtimeActUiReservationResult {
+  callId: string;
+  status: 'executed' | 'rejected' | 'stopped' | 'unavailable';
+  isError?: boolean;
+  result?: string;
+  metadata?: Record<string, unknown>;
+  reason?: string;
+}
 export interface PluginWorkspace {
   id: string; userId: string; project: string; cwd: string; branch: string; base: string;
   state: 'preparing' | 'active' | 'archiving' | 'archived'; mergedSha?: string;
@@ -337,6 +345,9 @@ export interface TanguSdk {
      *  without levels ignore the option and withdraw all of it). Always safe; running tasks ask per call from their next tool call, and an open
      *  consent card for this plugin is closed as declined. `persisted: false` = the record on disk could not be updated (it may come back after an engine restart). Newer engines only. */
     revokePreauthConsent?(userId: string, opts?: { level?: 'all' }): Promise<{ persisted: boolean }>;
+    /** Execute a complete act_ui argument object through the host's ordinary
+     * approval, user-turn and ToolContext path. Older hosts omit this method. */
+    reserveActUi?(runId: string, userId: string, callId: string, args: Record<string, unknown>): Promise<RealtimeActUiReservationResult>;
   };
   engines: { list(): Array<{ id: string; name: string; available: boolean; reason?: string }> };
   /** Voice calls (newer local engines only). One live-control provider per engine; removed when the plugin is disabled. */
