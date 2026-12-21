@@ -2562,6 +2562,7 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 		const textLength = actions.reduce((sum, action) => sum + (action.text?.length ?? 0), 0);
 		const result = await guardNativeDraft(requests, () => {
 			beginActDispatch();
+			throwIfAborted(signal);
 			return batch(requests, { signal, timeoutMs: Math.max(COMMAND_TIMEOUT_MS, textLength * 25 + 6_000) });
 		});
 		if (!result.steps || result.steps.length === 0) throw new Error("Native action transaction returned no checked steps.");
@@ -2594,6 +2595,7 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 	const actionState: ActionState = { currentFocus: false, frontmost };
 	const pressedInCall = new Map<string, "accessibility" | "real">(); // Forsion patch, see helperAct
 	for (const [index, action] of actions.entries()) {
+		throwIfAborted(signal);
 		actionState.keysFollow = keysFollow(actions, index);
 		const step = await dispatchUiAction(action, target, look, headless, actionState, signal, pressedInCall);
 		steps.push(step);
@@ -2908,6 +2910,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 		// down cannot leave it standing while this action changes the page.
 		unconfirmedPress = undefined;
 		pressActedSince(actions, target, look, baseView);
+		throwIfAborted(signal);
 		const execution = await dispatchUiTransaction(dispatchedActions, target, look, headless, signal, checkedFrontmost);
 		const executedActions = actions.slice(0, execution.actionCount ?? actions.length);
 		// Forsion patch, see UPSTREAM.md (pressBaseline). Before anything below can throw: the page as it was before the
@@ -2947,10 +2950,27 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 						message: `The action was delivered but its postcondition was not satisfied within ${timeoutMs}ms.`,
 					};
 				}
-			} else {
-				await sleep(settleMsForExecution(execution), signal);
 			}
+			// Sample a single background click early. Only a changed frame of the
+			// same window can replace the initial wait. The stability check below
+			// still runs and no picture alone upgrades a delivery receipt.
+			const settle = condition && !execution.error ? 0 : settleMsForExecution(execution);
+			const first = executedActions[0];
+			const early = state.pixelsOnly && currentPlatformBackend.name === "macos" && settle > 90
+				&& !execution.error && execution.outcome === "worked" && executedActions.length === 1
+				&& first.action === "click" && (first.clickCount ?? 1) === 1 && (first.button ?? "left") === "left"
+				&& (execution.steps?.[0]?.performed?.delivery ?? execution.performed?.delivery) === "pid";
+			const until = performance.now() + settle;
+			await sleep(early ? 70 : settle, signal);
 			let capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
+			if (early) {
+				const a = look.image, b = capture.look.image;
+				if (!a || !b || look.window.windowId !== capture.look.window.windowId || a.width !== b.width || a.height !== b.height
+					|| !pictureChangedNear(a.grid, b.grid, { x: 0, y: 0, w: a.width, h: a.height }, 0)) {
+					await sleep(Math.max(0, until - performance.now()), signal);
+					capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
+				}
+			}
 			// A native zoom or slide can still be animating when input returns. Only observe again; never repeat the input.
 			if (state.pixelsOnly) {
 				const deadline = Date.now() + 650;

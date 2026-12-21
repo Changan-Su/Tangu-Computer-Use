@@ -122,6 +122,8 @@ interface Gate {
 }
 let gate: Gate | undefined;
 const voiceRuns = new Set<string>();
+// A delayed dispatch may arrive after the engine already reported the run terminal.
+const closedRuns = new Set<string>();
 
 
 /** Every voice run (pre-authorized or not): `jev_ui` is not offered there. */
@@ -160,6 +162,7 @@ function closeAll() {
   if (!gate) return;
   const g = gate;
   gate = undefined;
+  closedRuns.add(g.runId);
   g.userHold?.resolve();
   for (const c of g.inflight) c.abort(new Error('stopped'));
 }
@@ -298,7 +301,11 @@ function resolve(tool: string, args: any, lookup: ObservationLookup): Resolved {
   const expects: Expect[] = [];
   const root = obs?.outline.root;
   const actions: any[] = Array.isArray(a.actions) ? a.actions : Array.isArray(a.steps) ? a.steps : [];
-  if (Array.isArray(a.click)) steps.push({ kind: 'click', target: null });
+  if (Array.isArray(a.click)) {
+    if (obs?.kind === 'desktop' && a.actions === undefined && a.steps === undefined) {
+      actions.push({ action: 'click', x: a.click[0], y: a.click[1] });
+    } else steps.push({ kind: 'click', target: null });
+  }
   if (Array.isArray(a.hover)) steps.push({ kind: 'hover', target: null });
   let focusMoved = false;
   for (const step of actions) {
@@ -501,7 +508,11 @@ const WAITING = 'Waiting for the user to answer a confirmation. No input is sent
 export async function beginCall(tool: string, args: unknown, lookup: ObservationLookup, live: LiveLookup,
   context: { runId?: string; toolCallId?: unknown; userConfirmedCall?: boolean; signal?: AbortSignal }): Promise<Ticket | undefined> {
   const g = gate;
-  if (!g || context.runId !== g.runId) return undefined;
+  context.signal?.throwIfAborted();
+  if (!g || context.runId !== g.runId) {
+    if (context.runId && (closedRuns.has(context.runId) || isVoiceRun(context.runId))) throw Error('The voice task ended. Nothing was sent.');
+    return undefined;
+  }
   while (g.userHold && gate === g) {
     // Held while the user works; the run's own stop aborts the wait.
     await Promise.race([g.userHold.release, new Promise((_, reject) => {
@@ -531,6 +542,7 @@ export async function beginCall(tool: string, args: unknown, lookup: Observation
   if (!context.userConfirmedCall && g.level === 'none' && g.allNow && (verdict.split || verdict.ask || entry?.ask)) {
     const granted = await allGranted(g.allNow, context.signal);
     if (gate !== g) throw new Error('The voice task ended. Nothing was sent.');
+    context.signal?.throwIfAborted();
     // The level may have become stricter while the consent was read: then it is judged at that level.
     tightenNow(g);
     if (g.level !== 'none') verdict = judge(tool, args, lookup, g.level);
@@ -562,7 +574,7 @@ export async function beginCall(tool: string, args: unknown, lookup: Observation
   const ticket: Ticket = { controller: new AbortController(), runId: g.runId, ...(approved ? { entry } : {}) };
   if (approved && entry?.ask) {
     entry.state = 'running';
-    try { await recheck(entry.ask, live, context.signal); } catch (error) { finishCall(ticket, false); throw error; }
+    try { await recheck(entry.ask, live, context.signal); context.signal?.throwIfAborted(); } catch (error) { finishCall(ticket, false); throw error; }
   }
   if (gate !== g) throw new Error('The voice task ended. Nothing was sent.');
   // The user took over while this step waited or was re-read: it is not sent.

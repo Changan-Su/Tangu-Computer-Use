@@ -78,7 +78,8 @@ let provider;
 plugin.activate({ registerPlugin(meta) { provider = meta.toolProvider; }, registerCommand() {}, log() {},
   sdk: { pluginStore: { isPluginEnabledSync: () => true, getScopeSettings: () => settings } } });
 const defaultActions = provider.tools().find(t => t.name === 'act_ui').definition.function.parameters;
-assert.deepEqual(defaultActions.required, ['stateId','actions']);
+assert.deepEqual(defaultActions.required, ['stateId']);
+assert.ok(defaultActions.properties.click);
 assert.equal(defaultActions.properties.view,undefined);
 settings.compact_browser_controls = true;
 const byName = new Map(provider.tools().map(t => [t.name, t]));
