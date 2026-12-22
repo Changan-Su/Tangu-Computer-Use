@@ -11,12 +11,13 @@ enum ForegroundInputGap {
         timeout: TimeInterval = 0.8,
         elapsed: (CGEventType) -> Double = secondsSinceLast,
         held: () -> Bool = modifierOrButtonHeld,
-        keyDown: (CGKeyCode) -> Bool = keyReportedDown
+        keyDown: (CGKeyCode) -> Bool = keyReportedDown,
+        ledger: OwnInputLedger = .shared
     ) -> Bool {
         guard delivery == "hid" else { return true }
         let deadline = Date().addingTimeInterval(max(0, timeout))
         repeat {
-            if available(delivery: delivery, elapsed: elapsed, held: held, keyDown: keyDown) { return true }
+            if available(delivery: delivery, elapsed: elapsed, held: held, keyDown: keyDown, ledger: ledger) { return true }
             if Date() >= deadline { return false }
             usleep(50_000)
         } while true
@@ -26,14 +27,23 @@ enum ForegroundInputGap {
         delivery: String,
         elapsed: (CGEventType) -> Double = secondsSinceLast,
         held: () -> Bool = modifierOrButtonHeld,
-        keyDown: (CGKeyCode) -> Bool = keyReportedDown
+        keyDown: (CGKeyCode) -> Bool = keyReportedDown,
+        ledger: OwnInputLedger = .shared
     ) -> Bool {
         guard delivery == "hid" else { return true }
+        // Read the counters before the idle check. Input that arrives between the two reads
+        // then shows up as an extra event at the next check.
+        let counters = ledger.readCounters()
+        if idle(elapsed: elapsed, held: held, keyDown: keyDown) {
+            ledger.startIfExpired(from: counters)
+            return true
+        }
+        return ledger.onlyOwnInput()
+    }
+
+    private static func idle(elapsed: (CGEventType) -> Double, held: () -> Bool, keyDown: (CGKeyCode) -> Bool) -> Bool {
         guard !held(), !ordinaryKeyHeld(elapsed: elapsed, keyDown: keyDown) else { return false }
-        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
-            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
-            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
-        return types.allSatisfy { type in
+        return OwnInputLedger.types.allSatisfy { type in
             let idle = elapsed(type)
             return idle.isFinite && idle >= 0.35
         }
@@ -64,6 +74,65 @@ enum ForegroundInputGap {
         let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
         return !CGEventSource.flagsState(.hidSystemState).intersection(modifiers).isEmpty
             || [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
+    }
+}
+
+// Events that the helper posts at the HID tap are counted as physical input, so a move would
+// block the click that follows it. The system counts each posted event exactly once, by type.
+// Compare the counts with what the helper posted: any extra event came from someone else.
+// Not detected at once: a user event of the same type while a posted event is not counted yet
+// (29 ms at most in measurements). The next check sees it.
+final class OwnInputLedger {
+    static let shared = OwnInputLedger()
+    static let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
+        .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+        .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
+    // Must exceed the 0.35 s idle rule plus the delay before a posted event is counted.
+    static let lifetime = 0.4
+
+    private let lock = NSLock()
+    private let count: (CGEventType) -> UInt32
+    private let now: () -> TimeInterval
+    private var baseline: [UInt32]?
+    private var posted = [UInt32](repeating: 0, count: types.count)
+    private var lastPost: TimeInterval?
+
+    init(count: @escaping (CGEventType) -> UInt32 = { CGEventSource.counterForEventType(.hidSystemState, eventType: $0) },
+         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.count = count
+        self.now = now
+    }
+
+    func readCounters() -> [UInt32] { Self.types.map(count) }
+
+    /// Call immediately before posting an event at the HID tap.
+    func willPost(_ type: CGEventType) {
+        lock.lock(); defer { lock.unlock() }
+        if let index = Self.types.firstIndex(of: type) { posted[index] &+= 1 }
+        lastPost = now()
+    }
+
+    /// Call when nobody is using the Mac. Keeps the current baseline while a posted event may
+    /// still be uncounted: resetting it then would make that event look like user input.
+    func startIfExpired(from counters: [UInt32]) {
+        lock.lock(); defer { lock.unlock() }
+        guard !isCurrent else { return }
+        baseline = counters
+        posted = [UInt32](repeating: 0, count: Self.types.count)
+        lastPost = nil
+    }
+
+    /// True when the helper posted recently and every event since the last idle check is its own.
+    func onlyOwnInput() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let baseline, isCurrent else { return false }
+        let counters = readCounters()
+        return counters.indices.allSatisfy { counters[$0] &- baseline[$0] <= posted[$0] }
+    }
+
+    private var isCurrent: Bool {
+        guard let lastPost else { return false }
+        return now() - lastPost < Self.lifetime
     }
 }
 

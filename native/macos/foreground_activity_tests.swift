@@ -54,6 +54,62 @@ import CoreGraphics
         check(!ForegroundInputGap.waitUntilAvailable(delivery: "hid", timeout: 0, elapsed: { _ in .nan }, held: { false }), "active desktop still refuses after bounded wait")
         var samples = 0
         check(ForegroundInputGap.waitUntilAvailable(delivery: "hid", timeout: 0.2, elapsed: { _ in samples += 1; return samples > 1 ? 1 : 0.1 }, held: { false }), "recent input gets a short quiet handoff")
+        // A fake HID system: `post` is the helper, `user` is anyone else.
+        final class Desk {
+            var time = 1000.0, counts: [UInt32: UInt32] = [:], last: [UInt32: Double] = [:], held = false
+            lazy var ledger = OwnInputLedger(count: { self.counts[$0.rawValue] ?? 0 }, now: { self.time })
+            func user(_ type: CGEventType) { counts[type.rawValue, default: 0] &+= 1; last[type.rawValue] = time }
+            func post(_ type: CGEventType, counted: Bool = true) { ledger.willPost(type); if counted { user(type) } }
+            func passes(after seconds: Double = 0.012) -> Bool {
+                time += seconds
+                return ForegroundInputGap.available(delivery: "hid", elapsed: { self.time - (self.last[$0.rawValue] ?? 0) },
+                                                    held: { self.held }, keyDown: { _ in false }, ledger: ledger)
+            }
+        }
+        func started() -> Desk { let desk = Desk(); precondition(desk.passes()); return desk }
+        var desk = started()
+        desk.post(.mouseMoved)
+        check(desk.passes(), "own pointer move admits the click that follows")
+        desk.post(.leftMouseDown); desk.held = true
+        check(desk.passes(), "own button held down admits the drag that follows")
+        desk.post(.leftMouseDragged)
+        check(desk.passes(), "own drag step admits the next step")
+        desk.post(.leftMouseUp); desk.held = false
+        check(desk.passes(after: 0.07), "own click admits the second click of a double click")
+        for _ in 0..<50 { desk.post(.keyDown); desk.post(.keyUp); precondition(desk.passes(after: 0.008)) }
+        check(desk.passes(), "own typing admits the next key")
+        desk.user(.keyDown)
+        check(!desk.passes(), "one user key among own keys blocks input")
+        for type in OwnInputLedger.types {
+            desk = started(); desk.post(.mouseMoved); desk.user(type)
+            check(!desk.passes(), "user event type \(type.rawValue) after an own move blocks input")
+        }
+        desk = started(); desk.post(.mouseMoved, counted: false)
+        check(desk.passes(after: 0), "own event that is not counted yet admits input")
+        desk.user(.mouseMoved)
+        check(desk.passes(), "own event counted after that check still admits input")
+        desk.user(.mouseMoved)
+        check(!desk.passes(), "user move after a late own event blocks input")
+        desk = started(); desk.post(.leftMouseDown); desk.held = true
+        check(!desk.passes(after: OwnInputLedger.lifetime + 0.01), "a button held after the own events expire blocks input")
+        desk = started(); desk.post(.mouseMoved); desk.time += 1; desk.user(.mouseMoved)
+        check(!desk.passes(), "user input after the own events expire blocks input")
+        check(desk.passes(after: 0.5), "a quiet desktop admits input again")
+        desk.post(.mouseMoved)
+        check(desk.passes(), "own move after a user takeover admits input")
+        desk = Desk(); desk.user(.keyDown)
+        check(!desk.passes(), "user input before any own event blocks input")
+        desk.post(.mouseMoved)
+        check(!desk.passes(), "own event without an earlier idle check does not admit input")
+        desk = Desk(); desk.counts[CGEventType.mouseMoved.rawValue] = .max; precondition(desk.passes())
+        desk.post(.keyDown); desk.post(.mouseMoved, counted: false)
+        check(desk.passes(after: 0), "counter about to wrap admits an own event that is not counted yet")
+        desk.user(.mouseMoved)
+        check(desk.passes(), "counter wraparound still admits own input")
+        desk.user(.mouseMoved)
+        check(!desk.passes(), "counter wraparound still detects user input")
+        desk = started(); desk.post(.mouseMoved)
+        check(ForegroundInputGap.waitUntilAvailable(delivery: "hid", timeout: 0, elapsed: { _ in 0.01 }, held: { false }, keyDown: { _ in false }, ledger: desk.ledger), "bounded wait admits input after own input")
         enum Stop: Error { case takeover }
         for stop in 0...4 {
             var checks = 0, events: [String] = []

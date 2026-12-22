@@ -5070,6 +5070,7 @@ final class Bridge {
 		}
 		ForegroundActivity.shared.physicalInput()
 		// Focus was checked by the caller. Never reactivate between a down and its paired up.
+		OwnInputLedger.shared.willPost(event.type)
 		event.post(tap: .cghidEventTap)
 	}
 
@@ -5718,7 +5719,9 @@ final class Bridge {
 			throw BridgeFailure(message: "Failed to create key event", code: "input_failed")
 		}
 		down.flags = flags
-		up.flags = flags
+		// A HID key-up that carries modifiers leaves them reported as held for the whole system until
+		// the next event without them. The next foreground check would then refuse input.
+		up.flags = delivery == "hid" ? [] : flags
 		try postWindowKeyPair(down, up, pid: pid, delivery: delivery, windowId: windowId)
 		usleep(8_000)
 	}
