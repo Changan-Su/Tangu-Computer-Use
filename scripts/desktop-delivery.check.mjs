@@ -383,10 +383,12 @@ try {
         fixture.outline = outline;
         const initial = await capture();
         assert.equal(initial.details.pixelsOnly, true);
+        assert.equal(initial.details.target.bundleId, 'test.local');
         assert.ok(initial.content.some(b => b.type === 'image'));
         await assert.rejects(act(initial.details.capture.stateId, [click,type]), /only the first action/);
         const successor = await act(initial.details.capture.stateId, [click]);
         assert.equal(successor.details.pixelsOnly, true);
+        assert.equal(successor.details.target.bundleId, 'test.local');
         assert.ok(successor.content.some(b => b.type === 'image'));
         const guidance = successor.content.find(b => b.type === 'text')?.text ?? '';
         assert.match(guidance, new RegExp(`State ${successor.details.capture.stateId}\\. Before leaving this screen, .*observedFacts on the next act_ui call`));
