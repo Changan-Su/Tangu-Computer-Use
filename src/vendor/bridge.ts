@@ -84,6 +84,23 @@ interface ExecutionTrace {
 		gone?: boolean;
 		timeoutMs: number;
 	};
+	timings?: ActTimings;
+}
+
+/** Where one act_ui call spent its time, in whole milliseconds. Numbers only: no window title, text or coordinates. */
+interface ActTimings {
+	/** Sending the input, including the helper's own wait for the pixels to change. */
+	dispatchMs: number;
+	/** The fixed pause or postcondition wait between the input and the first observation. */
+	settleMs?: number;
+	/** The full observation after the input; captureMs and describeMs are the helper's share of it. */
+	observeMs?: number;
+	captureMs?: number;
+	describeMs?: number;
+	/** Repeated screenshots taken until the picture stopped moving. */
+	recheckMs?: number;
+	rechecks?: number;
+	totalMs?: number;
 }
 
 interface ComputerUseDetails {
@@ -2861,7 +2878,10 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 		// down cannot leave it standing while this action changes the page.
 		unconfirmedPress = undefined;
 		pressActedSince(actions, target, look, baseView);
+		const started = performance.now();
+		const elapsedSince = (from: number) => Math.round(performance.now() - from);
 		const execution = await dispatchUiTransaction(dispatchedActions, target, look, headless, signal, checkedFrontmost);
+		const timings: ActTimings = execution.timings = { dispatchMs: elapsedSince(started) };
 		const executedActions = actions.slice(0, execution.actionCount ?? actions.length);
 		// Forsion patch, see UPSTREAM.md (pressBaseline). Before anything below can throw: the page as it was before the
 		// press this call just sent. A call that pressed something else among other actions leaves no baseline behind.
@@ -2869,6 +2889,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 		if (ownPress && lastAccessibilityPress === ownPress) pressBaseline = { key: ownPress, outline: baseView.outline };
 		else if (pressBaseline && pressBaseline.key !== lastAccessibilityPress) pressBaseline = undefined;
 		try {
+			const settling = performance.now();
 			if (condition && !execution.error) {
 				const { text: expectedText, role: expectedRole, value: expectedValue, scopeExact, gone, timeoutMs } = condition;
 				const beforePresent = outlineConditionPresent(look.parsedOutline!, condition);
@@ -2903,17 +2924,26 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			} else {
 				await sleep(settleMsForExecution(execution), signal);
 			}
+			timings.settleMs = elapsedSince(settling);
+			const observing = performance.now();
 			let capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
+			timings.observeMs = elapsedSince(observing);
+			timings.captureMs = capture.look.timings?.captureMs;
+			timings.describeMs = capture.look.timings?.describeMs;
 			// A native zoom or slide can still be animating when input returns. Only observe again; never repeat the input.
 			if (state.pixelsOnly) {
 				const deadline = Date.now() + 650;
+				const rechecking = performance.now();
+				timings.rechecks = 0;
 				do {
 					await sleep(90, signal);
+					timings.rechecks++;
 					const next = await captureCurrentTarget(signal, "never", EXPLICIT_IMAGE_MAX_DIMENSION, target);
 					const settled = next.look.image?.jpegBase64 === capture.look.image?.jpegBase64;
 					capture = next;
 					if (settled) break;
 				} while (Date.now() < deadline);
+				timings.recheckMs = elapsedSince(rechecking);
 				recordScreenshotFeedback(state, look, capture, executedActions[0], execution);
 				// Forsion patch, see UPSTREAM.md. A page that is not the key window can keep its old picture after an input acted;
 				// its accessibility tree still shows the change. Do not call that "similar".
@@ -2963,6 +2993,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			for (const action of executedActions) {
 				state.currentNote = noteAfterAct(state.currentNote ?? noteBefore, action.ref, capture.outline, { window: noteWindowForTarget(capture.target, capture.look), rootDelta: execution.rootDelta });
 			}
+			timings.totalMs = elapsedSince(started);
 			const failure = execution.steps?.find((step) => step.error)?.error;
 			const summary = failure
 				? `Stopped UI action sequence${execution.stoppedAt !== undefined ? ` at action ${execution.stoppedAt + 1}` : ""}: ${failure.code}: ${failure.message}. Earlier actions may have completed.`
