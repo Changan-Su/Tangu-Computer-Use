@@ -42,8 +42,9 @@ try { cu = await import(pathToFileURL(outfile).href) } finally { fs.rmSync(outfi
 const pctx = { cwd: root, hasUI: false, ui: { notify: () => {}, select: async () => undefined }, sessionManager: { getBranch: () => [] } }
 const text = (result) => result.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n')
 const median = (values) => { const sorted = values.filter(Number.isFinite).sort((a, b) => a - b); return sorted.length ? sorted[Math.floor(sorted.length / 2)] : undefined }
-// 助手没报这一段(0.7.11 及更早)时几列留空
-const helperStages = (performed) => ({ helperMs: performed?.helperTimings?.totalMs, windowLists: performed?.helperTimings?.windowLists, windowListMs: performed?.helperTimings?.windowListMs })
+// 单个动作的助手计时在 steps 里,成批的在 performed 里;助手没报(0.7.11 及更早)时几列留空
+const helperStages = ({ performed, steps }) => helperRow(performed?.helperTimings ? performed : steps?.at(-1)?.performed)
+const helperRow = (performed) => ({ helperMs: performed?.helperTimings?.totalMs, windowLists: performed?.helperTimings?.windowLists, windowListMs: performed?.helperTimings?.windowListMs })
 const tally = (own) => Object.entries(own.reduce((sum, { outcome }) => ({ ...sum, [outcome]: (sum[outcome] ?? 0) + 1 }), {})).map(([outcome, count]) => `${outcome}×${count}`).join(' ')
 const helperPids = async () => (await execFileP('pgrep', ['-f', socket]).catch(() => ({ stdout: '' }))).stdout.split(/\s+/).filter(Boolean).map(Number)
 
@@ -73,8 +74,9 @@ try {
     const started = performance.now()
     const result = await cu.executeAct('', { stateId: seen.details.capture.stateId, actions: [{ action: 'click', ...point }] }, undefined, undefined, pctx)
     const wallMs = Math.round(performance.now() - started)
-    const { timings, frameChange, outcome, performed } = result.details.execution
-    rows.push({ kind, round, wallMs, ...timings, ...helperStages(performed), frameChange, outcome, landed: readState(statePath).events.length > before })
+    const { execution } = result.details
+    const { timings, frameChange, outcome } = execution
+    rows.push({ kind, round, wallMs, ...timings, ...helperStages(execution), frameChange, outcome, landed: readState(statePath).events.length > before })
     console.log(JSON.stringify(rows.at(-1)))
     // 每次重新完整看图,免得上一轮的状态影响下一轮
     seen = await cu.executeObserve('', { root: rootRef, mode: 'pixels' }, undefined, undefined, pctx)
