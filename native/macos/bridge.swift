@@ -1872,7 +1872,6 @@ final class Bridge {
 		return WindowSnapshot(rows: (entries ?? allCGWindowEntries()).compactMap(WindowRow.init), displays: listed ? ids.prefix(Int(count)).map(CGDisplayBounds) : [])
 	}
 
-
 	private func listWindows(pid: Int32, cgEntries: [[String: Any]]? = nil, messagingTimeout: Float = 1.0) throws -> [[String: Any]] {
 		ensureEnhancedAccessibility(pid: pid)
 		let appElement = AXUIElementCreateApplication(pid)
@@ -2688,13 +2687,16 @@ final class Bridge {
 		var pixelsChanged: Int?
 		var canWaitForUser = mayWait && ["press", "click", "moveMouse", "scroll"].contains(action)
 		/// Pointer actions wait out a short burst of user input. A click then needs an unchanged picture,
-		/// checked before activation because activation repaints the title bar.
+		/// checked before activation because activation repaints the title bar. Without a picture to compare,
+		/// a click does not wait.
 		func requireFirstInputGap() throws {
 			if canWaitForUser && !ForegroundInputGap.available(delivery: delivery) {
 				canWaitForUser = false
-				if ForegroundInputGap.waitUntilAvailable(delivery: delivery), action == "press" || action == "click" {
-					try requireSamePicture(record)
+				let clicks = action == "press" || action == "click"
+				guard !clicks || record.grid != nil, ForegroundInputGap.waitUntilAvailable(delivery: delivery) else {
+					throw userActiveBeforeInput()
 				}
+				if clicks { try requireSamePicture(record) }
 			}
 			try requireInputGap(delivery, beforeKey: action == "keypress", beforeInput: true)
 		}
@@ -5032,6 +5034,10 @@ final class Bridge {
 		throw BridgeFailure(message: "No input sent for this step. The window changed while the user was using this Mac. Observe it again, then continue.", code: "user_active", inputDispatch: "none")
 	}
 
+	private func userActiveBeforeInput() -> BridgeFailure {
+		BridgeFailure(message: "No input sent for this step. The user is using this Mac. Observe the window again after the user stops, then continue.", code: "user_active", inputDispatch: "none")
+	}
+
 	/// `beforeInput` marks checks that run before the step's first click, key, or scroll.
 	private func requireInputGap(_ delivery: String, beforeKey: Bool = false, beforeInput: Bool = false) throws {
 		guard ForegroundInputGap.available(delivery: delivery) else {
@@ -5039,7 +5045,7 @@ final class Bridge {
 				throw BridgeFailure(message: "No key sent. User activity paused foreground input. Observe again after the user stops.", code: "user_active_before_key")
 			}
 			if beforeInput {
-				throw BridgeFailure(message: "No input sent for this step. The user is using this Mac. Observe the window again after the user stops, then continue.", code: "user_active", inputDispatch: "none")
+				throw userActiveBeforeInput()
 			}
 			throw BridgeFailure(message: "Foreground input paused for user activity. Earlier steps may have taken effect. Observe the target before continuing. Do not repeat a submission.", code: "user_active")
 		}

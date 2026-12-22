@@ -783,6 +783,53 @@ try {
     } finally { fixture.replies = []; fixture.front = {pid:99,windowId:98}; }
   });
 
+  await check('repeated pauses never consume a recovered foreground window', async () => {
+    fixture.front = {pid:99,windowId:98};
+    const {root,stateId} = await observe('test.local');
+    await act(stateId,[click]);
+    const runId = 'repeated pauses never consume a recovered foreground window';
+    await runEnsureApp({bundleId:'test.local',foregroundRoot:root}, tcx(runId), pctx);
+    const fresh = async () => (await executeObserve('', {root}, undefined, undefined, pctx)).details.capture.stateId;
+    try {
+      let look = clickReceipt(fixture.target).freshCapture.stateId;
+      for (let i=1;i<=5;i++) {
+        fixture.replies = [paused()];
+        const failure = await act(look,[click]).then(() => undefined, e => e);
+        assert.equal(failure?.code === 'computer_use_recovery_exhausted', i === 5, failure?.message);
+        assert.equal(clickReceipt(fixture.target)?.phase,'foreground');
+        assert.equal(fixture.requests.length,1+i);
+        if (i === 1) {
+          await assert.rejects(act(look,[click]));
+          assert.equal(clickReceipt(fixture.target)?.phase,'foreground');
+          assert.equal(fixture.requests.length,2);
+        }
+        look = await fresh();
+      }
+      await act(look,[click]);
+      assert.deepEqual([fixture.requests.at(-1).policy,fixture.requests.at(-1).recoveredWindow],['foreground',44]);
+    } finally { fixture.replies = []; }
+  });
+
+  await check('a key refused before dispatch counts as a pause, not as an unavailable target', async () => {
+    fixture.front = {...fixture.target};
+    const {root,stateId} = await observe('test.local','pixels');
+    const fresh = async () => (await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx)).details.capture.stateId;
+    const refused = () => Object.assign(new Error('paused before key'), {code:'user_active_before_key'});
+    const tab = {action:'keypress',keys:['Tab']};
+    try {
+      let look = stateId;
+      for (let i=1;i<5;i++) {
+        fixture.replies = [refused()];
+        await assert.rejects(act(look,[tab]), /paused before key/);
+        look = await fresh();
+      }
+      fixture.replies = [refused()];
+      await assert.rejects(act(look,[tab]), {code:'computer_use_recovery_exhausted',message:/Mac is free/});
+      await act(await fresh(),[tab]);
+      assert.equal(fixture.requests.length,6);
+    } finally { fixture.replies = []; fixture.front = {pid:99,windowId:98}; }
+  });
+
   await check('an unsent foreground Return keeps the draft submittable', async () => {
     fixture.front = {pid:99,windowId:98};
     const {root,stateId} = await observe('test.local','pixels');

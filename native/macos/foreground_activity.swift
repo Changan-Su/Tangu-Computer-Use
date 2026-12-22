@@ -4,7 +4,7 @@ import CoreGraphics
 // Read physical HID state only. Never collect the keys or coordinates.
 enum ForegroundInputGap {
     // A recent physical event can be a short handoff between the user and the
-    // agent. Give that handoff a bounded quiet window before refusing input.
+    // agent. Wait at most `timeout` for the usual 0.35 s without input.
     // Continuous activity still returns false after the deadline.
     static func waitUntilAvailable(
         delivery: String,

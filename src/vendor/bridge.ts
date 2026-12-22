@@ -1,5 +1,5 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
-import { clickReceipt, frameFingerprint, guardDraftSubmission, guardNativeRecovery, noteMissingFocus, hasLiveDraft, hasUnconfirmedSubmitAt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
+import { clickReceipt, frameFingerprint, guardDraftSubmission, guardNativeRecovery, noteMissingFocus, hasLiveDraft, hasUnconfirmedSubmitAt, isPausedForUser, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { windowsAppName, windowsSearchNames } from "../windowsApp.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
@@ -1477,7 +1477,9 @@ async function helperAct(
 	if (point && receipt?.phase === "foreground") {
 		receipt.phase = "blocked";
 		if (headless || !await targetHoldsFocus(target, signal)) throw new Error("No input sent. The recovered window lost focus. Stop and report the blocked step.");
-		const sent = checked(await sendNativeAction({ ...helperActRequest(target, action, "foreground"), recoveredWindow: target.windowId }, { signal, timeoutMs }));
+		const recovered = receipt;
+		const sent = checked(await sendNativeAction({ ...helperActRequest(target, action, "foreground"), recoveredWindow: target.windowId }, { signal, timeoutMs })
+			.catch(error => { if (isPausedForUser(error)) recovered.phase = "foreground"; throw error; }));
 		const trace = executionTraceFromAct(sent, "foreground");
 		// The helper refused before any input. The recovered window stays usable after a new observation.
 		const unsent = trace.error?.code === "user_active" && sent.performed?.inputDispatch === "none";

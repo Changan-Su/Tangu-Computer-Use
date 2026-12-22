@@ -32,6 +32,10 @@ export function recoveryExhausted(message: string): Error {
   return Object.assign(new Error(message), { code: 'computer_use_recovery_exhausted' });
 }
 
+/** Refused before any input because the user was active. The window stays usable after a new observation. */
+const pausedForUser = <T extends Error>(error: T): T => Object.assign(error, { pausedForUser: true });
+export const isPausedForUser = (error: unknown): boolean => (error as { pausedForUser?: boolean } | null)?.pausedForUser === true;
+
 /** An input that may have submitted. `controls` is absent when any of them has no stable identity. */
 type Submission = { lookId: string; controls?: string[] };
 // Retain no text or screenshots. A changed frame, new coordinates or a new
@@ -119,7 +123,7 @@ export async function guardNativeRecovery(window: WindowIdentity, requests: Plat
   }
   const request = mutating[0];
   if (sent?.lookId === request.lookId) throw new Error('No input sent. The previous input may have reached the application. Observe this window again before a different action.');
-  if (stop?.pausedLook === request.lookId) throw new Error('No input sent. The user was using this Mac. Observe this window again before continuing.');
+  if (stop?.pausedLook === request.lookId) throw pausedForUser(new Error('No input sent. The user was using this Mac. Observe this window again before continuing.'));
   if (stop?.refusedLook === request.lookId || (stop?.focusMiss === request.lookId && 'focus' in request.target)) throw new Error('No input sent. Observe this window again before relocating the target once.');
   const refuse = (code: string, thrown = false) => {
     const exhausted = !!(stop?.refusedLook || stop?.focusMiss);
@@ -127,14 +131,13 @@ export async function guardNativeRecovery(window: WindowIdentity, requests: Plat
     if (thrown || exhausted) finishNativeStep({ outcome: 'didnt', performed: { inputDispatch: 'none' }, error: { code } });
     if (exhausted) throw recoveryExhausted(blocked);
   };
-  const pause = (code: string) => {
+  const pause = (code: string, thrown = false) => {
     const pauses = (stop?.pauses ?? 0) + 1;
     const exhausted = pauses >= maxPauses;
     // Nothing was sent, so the window stays usable once the user is done. Only this attempt stops.
     retainStop(id, { ...inputStop(id), pausedLook: request.lookId, pauses: exhausted ? 0 : pauses });
-    if (!exhausted) return;
-    finishNativeStep({ outcome: 'didnt', performed: { inputDispatch: 'none' }, error: { code } });
-    throw recoveryExhausted(userBusy);
+    if (thrown || exhausted) finishNativeStep({ outcome: 'didnt', performed: { inputDispatch: 'none' }, error: { code } });
+    if (exhausted) throw pausedForUser(recoveryExhausted(userBusy));
   };
   const rememberUncertain = (inputs: PlatformActRequest[], code?: string) => {
     const edit = inputs.find(r => r.action === 'typeText' || r.action === 'setText');
@@ -150,8 +153,9 @@ export async function guardNativeRecovery(window: WindowIdentity, requests: Plat
   try { result = await dispatch(); }
   catch (error) {
     const code = (error as {code?: string} | null)?.code;
+    if (requests.length === 1 && code === 'user_active_before_key') pause(code, true);
     // A multi-key sequence may already have posted a prefix when focus changes.
-    if (requests.length === 1 && code && (['stale_ref','stale_look','user_active_before_key','focus_lost_before_key','stale_control'].includes(code) ||
+    else if (requests.length === 1 && code && (['stale_ref','stale_look','focus_lost_before_key','stale_control'].includes(code) ||
       (request.action === 'typeText' && ['keyboard_field_changed','keyboard_window_changed'].includes(code)))) refuse(code, true);
     // Windows rejects background raw keys with foreground_required before sending any key.
     else if (!code || (code !== 'foreground_required' && mutating.some(submitSequence)) ||
