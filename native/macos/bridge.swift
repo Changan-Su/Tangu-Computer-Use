@@ -96,6 +96,28 @@ private struct WindowPairing {
 	let confidence: String
 }
 
+/// The last ScreenCaptureKit list of all windows, with the window-server state it was taken in.
+private final class ShareableCatalog: @unchecked Sendable {
+	private let lock = NSLock()
+	private var stored: (content: SCShareableContent, snapshot: WindowSnapshot, listedAt: Date)?
+
+	func reusable(pid: Int32, current: WindowSnapshot) -> SCShareableContent? {
+		lock.lock(); defer { lock.unlock() }
+		guard let stored, WindowCatalogPolicy.reusable(pid: pid, stored: stored.snapshot, current: current, age: Date().timeIntervalSince(stored.listedAt)) else { return nil }
+		return stored.content
+	}
+
+	func store(_ content: SCShareableContent, snapshot: WindowSnapshot, listedAt: Date) {
+		lock.lock(); defer { lock.unlock() }
+		stored = (content, snapshot, listedAt)
+	}
+
+	func discard() {
+		lock.lock(); defer { lock.unlock() }
+		stored = nil
+	}
+}
+
 private struct CapturedWindowImage {
 	let image: CGImage
 	let windowId: UInt32
@@ -466,6 +488,7 @@ final class Bridge {
 	private let refStore = AXRefStore()
 	private let inputSuppressionGuard = InputSuppressionGuard()
 	private let physicalInputLock = NSRecursiveLock()
+	private let shareableCatalog = ShareableCatalog()
 	// Only focus-following keyboard actions use these receipts, under physicalInputLock.
 	private struct AddressScope: Hashable {
 		let run: String
@@ -1028,10 +1051,10 @@ final class Bridge {
 			return try look(request, captureTextFocus: wireProtocol.literalWindowKeys, captureSelection: wireProtocol == .committedWindowText)
 		case "act":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
-			return try act(request, client: client, wireProtocol: wireProtocol)
+			return try measured { try act(request, client: client, wireProtocol: wireProtocol) }
 		case "actBatch":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
-			return try actBatch(request, client: client, wireProtocol: wireProtocol)
+			return try measured { try actBatch(request, client: client, wireProtocol: wireProtocol) }
 		case "liveView":
 			return try liveView(request)
 		case "overlayTurn":
@@ -1746,7 +1769,7 @@ final class Bridge {
 			}
 			if pid != nil && CGPreflightScreenCaptureAccess() && NSRunningApplication(processIdentifier: appPid)?.isHidden == false {
 				let known = Set(roots.compactMap { ($0["windowId"] as? NSNumber)?.uint32Value })
-				roots.append(contentsOf: visualWindowRoots(pid: appPid, excluding: known))
+				roots.append(contentsOf: visualWindowRoots(pid: appPid, excluding: known, entries: entries))
 			}
 			let popupCandidates = cgPopupMenuCandidates(pid: appPid, entries: entries)
 			let menuElements = popupCandidates.isEmpty ? [] : openMenuElements(pid: appPid, messagingTimeout: isBroadDiscovery ? 0.25 : 1.0)
@@ -1789,26 +1812,52 @@ final class Bridge {
 		return cache
 	}()
 
-	private func visualWindowRoots(pid: Int32, excluding known: Set<UInt32>) -> [[String: Any]] {
+	private func visualWindowRoots(pid: Int32, excluding known: Set<UInt32>, entries: [[String: Any]]) -> [[String: Any]] {
 		guard #available(macOS 14.0, *) else { return [] }
-		let ready = DispatchSemaphore(value: 0)
-		let found = Box<[[String: Any]]>([])
-		SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: false) { content, _ in
-			defer { ready.signal() }
-			found.value = (content?.windows ?? []).compactMap { w in
-				// During a Space transition the image can already be onscreen while AX still omits the window.
-				let observedOwner = self.observedVisualWindows.object(forKey: NSNumber(value: w.windowID))
-				guard w.owningApplication?.processID == pid, (!w.isOnScreen || observedOwner?.int32Value == pid), w.windowLayer == 0,
-					!known.contains(w.windowID), w.frame.width >= 100, w.frame.height >= 80 else { return nil }
-				let ref = "cgwindow:\(pid):\(w.windowID)"
-				return ["kind": "window", "windowRef": ref, "rootRef": ref, "windowId": Int(w.windowID), "pid": Int(pid),
-					"appName": w.owningApplication?.applicationName ?? "", "bundleId": w.owningApplication?.bundleIdentifier ?? "",
-					"title": w.title ?? "", "isOnscreen": w.isOnScreen, "role": "AXWindow", "zOrder": 9999,
-					"framePoints": ["x": w.frame.minX, "y": w.frame.minY, "w": w.frame.width, "h": w.frame.height]]
+		let observed = { (id: UInt32) in self.observedVisualWindows.object(forKey: NSNumber(value: id))?.int32Value == pid }
+		let snapshot = windowSnapshot(entries: entries)
+		guard WindowCatalogPolicy.mayHaveUnlistedWindow(pid: pid, rows: snapshot.rows, known: known, observed: observed) else { return [] }
+		let windows: [SCWindow]
+		if let content = shareableCatalog.reusable(pid: pid, current: snapshot) {
+			windows = content.windows
+		} else {
+			let started = Date()
+			let ready = DispatchSemaphore(value: 0)
+			let found = Box<SCShareableContent?>(nil)
+			SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, _ in
+				found.value = content
+				ready.signal()
 			}
+			let listed = ready.wait(timeout: .now() + 2) == .success
+			WindowListingMeter.add(count: 1, milliseconds: Date().timeIntervalSince(started) * 1_000)
+			guard listed, let content = found.value else { return [] }
+			shareableCatalog.store(content, snapshot: snapshot, listedAt: started)
+			windows = content.windows
 		}
-		return ready.wait(timeout: .now() + 2) == .success ? found.value : []
+		// A reused list can hold an older title; the window server has the current one.
+		var titles: [UInt32: String] = [:]
+		for entry in entries {
+			if let id = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value, let title = entry[kCGWindowName as String] as? String { titles[id] = title }
+		}
+		return windows.compactMap { w in
+			// During a Space transition the image can already be onscreen while AX still omits the window.
+			guard w.owningApplication?.processID == pid, !w.isOnScreen || observed(w.windowID), w.windowLayer == 0,
+				!known.contains(w.windowID), w.frame.width >= 100, w.frame.height >= 80 else { return nil }
+			let ref = "cgwindow:\(pid):\(w.windowID)"
+			return ["kind": "window", "windowRef": ref, "rootRef": ref, "windowId": Int(w.windowID), "pid": Int(pid),
+				"appName": w.owningApplication?.applicationName ?? "", "bundleId": w.owningApplication?.bundleIdentifier ?? "",
+				"title": titles[w.windowID] ?? w.title ?? "", "isOnscreen": w.isOnScreen, "role": "AXWindow", "zOrder": 9999,
+				"framePoints": ["x": w.frame.minX, "y": w.frame.minY, "w": w.frame.width, "h": w.frame.height]]
+		}
 	}
+
+	private func windowSnapshot(entries: [[String: Any]]? = nil) -> WindowSnapshot {
+		var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+		var count: UInt32 = 0
+		let listed = CGGetActiveDisplayList(UInt32(ids.count), &ids, &count) == .success
+		return WindowSnapshot(rows: (entries ?? allCGWindowEntries()).compactMap(WindowRow.init), displays: listed ? ids.prefix(Int(count)).map(CGDisplayBounds) : [])
+	}
+
 
 	private func listWindows(pid: Int32, cgEntries: [[String: Any]]? = nil, messagingTimeout: Float = 1.0) throws -> [[String: Any]] {
 		ensureEnhancedAccessibility(pid: pid)
@@ -2567,6 +2616,23 @@ final class Bridge {
 			throw BridgeFailure(message: "No element at point", code: "hit_test_failed")
 		}
 		return payloadNode(element: element)
+	}
+
+	/// Adds how long the helper worked on an action and how often it listed every window meanwhile. Execution details only.
+	private func measured(_ action: () throws -> [String: Any]) rethrows -> [String: Any] {
+		let started = Date()
+		let before = WindowListingMeter.current
+		var response = try action()
+		// Callers read a missing `performed` as "unknown whether input was sent", so never create one here.
+		guard var performed = response["performed"] as? [String: Any] else { return response }
+		let after = WindowListingMeter.current
+		performed["helperTimings"] = [
+			"totalMs": Int((Date().timeIntervalSince(started) * 1_000).rounded()),
+			"windowLists": after.count - before.count,
+			"windowListMs": Int((after.milliseconds - before.milliseconds).rounded()),
+		]
+		response["performed"] = performed
+		return response
 	}
 
 	/// arrivalBudget:这一批为等光标还能花的时间(actBatch 传同一个进来;单条 act 自己开一个,见 ArrivalBudget)。
@@ -4627,54 +4693,72 @@ final class Bridge {
 		return scale > 0 ? scale : 1.0
 	}
 
+	/// Takes one picture of a window from a list of all windows. The target's frame and the windows drawn over it come from that list.
+	@available(macOS 14.0, *)
+	private func screenshot(windowId: UInt32, from shareable: SCShareableContent) async throws -> CapturedWindowImage {
+		guard let window = shareable.windows.first(where: { $0.windowID == windowId }) else {
+			throw BridgeFailure(message: "Window \(windowId) is not available for capture", code: "window_not_found")
+		}
+		let config = SCStreamConfiguration()
+		// Avoid ScreenCaptureKit's default 1920x1080 canvas for window captures.
+		let scale = displayScaleFactor(for: window.frame)
+		config.width = max(1, Int((window.frame.width * scale).rounded()))
+		config.height = max(1, Int((window.frame.height * scale).rounded()))
+		config.showsCursor = false
+		// 同一个 App 叠在上面的窗口(搜索下拉、浮层)一起画进来:按屏幕截、只留这几扇、裁成目标窗口那块,
+		// 图的大小和坐标与单窗口截图完全一样。窗口跨屏时没法这么裁,照旧只截它自己(overlays 为空)。
+		let candidate = { (w: SCWindow) in
+			OverlayCandidate(id: w.windowID, pid: w.owningApplication?.processID ?? -1, layer: w.windowLayer, frame: w.frame, onScreen: w.isOnScreen)
+		}
+		let overlayIds = overlayWindowIds(target: candidate(window), candidates: shareable.windows.map(candidate))
+		let overlays = shareable.windows.filter { overlayIds.contains($0.windowID) }
+		var drawn: [CGRect] = []
+		let filter: SCContentFilter
+		if !overlays.isEmpty, let display = shareable.displays.first(where: { $0.frame.contains(window.frame) }) {
+			filter = SCContentFilter(display: display, including: [window] + overlays)
+			config.sourceRect = window.frame.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+			config.ignoreShadowsDisplay = true
+			// 按屏幕截时系统缺省会把这几扇的子窗口也画进来(单窗口截图不会):只画挑出来的这几扇,OCR 分流才对得上
+			if #available(macOS 14.2, *) { config.includeChildWindows = false }
+			drawn = overlays.map(\.frame)
+		} else {
+			filter = SCContentFilter(desktopIndependentWindow: window)
+			config.ignoreShadowsSingleWindow = true
+		}
+
+		let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+		return CapturedWindowImage(image: image, windowId: windowId, frame: window.frame, overlays: drawn, ownerPID: window.owningApplication?.processID)
+	}
+
 	private func captureWindow(windowId: UInt32) throws -> CapturedWindowImage {
 		if #available(macOS 14.0, *) {
 			let semaphore = DispatchSemaphore(value: 0)
-			let capturedImage = Box<CGImage?>(nil)
+			let captured = Box<CapturedWindowImage?>(nil)
 			let capturedError = Box<Error?>(nil)
-			let capturedOverlays = Box<[CGRect]>([])
-			let selectedWindow = Box<SCWindow?>(nil)
+			let listing = Box<Double?>(nil)
+			let snapshot = windowSnapshot()
+			let owner = snapshot.rows.first { $0.id == windowId }?.pid
+			defer { if let milliseconds = listing.value { WindowListingMeter.add(count: 1, milliseconds: milliseconds) } }
 
 			let task = Task {
 				defer { semaphore.signal() }
 				do {
-					if Task.isCancelled {
-						return
+					if Task.isCancelled { return }
+					if let owner, let stored = shareableCatalog.reusable(pid: owner, current: snapshot) {
+						do {
+							captured.value = try await screenshot(windowId: windowId, from: stored)
+							return
+						} catch {
+							// The stored list no longer yields a picture. List the windows again before reporting a failure.
+							shareableCatalog.discard()
+							if Task.isCancelled { return }
+						}
 					}
+					let started = Date()
 					let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-					guard let window = shareable.windows.first(where: { $0.windowID == windowId }) else {
-						throw BridgeFailure(message: "Window \(windowId) is not available for capture", code: "window_not_found")
-					}
-
-					selectedWindow.value = window
-					let config = SCStreamConfiguration()
-					// Avoid ScreenCaptureKit's default 1920x1080 canvas for window captures.
-					let scale = displayScaleFactor(for: window.frame)
-					config.width = max(1, Int((window.frame.width * scale).rounded()))
-					config.height = max(1, Int((window.frame.height * scale).rounded()))
-					config.showsCursor = false
-					// 同一个 App 叠在上面的窗口(搜索下拉、浮层)一起画进来:按屏幕截、只留这几扇、裁成目标窗口那块,
-					// 图的大小和坐标与单窗口截图完全一样。窗口跨屏时没法这么裁,照旧只截它自己(overlays 为空)。
-					let candidate = { (w: SCWindow) in
-						OverlayCandidate(id: w.windowID, pid: w.owningApplication?.processID ?? -1, layer: w.windowLayer, frame: w.frame, onScreen: w.isOnScreen)
-					}
-					let overlayIds = overlayWindowIds(target: candidate(window), candidates: shareable.windows.map(candidate))
-					let overlays = shareable.windows.filter { overlayIds.contains($0.windowID) }
-					let filter: SCContentFilter
-					if !overlays.isEmpty, let display = shareable.displays.first(where: { $0.frame.contains(window.frame) }) {
-						filter = SCContentFilter(display: display, including: [window] + overlays)
-						config.sourceRect = window.frame.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
-						config.ignoreShadowsDisplay = true
-						// 按屏幕截时系统缺省会把这几扇的子窗口也画进来(单窗口截图不会):只画挑出来的这几扇,OCR 分流才对得上
-						if #available(macOS 14.2, *) { config.includeChildWindows = false }
-						capturedOverlays.value = overlays.map(\.frame)
-					} else {
-						filter = SCContentFilter(desktopIndependentWindow: window)
-						config.ignoreShadowsSingleWindow = true
-					}
-
-					let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-					capturedImage.value = image
+					listing.value = Date().timeIntervalSince(started) * 1_000
+					shareableCatalog.store(shareable, snapshot: snapshot, listedAt: started)
+					captured.value = try await screenshot(windowId: windowId, from: shareable)
 				} catch {
 					capturedError.value = error
 				}
@@ -4698,14 +4782,14 @@ final class Bridge {
 				throw BridgeFailure(message: "Capture failed: \(error.localizedDescription)", code: "capture_failed")
 			}
 
-			guard let image = capturedImage.value else {
+			guard let result = captured.value else {
 				if let payload = try cgWindowScreenshotFallback(windowId: windowId) {
 					return payload
 				}
 				throw BridgeFailure(message: "Capture failed", code: "capture_failed")
 			}
 
-			return CapturedWindowImage(image: image, windowId: windowId, frame: selectedWindow.value?.frame ?? CGRect(x: 0, y: 0, width: image.width, height: image.height), overlays: capturedOverlays.value, ownerPID: selectedWindow.value?.owningApplication?.processID)
+			return result
 		}
 		if let payload = try cgWindowScreenshotFallback(windowId: windowId) {
 			return payload
@@ -4774,10 +4858,10 @@ final class Bridge {
 	}
 
 	private func currentWindowBounds(windowId: UInt32) -> CGRect? {
-		if #available(macOS 14.0, *), let scBounds = currentWindowBoundsViaScreenCaptureKit(windowId: windowId) {
-			return scBounds
-		}
-		return windowInfo(windowId: windowId)?.bounds
+		// Both sources use global points with a top-left origin. ScreenCaptureKit lists every window to answer, so it goes second.
+		if let bounds = windowInfo(windowId: windowId)?.bounds { return bounds }
+		if #available(macOS 14.0, *) { return currentWindowBoundsViaScreenCaptureKit(windowId: windowId) }
+		return nil
 	}
 
 	/// pid 投递的指针事件交给哪扇窗口:点上最上面那扇「目标自己,或叠在它上面、截图里也画进去的同进程窗口」

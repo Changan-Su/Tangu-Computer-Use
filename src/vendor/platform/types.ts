@@ -111,6 +111,8 @@ export interface HelperActPerformed {
 	activated?: boolean;
 	raised?: boolean;
 	focused?: boolean;
+	/** Diagnostic only: helper time for this request, and how much of it went to listing every window on screen. */
+	helperTimings?: { totalMs: number; windowLists: number; windowListMs: number };
 }
 
 export interface PlatformRootDelta {
