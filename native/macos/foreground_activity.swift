@@ -3,6 +3,29 @@ import CoreGraphics
 
 // Read physical HID state only. Never collect the keys or coordinates.
 enum ForegroundInputGap {
+    // A recent physical event can be a short handoff between the user and the
+    // agent. Wait at most `timeout` for the usual 0.35 s without input.
+    // Continuous activity still returns false after the deadline.
+    static func waitUntilAvailable(
+        delivery: String,
+        timeout: TimeInterval = 0.8,
+        elapsed: (CGEventType) -> Double = { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) },
+        held: () -> Bool = {
+            let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
+            return !CGEventSource.flagsState(.hidSystemState).intersection(modifiers).isEmpty
+                || anyKeyHeld { CGEventSource.keyState(.hidSystemState, key: $0) }
+                || [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
+        }
+    ) -> Bool {
+        guard delivery == "hid" else { return true }
+        let deadline = Date().addingTimeInterval(max(0, timeout))
+        repeat {
+            if available(delivery: delivery, elapsed: elapsed, held: held) { return true }
+            if Date() >= deadline { return false }
+            usleep(50_000)
+        } while true
+    }
+
     // A key may stay down indefinitely with autorepeat disabled. Only return a boolean.
     static func anyKeyHeld(_ down: (CGKeyCode) -> Bool) -> Bool {
         (CGKeyCode(0)...CGKeyCode(127)).contains(where: down)

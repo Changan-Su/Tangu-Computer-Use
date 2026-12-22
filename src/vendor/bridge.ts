@@ -1,5 +1,5 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
-import { clickReceipt, frameFingerprint, guardDraftSubmission, guardNativeRecovery, noteMissingFocus, hasLiveDraft, hasUnconfirmedSubmitAt, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
+import { clickReceipt, frameFingerprint, guardDraftSubmission, guardNativeRecovery, noteMissingFocus, hasLiveDraft, hasUnconfirmedSubmitAt, isPausedForUser, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { windowsAppName, windowsSearchNames } from "../windowsApp.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
@@ -84,6 +84,23 @@ interface ExecutionTrace {
 		gone?: boolean;
 		timeoutMs: number;
 	};
+	timings?: ActTimings;
+}
+
+/** Where one act_ui call spent its time, in whole milliseconds. Numbers only: no window title, text or coordinates. */
+interface ActTimings {
+	/** Sending the input, including the helper's own wait for the pixels to change. */
+	dispatchMs: number;
+	/** The fixed pause or postcondition wait between the input and the first observation. */
+	settleMs?: number;
+	/** The full observation after the input; captureMs and describeMs are the helper's share of it. */
+	observeMs?: number;
+	captureMs?: number;
+	describeMs?: number;
+	/** Repeated screenshots taken until the picture stopped moving. */
+	recheckMs?: number;
+	rechecks?: number;
+	totalMs?: number;
 }
 
 interface ComputerUseDetails {
@@ -1125,7 +1142,7 @@ async function buildToolResult(
 		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.` + typing + (inspection?.text ?? "") + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
 		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64},
 			...(inspection?.crop ? [{type:"image" as const, mimeType:"image/png", data:inspection.crop}] : [])],
-			details:{tool, pixelsOnly:true, root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
+			details:{tool, pixelsOnly:true, root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, bundleId:result.target.bundleId, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
 				capture:{...result.capture, coordinateSpace:"window-relative-screenshot-pixels"}, view:"full", activation:result.activation,
 				execution, config:getComputerUseConfig()} };
 	}
@@ -1290,7 +1307,7 @@ function guardNativeDraft(requests: PlatformActRequest[], send: () => Promise<He
 	if (!target || !look || requests.some(r => r.pid !== target.pid)) return send();
 	const draft = currentPlatformBackend.name === "macos" && target.bundleId !== "com.google.Chrome" &&
 		exactObservedWindow(look, target) && requests.every(r => r.expectedWindowId === target.windowId);
-	return guardNativeRecovery(target, requests, draft ? () => guardDraftSubmission(target, look, requests, send) : send);
+	return guardNativeRecovery(target, requests, draft ? () => guardDraftSubmission(target, look, requests, send) : send, look);
 }
 
 function sendNativeAction(request: PlatformActRequest, options: { signal?: AbortSignal; timeoutMs?: number }): Promise<HelperActResult> {
@@ -1460,13 +1477,19 @@ async function helperAct(
 	if (point && receipt?.phase === "foreground") {
 		receipt.phase = "blocked";
 		if (headless || !await targetHoldsFocus(target, signal)) throw new Error("No input sent. The recovered window lost focus. Stop and report the blocked step.");
-		const sent = checked(await sendNativeAction({ ...helperActRequest(target, action, "foreground"), recoveredWindow: target.windowId }, { signal, timeoutMs }));
+		const recovered = receipt;
+		const sent = checked(await sendNativeAction({ ...helperActRequest(target, action, "foreground"), recoveredWindow: target.windowId }, { signal, timeoutMs })
+			.catch(error => { if (isPausedForUser(error)) recovered.phase = "foreground"; throw error; }));
 		const trace = executionTraceFromAct(sent, "foreground");
+		// The helper refused before any input. The recovered window stays usable after a new observation.
+		const unsent = trace.error?.code === "user_active" && sent.performed?.inputDispatch === "none";
+		if (unsent) receipt.phase = "foreground";
 		if (!trace.error) { receipt.phase = "sent"; receipt.point = point; receipt.picture = look.image?.grid; }
 		trace.backgroundFirst = true;
 		trace.escalatedToForeground = true;
 		trace.escalationReason = "verified_window_recovery";
 		if (trace.outcome === "worked") forgetClick(target);
+		else if (unsent) trace.recoveryHint = "No input was sent because the user was using this Mac. Observe the window again after the user stops, then continue.";
 		else trace.recoveryHint = "Inspect the returned screenshot. If the requested result is still missing, stop and report the blocked step.";
 		return trace;
 	}
@@ -2861,7 +2884,10 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 		// down cannot leave it standing while this action changes the page.
 		unconfirmedPress = undefined;
 		pressActedSince(actions, target, look, baseView);
+		const started = performance.now();
+		const elapsedSince = (from: number) => Math.round(performance.now() - from);
 		const execution = await dispatchUiTransaction(dispatchedActions, target, look, headless, signal, checkedFrontmost);
+		const timings: ActTimings = execution.timings = { dispatchMs: elapsedSince(started) };
 		const executedActions = actions.slice(0, execution.actionCount ?? actions.length);
 		// Forsion patch, see UPSTREAM.md (pressBaseline). Before anything below can throw: the page as it was before the
 		// press this call just sent. A call that pressed something else among other actions leaves no baseline behind.
@@ -2869,6 +2895,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 		if (ownPress && lastAccessibilityPress === ownPress) pressBaseline = { key: ownPress, outline: baseView.outline };
 		else if (pressBaseline && pressBaseline.key !== lastAccessibilityPress) pressBaseline = undefined;
 		try {
+			const settling = performance.now();
 			if (condition && !execution.error) {
 				const { text: expectedText, role: expectedRole, value: expectedValue, scopeExact, gone, timeoutMs } = condition;
 				const beforePresent = outlineConditionPresent(look.parsedOutline!, condition);
@@ -2903,17 +2930,26 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			} else {
 				await sleep(settleMsForExecution(execution), signal);
 			}
+			timings.settleMs = elapsedSince(settling);
+			const observing = performance.now();
 			let capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
+			timings.observeMs = elapsedSince(observing);
+			timings.captureMs = capture.look.timings?.captureMs;
+			timings.describeMs = capture.look.timings?.describeMs;
 			// A native zoom or slide can still be animating when input returns. Only observe again; never repeat the input.
 			if (state.pixelsOnly) {
 				const deadline = Date.now() + 650;
+				const rechecking = performance.now();
+				timings.rechecks = 0;
 				do {
 					await sleep(90, signal);
+					timings.rechecks++;
 					const next = await captureCurrentTarget(signal, "never", EXPLICIT_IMAGE_MAX_DIMENSION, target);
 					const settled = next.look.image?.jpegBase64 === capture.look.image?.jpegBase64;
 					capture = next;
 					if (settled) break;
 				} while (Date.now() < deadline);
+				timings.recheckMs = elapsedSince(rechecking);
 				recordScreenshotFeedback(state, look, capture, executedActions[0], execution);
 				// Forsion patch, see UPSTREAM.md. A page that is not the key window can keep its old picture after an input acted;
 				// its accessibility tree still shows the change. Do not call that "similar".
@@ -2963,6 +2999,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			for (const action of executedActions) {
 				state.currentNote = noteAfterAct(state.currentNote ?? noteBefore, action.ref, capture.outline, { window: noteWindowForTarget(capture.target, capture.look), rootDelta: execution.rootDelta });
 			}
+			timings.totalMs = elapsedSince(started);
 			const failure = execution.steps?.find((step) => step.error)?.error;
 			const summary = failure
 				? `Stopped UI action sequence${execution.stoppedAt !== undefined ? ` at action ${execution.stoppedAt + 1}` : ""}: ${failure.code}: ${failure.message}. Earlier actions may have completed.`

@@ -7,17 +7,18 @@
  * Forsion 反馈 55b984eb(微信,25 轮 9 分钟没做成)栽的正是这四处:
  *
  *   ① 坐标空间:结果里那行 [image] 报的尺寸 = 越界校验用的尺寸;照这张图的像素点色块,页码真的变了
- *   ② expect 没满足要进正文:文字条件在这种窗口上永远等不到,[expect] 那行要说出来并劝模型别再用
- *   ③ 按坐标的点击 / scroll 投给后台(pid + 窗口号,helper 协议 17),替身被别的 App 的窗口盖着也落得下、
+ *   ② 等不到的 expect 先拒绝:文字条件在这种窗口上永远等不到,带着它的动作什么都不投递,报错让模型去掉 expect 再发
+ *   ③ 按坐标的点击 / scroll / drag 投给后台(pid + 窗口号,helper 协议 17),替身被别的 App 的窗口盖着也落得下、
  *      不抢前台、不动真鼠标;对一个窗口的第一次滚动也得到(装着 Mos 这类平滑滚动工具时第一个滚轮事件会被吞,
- *      桥接层先垫一个零位移的)、列表真的滚了;drag 仍是真实输入、真的拖到了。方向不写死 —— 滚轮事件要过
+ *      桥接层先垫一个零位移的)、列表真的滚了;drag 也在盖窗下真的拖到了。方向不写死 —— 滚轮事件要过
  *      系统设置和鼠标工具(Mos 会反向并放大),结果里那行 [scroll] 说的就是这个
- *   ④ 窗口不在当前桌面:act_ui 的报错与 find_roots 的空结果都指向 ensure_app;ensure_app 后台打开不管用时
- *      改为激活,并如实说它到了前台;窗口本来就在时不抢前台
+ *   ④ 窗口不在当前桌面:act_ui 的报错与 find_roots 的空结果都指向 ensure_app;ensure_app 只在后台找窗口,
+ *      不激活、不抢前台、不把窗口叫回来。收起的窗口窗口服务器仍会列出(约半秒后,z 9999、不带 onscreen),
+ *      所以回执是「没有可看的窗口」或「在后台看到了,没抢前台」;窗口本来就在时也不抢前台
  *
  * 跑法:node scripts/vision-only.check.mjs
  * 需要:macOS、helper 已装并授权、swiftc。会打开一个叫「CU Fixture」的小窗口、用一个「Probe cover」窗口盖住它
- * 几秒(点击 / 滚轮都在后台落下),拖拽那一下会把替身拿到前台;跑完关掉、把原来的前台 App 切回来。期间别碰键盘鼠标。
+ * 几秒(点击 / 滚轮 / 拖拽都在后台落下);跑完关掉、把原来的前台 App 切回来。期间别碰键盘鼠标。
  * 拿签名包在私有 socket 上测:带 PI_COMPUTER_USE_HELPER_APP_PATH + PI_CU_SOCKET_PATH(配方见 UPSTREAM.md)。
  */
 import assert from 'node:assert/strict'
@@ -141,6 +142,15 @@ const toFront = (bundleId) => execFileP('open', ['-b', bundleId]).catch(() => {}
 const waitForStateNow = (file) => JSON.parse(fs.readFileSync(file, 'utf8'))
 let cover
 
+/** 窗口收起后调 ensure_app:不论它当时看不看得见那个离屏窗口,都不得激活 App、不得说窗口在屏幕上。 */
+async function ensureStaysPassive(pid, ctx, what) {
+  const said = await cu.runEnsureApp({ app: APP }, tcx, ctx)
+  assert.match(said, /no observable window|did not take the foreground/, `${what}:回执应是没有可看的窗口,或在后台看到、没抢前台,实得:${said}`)
+  assert.doesNotMatch(line(said, '- @r'), /onscreen/, `${what}:收起的窗口不该报成在屏幕上,实得:${said}`)
+  assert.ok(!state().visible, `${what}:窗口不该回来`)
+  assert.notEqual((await frontmost()).pid, pid, `${what}:前台不该变成它`)
+}
+
 const backgroundOnly = process.argv.includes('--background-only')
 await buildFixture()
 await ensureDaemon(ask)
@@ -154,10 +164,7 @@ if (backgroundOnly) {
     assert.notEqual((await frontmost()).pid, boot.pid)
     process.kill(boot.pid, 'SIGUSR1')
     await until('fixture hidden', s => !s.visible)
-    const result = await cu.runEnsureApp({ app: APP }, tcx, pctx)
-    assert.match(result, /no observable window/)
-    assert.ok(!state().visible)
-    assert.notEqual((await frontmost()).pid, boot.pid)
+    await ensureStaysPassive(boot.pid, pctx, 'hidden fixture')
     console.log('PASS hidden native fixture stayed hidden without a foreground request')
   } finally { await killFixture() }
 } else try {
@@ -206,7 +213,9 @@ if (backgroundOnly) {
   const mouseAt = async (p) => { const m = await ask({ cmd: 'getMousePosition' }); const g = global(p); return Math.abs(m.x - g.x) < 2 && Math.abs(m.y - g.y) < 2 }
   const stillCovered = async (what) => {
     assert.ok(!waitForStateNow(coverState).events.some((e) => e.kind === 'appActivated' && Number(e.detail) === boot.pid), `${what}:替身被激活了(抢了前台)`)
-    assert.equal(waitForStateNow(coverState).events.filter((e) => /mouse|scroll|cursor/i.test(e.kind)).length, 0, `${what}:事件落到了盖窗上,或真鼠标动了`)
+    // 种类和位置要打出来:只有 mouse 移动 / 光标事件是真鼠标动了,有 scroll / 按下就是投错了窗口。
+    const strays = waitForStateNow(coverState).events.filter((e) => /mouse|scroll|cursor/i.test(e.kind))
+    assert.equal(strays.length, 0, `${what}:盖窗收到了 ${strays.length} 个鼠标类事件:${strays.map((e) => `${e.kind} ${e.detail} @${e.t}`).join('; ')}`)
   }
 
   // ── ③a 对这个窗口的第一次滚动 ──(放在任何点击 / 滚动之前)
@@ -229,24 +238,25 @@ if (backgroundOnly) {
   details = (await act(details, [{ action: 'click', ...rail(2) }])).details
   await until('① 点第 3 个色块后页码变成 3', (s) => s.page === 2)
   assert.equal(firstStep(details)?.delivery, 'pid', `③ 按坐标的左键点击应投给后台(pid),实得 ${firstStep(details)?.delivery}`)
-  assert.equal(firstStep(details)?.outcome, 'worked', `③ 画面变了,helper 应判 worked,实得 ${firstStep(details)?.outcome}`)
+  // 重绘只说明画面动了,不证明点中了目标控件:像素对比得出的 worked 交给模型时一律是 unknown。
+  assert.equal(firstStep(details)?.outcome, 'unknown', `③ 只有像素变化时应报 unknown,实得 ${firstStep(details)?.outcome}`)
+  assert.equal(firstStep(details)?.performed?.verification, 'pixels', '③ helper 应在投递前后比过像素(截图太慢时会跳过这一步)')
   assert.ok(!(await mouseAt(rail(2))), '③ 后台点击不该把真鼠标挪到点击位置')
   await stillCovered('③ 点击')
   console.log(`  ① 截图 ${W}x${H}(点名要图时 ${big.details.capture.width}x${big.details.capture.height};窗口 ${boot.window.w}x${boot.window.h} 点),按截图像素点第 3 个色块 → 第 3 页`)
 
-  // ── ② expect 没满足要进正文 ──
-  const t0 = Date.now()
-  const checked = await act(details, [{ action: 'click', ...rail(1) }], { text: 'Page 2', timeoutMs: 700 })
-  details = checked.details
-  await until('② 点击本身照样送达', (s) => s.page === 1)
-  assert.equal(details.execution?.verification?.status, 'failed', '② 画出来的字不在无障碍树里,expect 应判未满足')
-  assert.ok(!text(checked).includes('NOT satisfied'), '② vendor 的正文里本来没有这句(有了就该删适配层那行,别说两遍)')
-  const unmet = line(checked.said, '[expect]')
-  assert.match(unmet, /\[expect\] NOT satisfied: text "Page 2"/, `② [expect] 行应说明哪个条件没满足,实得:${checked.said}`)
-  assert.match(unmet, /prefer leaving expect out/, '② 这种窗口上应劝模型别再用 expect')
-  console.log(`  ② expect 等了 ${Date.now() - t0}ms 没等到,正文补上:${unmet.trim().slice(0, 88)}…`)
+  // ── ② 注定等不到的 expect 先拒绝,不投递 ──
+  // 画出来的字不在无障碍树里,expect.text 不可能满足:照发再报失败会让模型以为没点中而重点一次。
+  const refusedExpect = (await failure(act(details, [{ action: 'click', ...rail(1) }], { text: 'Page 2', timeoutMs: 700 }))).message
+  assert.match(refusedExpect, /Nothing was sent/, `② 应说明没有发出输入,实得:${refusedExpect}`)
+  assert.match(refusedExpect, /Leave expect out/, `② 应说明去掉 expect 再来,实得:${refusedExpect}`)
+  await sleep(500)
+  assert.equal(state().page, 2, '② 被拒的那一次不得有点击落下')
+  details = (await act(details, [{ action: 'click', ...rail(1) }])).details
+  await until('② 去掉 expect 后同一张截图上的点击照样送达', (s) => s.page === 1)
+  console.log('  ② 画出来的窗口上 expect.text 先被拒绝、没有点击落下;去掉 expect 后点击送达')
 
-  // ── ③b 按坐标的 scroll / drag 真的生效 ──(点色块已把列表归到顶端;scroll 在盖窗下面,drag 走前台)
+  // ── ③b 按坐标的 scroll / drag 真的生效 ──(点色块已把列表归到顶端;两样都在盖窗下面)
   details = (await observe()).details
   // 正值 = 往下,量大致对得上。真实滚轮输入要过鼠标工具:Mos 的反向和放大由 src/wheel.ts 抵掉(这台机器上不抵的话
   // +300 一动不动、-300 滚 867)。别的改滚轮的工具它不认识,这里会红 —— 那是真的发现,不是检查坏了。
@@ -274,7 +284,8 @@ if (backgroundOnly) {
   const dragsBefore = state().drags
   details = (await act(details, [{ action: 'drag', path: [list, { x: list.x, y: list.y + 80 }] }])).details
   await until('③b drag 真的拖到了', (s) => s.drags > dragsBefore)
-  assert.equal(firstStep(details)?.delivery, 'hid', '③b drag 应是真实输入(hid)')
+  assert.equal(firstStep(details)?.delivery, 'pid', '③b drag 应投给后台窗口(pid)')
+  await stillCovered('③b 拖拽')
   await quitFixture(cover.pid)
   cover = undefined
   console.log(`  ③b 后台滚轮(盖窗下):对着 ${W} 宽的截图 scrollY +300 → 往下 ${down} 点(应约 ${Math.round(want(300, W))}),-150 → ${up};对着 ${wide.details.capture.width} 宽的大图 +600 → ${far} 点(应约 ${Math.round(want(600, wide.details.capture.width))});drag 收到 ${state().drags - dragsBefore} 次拖动事件`)
@@ -293,20 +304,14 @@ if (backgroundOnly) {
   const stranger = new Error(gone)
   cu.explainGone(stranger, { stateId: 'never-seen' })
   assert.ok(stranger.message.includes('ensure_app') && !stranger.message.includes(BUNDLE_ID), '④ 不认识的 state 只说工具名,不猜是哪个 App')
-  const empty = shown(await cu.executeFind('', { pid: boot.pid }, undefined, undefined, pctx))
+  // 收起的窗口过半秒又会被列出来,拿它验空结果要看时机;换成本进程,它从来没有窗口。
+  const empty = shown(await cu.executeFind('', { pid: process.pid }, undefined, undefined, pctx))
   assert.match(line(empty.said, '[hint]'), /ensure_app/, `④ find_roots 按 pid 找不到时也要指向 ensure_app,实得:${empty.said}`)
   assert.equal(state().page, 1, '④ 报错的那一次不得有点击落下')
-  // 禁止前台输入的调用不能激活隐藏窗口。
-  const refused = await cu.runEnsureApp({ app: APP }, tcx, { ...pctx, foregroundAllowed: false })
-  assert.match(refused, /no observable window/, `④ 禁止前台输入时 ensure_app 不该激活,实得:${refused}`)
-  assert.ok(!state().visible && (await frontmost()).pid !== boot.pid, '④ 禁止前台输入时窗口不该回来、前台不该变')
   // 按路径给(临时目录里的 App 没在 LaunchServices 登记,open -b 找不到它);ensure_app 按名字那一段认出它已经在跑。
-  const withoutGrant = await cu.runEnsureApp({ app: APP }, tcx, pctx)
-  assert.match(withoutGrant, /no observable window/)
-  assert.ok(!state().visible && (await frontmost()).pid !== boot.pid, 'No activation without a task grant during background discovery')
-  const back = await cu.runEnsureApp({ app: APP }, tcx, { ...pctx, foregroundAllowed: true })
-  assert.match(back, /no observable window/)
-  assert.ok(!state().visible && (await frontmost()).pid !== boot.pid, 'Window discovery also stays passive at full access')
+  await ensureStaysPassive(boot.pid, { ...pctx, foregroundAllowed: false }, '④ 禁止前台输入')
+  await ensureStaysPassive(boot.pid, pctx, '④ 没有前台授权')
+  await ensureStaysPassive(boot.pid, { ...pctx, foregroundAllowed: true }, '④ 允许前台输入')
   await execFileP('open', ['-a', APP]) // Test setup: the user explicitly shows this fixture again.
   await until('fixture shown again', s => s.visible)
   // 窗口本来就在、App 又不会自己往前跳:ensure_app 不抢前台,也不说自己抢了
@@ -317,7 +322,7 @@ if (backgroundOnly) {
     assert.match(quiet, /did not take the foreground/, `④ 窗口在场时应留在后台,实得:${quiet}`)
     assert.equal((await frontmost()).pid, before.pid, '④ 说没抢前台,前台就得还是原来那个 App')
   }
-  console.log('✅ 只能看图的 App:坐标按截图像素、expect 没满足进正文、被盖住时按坐标点击 / 滚动在后台落下、拖拽真的生效、窗口离开当前桌面时有出路')
+  console.log('✅ 只能看图的 App:坐标按截图像素、等不到的 expect 先拒绝、被盖住时按坐标点击 / 滚动 / 拖拽在后台落下、窗口离开当前桌面时有出路')
 } finally {
   if (cover) await quitFixture(cover.pid)
   await killFixture()
