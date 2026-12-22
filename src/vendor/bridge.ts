@@ -1307,7 +1307,7 @@ function guardNativeDraft(requests: PlatformActRequest[], send: () => Promise<He
 	if (!target || !look || requests.some(r => r.pid !== target.pid)) return send();
 	const draft = currentPlatformBackend.name === "macos" && target.bundleId !== "com.google.Chrome" &&
 		exactObservedWindow(look, target) && requests.every(r => r.expectedWindowId === target.windowId);
-	return guardNativeRecovery(target, requests, draft ? () => guardDraftSubmission(target, look, requests, send) : send);
+	return guardNativeRecovery(target, requests, draft ? () => guardDraftSubmission(target, look, requests, send) : send, look);
 }
 
 function sendNativeAction(request: PlatformActRequest, options: { signal?: AbortSignal; timeoutMs?: number }): Promise<HelperActResult> {
@@ -1479,11 +1479,15 @@ async function helperAct(
 		if (headless || !await targetHoldsFocus(target, signal)) throw new Error("No input sent. The recovered window lost focus. Stop and report the blocked step.");
 		const sent = checked(await sendNativeAction({ ...helperActRequest(target, action, "foreground"), recoveredWindow: target.windowId }, { signal, timeoutMs }));
 		const trace = executionTraceFromAct(sent, "foreground");
+		// The helper refused before any input. The recovered window stays usable after a new observation.
+		const unsent = trace.error?.code === "user_active" && sent.performed?.inputDispatch === "none";
+		if (unsent) receipt.phase = "foreground";
 		if (!trace.error) { receipt.phase = "sent"; receipt.point = point; receipt.picture = look.image?.grid; }
 		trace.backgroundFirst = true;
 		trace.escalatedToForeground = true;
 		trace.escalationReason = "verified_window_recovery";
 		if (trace.outcome === "worked") forgetClick(target);
+		else if (unsent) trace.recoveryHint = "No input was sent because the user was using this Mac. Observe the window again after the user stops, then continue.";
 		else trace.recoveryHint = "Inspect the returned screenshot. If the requested result is still missing, stop and report the blocked step.";
 		return trace;
 	}

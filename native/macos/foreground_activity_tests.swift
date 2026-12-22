@@ -24,6 +24,11 @@ import Foundation
         }), "ordinary key held without repeat blocks input beyond the quiet interval")
         check(!ForegroundInputGap.anyKeyHeld { _ in false }, "released keyboard is clear")
         check(!ForegroundInputGap.available(delivery: "hid", elapsed: { $0 == .leftMouseDragged ? 0.01 : 1 }, held: { false }), "physical drag blocks input")
+        check(ForegroundInputGap.waitUntilAvailable(delivery: "pid", timeout: 0, elapsed: { _ in fatalError() }, held: { fatalError() }), "background wait does not sample the user")
+        check(ForegroundInputGap.waitUntilAvailable(delivery: "hid", timeout: 0, elapsed: { _ in 1 }, held: { false }), "quiet desktop passes bounded wait")
+        check(!ForegroundInputGap.waitUntilAvailable(delivery: "hid", timeout: 0, elapsed: { _ in .nan }, held: { false }), "active desktop still refuses after bounded wait")
+        var samples = 0
+        check(ForegroundInputGap.waitUntilAvailable(delivery: "hid", timeout: 0.2, elapsed: { _ in samples += 1; return samples > 1 ? 1 : 0.1 }, held: { false }), "recent input gets a short quiet handoff")
         enum Stop: Error { case takeover }
         for stop in 0...4 {
             var checks = 0, events: [String] = []

@@ -32,6 +32,8 @@ export function recoveryExhausted(message: string): Error {
   return Object.assign(new Error(message), { code: 'computer_use_recovery_exhausted' });
 }
 
+/** An input that may have submitted. `controls` is absent when any of them has no stable identity. */
+type Submission = { lookId: string; controls?: string[] };
 // Retain no text or screenshots. A changed frame, new coordinates or a new
 // approval in the same run cannot establish delivery to the recipient.
 type InputStop = {
@@ -39,14 +41,19 @@ type InputStop = {
   refusedLook?: string;
   focusMiss?: string;
   blocked?: boolean;
-  submission?: boolean;
+  submission?: Submission;
   edit?: string;
   partial?: boolean;
+  /** Steps refused before dispatch because the user was active. They never count as failed targets. */
+  pausedLook?: string;
+  pauses?: number;
 };
 const inputStops = new Map<string, InputStop>();
 const editKey = randomBytes(32);
 const editTag = (text: string) => createHmac('sha256', editKey).update(text).digest('hex');
 const blocked = 'No further input sent. The target was unavailable twice. Stop and ask the user to check the original window and restore focus.';
+const maxPauses = 5;
+const userBusy = 'No input sent. The user kept using this Mac, so foreground input was paused every time. Stop and ask the user to say when the Mac is free.';
 const uncertain = 'No repeat input was sent. The previous input may have reached the application. Check the original window or recipient for confirmation. If still unclear, report the last confirmed step and ask the user to take over.';
 
 function inputStop(id: string) {
@@ -80,19 +87,39 @@ const enters = (r: PlatformActRequest) => r.action === 'keypress' && r.params.ke
 const maySubmit = (r: PlatformActRequest) => r.action === 'press' || r.action === 'click' || enters(r);
 const submitSequence = (r: PlatformActRequest) => r.action === 'keypress' && r.params.keys.length > 1 && enters(r);
 
+const controlOf = (look: LookResponse | undefined, input: PlatformActRequest) =>
+  (input.action === 'press' || input.action === 'click') && look?.lookId === input.lookId
+    ? resolveDraftTarget(look, input.target, true).controlId : undefined;
+
+/** After a possible submission, a moved or repainted button looks like a new one, so only a stable control
+ *  identity proves a different target. Typed keys, including a space, can press the still focused button. */
+function mayRepeat(sent: Submission, input: PlatformActRequest, look?: LookResponse): boolean {
+  if (input.action === 'setText') return /[\r\n]/.test(input.params.text);
+  const control = controlOf(look, input);
+  return !control || !sent.controls || sent.controls.includes(control);
+}
+
+function addSubmission(prior: Submission | undefined, inputs: PlatformActRequest[], look?: LookResponse): Submission {
+  const controls = [...(prior ? prior.controls ?? [undefined] : []), ...inputs.map(r => controlOf(look, r))];
+  return { lookId: inputs[0].lookId, controls: controls.every(c => c !== undefined) ? controls as string[] : undefined };
+}
+
 /** Called under the native window lock. Observations and hover never clear a failure. */
 export async function guardNativeRecovery(window: WindowIdentity, requests: PlatformActRequest[],
-  dispatch: () => Promise<HelperActResult>): Promise<HelperActResult> {
+  dispatch: () => Promise<HelperActResult>, look?: LookResponse): Promise<HelperActResult> {
   const id = receiptKey(window);
   if (!id) return dispatch();
   const stop = inputStop(id);
   const mutating = requests.filter(r => r.action !== 'moveMouse' && r.action !== 'scroll');
   if (!mutating.length) return dispatch();
   if (stop?.blocked) throw recoveryExhausted(blocked);
-  if (stop?.submission || (stop?.partial && mutating.some(maySubmit)) || (stop?.edit && mutating.some(r => 'text' in r.params && editTag(r.params.text) === stop.edit))) {
+  const sent = stop?.submission;
+  if ((sent && mutating.some(r => mayRepeat(sent, r, look))) || (stop?.partial && mutating.some(maySubmit)) || (stop?.edit && mutating.some(r => 'text' in r.params && editTag(r.params.text) === stop.edit))) {
     throw recoveryExhausted(uncertain);
   }
   const request = mutating[0];
+  if (sent?.lookId === request.lookId) throw new Error('No input sent. The previous input may have reached the application. Observe this window again before a different action.');
+  if (stop?.pausedLook === request.lookId) throw new Error('No input sent. The user was using this Mac. Observe this window again before continuing.');
   if (stop?.refusedLook === request.lookId || (stop?.focusMiss === request.lookId && 'focus' in request.target)) throw new Error('No input sent. Observe this window again before relocating the target once.');
   const refuse = (code: string, thrown = false) => {
     const exhausted = !!(stop?.refusedLook || stop?.focusMiss);
@@ -100,13 +127,23 @@ export async function guardNativeRecovery(window: WindowIdentity, requests: Plat
     if (thrown || exhausted) finishNativeStep({ outcome: 'didnt', performed: { inputDispatch: 'none' }, error: { code } });
     if (exhausted) throw recoveryExhausted(blocked);
   };
+  const pause = (code: string) => {
+    const pauses = (stop?.pauses ?? 0) + 1;
+    const exhausted = pauses >= maxPauses;
+    // Nothing was sent, so the window stays usable once the user is done. Only this attempt stops.
+    retainStop(id, { ...inputStop(id), pausedLook: request.lookId, pauses: exhausted ? 0 : pauses });
+    if (!exhausted) return;
+    finishNativeStep({ outcome: 'didnt', performed: { inputDispatch: 'none' }, error: { code } });
+    throw recoveryExhausted(userBusy);
+  };
   const rememberUncertain = (inputs: PlatformActRequest[], code?: string) => {
     const edit = inputs.find(r => r.action === 'typeText' || r.action === 'setText');
-    if (edit && 'text' in edit.params && edit.params.text) retainStop(id, { ...stop, edit: editTag(edit.params.text), partial: code === 'partial_text_input' });
+    if (edit && 'text' in edit.params && edit.params.text) retainStop(id, { ...inputStop(id), edit: editTag(edit.params.text), partial: code === 'partial_text_input' });
     // A sequence can submit and then leave the field before the failing key.
     // Only a single submission can rely on the draft's per-field receipt.
     if (inputs.some(submitSequence) || (!hasLiveDraft(window) && inputs.some(maySubmit))) {
-      retainStop(id, { submission: true });
+      const current = inputStop(id);
+      retainStop(id, { ...current, submission: addSubmission(current?.submission, inputs.filter(maySubmit), look) });
     }
   };
   let result: HelperActResult;
@@ -130,8 +167,13 @@ export async function guardNativeRecovery(window: WindowIdentity, requests: Plat
     const code = step?.error?.code;
     // Windows reports an already posted foreground click as unknown + hid, without inputDispatch.
     const unverifiedHid = step?.outcome === 'unknown' && step.performed?.delivery === 'hid' && maySubmit(input);
+    if (stop?.pausedLook && step?.performed && step.performed.inputDispatch !== 'none') {
+      delete stop.pauses;
+      delete stop.pausedLook;
+    }
     if (step?.performed?.inputDispatch === 'none') {
-      if (requests.length === 1 && code) refuse(code);
+      if (code === 'user_active') pause(code);
+      else if (requests.length === 1 && code) refuse(code);
     } else if (!step || step.performed?.inputDispatch === 'unknown' || unverifiedHid ||
       (code && submitSequence(input)) || code === 'press_delivery_uncertain' || code === 'partial_text_input' ||
       (!step.performed && !code)) {
@@ -139,8 +181,11 @@ export async function guardNativeRecovery(window: WindowIdentity, requests: Plat
     } else if (requests.length === 1 && stop && !step.error && step.performed?.delivery &&
       ['pid','ax','hid'].includes(step.performed.delivery)) {
       const confirmed = step.outcome === 'worked' && step.performed.verification !== 'pixels' && !!step.performed.grounding;
-      if (confirmed && (!stop.edit || 'text' in input.params)) inputStops.delete(id);
-      else if (stop.focusMiss && (step.performed.grounding || step.performed.verification)) retainStop(id, { ...stop, focusMiss: undefined });
+      // A different action that worked says nothing about the earlier possible submission.
+      if (confirmed && (!stop.edit || 'text' in input.params)) {
+        if (sent) retainStop(id, { submission: sent });
+        else inputStops.delete(id);
+      } else if (stop.focusMiss && (step.performed.grounding || step.performed.verification)) retainStop(id, { ...stop, focusMiss: undefined });
     }
   }
   return result;

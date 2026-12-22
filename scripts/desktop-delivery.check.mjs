@@ -757,6 +757,74 @@ try {
     assert.equal(fixture.requests.length,1);
   });
 
+  const paused = () => ({outcome:'didnt',performed:{delivery:'hid',inputDispatch:'none'},error:{code:'user_active',message:'user is active'}});
+
+  await check('an unsent foreground click waits for a new observation and never exhausts the window', async () => {
+    fixture.front = {...fixture.target};
+    const {root,stateId} = await observe('test.local','pixels');
+    const fresh = async () => (await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx)).details.capture.stateId;
+    try {
+      fixture.replies = [paused()];
+      const first = await act(stateId,[click]).then(r => JSON.stringify(r), e => String(e.message));
+      assert.match(first,/user/i);
+      assert.equal(fixture.requests.length,1);
+      await assert.rejects(act(stateId,[click]), /Observe this window again|stale/i);
+      assert.equal(fixture.requests.length,1);
+      for (let i=2;i<5;i++) {
+        fixture.replies = [paused()];
+        await act(await fresh(),[click]).catch(e => assert.notEqual(e.code,'computer_use_recovery_exhausted'));
+        assert.equal(fixture.requests.length,i);
+      }
+      fixture.replies = [paused()];
+      await assert.rejects(act(await fresh(),[click]), {code:'computer_use_recovery_exhausted',message:/Mac is free/});
+      assert.equal(fixture.requests.length,5);
+      await act(await fresh(),[click]);
+      assert.equal(fixture.requests.length,6);
+    } finally { fixture.replies = []; fixture.front = {pid:99,windowId:98}; }
+  });
+
+  await check('an unsent foreground Return keeps the draft submittable', async () => {
+    fixture.front = {pid:99,windowId:98};
+    const {root,stateId} = await observe('test.local','pixels');
+    const fresh = async () => (await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx)).details.capture.stateId;
+    const enter = {action:'keypress',keys:['Return']};
+    try {
+      await act(stateId,[{...type,x:40,y:78}]);
+      fixture.front = {...fixture.target};
+      fixture.replies = [paused()];
+      await act(await fresh(),[enter]).catch(e => assert.match(e.message,/user/i));
+      await act(await fresh(),[enter]);
+      assert.deepEqual(fixture.requests.map(r => r.action),['typeText','keypress','keypress']);
+      await assert.rejects(act(await fresh(),[enter]), /No repeat input was sent/);
+    } finally { fixture.replies = []; fixture.front = {pid:99,windowId:98}; }
+  });
+
+  await check('an uncertain click only allows a control proven to be a different one', async () => {
+    fixture.front = {pid:99,windowId:98};
+    const send = {role:'AXButton',canPress:true,ref:'a1',identifier:'send',rect:{x:10,y:10,w:20,h:10}};
+    const help = {role:'AXButton',canPress:true,ref:'b1',identifier:'help',rect:{x:60,y:10,w:20,h:10}};
+    const plain = {role:'AXButton',canPress:true,ref:'c1',rect:{x:60,y:60,w:20,h:10}};
+    fixture.outline = {role:'AXWindow',children:[send,help,plain]};
+    const at = b => ({action:'click',x:b.rect.x+5,y:b.rect.y+5});
+    try {
+      const {root,stateId} = await observe('test.local','fused');
+      const fresh = async () => (await executeObserve('',{root,mode:'fused'},undefined,undefined,pctx)).details.capture.stateId;
+      const stopped = {code:'computer_use_recovery_exhausted'};
+      fixture.replies = [Object.assign(new Error('no acknowledgement'),{code:'transport_lost'})];
+      await assert.rejects(act(stateId,[at(send)]), /no acknowledgement/);
+      await assert.rejects(act(await fresh(),[at(send)]), stopped);
+      await assert.rejects(act(await fresh(),[at(plain)]), stopped);
+      await assert.rejects(act(await fresh(),[{action:'keypress',keys:['Space']}]), stopped);
+      assert.equal(fixture.requests.length,1);
+      fixture.replies = [{outcome:'worked',performed:{delivery:'pid',grounding:'coordinates'}}];
+      await act(await fresh(),[at(help)]);
+      assert.equal(fixture.requests.length,2);
+      Object.assign(send,{ref:'a2',rect:{x:10,y:60,w:20,h:10}});
+      await assert.rejects(act(await fresh(),[at(send)]), stopped);
+      assert.equal(fixture.requests.length,2);
+    } finally { delete fixture.outline; fixture.replies = []; }
+  });
+
   await check('only a proven pre-key refusal releases the foreground Return reservation', async () => {
     fixture.front = {pid:99,windowId:98};
     const {root,stateId} = await observe('test.local','pixels');

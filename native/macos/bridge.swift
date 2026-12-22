@@ -10,6 +10,14 @@ import ScreenCaptureKit
 struct BridgeFailure: Error {
 	let message: String
 	let code: String
+	/// "none" when the refusal happened before any click, key, or scroll left the helper.
+	var inputDispatch: String? = nil
+
+	/// The refusal as a normal step, so the caller can tell "not sent" from "maybe sent".
+	var unsentStep: [String: Any]? {
+		guard inputDispatch == "none" else { return nil }
+		return ["outcome": "didnt", "performed": ["delivery": "hid", "inputDispatch": "none"], "error": ["code": code, "message": message]]
+	}
 }
 
 final class AXRefStore {
@@ -1051,7 +1059,13 @@ final class Bridge {
 			return try look(request, captureTextFocus: wireProtocol.literalWindowKeys, captureSelection: wireProtocol == .committedWindowText)
 		case "act":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
-			return try measured { try act(request, client: client, wireProtocol: wireProtocol) }
+			return try measured {
+				do { return try act(request, client: client, wireProtocol: wireProtocol) }
+				catch let failure as BridgeFailure {
+					guard let step = failure.unsentStep else { throw failure }
+					return step
+				}
+			}
 		case "actBatch":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
 			return try measured { try actBatch(request, client: client, wireProtocol: wireProtocol) }
@@ -2636,7 +2650,7 @@ final class Bridge {
 	}
 
 	/// arrivalBudget:这一批为等光标还能花的时间(actBatch 传同一个进来;单条 act 自己开一个,见 ArrivalBudget)。
-	private func act(_ request: [String: Any], client: Int32? = nil, arrivalBudget: ArrivalBudgetBox = ArrivalBudgetBox(), wireProtocol: MacosWireProtocol) throws -> [String: Any] {
+	private func act(_ request: [String: Any], client: Int32? = nil, arrivalBudget: ArrivalBudgetBox = ArrivalBudgetBox(), wireProtocol: MacosWireProtocol, mayWait: Bool = true) throws -> [String: Any] {
 		let lookId = try stringArg(request, "lookId")
 		guard let record = lookRecord(for: lookId) else {
 			throw BridgeFailure(message: "Look id '\(lookId)' is no longer available", code: "stale_look")
@@ -2672,11 +2686,23 @@ final class Bridge {
 		let delivery = !onDesktop || policy == "background" ? "pid" : ((params["delivery"] as? String) == "pid" ? "pid" : "hid")
 		// pid 投递的坐标点击 / 滚轮投完看画面:变了多少像素(-1 = 截不到图),nil = 没走这条路。
 		var pixelsChanged: Int?
+		var canWaitForUser = mayWait && ["press", "click", "moveMouse", "scroll"].contains(action)
+		/// Pointer actions wait out a short burst of user input. A click then needs an unchanged picture,
+		/// checked before activation because activation repaints the title bar.
+		func requireFirstInputGap() throws {
+			if canWaitForUser && !ForegroundInputGap.available(delivery: delivery) {
+				canWaitForUser = false
+				if ForegroundInputGap.waitUntilAvailable(delivery: delivery), action == "press" || action == "click" {
+					try requireSamePicture(record)
+				}
+			}
+			try requireInputGap(delivery, beforeKey: action == "keypress", beforeInput: true)
+		}
 		func acquirePhysicalInputIfNeeded() throws {
 			if delivery == "hid" && !holdsPhysicalInput {
 				physicalInputLock.lock(); ForegroundActivity.shared.enter(targetPid: pid, runId: overlay.runId)
 				holdsPhysicalInput = true
-				try requireInputGap(delivery, beforeKey: action == "keypress")
+				try requireFirstInputGap()
 			}
 		}
 		defer { if holdsPhysicalInput { ForegroundActivity.shared.leave(); physicalInputLock.unlock() } }
@@ -2935,7 +2961,7 @@ final class Bridge {
 		let recoveredWindow = optionalIntArg(request, "recoveredWindow")
 		func focusTargetForPhysicalInput() throws {
 			guard delivery == "hid", recoveredWindow == nil else { return }
-			try requireInputGap(delivery)
+			try requireFirstInputGap()
 			guard appWindowIds(pid: pid).contains(inputWindowId) else { throw BridgeFailure(message: "The window left the current Space before input.", code: "foreground_required") }
 			if let app = NSRunningApplication(processIdentifier: pid), !app.isActive {
 				ForegroundActivity.shared.physicalInput()
@@ -3411,7 +3437,7 @@ final class Bridge {
 				if let value = request[key] { deferred[key] = value }
 			}
 			do {
-				let step = try act(deferred, client: client, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol)
+				let step = try act(deferred, client: client, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol, mayWait: index == 0)
 				steps.append(step)
 				if (step["outcome"] as? String) == "didnt" { stoppedAt = index; break }
 				if index + 1 < actions.count, step["outcome"] as? String == "unknown",
@@ -3420,7 +3446,7 @@ final class Bridge {
 					break
 				}
 			} catch let failure as BridgeFailure {
-				steps.append(["outcome": "didnt", "error": ["code": failure.code, "message": failure.message]])
+				steps.append(failure.unsentStep ?? ["outcome": "didnt", "error": ["code": failure.code, "message": failure.message]])
 				stoppedAt = index
 				break
 			}
@@ -4996,10 +5022,24 @@ final class Bridge {
 		}
 	}
 
-	private func requireInputGap(_ delivery: String, beforeKey: Bool = false) throws {
+	private func requireSamePicture(_ record: LookRecord) throws {
+		guard let before = record.grid else { return }
+		if let shot = try? captureWindow(windowId: record.windowId), shot.ownerPID == record.pid, shot.frame == record.windowFrame {
+			let image = downscaledImage(shot.image, maxDimension: record.maxDimension) ?? shot.image
+			if image.width == record.imageWidth, image.height == record.imageHeight,
+				let after = pictureGrid(image), before.resembles(after) { return }
+		}
+		throw BridgeFailure(message: "No input sent for this step. The window changed while the user was using this Mac. Observe it again, then continue.", code: "user_active", inputDispatch: "none")
+	}
+
+	/// `beforeInput` marks checks that run before the step's first click, key, or scroll.
+	private func requireInputGap(_ delivery: String, beforeKey: Bool = false, beforeInput: Bool = false) throws {
 		guard ForegroundInputGap.available(delivery: delivery) else {
 			if beforeKey {
 				throw BridgeFailure(message: "No key sent. User activity paused foreground input. Observe again after the user stops.", code: "user_active_before_key")
+			}
+			if beforeInput {
+				throw BridgeFailure(message: "No input sent for this step. The user is using this Mac. Observe the window again after the user stops, then continue.", code: "user_active", inputDispatch: "none")
 			}
 			throw BridgeFailure(message: "Foreground input paused for user activity. Earlier steps may have taken effect. Observe the target before continuing. Do not repeat a submission.", code: "user_active")
 		}
@@ -5033,7 +5073,7 @@ final class Bridge {
 		guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
 			throw BridgeFailure(message: "Failed to create mouse move event", code: "input_failed")
 		}
-		try requireInputGap(delivery)
+		try requireInputGap(delivery, beforeInput: true)
 		postEvent(move, pid: pid, delivery: delivery, window: window)
 	}
 
@@ -5111,7 +5151,7 @@ final class Bridge {
 			down.setIntegerValueField(.mouseEventClickState, value: Int64(index))
 			up.setIntegerValueField(.mouseEventClickState, value: Int64(index))
 			try beforeDown?()
-			try requireInputGap(delivery)
+			try requireInputGap(delivery, beforeInput: index == 1)
 			postEvent(down, pid: pid, delivery: delivery, window: window)
 			usleep(moveBeforeDown ? 12_000 : 30_000)
 			postEvent(up, pid: pid, delivery: delivery, window: window)
@@ -5172,7 +5212,7 @@ final class Bridge {
 			throw BridgeFailure(message: "Failed to create scroll event", code: "input_failed")
 		}
 		event.location = point
-		try requireInputGap(delivery)
+		try requireInputGap(delivery, beforeInput: true)
 		postEvent(event, pid: pid, delivery: delivery, window: window)
 	}
 
