@@ -9,40 +9,27 @@ enum ForegroundInputGap {
     static func waitUntilAvailable(
         delivery: String,
         timeout: TimeInterval = 0.8,
-        elapsed: (CGEventType) -> Double = { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) },
-        held: () -> Bool = {
-            let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
-            return !CGEventSource.flagsState(.hidSystemState).intersection(modifiers).isEmpty
-                || anyKeyHeld { CGEventSource.keyState(.hidSystemState, key: $0) }
-                || [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
-        }
+        elapsed: (CGEventType) -> Double = secondsSinceLast,
+        held: () -> Bool = modifierOrButtonHeld,
+        keyDown: (CGKeyCode) -> Bool = keyReportedDown
     ) -> Bool {
         guard delivery == "hid" else { return true }
         let deadline = Date().addingTimeInterval(max(0, timeout))
         repeat {
-            if available(delivery: delivery, elapsed: elapsed, held: held) { return true }
+            if available(delivery: delivery, elapsed: elapsed, held: held, keyDown: keyDown) { return true }
             if Date() >= deadline { return false }
             usleep(50_000)
         } while true
     }
 
-    // A key may stay down indefinitely with autorepeat disabled. Only return a boolean.
-    static func anyKeyHeld(_ down: (CGKeyCode) -> Bool) -> Bool {
-        (CGKeyCode(0)...CGKeyCode(127)).contains(where: down)
-    }
-
     static func available(
         delivery: String,
-        elapsed: (CGEventType) -> Double = { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) },
-        held: () -> Bool = {
-            let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
-            return !CGEventSource.flagsState(.hidSystemState).intersection(modifiers).isEmpty
-                || anyKeyHeld { CGEventSource.keyState(.hidSystemState, key: $0) }
-                || [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
-        }
+        elapsed: (CGEventType) -> Double = secondsSinceLast,
+        held: () -> Bool = modifierOrButtonHeld,
+        keyDown: (CGKeyCode) -> Bool = keyReportedDown
     ) -> Bool {
         guard delivery == "hid" else { return true }
-        guard !held() else { return false }
+        guard !held(), !ordinaryKeyHeld(elapsed: elapsed, keyDown: keyDown) else { return false }
         let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
             .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
@@ -50,6 +37,33 @@ enum ForegroundInputGap {
             let idle = elapsed(type)
             return idle.isFinite && idle >= 0.35
         }
+    }
+
+    // With autorepeat disabled, a key can stay down without producing events, so the
+    // 0.35 s rule alone would miss it. The key state alone is not reliable either: it can
+    // report key code 0 (the letter A) as down while nobody is typing.
+    // Count a key as held only when the last press is newer than the last release.
+    // Not detected: A is held, then B is pressed and released, and A stays down.
+    static func ordinaryKeyHeld(elapsed: (CGEventType) -> Double, keyDown: (CGKeyCode) -> Bool) -> Bool {
+        // Read the release first. Time passes between the two reads, so a press and a release
+        // with the same timestamp give a press age that is equal or larger, never smaller.
+        let sinceRelease = elapsed(.keyUp)
+        guard elapsed(.keyDown) < sinceRelease else { return false }
+        return (CGKeyCode(0)...CGKeyCode(127)).contains(where: keyDown)
+    }
+
+    static func secondsSinceLast(_ type: CGEventType) -> Double {
+        CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type)
+    }
+
+    static func keyReportedDown(_ key: CGKeyCode) -> Bool {
+        CGEventSource.keyState(.hidSystemState, key: key)
+    }
+
+    static func modifierOrButtonHeld() -> Bool {
+        let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
+        return !CGEventSource.flagsState(.hidSystemState).intersection(modifiers).isEmpty
+            || [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
     }
 }
 

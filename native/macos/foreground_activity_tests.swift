@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 @main struct ForegroundActivityTests {
     static func main() throws {
@@ -19,10 +20,34 @@ import Foundation
         check(!ForegroundInputGap.available(delivery: "hid", elapsed: { $0 == .mouseMoved ? 0.1 : 2 }, held: { false }), "pointer movement prevents input")
         check(!ForegroundInputGap.available(delivery: "hid", elapsed: { _ in .nan }, held: { false }), "invalid clock prevents input")
         check(ForegroundInputGap.available(delivery: "hid", elapsed: { _ in 1 }, held: { false }), "quiet desktop admits input")
-        check(!ForegroundInputGap.available(delivery: "hid", elapsed: { _ in 30 }, held: {
-            ForegroundInputGap.anyKeyHeld { $0 == 0 }
-        }), "ordinary key held without repeat blocks input beyond the quiet interval")
-        check(!ForegroundInputGap.anyKeyHeld { _ in false }, "released keyboard is clear")
+        // `down` and `up` are the seconds since the last key press and the last key release.
+        func gap(down: Double, up: Double, key: CGKeyCode? = 0, held: Bool = false) -> Bool {
+            ForegroundInputGap.available(delivery: "hid", elapsed: { $0 == .keyDown ? down : $0 == .keyUp ? up : 900 },
+                                         held: { held }, keyDown: { $0 == key })
+        }
+        check(!gap(down: 30, up: 31), "ordinary key held without repeat blocks input beyond the quiet interval")
+        check(!gap(down: 30, up: 31, key: 127), "every key code counts as an ordinary key")
+        check(gap(down: 30, up: 31, key: nil), "no key reported down admits input")
+        check(gap(down: 698.27, up: 698.24), "key reported down admits input when the last release is newer than the last press")
+        check(gap(down: 698.24, up: 698.24), "key reported down with equal press and release times admits input")
+        // `pressed` and `released` are event times. The clock moves 0.1 ms on every read, as it does in production.
+        func gapAt(pressed: Double, released: Double) -> Bool {
+            var clock = 1000.0
+            return ForegroundInputGap.available(delivery: "hid", elapsed: { type in
+                clock += 0.0001
+                return type == .keyDown ? clock - pressed : type == .keyUp ? clock - released : 900
+            }, held: { false }, keyDown: { $0 == 0 })
+        }
+        check(gapAt(pressed: 990, released: 990), "press and release with the same timestamp admit input while the clock moves between reads")
+        check(!gapAt(pressed: 990.001, released: 990), "key pressed 1 ms after another key was released counts as held")
+        check(!gap(down: 0.2, up: 0.1), "typing still blocks input while a key is wrongly reported down")
+        check(!gap(down: 698.27, up: 698.24, held: true), "held modifier or button blocks input while a key is wrongly reported down")
+        for bad in [Double.nan, .infinity, -.infinity] {
+            check(!gap(down: bad, up: 30) && !gap(down: 30, up: bad), "keyboard clock reading \(bad) prevents input")
+        }
+        check(gap(down: 5, up: 1), "known limit: a key still held after another key is released is not detected")
+        check(ForegroundInputGap.waitUntilAvailable(delivery: "hid", timeout: 0, elapsed: { _ in 30 }, held: { false }, keyDown: { $0 == 0 }), "bounded wait admits input when a key is wrongly reported down")
+        check(!ForegroundInputGap.waitUntilAvailable(delivery: "hid", timeout: 0, elapsed: { $0 == .keyUp ? 31 : 30 }, held: { false }, keyDown: { $0 == 0 }), "bounded wait refuses a held key")
         check(!ForegroundInputGap.available(delivery: "hid", elapsed: { $0 == .leftMouseDragged ? 0.01 : 1 }, held: { false }), "physical drag blocks input")
         check(ForegroundInputGap.waitUntilAvailable(delivery: "pid", timeout: 0, elapsed: { _ in fatalError() }, held: { fatalError() }), "background wait does not sample the user")
         check(ForegroundInputGap.waitUntilAvailable(delivery: "hid", timeout: 0, elapsed: { _ in 1 }, held: { false }), "quiet desktop passes bounded wait")
