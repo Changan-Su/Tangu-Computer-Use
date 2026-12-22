@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * 坐标点击各段耗时的仪器:走真 helper、真 bridge.ts,点 Melody 替身(无障碍树是空的自绘窗口)。
+ * 结果分布(outcomes)和耗时一起看:提速若让「没变化」提前下结论,didnt 会变多。
  * 分两种:点左侧栏目(画面会变)、点空白处(画面不变),各取中位数。耗时取自 details.execution.timings。
  *
  * 跑法:node scripts/click-latency.probe.mjs [--rounds=6] [--json=<路径>] [--helper=<助手 .app>]
@@ -41,6 +42,9 @@ try { cu = await import(pathToFileURL(outfile).href) } finally { fs.rmSync(outfi
 const pctx = { cwd: root, hasUI: false, ui: { notify: () => {}, select: async () => undefined }, sessionManager: { getBranch: () => [] } }
 const text = (result) => result.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n')
 const median = (values) => { const sorted = values.filter(Number.isFinite).sort((a, b) => a - b); return sorted.length ? sorted[Math.floor(sorted.length / 2)] : undefined }
+// 助手没报这一段(0.7.11 及更早)时几列留空
+const helperStages = (performed) => ({ helperMs: performed?.helperTimings?.totalMs, windowLists: performed?.helperTimings?.windowLists, windowListMs: performed?.helperTimings?.windowListMs })
+const tally = (own) => Object.entries(own.reduce((sum, { outcome }) => ({ ...sum, [outcome]: (sum[outcome] ?? 0) + 1 }), {})).map(([outcome, count]) => `${outcome}×${count}`).join(' ')
 const helperPids = async () => (await execFileP('pgrep', ['-f', socket]).catch(() => ({ stdout: '' }))).stdout.split(/\s+/).filter(Boolean).map(Number)
 
 let fixture
@@ -69,8 +73,8 @@ try {
     const started = performance.now()
     const result = await cu.executeAct('', { stateId: seen.details.capture.stateId, actions: [{ action: 'click', ...point }] }, undefined, undefined, pctx)
     const wallMs = Math.round(performance.now() - started)
-    const { timings, frameChange, outcome } = result.details.execution
-    rows.push({ kind, round, wallMs, ...timings, frameChange, outcome, landed: readState(statePath).events.length > before })
+    const { timings, frameChange, outcome, performed } = result.details.execution
+    rows.push({ kind, round, wallMs, ...timings, ...helperStages(performed), frameChange, outcome, landed: readState(statePath).events.length > before })
     console.log(JSON.stringify(rows.at(-1)))
     // 每次重新完整看图,免得上一轮的状态影响下一轮
     seen = await cu.executeObserve('', { root: rootRef, mode: 'pixels' }, undefined, undefined, pctx)
@@ -79,10 +83,10 @@ try {
     await click('changed', center(nav[(round + 1) % 2]), round)
     await click('unchanged', { x: Math.round(100 * scale()), y: Math.round(640 * scale()) }, round)
   }
-  const keys = ['wallMs', 'dispatchMs', 'settleMs', 'observeMs', 'captureMs', 'describeMs', 'recheckMs', 'rechecks', 'totalMs']
+  const keys = ['wallMs', 'dispatchMs', 'settleMs', 'observeMs', 'captureMs', 'describeMs', 'recheckMs', 'rechecks', 'totalMs', 'helperMs', 'windowLists', 'windowListMs']
   const summary = Object.fromEntries(['changed', 'unchanged'].map((kind) => {
     const own = rows.filter((row) => row.kind === kind)
-    return [kind, { clicks: own.length, landed: own.filter((row) => row.landed).length, ...Object.fromEntries(keys.map((key) => [key, median(own.map((row) => row[key]))])) }]
+    return [kind, { clicks: own.length, landed: own.filter((row) => row.landed).length, outcomes: tally(own), ...Object.fromEntries(keys.map((key) => [key, median(own.map((row) => row[key]))])) }]
   }))
   console.table(summary)
   if (option('json')) fs.writeFileSync(option('json'), JSON.stringify({ helper: HELPER_APP, summary, rows }, null, 2))
