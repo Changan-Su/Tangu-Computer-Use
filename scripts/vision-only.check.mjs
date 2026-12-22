@@ -7,13 +7,13 @@
  * Forsion 反馈 55b984eb(微信,25 轮 9 分钟没做成)栽的正是这四处:
  *
  *   ① 坐标空间:结果里那行 [image] 报的尺寸 = 越界校验用的尺寸;照这张图的像素点色块,页码真的变了
- *   ② expect 没满足要进正文:文字条件在这种窗口上永远等不到,[expect] 那行要说出来并劝模型别再用
+ *   ② 等不到的 expect 先拒绝:文字条件在这种窗口上永远等不到,带着它的动作什么都不投递,报错让模型去掉 expect 再发
  *   ③ 按坐标的点击 / scroll 投给后台(pid + 窗口号,helper 协议 17),替身被别的 App 的窗口盖着也落得下、
  *      不抢前台、不动真鼠标;对一个窗口的第一次滚动也得到(装着 Mos 这类平滑滚动工具时第一个滚轮事件会被吞,
  *      桥接层先垫一个零位移的)、列表真的滚了;drag 仍是真实输入、真的拖到了。方向不写死 —— 滚轮事件要过
  *      系统设置和鼠标工具(Mos 会反向并放大),结果里那行 [scroll] 说的就是这个
- *   ④ 窗口不在当前桌面:act_ui 的报错与 find_roots 的空结果都指向 ensure_app;ensure_app 后台打开不管用时
- *      改为激活,并如实说它到了前台;窗口本来就在时不抢前台
+ *   ④ 窗口不在当前桌面:act_ui 的报错与 find_roots 的空结果都指向 ensure_app;ensure_app 只在后台找窗口,
+ *      找不到就如实说没有可看的窗口,不激活;窗口本来就在时不抢前台
  *
  * 跑法:node scripts/vision-only.check.mjs
  * 需要:macOS、helper 已装并授权、swiftc。会打开一个叫「CU Fixture」的小窗口、用一个「Probe cover」窗口盖住它
@@ -229,22 +229,23 @@ if (backgroundOnly) {
   details = (await act(details, [{ action: 'click', ...rail(2) }])).details
   await until('① 点第 3 个色块后页码变成 3', (s) => s.page === 2)
   assert.equal(firstStep(details)?.delivery, 'pid', `③ 按坐标的左键点击应投给后台(pid),实得 ${firstStep(details)?.delivery}`)
-  assert.equal(firstStep(details)?.outcome, 'worked', `③ 画面变了,helper 应判 worked,实得 ${firstStep(details)?.outcome}`)
+  // 重绘只说明画面动了,不证明点中了目标控件:像素对比得出的 worked 交给模型时一律是 unknown。
+  assert.equal(firstStep(details)?.outcome, 'unknown', `③ 只有像素变化时应报 unknown,实得 ${firstStep(details)?.outcome}`)
+  assert.equal(firstStep(details)?.performed?.verification, 'pixels', '③ helper 应在投递前后比过像素(截图太慢时会跳过这一步)')
   assert.ok(!(await mouseAt(rail(2))), '③ 后台点击不该把真鼠标挪到点击位置')
   await stillCovered('③ 点击')
   console.log(`  ① 截图 ${W}x${H}(点名要图时 ${big.details.capture.width}x${big.details.capture.height};窗口 ${boot.window.w}x${boot.window.h} 点),按截图像素点第 3 个色块 → 第 3 页`)
 
-  // ── ② expect 没满足要进正文 ──
-  const t0 = Date.now()
-  const checked = await act(details, [{ action: 'click', ...rail(1) }], { text: 'Page 2', timeoutMs: 700 })
-  details = checked.details
-  await until('② 点击本身照样送达', (s) => s.page === 1)
-  assert.equal(details.execution?.verification?.status, 'failed', '② 画出来的字不在无障碍树里,expect 应判未满足')
-  assert.ok(!text(checked).includes('NOT satisfied'), '② vendor 的正文里本来没有这句(有了就该删适配层那行,别说两遍)')
-  const unmet = line(checked.said, '[expect]')
-  assert.match(unmet, /\[expect\] NOT satisfied: text "Page 2"/, `② [expect] 行应说明哪个条件没满足,实得:${checked.said}`)
-  assert.match(unmet, /prefer leaving expect out/, '② 这种窗口上应劝模型别再用 expect')
-  console.log(`  ② expect 等了 ${Date.now() - t0}ms 没等到,正文补上:${unmet.trim().slice(0, 88)}…`)
+  // ── ② 注定等不到的 expect 先拒绝,不投递 ──
+  // 画出来的字不在无障碍树里,expect.text 不可能满足:照发再报失败会让模型以为没点中而重点一次。
+  const refusedExpect = (await failure(act(details, [{ action: 'click', ...rail(1) }], { text: 'Page 2', timeoutMs: 700 }))).message
+  assert.match(refusedExpect, /Nothing was sent/, `② 应说明没有发出输入,实得:${refusedExpect}`)
+  assert.match(refusedExpect, /Leave expect out/, `② 应说明去掉 expect 再来,实得:${refusedExpect}`)
+  await sleep(500)
+  assert.equal(state().page, 2, '② 被拒的那一次不得有点击落下')
+  details = (await act(details, [{ action: 'click', ...rail(1) }])).details
+  await until('② 去掉 expect 后同一张截图上的点击照样送达', (s) => s.page === 1)
+  console.log('  ② 画出来的窗口上 expect.text 先被拒绝、没有点击落下;去掉 expect 后点击送达')
 
   // ── ③b 按坐标的 scroll / drag 真的生效 ──(点色块已把列表归到顶端;scroll 在盖窗下面,drag 走前台)
   details = (await observe()).details
@@ -317,7 +318,7 @@ if (backgroundOnly) {
     assert.match(quiet, /did not take the foreground/, `④ 窗口在场时应留在后台,实得:${quiet}`)
     assert.equal((await frontmost()).pid, before.pid, '④ 说没抢前台,前台就得还是原来那个 App')
   }
-  console.log('✅ 只能看图的 App:坐标按截图像素、expect 没满足进正文、被盖住时按坐标点击 / 滚动在后台落下、拖拽真的生效、窗口离开当前桌面时有出路')
+  console.log('✅ 只能看图的 App:坐标按截图像素、等不到的 expect 先拒绝、被盖住时按坐标点击 / 滚动在后台落下、拖拽真的生效、窗口离开当前桌面时有出路')
 } finally {
   if (cover) await quitFixture(cover.pid)
   await killFixture()
