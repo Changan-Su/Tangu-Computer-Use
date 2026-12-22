@@ -5659,7 +5659,7 @@ final class Bridge {
 	}
 
 	// AppKit reads the destination window number from both halves of a keyboard event.
-	// Preserve the original key code, Unicode string and modifiers, and avoid reactivation for focus-following input.
+	// Send both events exactly as the caller built them, and avoid reactivation for focus-following input.
 	private func postWindowKeyPair(_ down: CGEvent, _ up: CGEvent, pid: Int32, delivery: String, windowId: UInt32?) throws {
 		if let windowId {
 			for event in [down, up] {

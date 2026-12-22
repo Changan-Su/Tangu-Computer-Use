@@ -32,7 +32,7 @@ enum ForegroundInputGap {
     ) -> Bool {
         guard delivery == "hid" else { return true }
         // Read the counters before the idle check. Input that arrives between the two reads
-        // then shows up as an extra event at the next check.
+        // is then not part of the baseline, so the ledger can still see it as an extra event.
         let counters = ledger.readCounters()
         if idle(elapsed: elapsed, held: held, keyDown: keyDown) {
             ledger.startIfExpired(from: counters)
@@ -71,9 +71,48 @@ enum ForegroundInputGap {
     }
 
     static func modifierOrButtonHeld() -> Bool {
-        let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
-        return !CGEventSource.flagsState(.hidSystemState).intersection(modifiers).isEmpty
+        ModifierWatch.shared.held()
             || [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
+    }
+}
+
+// The system can report a modifier as down after nobody pressed it: another program that posts
+// one Command+C pair leaves Command reported down until the next key event without it. Pressing
+// a real modifier always counts a flagsChanged event, and that pair does not. So a modifier that
+// appears while the flagsChanged count is still the one last seen with no modifier is not held.
+// Still refused: a leftover modifier when no check has seen the current count without a modifier,
+// for example when the helper starts after the leftover appeared.
+// Not detected: a program that holds a modifier without a flagsChanged event, and a real modifier
+// that stays down after another program's event made the system report no modifier for a while.
+final class ModifierWatch {
+    static let shared = ModifierWatch()
+    // The count and the flags may not update together. Without this quiet time, a press whose
+    // count is visible before its flags would be saved as "no modifier" and then ignored.
+    static let settled = 0.35
+
+    private let lock = NSLock()
+    private let flags: () -> CGEventFlags
+    private let count: () -> UInt32
+    private let sinceChange: () -> Double
+    private var clearCount: UInt32?
+
+    init(flags: @escaping () -> CGEventFlags = { CGEventSource.flagsState(.hidSystemState) },
+         count: @escaping () -> UInt32 = { CGEventSource.counterForEventType(.hidSystemState, eventType: .flagsChanged) },
+         sinceChange: @escaping () -> Double = { ForegroundInputGap.secondsSinceLast(.flagsChanged) }) {
+        self.flags = flags
+        self.count = count
+        self.sinceChange = sinceChange
+    }
+
+    func held() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let before = count()
+        let down = !flags().intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand]).isEmpty
+        let quiet = sinceChange()
+        let after = count()
+        if down { return clearCount != after }
+        if before == after, quiet.isFinite, quiet >= Self.settled { clearCount = after }
+        return false
     }
 }
 
@@ -81,7 +120,8 @@ enum ForegroundInputGap {
 // block the click that follows it. The system counts each posted event exactly once, by type.
 // Compare the counts with what the helper posted: any extra event came from someone else.
 // Not detected at once: a user event of the same type while a posted event is not counted yet
-// (29 ms at most in measurements). The next check sees it.
+// (usually under 2 ms, 29 ms at most in measurements). The first check with no uncounted event
+// sees it. If every check during fast typing has one, the user event is missed until typing ends.
 final class OwnInputLedger {
     static let shared = OwnInputLedger()
     static let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
@@ -122,7 +162,8 @@ final class OwnInputLedger {
         lastPost = nil
     }
 
-    /// True when the helper posted recently and every event since the last idle check is its own.
+    /// True when the helper posted recently and no more events of any type were
+    /// counted since the baseline than the helper posted.
     func onlyOwnInput() -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let baseline, isCurrent else { return false }

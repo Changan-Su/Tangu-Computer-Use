@@ -60,6 +60,8 @@ import CoreGraphics
             lazy var ledger = OwnInputLedger(count: { self.counts[$0.rawValue] ?? 0 }, now: { self.time })
             func user(_ type: CGEventType) { counts[type.rawValue, default: 0] &+= 1; last[type.rawValue] = time }
             func post(_ type: CGEventType, counted: Bool = true) { ledger.willPost(type); if counted { user(type) } }
+            /// The system counts an event that was posted earlier with `counted: false`.
+            func settle(_ type: CGEventType) { user(type) }
             func passes(after seconds: Double = 0.012) -> Bool {
                 time += seconds
                 return ForegroundInputGap.available(delivery: "hid", elapsed: { self.time - (self.last[$0.rawValue] ?? 0) },
@@ -86,10 +88,18 @@ import CoreGraphics
         }
         desk = started(); desk.post(.mouseMoved, counted: false)
         check(desk.passes(after: 0), "own event that is not counted yet admits input")
-        desk.user(.mouseMoved)
+        desk.settle(.mouseMoved)
         check(desk.passes(), "own event counted after that check still admits input")
         desk.user(.mouseMoved)
         check(!desk.passes(), "user move after a late own event blocks input")
+        desk = started(); desk.post(.keyDown); desk.post(.keyDown, counted: false)
+        check(desk.passes(after: 0.001), "own event not counted yet after a counted one admits input")
+        desk.settle(.keyDown)
+        check(desk.passes(), "both own events counted still admit input")
+        desk = started(); desk.post(.keyDown, counted: false); desk.user(.keyDown)
+        check(desk.passes(after: 0.001), "known limit: a user key is hidden while an own key is not counted yet")
+        desk.settle(.keyDown)
+        check(!desk.passes(), "the hidden user key blocks input once the own key is counted")
         desk = started(); desk.post(.leftMouseDown); desk.held = true
         check(!desk.passes(after: OwnInputLedger.lifetime + 0.01), "a button held after the own events expire blocks input")
         desk = started(); desk.post(.mouseMoved); desk.time += 1; desk.user(.mouseMoved)
@@ -104,12 +114,59 @@ import CoreGraphics
         desk = Desk(); desk.counts[CGEventType.mouseMoved.rawValue] = .max; precondition(desk.passes())
         desk.post(.keyDown); desk.post(.mouseMoved, counted: false)
         check(desk.passes(after: 0), "counter about to wrap admits an own event that is not counted yet")
-        desk.user(.mouseMoved)
+        desk.settle(.mouseMoved)
         check(desk.passes(), "counter wraparound still admits own input")
         desk.user(.mouseMoved)
         check(!desk.passes(), "counter wraparound still detects user input")
         desk = started(); desk.post(.mouseMoved)
         check(ForegroundInputGap.waitUntilAvailable(delivery: "hid", timeout: 0, elapsed: { _ in 0.01 }, held: { false }, keyDown: { _ in false }, ledger: desk.ledger), "bounded wait admits input after own input")
+        // A fake modifier state. `press` and `release` are a real modifier; `leftover` is a posted
+        // Command+C pair, which changes the flags without a flagsChanged event.
+        final class Modifiers {
+            var time = 1000.0, flags: CGEventFlags = [], count: UInt32 = 7, last = 900.0, betweenReads: (() -> Void)?
+            lazy var watch = ModifierWatch(flags: { defer { self.betweenReads?(); self.betweenReads = nil }; return self.flags },
+                                           count: { self.count }, sinceChange: { self.time - self.last })
+            func change(_ flags: CGEventFlags) { self.flags = flags; count &+= 1; last = time }
+            func press(_ flags: CGEventFlags = .maskCommand) { change(flags) }
+            func release() { change([]) }
+            func leftover() { flags = [.maskCommand, .maskNonCoalesced] }
+            func held(after seconds: Double = 1) -> Bool { time += seconds; return watch.held() }
+        }
+        func watched() -> Modifiers { let keys = Modifiers(); precondition(!keys.held()); return keys }
+        var keys = watched(); keys.leftover()
+        check(!keys.held() && !keys.held(after: 60), "a modifier reported down without a flagsChanged event is not held")
+        keys.press()
+        check(keys.held() && keys.held(after: 60), "a real modifier pressed over a leftover one is held")
+        keys.release()
+        check(!keys.held(), "a released modifier is not held")
+        keys.leftover()
+        check(!keys.held(), "a leftover modifier after a real one is not held")
+        for modifier in [CGEventFlags.maskShift, .maskControl, .maskAlternate, .maskCommand] {
+            keys = watched(); keys.press(modifier)
+            check(keys.held(after: 0) && keys.held(after: 60), "modifier \(modifier.rawValue) held down blocks input for as long as it is held")
+        }
+        keys = watched(); keys.press(.maskAlphaShift)
+        check(!keys.held(), "caps lock is not a held modifier")
+        keys = Modifiers(); keys.leftover()
+        check(keys.held(), "known limit: a modifier already reported down at the first check blocks input")
+        keys = watched(); keys.press(); keys.release(); keys.leftover()
+        check(keys.held(), "known limit: a leftover modifier blocks input when no check came after the last real one")
+        keys.release()
+        check(!keys.held(), "input is admitted again once the leftover modifier clears")
+        // A press whose count is visible before its flags.
+        keys = watched(); keys.press([])
+        check(!keys.held(after: 0.01), "a press whose flags are not visible yet reads as not held")
+        keys.flags = .maskCommand
+        check(keys.held(after: 0.01), "that press is held once its flags are visible")
+        keys = watched(); keys.release(); keys.betweenReads = { keys.count &+= 1 }
+        check(!keys.held(), "a press between the two count reads is not seen by that check")
+        keys.flags = .maskCommand
+        check(keys.held(), "a press between the two count reads is held at the next check")
+        keys = Modifiers(); keys.last = .nan; precondition(!keys.held()); keys.leftover()
+        check(keys.held(), "an invalid clock never marks a count as clear")
+        desk = started(); keys = watched(); keys.leftover()
+        check(ForegroundInputGap.available(delivery: "hid", elapsed: { _ in 1 }, held: keys.watch.held, keyDown: { $0 == 55 }, ledger: desk.ledger), "a quiet desktop with a leftover Command admits input")
+        check(!ForegroundInputGap.available(delivery: "hid", elapsed: { $0 == .keyDown ? 0.1 : 1 }, held: keys.watch.held, keyDown: { $0 == 55 }, ledger: desk.ledger), "typing with a leftover Command still blocks input")
         enum Stop: Error { case takeover }
         for stop in 0...4 {
             var checks = 0, events: [String] = []
