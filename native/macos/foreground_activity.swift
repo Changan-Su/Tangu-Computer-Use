@@ -9,47 +9,171 @@ enum ForegroundInputGap {
     static func waitUntilAvailable(
         delivery: String,
         timeout: TimeInterval = 0.8,
-        elapsed: (CGEventType) -> Double = { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) },
-        held: () -> Bool = {
-            let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
-            return !CGEventSource.flagsState(.hidSystemState).intersection(modifiers).isEmpty
-                || anyKeyHeld { CGEventSource.keyState(.hidSystemState, key: $0) }
-                || [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
-        }
+        elapsed: (CGEventType) -> Double = secondsSinceLast,
+        held: () -> Bool = modifierOrButtonHeld,
+        keyDown: (CGKeyCode) -> Bool = keyReportedDown,
+        ledger: OwnInputLedger = .shared
     ) -> Bool {
         guard delivery == "hid" else { return true }
         let deadline = Date().addingTimeInterval(max(0, timeout))
         repeat {
-            if available(delivery: delivery, elapsed: elapsed, held: held) { return true }
+            if available(delivery: delivery, elapsed: elapsed, held: held, keyDown: keyDown, ledger: ledger) { return true }
             if Date() >= deadline { return false }
             usleep(50_000)
         } while true
     }
 
-    // A key may stay down indefinitely with autorepeat disabled. Only return a boolean.
-    static func anyKeyHeld(_ down: (CGKeyCode) -> Bool) -> Bool {
-        (CGKeyCode(0)...CGKeyCode(127)).contains(where: down)
-    }
-
     static func available(
         delivery: String,
-        elapsed: (CGEventType) -> Double = { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) },
-        held: () -> Bool = {
-            let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
-            return !CGEventSource.flagsState(.hidSystemState).intersection(modifiers).isEmpty
-                || anyKeyHeld { CGEventSource.keyState(.hidSystemState, key: $0) }
-                || [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
-        }
+        elapsed: (CGEventType) -> Double = secondsSinceLast,
+        held: () -> Bool = modifierOrButtonHeld,
+        keyDown: (CGKeyCode) -> Bool = keyReportedDown,
+        ledger: OwnInputLedger = .shared
     ) -> Bool {
         guard delivery == "hid" else { return true }
-        guard !held() else { return false }
-        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
-            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
-            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
-        return types.allSatisfy { type in
+        // Read the counters before the idle check. Input that arrives between the two reads
+        // is then not part of the baseline, so the ledger can still see it as an extra event.
+        let counters = ledger.readCounters()
+        if idle(elapsed: elapsed, held: held, keyDown: keyDown) {
+            ledger.startIfExpired(from: counters)
+            return true
+        }
+        return ledger.onlyOwnInput()
+    }
+
+    private static func idle(elapsed: (CGEventType) -> Double, held: () -> Bool, keyDown: (CGKeyCode) -> Bool) -> Bool {
+        guard !held(), !ordinaryKeyHeld(elapsed: elapsed, keyDown: keyDown) else { return false }
+        return OwnInputLedger.types.allSatisfy { type in
             let idle = elapsed(type)
             return idle.isFinite && idle >= 0.35
         }
+    }
+
+    // With autorepeat disabled, a key can stay down without producing events, so the
+    // 0.35 s rule alone would miss it. The key state alone is not reliable either: it can
+    // report key code 0 (the letter A) as down while nobody is typing.
+    // Count a key as held only when the last press is newer than the last release.
+    // Not detected: A is held, then B is pressed and released, and A stays down.
+    static func ordinaryKeyHeld(elapsed: (CGEventType) -> Double, keyDown: (CGKeyCode) -> Bool) -> Bool {
+        // Read the release first. Time passes between the two reads, so a press and a release
+        // with the same timestamp give a press age that is equal or larger, never smaller.
+        let sinceRelease = elapsed(.keyUp)
+        guard elapsed(.keyDown) < sinceRelease else { return false }
+        return (CGKeyCode(0)...CGKeyCode(127)).contains(where: keyDown)
+    }
+
+    static func secondsSinceLast(_ type: CGEventType) -> Double {
+        CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type)
+    }
+
+    static func keyReportedDown(_ key: CGKeyCode) -> Bool {
+        CGEventSource.keyState(.hidSystemState, key: key)
+    }
+
+    static func modifierOrButtonHeld() -> Bool {
+        ModifierWatch.shared.held()
+            || [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
+    }
+}
+
+// The system can report a modifier as down after nobody pressed it: another program that posts
+// one Command+C pair leaves Command reported down until the next key event without it. Pressing
+// a real modifier always counts a flagsChanged event, and that pair does not. So a modifier that
+// appears while the flagsChanged count is still the one last seen with no modifier is not held.
+// Still refused: a leftover modifier when no check has seen the current count without a modifier,
+// for example when the helper starts after the leftover appeared.
+// Not detected: a program that holds a modifier without a flagsChanged event, and a real modifier
+// that stays down after another program's event made the system report no modifier for a while.
+final class ModifierWatch {
+    static let shared = ModifierWatch()
+    // The count and the flags may not update together. Without this quiet time, a press whose
+    // count is visible before its flags would be saved as "no modifier" and then ignored.
+    static let settled = 0.35
+
+    private let lock = NSLock()
+    private let flags: () -> CGEventFlags
+    private let count: () -> UInt32
+    private let sinceChange: () -> Double
+    private var clearCount: UInt32?
+
+    init(flags: @escaping () -> CGEventFlags = { CGEventSource.flagsState(.hidSystemState) },
+         count: @escaping () -> UInt32 = { CGEventSource.counterForEventType(.hidSystemState, eventType: .flagsChanged) },
+         sinceChange: @escaping () -> Double = { ForegroundInputGap.secondsSinceLast(.flagsChanged) }) {
+        self.flags = flags
+        self.count = count
+        self.sinceChange = sinceChange
+    }
+
+    func held() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let before = count()
+        let down = !flags().intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand]).isEmpty
+        let quiet = sinceChange()
+        let after = count()
+        if down { return clearCount != after }
+        if before == after, quiet.isFinite, quiet >= Self.settled { clearCount = after }
+        return false
+    }
+}
+
+// Events that the helper posts at the HID tap are counted as physical input, so a move would
+// block the click that follows it. The system counts each posted event exactly once, by type.
+// Compare the counts with what the helper posted: any extra event came from someone else.
+// Not detected at once: a user event of the same type while a posted event is not counted yet
+// (usually under 2 ms, 29 ms at most in measurements). The first check with no uncounted event
+// sees it. If every check during fast typing has one, the user event is missed until typing ends.
+final class OwnInputLedger {
+    static let shared = OwnInputLedger()
+    static let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel,
+        .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+        .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
+    // Must exceed the 0.35 s idle rule plus the delay before a posted event is counted.
+    static let lifetime = 0.4
+
+    private let lock = NSLock()
+    private let count: (CGEventType) -> UInt32
+    private let now: () -> TimeInterval
+    private var baseline: [UInt32]?
+    private var posted = [UInt32](repeating: 0, count: types.count)
+    private var lastPost: TimeInterval?
+
+    init(count: @escaping (CGEventType) -> UInt32 = { CGEventSource.counterForEventType(.hidSystemState, eventType: $0) },
+         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.count = count
+        self.now = now
+    }
+
+    func readCounters() -> [UInt32] { Self.types.map(count) }
+
+    /// Call immediately before posting an event at the HID tap.
+    func willPost(_ type: CGEventType) {
+        lock.lock(); defer { lock.unlock() }
+        if let index = Self.types.firstIndex(of: type) { posted[index] &+= 1 }
+        lastPost = now()
+    }
+
+    /// Call when nobody is using the Mac. Keeps the current baseline while a posted event may
+    /// still be uncounted: resetting it then would make that event look like user input.
+    func startIfExpired(from counters: [UInt32]) {
+        lock.lock(); defer { lock.unlock() }
+        guard !isCurrent else { return }
+        baseline = counters
+        posted = [UInt32](repeating: 0, count: Self.types.count)
+        lastPost = nil
+    }
+
+    /// True when the helper posted recently and no more events of any type were
+    /// counted since the baseline than the helper posted.
+    func onlyOwnInput() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let baseline, isCurrent else { return false }
+        let counters = readCounters()
+        return counters.indices.allSatisfy { counters[$0] &- baseline[$0] <= posted[$0] }
+    }
+
+    private var isCurrent: Bool {
+        guard let lastPost else { return false }
+        return now() - lastPost < Self.lifetime
     }
 }
 
