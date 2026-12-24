@@ -12,11 +12,12 @@ struct BridgeFailure: Error {
 	let code: String
 	/// "none" when the refusal happened before any click, key, or scroll left the helper.
 	var inputDispatch: String? = nil
+	var delivery = "hid"
 
 	/// The refusal as a normal step, so the caller can tell "not sent" from "maybe sent".
 	var unsentStep: [String: Any]? {
 		guard inputDispatch == "none" else { return nil }
-		return ["outcome": "didnt", "performed": ["delivery": "hid", "inputDispatch": "none"], "error": ["code": code, "message": message]]
+		return ["outcome": "didnt", "performed": ["delivery": delivery, "inputDispatch": "none"], "error": ["code": code, "message": message]]
 	}
 }
 
@@ -26,6 +27,8 @@ final class AXRefStore {
 		let identifier: String
 		let label: String
 		let rect: CGRect
+		/// No other control in the same complete outline has this role, identifier and label.
+		var unique = false
 	}
 
 	private var nextId: UInt64 = 0
@@ -74,6 +77,15 @@ final class AXRefStore {
 		lock.lock()
 		defer { lock.unlock() }
 		return snapshots[ref]
+	}
+
+	/// `refs` are all controls of one complete window outline.
+	func markUnique(_ refs: [String]) {
+		lock.lock()
+		defer { lock.unlock() }
+		for same in Dictionary(grouping: refs, by: { snapshots[$0].map { [$0.role, $0.identifier, $0.label] } ?? [] }).values where same.count == 1 {
+			snapshots[same[0]]?.unique = true
+		}
 	}
 }
 
@@ -148,6 +160,8 @@ private struct LookRecord {
 	var maxDimension: Int? = nil
 	var focusedElement: AXUIElement? = nil
 	var textSelection: CFRange? = nil
+	/// When the picture that coordinates refer to was requested. See WindowTouches.
+	let observedAt: TimeInterval
 }
 
 private struct WindowGrid {
@@ -557,6 +571,12 @@ final class Bridge {
 	func run() {
 		if CommandLine.arguments.contains("serve") {
 			let socketPath = argumentValue("--socket") ?? defaultSocketPath()
+			WindowTouches.shared.windows = { [self] in onScreenWindows() }
+			WindowTouches.shared.focusedWindow = { [self] pid in
+				let app = AXUIElementCreateApplication(pid)
+				AXUIElementSetMessagingTimeout(app, 0.08)
+				return copyAttribute(app, attribute: kAXFocusedWindowAttribute as CFString).flatMap(asAXElement).flatMap(exactWindowID)
+			}
 			Thread.detachNewThread { [self] in runServer(socketPath: socketPath) }
 			NSApp.run()
 			return
@@ -1060,7 +1080,7 @@ final class Bridge {
 		case "act":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
 			return try measured {
-				do { return try act(request, client: client, wireProtocol: wireProtocol) }
+				do { return try recordedAct(request, client: client, arrivalBudget: ArrivalBudgetBox(), wireProtocol: wireProtocol, mayWait: true) }
 				catch let failure as BridgeFailure {
 					guard let step = failure.unsentStep else { throw failure }
 					return step
@@ -1994,6 +2014,7 @@ final class Bridge {
 		let requestedRoot = windowRef.flatMap { refStore.window(for: $0) }
 		let requestedRole = requestedRoot.flatMap { stringAttribute($0, attribute: kAXRoleAttribute as CFString) } ?? ""
 		let isMenuRoot = requestedRole == "AXMenu" || (windowRef?.hasPrefix("cgmenu:") == true)
+		let observedAt = WindowTouches.shared.beginObservation(window: windowId ?? 0)
 		let captureStart = Date()
 		let shouldCapture = !isMenuRoot && (includeImage || readText == "always" || windowRef?.hasPrefix("cgwindow:") == true)
 		let capture = try shouldCapture ? windowId.map { try captureWindow(windowId: $0) } : nil
@@ -2030,7 +2051,7 @@ final class Bridge {
 		if let windowRef, windowRef.hasPrefix("cgmenu:"), refStore.window(for: windowRef) == nil {
 			let frame = windowId.flatMap { windowInfo(windowId: $0)?.bounds } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
 			let lookId = freshLookId()
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId ?? 0, windowFrame: frame, imageWidth: max(1, Int(frame.width)), imageHeight: max(1, Int(frame.height)), hasImage: false), publishTarget: publishTarget)
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId ?? 0, windowFrame: frame, imageWidth: max(1, Int(frame.width)), imageHeight: max(1, Int(frame.height)), hasImage: false, observedAt: observedAt), publishTarget: publishTarget)
 			let outline = LookNode(element: nil, ref: windowRef, role: "AXMenu", subrole: "", identifier: "", title: "Menu", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: max(1, frame.width), height: max(1, frame.height)), pictureOnly: true)
 			return [
 				"lookId": lookId,
@@ -2051,7 +2072,7 @@ final class Bridge {
 			guard let jpeg = jpegData(image: image, quality: 0.8) else { throw BridgeFailure(message: "Window image unavailable", code: "encoding_failed") }
 			let width = image.width, height = image.height, lookId = freshLookId()
 			let grid = pictureGrid(image)
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection), publishTarget: publishTarget)
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection, observedAt: observedAt), publishTarget: publishTarget)
 			let outline = LookNode(element: nil, ref: ref, role: "AXWindow", subrole: "", identifier: "", title: "", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: width, height: height), pictureOnly: true)
 			var picture: [String: Any] = ["jpegBase64": jpeg.base64EncodedString(), "width": width, "height": height]
 			if let grid { picture["grid"] = grid.payload }
@@ -2109,7 +2130,10 @@ final class Bridge {
 		let describeStart = Date()
 		let outline = buildLookOutline(root: rootElement, transform: transform)
 		let describeMs = elapsedMs(describeStart)
-		if let windowId, sameElement(rootElement, window) { rememberWebAreas(in: outline, pid: pid, windowId: windowId) }
+		if let windowId, sameElement(rootElement, window) {
+			rememberWebAreas(in: outline, pid: pid, windowId: windowId)
+			markUniqueControls(in: outline)
+		}
 
 		var readTextMs = 0
 		var readTextExecuted = false
@@ -2141,7 +2165,8 @@ final class Bridge {
 			hasImage: baseRecord?.hasImage ?? (capture != nil), parentWindowId: parentWindowId,
 			grid: grid ?? baseRecord?.grid, maxDimension: grid == nil ? baseRecord?.maxDimension : maxDimension,
 			focusedElement: grid == nil && baseRecord != nil ? baseRecord?.focusedElement : capturedFocus,
-			textSelection: grid == nil && baseRecord != nil ? baseRecord?.textSelection : capturedSelection
+			textSelection: grid == nil && baseRecord != nil ? baseRecord?.textSelection : capturedSelection,
+			observedAt: grid == nil ? baseRecord?.observedAt ?? observedAt : observedAt
 		), publishTarget: publishTarget)
 		let scale = (capture?.frame.width ?? rootFrame.width) > 0 ? Double(imageWidth) / (capture?.frame.width ?? rootFrame.width) : displayScaleFactor(for: rootFrame)
 		let pairing = pairingForWindow(window, pid: pid)
@@ -2200,6 +2225,7 @@ final class Bridge {
 			lookRecords.removeValue(forKey: oldest)
 		}
 		lookRecordLock.unlock()
+		WindowTouches.shared.observed(window: record.windowId, pid: record.pid, at: record.observedAt)
 		// Tangu:每次观察也算"agent 正在看这个窗口",liveView 据此选画面(唯一的 look 收口点,
 		// 比在 look() 的各个分支里各挂一次可靠)。**不点光效** —— 光效只表示"正在动手"。
 		if publishTarget && record.windowId != 0 {
@@ -2619,6 +2645,45 @@ final class Bridge {
 		}
 	}
 
+	/// Marks controls that can be recognized later by role, identifier and label alone.
+	private func markUniqueControls(in outline: LookNode) {
+		var refs: [String] = []
+		var queue = [outline]
+		while let node = queue.popLast() {
+			if node.truncated { return }
+			refs.append(node.ref)
+			queue += node.children
+		}
+		refStore.markUnique(refs)
+	}
+
+	/// Is this still the control the agent saw? An application can reuse a control for other content,
+	/// so a live reference alone does not show that.
+	private func sameControlAsObserved(_ ref: String) -> Bool {
+		guard let snapshot = refStore.snapshot(for: ref), snapshot.unique, !(snapshot.identifier + snapshot.label).isEmpty,
+			let element = refStore.element(for: ref), frameForElement(element) != nil else { return false }
+		let role = stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
+		let label = [stringAttribute(element, attribute: kAXTitleAttribute as CFString) ?? "", stringAttribute(element, attribute: kAXDescriptionAttribute as CFString) ?? "",
+			displayValue(element, role: role, subrole: stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? "")].joined(separator: " ")
+		return role == snapshot.role && normalizedLabel(label) == snapshot.label
+			&& (stringAttribute(element, attribute: "AXIdentifier" as CFString) ?? "") == snapshot.identifier
+	}
+
+	/// Refuses input that relies on an outdated view of the window, before anything is sent. Input that names a control
+	/// still goes out when the control is recognizably the same. A key press does not: it acts on the focus and selection.
+	private func requireCurrentView(_ record: LookRecord, action: String, target: [String: Any], agent: String?) throws {
+		func outdated(_ reason: String) -> BridgeFailure {
+			BridgeFailure(message: "No input sent for this step. \(reason) after your last observation. Check the window again before you continue, using the newest state.", code: "user_active", inputDispatch: "none", delivery: "none")
+		}
+		if target["x"] != nil, ["press", "click", "scroll", "drag", "moveMouse"].contains(action),
+			let now = windowInfo(windowId: record.windowId)?.bounds, !now.insetBy(dx: -1, dy: -1).contains(record.windowFrame) || !record.windowFrame.insetBy(dx: -1, dy: -1).contains(now) {
+			throw outdated("The window moved or changed size")
+		}
+		guard WindowTouches.shared.touched(window: record.windowId, since: record.observedAt, agent: agent) else { return }
+		if action != "keypress", let ref = target["ref"] as? String, sameControlAsObserved(ref) { return }
+		throw outdated("The user or another program used this window")
+	}
+
 	private func hitTest(_ request: [String: Any]) throws -> [String: Any] {
 		let lookId = try stringArg(request, "lookId")
 		guard let record = lookRecord(for: lookId) else {
@@ -2646,6 +2711,24 @@ final class Bridge {
 		]
 		response["performed"] = performed
 		return response
+	}
+
+	/// Tells other agents that use the same window about input this act may have sent.
+	private func recordedAct(_ request: [String: Any], client: Int32?, arrivalBudget: ArrivalBudgetBox, wireProtocol: MacosWireProtocol, mayWait: Bool) throws -> [String: Any] {
+		var unsent = false
+		defer {
+			if !unsent, let record = (request["lookId"] as? String).flatMap(lookRecord) {
+				WindowTouches.shared.acted(window: record.windowId, agent: OverlayActOptions.parse(request).runId)
+			}
+		}
+		do {
+			let response = try act(request, client: client, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol, mayWait: mayWait)
+			unsent = (response["performed"] as? [String: Any])?["inputDispatch"] as? String == "none"
+			return response
+		} catch let failure as BridgeFailure {
+			unsent = failure.inputDispatch == "none"
+			throw failure
+		}
 	}
 
 	/// arrivalBudget:这一批为等光标还能花的时间(actBatch 传同一个进来;单条 act 自己开一个,见 ArrivalBudget)。
@@ -2681,6 +2764,8 @@ final class Bridge {
 		var holdsPhysicalInput = false
 		// 下面有一堆提前 return / throw 的路,act 结束一律从这里报。
 		defer { noteActFinished() }
+		func requireCurrentView() throws { try self.requireCurrentView(record, action: action, target: target, agent: overlay.runId) }
+		try requireCurrentView()
 		let deferRootDelta = boolArg(request, "deferRootDelta") ?? false
 		let delivery = !onDesktop || policy == "background" ? "pid" : ((params["delivery"] as? String) == "pid" ? "pid" : "hid")
 		// pid 投递的坐标点击 / 滚轮投完看画面:变了多少像素(-1 = 截不到图),nil = 没走这条路。
@@ -2889,6 +2974,8 @@ final class Bridge {
 		let committedText = action == "typeText" && wireProtocol == .committedWindowText
 		let beforeValue = committedText ? nil : element.flatMap { stringAttribute($0, attribute: kAXValueAttribute as CFString) }
 		let beforeSelected = committedText ? nil : element.flatMap { stringAttribute($0, attribute: kAXSelectedTextAttribute as CFString) }
+		// The steps above can take most of a second.
+		try requireCurrentView()
 		func finish(_ response: [String: Any]) -> [String: Any] {
 			if deferRootDelta { return response }
 			return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature)
@@ -3044,6 +3131,7 @@ final class Bridge {
 					}
 				}
 			}
+			try requireCurrentView()
 			defer { if let pixelsBefore { pixelsChanged = pixelsChangedAfterInput(windowId: record.windowId, pid: pid, before: pixelsBefore) } }
 			try acquirePhysicalInputIfNeeded()
 			try focusTargetForPhysicalInput()
@@ -3439,7 +3527,7 @@ final class Bridge {
 				if let value = request[key] { deferred[key] = value }
 			}
 			do {
-				let step = try act(deferred, client: client, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol, mayWait: index == 0)
+				let step = try recordedAct(deferred, client: client, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol, mayWait: index == 0)
 				steps.append(step)
 				if (step["outcome"] as? String) == "didnt" { stoppedAt = index; break }
 				if index + 1 < actions.count, step["outcome"] as? String == "unknown",
@@ -5070,6 +5158,7 @@ final class Bridge {
 		}
 		ForegroundActivity.shared.physicalInput()
 		// Focus was checked by the caller. Never reactivate between a down and its paired up.
+		WindowTouches.shared.willPost(event.type)
 		OwnInputLedger.shared.willPost(event.type)
 		event.post(tap: .cghidEventTap)
 	}
