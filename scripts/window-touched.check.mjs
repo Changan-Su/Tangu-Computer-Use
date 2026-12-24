@@ -12,12 +12,11 @@
  */
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
-import { connect } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { resolveMacosHelperAppPath } from '../src/vendor/platform/macos/helper-path.mjs'
-import { runtimeProtocolVersion } from './helper-protocol.mjs'
+import { privateHelper } from './private-helper.mjs'
 import { DEFAULT_FIXTURE_DIR, buildFixture, launchFixture, quitFixture, readState } from './vision-fixtures.mjs'
 
 if (process.platform !== 'darwin') { console.log('window-touched check skipped (not macOS)'); process.exit(0) }
@@ -30,40 +29,11 @@ const record = process.argv.includes('--record')
 const idleSeconds = Number(option('idle') ?? 60)
 const dir = fs.mkdtempSync(path.join(os.homedir(), 'Library/Caches/forsion-touched-'))
 
-function helper(name, app) {
-  const socket = path.join(dir, name, 'b.sock')
-  fs.mkdirSync(path.dirname(socket))
-  const ask = (cmd, args = {}) => new Promise((resolve, reject) => {
-    const s = connect(socket)
-    let text = ''
-    const timer = setTimeout(() => { s.destroy(); reject(new Error(`${name} helper timeout: ${cmd}`)) }, 20_000)
-    s.on('error', (error) => { clearTimeout(timer); reject(error) })
-    s.on('data', (chunk) => {
-      text += chunk
-      if (!text.includes('\n')) return
-      clearTimeout(timer)
-      s.end()
-      const reply = JSON.parse(text.split('\n')[0])
-      if (reply.ok) resolve(reply.result)
-      else reject(Object.assign(new Error(reply.error?.message), { code: reply.error?.code }))
-    })
-    s.write(`${JSON.stringify({ id: `${name}-${Date.now()}`, cmd, ...args, protocolVersion: runtimeProtocolVersion() })}\n`)
-  })
-  const start = async () => {
-    await execFileP('open', ['-n', '-g', app, '--args', 'serve', '--socket', socket])
-    for (let i = 0; i < 80 && !fs.existsSync(socket); i++) await sleep(100)
-    const status = await ask('checkPermissions')
-    if (!status.accessibility || !status.screenRecording) throw new Error(`${name} helper lacks permissions: ${JSON.stringify(status)}`)
-  }
-  const stop = async () => { await ask('shutdown').catch(() => {}) }
-  return { ask, start, stop }
-}
-
 const locked = async () => /"IOConsoleLocked" = Yes/.test((await execFileP('ioreg', ['-n', 'Root', '-d1'])).stdout)
 const idle = async () => Number((await execFileP('ioreg', ['-c', 'IOHIDSystem', '-r', '-d1'], { maxBuffer: 1e8 })).stdout.match(/"HIDIdleTime" = (\d+)/)?.[1] ?? 0) / 1e9
 
-const agent = helper('agent', option('helper') ?? resolveMacosHelperAppPath())
-const user = helper('user', option('user') ?? '/Applications/tangu-computer-use.app')
+const agent = privateHelper(dir, 'agent', option('helper') ?? resolveMacosHelperAppPath())
+const user = privateHelper(dir, 'user', option('user') ?? '/Applications/tangu-computer-use.app')
 const frame = [260, 160, 600, 500]
 let target, cover, statePath
 
