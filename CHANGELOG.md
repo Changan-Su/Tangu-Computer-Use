@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.7.12
+
+- macOS 上后台点击更快：连续操作时复用窗口清单，不再每次截图前都重新枚举全部窗口。
+- 没有人碰键盘鼠标时，前台操作不再因为系统误报按键按着、助手自己发出的事件或残留的 Command 键而被拒绝。
+- 点击、移动鼠标或滚动时如果你正在操作，会先等片刻再试。因你正在操作而确定没有发出的输入，不再当成「结果不明」，重新观察后可以继续。
+- 只看截图的窗口不可用时，恢复提示按应用的准确标识去找，不再按名字找。
+- Background clicks on macOS are faster: the window list is reused between actions instead of being rebuilt before every screenshot.
+- Foreground actions are no longer refused while nobody is touching the keyboard or mouse because of a key wrongly reported as held, the helper's own events, or a leftover Command key.
+- If you are using the computer when a click, pointer move or scroll is due, it waits briefly and tries again. Input that was definitely not sent because you were active is no longer treated as uncertain, so work can continue after a fresh look.
+- When a screenshot-only window becomes unavailable, the recovery hint uses the app's exact identifier instead of its name.
+
 ## 0.7.11
 
 - 后台填网页表单后点真正的提交按钮,不再被误拦成「上一次可能的提交还没确认」:整页可按的外层分组、正在编辑的输入框本身(连同紧挨着它画出的标签块)都不再算作提交按钮;真正的发送控件仍防重复,包括整行宽的发送条和压在输入框上的发送键。被拦下时的提示改为请用户自己查看窗口里的结果,不再要求再观察一次。
