@@ -70,7 +70,11 @@ import Foundation
 		focused = [:]
 		t = touches()
 		t.input(isKey: true, pid: 7, window: 0, point: .zero, at: 102)
-		check(t.touched(window: 1, since: 101, agent: "a") && t.touched(window: 2, since: 101, agent: "a"), "a key without a known window counts for every observed window of its app")
+		check(!t.touched(window: 1, since: 101, agent: "a") && !t.touched(window: 2, since: 101, agent: "a"), "a key without a known window is not judged when its app has several")
+		t = touches()
+		t.windows = { [win(1, pid: 7, 0, 0, 400, 400), win(5, pid: 7, layer: 101, 0, 0, 80, 80)] }
+		t.input(isKey: true, pid: 7, window: 0, point: .zero, at: 102)
+		check(t.touched(window: 1, since: 101, agent: "a"), "it counts when that is the app's only window")
 		focused = [7: 3]
 		t = touches()
 		t.input(isKey: true, pid: 7, window: 0, point: .zero, at: 102)
@@ -82,6 +86,8 @@ import Foundation
 		check(!t.touched(window: 1, since: 101, agent: "a"), "an agent's own action does not outdate its observation")
 		check(t.touched(window: 1, since: 101, agent: "b"), "another agent's action does")
 		check(!t.touched(window: 1, since: 103, agent: "b"), "a new observation clears another agent's action")
+		t.acted(window: 2, agent: nil)
+		check(t.touched(window: 2, since: 101, agent: "a"), "an unnamed agent's action counts for a named one")
 		check(!t.touched(window: 1, since: 101, agent: nil), "an unnamed caller is not blocked, since its own actions cannot be told apart")
 
 		t = touches()
@@ -91,11 +97,18 @@ import Foundation
 
 		t = touches()
 		clock = 110
-		t.willPost(.scrollWheel)
-		check(t.mayBeReplacement(isScroll: true, source: 55, at: 111), "another program's scroll right after our own may be our own, replaced")
-		check(!t.mayBeReplacement(isScroll: true, source: 0, at: 111), "a hardware scroll never is")
-		check(!t.mayBeReplacement(isScroll: true, source: 55, at: 112), "a later scroll by another program counts")
-		check(!t.mayBeReplacement(isScroll: false, source: 55, at: 111), "a scroll does not explain a click or a key")
+		t.willScroll(window: 1)
+		t.input(isKey: false, replaced: true, pid: 7, window: 1, point: inside, at: 111)
+		check(!t.touched(window: 1, since: 101, agent: "a"), "a utility's replacement of our own scroll does not count")
+		t.input(isKey: false, replaced: true, pid: 7, window: 2, point: CGPoint(x: 600, y: 300), at: 111)
+		check(t.touched(window: 2, since: 101, agent: "a"), "a program's scroll in another window counts")
+		t.input(isKey: false, pid: 7, window: 1, point: inside, at: 111)
+		check(t.touched(window: 1, since: 101, agent: "a"), "a hardware event right after our own scroll counts")
+		t = touches()
+		clock = 110
+		t.willScroll(window: 1)
+		t.input(isKey: false, replaced: true, pid: 7, window: 1, point: inside, at: 112)
+		check(t.touched(window: 1, since: 101, agent: "a"), "a later scroll by another program counts")
 
 		t = touches()
 		lookups = 0

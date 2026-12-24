@@ -16,13 +16,18 @@ try {
 } finally { rmSync(temp, { recursive: true, force: true }) }
 
 const source = readFileSync(path.join(native, 'window_touches.swift'), 'utf8')
-assert.doesNotMatch(source, /keyCode|characters\b(?! and)|FileHandle|write\(|print\(|NSLog|os_log/, 'window_touches.swift reads no key content and writes nothing')
+assert.doesNotMatch(source, /\.keyCode|\.characters|FileHandle|write\(|print\(|NSLog|os_log/, 'window_touches.swift reads no key content and writes nothing')
 const bridge = readFileSync(path.join(native, 'bridge.swift'), 'utf8')
 const act = bridge.slice(bridge.indexOf('private func act('), bridge.indexOf('private func actBatch('))
 const gates = [...act.matchAll(/\n\s*try requireCurrentView\(\)/g)].map((match) => match.index)
-assert.equal(gates.length, 3, 'act() checks at the start, after its preparation, and before a coordinate event')
+assert.equal(gates.length, 7, 'act() checks at the start, after its preparation, and before each way of sending input')
 assert.ok(gates[1] < act.indexOf('if let element, action == "press" || action == "click" {'), 'the second check comes before any input')
 assert.ok(gates[2] < act.indexOf('try acquirePhysicalInputIfNeeded()\n\t\t\ttry focusTargetForPhysicalInput()'), 'the third check comes before the target is brought forward')
+for (const post of ['switch action {\n\t\t\tcase "press"', 'if let focus, let verified = try insertSelectedText(', 'try postUnicodeText(text, pid: pid', 'try postKeyPress(keys: keys, pid: pid']) {
+  const at = act.indexOf(post)
+  assert.ok(at > 0, post)
+  assert.ok(gates.some((gate) => gate < at && at - gate < 1500 && gate > gates[1]), `a check comes shortly before: ${post}`)
+}
 assert.equal(bridge.match(/try act\(/g).length, 1, 'every act goes through recordedAct')
-assert.match(bridge, /WindowTouches\.shared\.willPost\(event\.type\)\n\s*OwnInputLedger/, 'every HID event is announced before it is posted')
+assert.match(act, /WindowTouches\.shared\.willScroll\(window: record\.windowId\) }\n\s*try postScrollWheel/, 'a HID scroll is announced before it is posted')
 console.log('PASS bridge.swift checks the observation before input')

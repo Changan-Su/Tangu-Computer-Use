@@ -801,8 +801,14 @@ try {
         assert.notEqual(refused.details.capture.stateId,look);
         look = refused.details.capture.stateId;
       }
-      await act(look,[click]);
-      assert.equal(fixture.requests.length,3);
+      // A coordinate scroll sends a zero-distance event first. Both are refused, and the result still carries a new state.
+      fixture.replies = [outdated(), outdated()];
+      const scrolled = await act(look,[{action:'scroll',x:12,y:20,scrollX:0,scrollY:40}]);
+      assert.match(executionNote(scrolled.details),/used this window/);
+      assert.notEqual(scrolled.details.capture.stateId,look);
+      const sent = fixture.requests.length;
+      await act(scrolled.details.capture.stateId,[click]);
+      assert.equal(fixture.requests.length,sent+1);
     } finally { fixture.replies = []; }
   });
 

@@ -55,7 +55,7 @@ const asUser = async (state, action, x, y, params) => {
 }
 const click = { button: 'left', clickCount: 1 }
 
-// 改动。external = 该算外部操作;touched = 该拦住依赖旧画面的动作。
+// 改动。touched = 该拦住依赖旧画面的动作;moves = 不拦,但内容确实挪了,落点跟着变是预期的。
 const changes = {
   none: { run: async () => {} },
   scroll: { touched: true, run: () => asUser(target, 'scroll', 150, rowY(3), { scrollX: 0, scrollY: 120 }) },
@@ -69,11 +69,11 @@ const changes = {
   away: { run: async () => { await asUser(cover, 'click', 100, 100, click); await user.ask('focusWindow', { pid: target.pid, windowId: target.windowNumber }) } },
   other: { run: () => asUser(cover, 'scroll', 100, 100, { scrollX: 0, scrollY: 60 }) },
   // 内容自己变了,没有人动
-  self: { run: async () => process.kill(target.pid, 'SIGUSR1') },
+  self: { moves: true, run: async () => process.kill(target.pid, 'SIGUSR1') },
   // 另一个 agent 经同一份助手在后台动了这扇窗
   agent: { touched: true, run: async () => { const seen = await look(agent, target); await send(agent, target, seen, 'scroll', at(seen, 150, rowY(3)), { scrollX: 0, scrollY: 120 }, 'background', { runId: 'another-run' }) } },
   // 同一个 agent 自己动过:不算外部操作
-  own: { run: async (seen) => { await send(agent, target, seen, 'scroll', at(seen, 150, rowY(3)), { scrollX: 0, scrollY: 120 }) } },
+  own: { moves: true, run: async (seen) => { await send(agent, target, seen, 'scroll', at(seen, 150, rowY(3)), { scrollX: 0, scrollY: 120 }) } },
 }
 
 // 动作。want = 画面没变时应该落在哪;stale = 依赖旧画面。
@@ -174,7 +174,8 @@ try {
   fs.rmSync(dir, { recursive: true, force: true })
 }
 if (!record) {
-  const wrong = rows.filter((row) => row.result === 'not measured' || row.result === 'refused-after-input'
+  const wrong = rows.filter((row) => row.result === 'not measured' || row.result === 'refused-after-input' || row.result === 'sent, nothing landed'
+    || (row.result === 'sent, WRONG place' && !changes[row.change].moves)
     || (row.expected === 'refused') !== (row.result === 'refused') || (row.result === 'refused' && row.afterLook !== 'sent'))
   for (const row of wrong) console.log('FAIL', JSON.stringify(row))
   console.log(wrong.length ? `${wrong.length} of ${rows.length} cells failed` : `PASS ${rows.length} cells`)

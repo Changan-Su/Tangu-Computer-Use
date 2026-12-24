@@ -4,12 +4,12 @@ import AppKit
 /// program, or another agent. An action compares that time with the time of its observation, so
 /// a new observation clears the block without any reset.
 ///
-/// Reads only the event type, the window and the time. Key codes, characters and pointer
-/// positions are never stored, written to disk or logged.
+/// Keeps only the window, its process and the time, in memory. The pointer position is used once to
+/// find the window. Key codes and characters are never read, and nothing is written to disk or logged.
 ///
 /// Not seen: input that another process sends straight to the target process, content that
-/// changes by itself, and input while a password field blocks global event monitors. A click
-/// that arrives within a few milliseconds of the check can be missed.
+/// changes by itself, and input while a password field blocks global event monitors. Input within
+/// a few milliseconds of the check can be missed, the same as input just after it.
 final class WindowTouches {
 	static let shared = WindowTouches()
 	/// Stop listening after this long without an observation or an action.
@@ -37,15 +37,16 @@ final class WindowTouches {
 	private var watches: [UInt32: Watch] = [:]
 	private var listeningSince: TimeInterval?
 	private var lastUse: TimeInterval = 0
-	private var ownScroll = -TimeInterval.infinity
-	private var ownOther = -TimeInterval.infinity
+	private var ownScroll: (window: UInt32, at: TimeInterval)?
+	/// Set in the process that runs the main event loop. Without that loop no monitor reports anything.
+	var listens = false
 	private var monitor: Any? // main thread only
 
 	init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) { self.now = now }
 
 	/// Call before reading the window, so that input during the read counts as later than it.
 	func beginObservation(window: UInt32) -> TimeInterval {
-		if queue.sync(execute: { listeningSince }) == nil, NSApp?.isRunning == true, !Thread.isMainThread {
+		if queue.sync(execute: { listeningSince }) == nil, listens, !Thread.isMainThread {
 			let ready = DispatchSemaphore(value: 0)
 			DispatchQueue.main.async { [self] in install(); ready.signal() }
 			_ = ready.wait(timeout: .now() + 0.5)
@@ -67,12 +68,11 @@ final class WindowTouches {
 		}
 	}
 
-	/// `agent` sent input to this window. Without a name, its own later actions would look like someone else's.
+	/// `agent` sent input to this window.
 	func acted(window: UInt32, agent: String?) {
-		guard let agent else { return }
 		queue.sync {
 			lastUse = now()
-			watches[window]?.agents[agent] = lastUse
+			watches[window]?.agents[agent ?? ""] = lastUse
 		}
 	}
 
@@ -87,41 +87,36 @@ final class WindowTouches {
 		}
 	}
 
-	/// Call before this process posts an event at the HID tap.
-	func willPost(_ type: CGEventType) {
-		queue.sync { if type == .scrollWheel { ownScroll = now() } else { ownOther = now() } }
-	}
-
-	/// Mouse and keyboard utilities can replace an event with their own. A smooth-scrolling utility turns one posted
-	/// scroll into about a second of new ones. Shortly after this process posted, events from another process may be such
-	/// replacements. Hardware events name no source process and always count.
-	func mayBeReplacement(isScroll: Bool, source: Int64, at time: TimeInterval) -> Bool {
-		guard source != 0 else { return false }
-		return queue.sync { isScroll ? time - ownScroll < 1.5 : time - ownOther < 0.2 }
-	}
+	/// Call before posting a scroll at the HID tap. A smooth-scrolling utility replaces it with about a second of its own
+	/// scroll events. Those must not count as someone else using this window.
+	func willScroll(window: UInt32) { queue.sync { ownScroll = (window, now()) } }
 
 	/// One input event from outside this process. `pid` and `window` are 0 when the event does not name them.
-	func input(isKey: Bool, pid: Int32, window: UInt32, point: CGPoint, at time: TimeInterval) {
+	/// `replaced` = a scroll that names another process as its source. Hardware names none.
+	func input(isKey: Bool, replaced: Bool = false, pid: Int32, window: UInt32, point: CGPoint, at time: TimeInterval) {
 		queue.async { [self] in
 			// A long scroll sends many events. Look a window up only until it has input after its latest observation.
 			let open = watches.filter { (pid == 0 || $0.value.pid == pid) && ($0.value.inputAt ?? -1) < $0.value.observedAt }
 			guard !open.isEmpty else { return }
 			for id in Self.targets(among: open.mapValues(\.pid), isKey: isKey, pid: pid, window: window, point: point, windows: windows, focusedWindow: focusedWindow) {
+				if replaced, let ownScroll, ownScroll.window == id, time - ownScroll.at < 1.5 { continue }
 				watches[id]!.inputAt = time
+				lastUse = now()
 			}
 		}
 	}
 
 	/// Which observed windows an event reaches. A click in a menu or dropdown reaches the window whose screenshot shows it.
-	/// ponytail: a sheet is a separate window on the same layer and is not matched to its parent.
+	/// A sheet is a separate window on the same layer and is not matched to its parent.
 	static func targets(among observed: [UInt32: Int32], isKey: Bool, pid: Int32, window: UInt32, point: CGPoint,
 	                    windows: () -> [OverlayCandidate], focusedWindow: (Int32) -> UInt32?) -> [UInt32] {
 		if observed[window] != nil { return [window] }
 		if isKey {
 			guard pid != 0 else { return [] }
-			// The process got the key but does not name a window: any of its observed windows may have changed.
-			guard let focused = window != 0 ? window : focusedWindow(pid) else { return Array(observed.keys) }
-			return observed[focused] != nil ? [focused] : []
+			if let focused = window != 0 ? window : focusedWindow(pid) { return observed[focused] != nil ? [focused] : [] }
+			// Without a named window, only a process with a single window leaves no doubt.
+			let own = windows().filter { $0.pid == pid && $0.layer == 0 }
+			return own.count == 1 && observed[own[0].id] != nil ? [own[0].id] : []
 		}
 		let candidates = windows()
 		let hit = window != 0 ? window : topWindow(at: point, candidates: candidates, helperPid: getpid())?.id
@@ -136,10 +131,10 @@ final class WindowTouches {
 		monitor = NSEvent.addGlobalMonitorForEvents(matching: Self.events) { [self] event in
 			let source = event.cgEvent
 			let sender = source?.getIntegerValueField(.eventSourceUnixProcessID) ?? 0
-			guard sender != Int64(getpid()), !mayBeReplacement(isScroll: event.type == .scrollWheel, source: sender, at: event.timestamp) else { return }
+			guard sender != Int64(getpid()) else { return }
 			// A resting finger sends scroll events that scroll nothing.
 			if event.type == .scrollWheel && event.scrollingDeltaX == 0 && event.scrollingDeltaY == 0 { return }
-			input(isKey: event.type == .keyDown,
+			input(isKey: event.type == .keyDown, replaced: event.type == .scrollWheel && sender != 0,
 			      pid: Int32(truncatingIfNeeded: source?.getIntegerValueField(.eventTargetUnixProcessID) ?? 0),
 			      window: UInt32(truncatingIfNeeded: event.type == .keyDown ? Int64(max(0, event.windowNumber)) : source?.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent) ?? 0),
 			      point: source?.location ?? .zero, at: event.timestamp)

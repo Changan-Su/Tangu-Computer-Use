@@ -29,6 +29,8 @@ final class AXRefStore {
 		let rect: CGRect
 		/// No other control in the same complete outline has this role, identifier and label.
 		var unique = false
+		/// When the look that produced this reference was requested. See WindowTouches.
+		let observedAt: TimeInterval
 	}
 
 	private var nextId: UInt64 = 0
@@ -571,6 +573,7 @@ final class Bridge {
 	func run() {
 		if CommandLine.arguments.contains("serve") {
 			let socketPath = argumentValue("--socket") ?? defaultSocketPath()
+			WindowTouches.shared.listens = true
 			WindowTouches.shared.windows = { [self] in onScreenWindows() }
 			WindowTouches.shared.focusedWindow = { [self] pid in
 				let app = AXUIElementCreateApplication(pid)
@@ -2128,7 +2131,7 @@ final class Bridge {
 			? flushPendingWebUpdates(pid: pid, window: window, windowId: windowId)
 			: nil
 		let describeStart = Date()
-		let outline = buildLookOutline(root: rootElement, transform: transform)
+		let outline = buildLookOutline(root: rootElement, observedAt: observedAt, transform: transform)
 		let describeMs = elapsedMs(describeStart)
 		if let windowId, sameElement(rootElement, window) {
 			rememberWebAreas(in: outline, pid: pid, windowId: windowId)
@@ -2278,8 +2281,8 @@ final class Bridge {
 		return CGRect(x: x1, y: y1, width: max(0, x2 - x1), height: max(0, y2 - y1))
 	}
 
-	private func buildLookOutline(root: AXUIElement, transform: @escaping (CGRect) -> CGRect) -> LookNode {
-		let rootNode = lookNode(element: root, transform: transform, offscreen: false)
+	private func buildLookOutline(root: AXUIElement, observedAt: TimeInterval, transform: @escaping (CGRect) -> CGRect) -> LookNode {
+		let rootNode = lookNode(element: root, observedAt: observedAt, transform: transform, offscreen: false)
 		let nodeLimit = 2000
 		// Apps with slow AX servers (e.g. Outlook) can take >30s to describe; the
 		// client aborts at 33s, so stop walking well before that and return a
@@ -2309,7 +2312,7 @@ final class Bridge {
 				seen.insert(identity)
 				let role = stringAttribute(child, attribute: kAXRoleAttribute as CFString) ?? ""
 				let offscreen = childOffscreen(child, role: role, visibleByKind: visibleByKind)
-				let childNode = lookNode(element: child, transform: transform, offscreen: offscreen)
+				let childNode = lookNode(element: child, observedAt: observedAt, transform: transform, offscreen: offscreen)
 				node.children.append(childNode)
 				queue.append((child, childNode))
 				walked += 1
@@ -2318,7 +2321,7 @@ final class Bridge {
 		return rootNode
 	}
 
-	private func lookNode(element: AXUIElement, transform: (CGRect) -> CGRect, offscreen: Bool) -> LookNode {
+	private func lookNode(element: AXUIElement, observedAt: TimeInterval, transform: (CGRect) -> CGRect, offscreen: Bool) -> LookNode {
 		let role = stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
 		let subrole = stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? ""
 		let actions = actionNames(element)
@@ -2337,7 +2340,8 @@ final class Bridge {
 				role: role,
 				identifier: stringAttribute(element, attribute: "AXIdentifier" as CFString) ?? "",
 				label: normalizedLabel([title, description, value].joined(separator: " ")),
-				rect: screenRect
+				rect: screenRect,
+				observedAt: observedAt
 			)),
 			role: role,
 			subrole: subrole,
@@ -2480,7 +2484,7 @@ final class Bridge {
 	}
 
 	private func payloadNode(element: AXUIElement) -> [String: Any] {
-		let node = lookNode(element: element, transform: { $0 }, offscreen: false)
+		let node = lookNode(element: element, observedAt: ProcessInfo.processInfo.systemUptime, transform: { $0 }, offscreen: false)
 		var payload = node.payload()
 		payload["children"] = []
 		return payload
@@ -2659,9 +2663,10 @@ final class Bridge {
 
 	/// Is this still the control the agent saw? An application can reuse a control for other content,
 	/// so a live reference alone does not show that.
-	private func sameControlAsObserved(_ ref: String) -> Bool {
+	private func sameControlAsObserved(_ ref: String, record: LookRecord) -> Bool {
 		guard let snapshot = refStore.snapshot(for: ref), snapshot.unique, !(snapshot.identifier + snapshot.label).isEmpty,
-			let element = refStore.element(for: ref), frameForElement(element) != nil else { return false }
+			let element = refStore.element(for: ref), frameForElement(element) != nil,
+			let window = windowElement(pid: record.pid, windowId: record.windowId), isElement(element, descendantOf: window) else { return false }
 		let role = stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
 		let label = [stringAttribute(element, attribute: kAXTitleAttribute as CFString) ?? "", stringAttribute(element, attribute: kAXDescriptionAttribute as CFString) ?? "",
 			displayValue(element, role: role, subrole: stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? "")].joined(separator: " ")
@@ -2675,12 +2680,15 @@ final class Bridge {
 		func outdated(_ reason: String) -> BridgeFailure {
 			BridgeFailure(message: "No input sent for this step. \(reason) after your last observation. Check the window again before you continue, using the newest state.", code: "user_active", inputDispatch: "none", delivery: "none")
 		}
-		if target["x"] != nil, ["press", "click", "scroll", "drag", "moveMouse"].contains(action),
+		if record.hasImage, target["x"] != nil, ["press", "click", "scroll", "drag", "moveMouse"].contains(action),
 			let now = windowInfo(windowId: record.windowId)?.bounds, !now.insetBy(dx: -1, dy: -1).contains(record.windowFrame) || !record.windowFrame.insetBy(dx: -1, dy: -1).contains(now) {
 			throw outdated("The window moved or changed size")
 		}
-		guard WindowTouches.shared.touched(window: record.windowId, since: record.observedAt, agent: agent) else { return }
-		if action != "keypress", let ref = target["ref"] as? String, sameControlAsObserved(ref) { return }
+		// Coordinates belong to the screenshot. A reference belongs to the look that returned it, which can be newer.
+		let ref = target["ref"] as? String
+		let since = ref.flatMap { refStore.snapshot(for: $0)?.observedAt } ?? record.observedAt
+		guard WindowTouches.shared.touched(window: record.windowId, since: since, agent: agent) else { return }
+		if action != "keypress", let ref, sameControlAsObserved(ref, record: record) { return }
 		throw outdated("The user or another program used this window")
 	}
 
@@ -3136,6 +3144,7 @@ final class Bridge {
 			try acquirePhysicalInputIfNeeded()
 			try focusTargetForPhysicalInput()
 			if delivery == "hid" { try preflight(point); try requireUncovered(point) }
+			try requireCurrentView()
 			switch action {
 			case "press", "click":
 				let clickCount = max(1, min(3, (params["clickCount"] as? NSNumber)?.intValue ?? 1))
@@ -3163,6 +3172,7 @@ final class Bridge {
 				let scrollX = (params["scrollX"] as? NSNumber)?.intValue ?? 0
 				let scrollY = (params["scrollY"] as? NSNumber)?.intValue ?? 0
 				cue(.scroll(dx: scrollX, dy: scrollY), at: point)
+				if delivery == "hid" { WindowTouches.shared.willScroll(window: record.windowId) }
 				try postScrollWheel(at: point, deltaX: scrollX, deltaY: scrollY, pid: pid, delivery: delivery, window: window)
 			case "drag":
 				guard let rawPath = params["path"] as? [[String: Any]], rawPath.count >= 2 else {
@@ -3361,6 +3371,7 @@ final class Bridge {
 					}
 				}
 				try verifyFocus()
+				try requireCurrentView()
 				let observedSelection = focus.flatMap { current in
 					record.focusedElement.map { sameElement($0, current) } == true ? record.textSelection : nil
 				}
@@ -3388,6 +3399,7 @@ final class Bridge {
 				if focused == .success { performed["focused"] = true }
 			}
 			if delivery == "hid" && !preserveFocus { try focusTargetForPhysicalInput() }
+			try requireCurrentView()
 			if let scope = addressScope, let result = try typeChromeAddress(text, scope: scope, client: client) { return finish(result) }
 			if !text.isEmpty { cueField(element) }
 			let literal = wireProtocol.literalWindowKeys && keyWindow != nil && delivery == "pid"
@@ -3438,6 +3450,7 @@ final class Bridge {
 				}
 			}
 			if delivery == "hid" && !preserveFocus { try focusTargetForPhysicalInput() }
+			try requireCurrentView()
 			if let scope = addressScope, let result = try chromeAddressKeys(keys, scope: scope, client: client) { return finish(result) }
 			do {
 				try postKeyPress(keys: keys, pid: pid, delivery: delivery, windowId: delivery == "hid" ? inputWindowId : keyWindow)
@@ -5158,7 +5171,6 @@ final class Bridge {
 		}
 		ForegroundActivity.shared.physicalInput()
 		// Focus was checked by the caller. Never reactivate between a down and its paired up.
-		WindowTouches.shared.willPost(event.type)
 		OwnInputLedger.shared.willPost(event.type)
 		event.post(tap: .cghidEventTap)
 	}
