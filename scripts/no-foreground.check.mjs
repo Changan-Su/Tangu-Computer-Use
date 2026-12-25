@@ -56,6 +56,7 @@ async function unitTests() {
   assert.equal(foregroundNote({ steps: [{ delivery: 'ax' }, { delivery: 'pid', deliveryPolicy: 'background' }] }), '', 'all-background steps → empty');
 
   // 各前台信号 → 提示
+  assert.equal(foregroundNote({ delivery: 'none', deliveryPolicy: 'foreground', performed: { delivery: 'none', inputDispatch: 'none' } }), '', 'nothing sent → empty');
   assert.ok(has(foregroundNote({ escalatedToForeground: true })), 'escalated → note');
   assert.ok(has(foregroundNote({ delivery: 'hid' })), 'hid delivery → note');
   assert.ok(has(foregroundNote({ deliveryPolicy: 'foreground' })), 'foreground policy → note');

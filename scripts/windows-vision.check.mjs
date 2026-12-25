@@ -30,7 +30,13 @@ for (const [stream, name, relay] of [[fixture.stdout, 'fixture.stdout.log', proc
 }
 fixture.once('exit', (code, signal) => fs.writeFileSync(path.join(home, 'fixture-exit.json'), JSON.stringify({ code, signal })));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const state = () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { return null; } };
+// The fixture replaces this file while it runs, and a read during the replacement fails. Retry for up to 0.2 seconds.
+const state = () => {
+  for (let i = 0; i < 20; i++) {
+    try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); }
+  }
+  return null;
+};
 async function until(name, predicate, timeout = 15000) {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
