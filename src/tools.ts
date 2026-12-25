@@ -34,7 +34,7 @@ import { executionNote, expectNote, foregroundNote, goneHint, imageNote, noRoots
 import { runJev, parseJevArgs } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
 import { inspectScreenshot } from './pixelInspection.ts';
-import { checkAction, isLiveCall, LIVE_RULES, LIVE_SETTING, parseLiveSteps, rememberShown, runLiveSteps, setLiveSteps, takeShown, supportsLiveSteps } from './liveSteps.ts';
+import { checkAction, isLiveCall, LIVE_RULES, LIVE_SETTING, parseLiveSteps, rememberShown, runLiveSteps, setLiveSteps, shownFor, supportsLiveSteps } from './liveSteps.ts';
 import { reportLaunchForeground, watchRunAbort, withOverlayRun } from './overlayState.ts';
 
 const execFileP = promisify(execFile);
@@ -750,7 +750,7 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       let result: AgentToolResult;
       let liveNote = '';
       try {
-        const seen = spec.name === 'act_ui' && liveSteps() && isLiveCall(args) ? takeShown(args.stateId) : undefined;
+        const seen = spec.name === 'act_ui' && liveSteps() && isLiveCall(args) ? shownFor(args.stateId) : undefined;
         if (seen) {
           // Keep the two signals apart: a new message returns what was sent, a stop ends the call.
           const run = await runLiveSteps(seen, parseLiveSteps(args.actions), pctx, context.signal, context.userTurnSignal);

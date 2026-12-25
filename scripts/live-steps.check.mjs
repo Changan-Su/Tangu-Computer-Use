@@ -4,7 +4,9 @@
  * something between two steps. Offline: no helper, no permissions. The verdict is always the list of inputs that went
  * out, never whether the result happened to look right.
  *
- * Usage: node scripts/live-steps.check.mjs [--without-guard]   (--without-guard must fail: it blinds the comparison)
+ * Usage: node scripts/live-steps.check.mjs [--without-guard] [--real-clock]
+ * --without-guard must fail: it blinds the comparison. --real-clock keeps the 300 ms limit on the age of a picture, so it
+ * passes only on a machine that is not busy.
  */
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -30,23 +32,29 @@ try {
 
 const W = 1000, H = 680, blind = process.argv.includes('--without-guard');
 /** A page is a background shade with boxes on it. */
+const drawn = new Map();
 const picture = (page) => {
+  const key = JSON.stringify(page);
+  if (drawn.has(key)) return drawn.get(key);
   const data = Buffer.alloc(W * H * 4, blind ? 200 : page.shade);
   for (const [x, y, w, h, v] of blind ? [] : page.boxes) for (let r = y; r < y + h; r++) data.fill(v, (r * W + x) * 4, (r * W + x + w) * 4);
   for (let i = 3; i < data.length; i += 4) data[i] = 255;
-  return encode({ data, width: W, height: H }, 90).data.toString('base64');
+  drawn.set(key, encode({ data, width: W, height: H }, 90).data.toString('base64'));
+  return drawn.get(key);
 };
 const NAME = [500, 30, 60, 20, 0], OTHER_NAME = [500, 30, 52, 20, 0];
 /** Two names with equal average brightness in every 20 px cell: the same strokes, mirrored. */
 const glyphs = (x, y, mirrored) => Array.from({ length: 6 }, (_, k) => [x + k * 20 + (mirrored ? 12 : 2), y, 6, 20, 0]);
 const chat = (extra = [], name = NAME) => ({ shade: 240, boxes: [name, [20, 200, 200, 40, 120], ...extra] });
 const other = { shade: 60, boxes: [] };
-let world, n = 0;
+let world, n = 0, windowId = 0;
 const result = (execution) => {
   const stateId = `s${++n}`;
   return { content: [{ type: 'text', text: '' }, { type: 'image', data: picture(world.page), mimeType: 'image/jpeg' }],
-    details: { pixelsOnly: true, tool: 'act_ui', root: { ref: '@r1' }, target: { app: 'Chatter', pid: 5, windowId: 7 }, capture: { stateId, width: W, height: H, timestamp: Date.now() }, execution } };
+    details: { pixelsOnly: true, tool: 'act_ui', root: { ref: '@r1' }, target: { app: 'Chatter', pid: 5, windowId }, capture: { stateId, width: W, height: H, timestamp: Date.now() }, execution } };
 };
+// A busy machine must not decide the result. How old a picture may be is tested with its own clock below.
+const freshMs = m.liveTiming.freshMs = process.argv.includes('--real-clock') ? 300 : 60_000;
 m.liveTiming.quietMs = 150; m.liveTiming.pollMs = 20; m.liveTiming.quietWaitMs = 600;
 m.liveRuntime.userOnWindow = async () => { if (world.noSignal) throw new Error('unknown command'); return world.busy; };
 m.liveRuntime.observe = async () => { world.onObserve?.(); return result(); };
@@ -56,8 +64,9 @@ m.liveRuntime.act = async (_state, action, _ctx, signal) => {
   await world.onSend?.(action, world.sent.length);
   return result({ outcome: 'worked', ...world.execution });
 };
-const reset = (over = {}) => { world = { page: chat(), sent: [], busy: false, ...over }; };
-const see = () => { m.setLiveSteps(true); const r = result(); assert.match(m.rememberShown(r), /several actions/); return m.takeShown(r.details.capture.stateId); };
+/** Every scene has its own window, so text typed in one does not count as a draft in the next. */
+const reset = (over = {}) => { windowId++; world = { page: chat(), sent: [], busy: false, ...over }; };
+const see = () => { m.setLiveSteps(true); const r = result(); assert.match(m.rememberShown(r), /several actions/); return m.shownFor(r.details.capture.stateId); };
 const run = (actions, { stop, turn } = {}) => m.runLiveSteps(see(), m.parseLiveSteps(actions), {}, stop, turn);
 const click = { action: 'click', x: 100, y: 220 }, type = { action: 'typeText', text: 'hi' }, enter = { action: 'keypress', keys: ['return'] };
 const check = { action: 'check', shown: 'Han', x: 530, y: 40 };
@@ -78,7 +87,7 @@ await test('typing alone in the next call goes to the previous click', async () 
   reset(bubbles);
   const first = await run([click]);
   m.rememberShown(first.result);
-  await m.runLiveSteps(m.takeShown(first.result.details.capture.stateId), m.parseLiveSteps([type]), {});
+  await m.runLiveSteps(m.shownFor(first.result.details.capture.stateId), m.parseLiveSteps([type]), {});
   assert.deepEqual([world.sent[1].x, world.sent[1].y], [100, 220]);
 });
 for (let round = 1; round <= 3; round++) {
@@ -130,6 +139,50 @@ await test('Return is stopped when the recipient on screen is someone else now',
   const { note } = await run([click, type, check, enter]);
   assert.equal(names(), 'click typeText');
   assert.match(note, /"Han" changed/);
+});
+const send = { action: 'click', x: 900, y: 600 };
+const renamed = { onSend: (_a, k) => { if (k === 2) world.page = chat([], OTHER_NAME); } };
+await test('a click after typing can be a Send button: it needs a check, and the name on screen must still be the same', async () => {
+  reset(bubbles); assert.match((await run([click, type, send])).note, /a click after typing can send the text.*NOT sent: 3/); assert.equal(names(), 'click typeText');
+  reset(bubbles); await run([click, check, type, send]); assert.equal(names(), 'click typeText click', 'a check before the text counts until the next click');
+  reset(renamed); await run([click, type, send]); assert.equal(names(), 'click typeText');
+  reset(renamed); assert.match((await run([click, type, check, send])).note, /"Han" changed/); assert.equal(names(), 'click typeText');
+  reset(bubbles); await run([click, type, check, click, send]); assert.equal(names(), 'click typeText click', 'the first click may not have been the Send button');
+  reset(bubbles); await run([click, { action: 'keypress', keys: ['cmd+v'] }, send]); assert.equal(names(), 'click keypress', 'pasting counts as typing');
+  reset(bubbles); await run([click, type, check, send, type, check, send]); assert.equal(names(), 'click typeText click typeText click');
+});
+await test('text typed by an earlier call still needs a check before a click, also after a new observation', async () => {
+  const next = async (steps) => { world.sent = []; world.onSend = undefined; await run(steps); return names(); };
+  reset(bubbles); await run([click, type]);
+  assert.equal(await next([send]), '');
+  assert.equal(await next([check, send]), 'click');
+  assert.equal(await next([send]), 'click', 'a checked click has dealt with it');
+  reset(bubbles); await run([click, type, check, enter]);
+  assert.equal(await next([send]), 'click', 'so has Return');
+  reset(bubbles); await run([click, type]); world.execution = { outcome: 'didnt', error: { message: 'x' }, steps: [{ performed: { inputDispatch: 'none' } }] };
+  assert.match((await run([check, enter])).note, /sent nothing/); world.execution = undefined;
+  assert.equal(await next([send]), '', 'a refused Return has sent nothing');
+  await next([check, enter]);
+});
+await test('a click or scroll stops when an earlier step opened another page, even if its own spot looks the same', async () => {
+  const opened = { shade: 240, boxes: [NAME, [20, 200, 200, 40, 120], [300, 100, 600, 400, 60]] };
+  for (const step of [{ action: 'click', x: 100, y: 600 }, { action: 'scroll', x: 100, y: 600, scrollY: 50 }]) {
+    reset({ onSend: () => { world.page = opened; } });
+    assert.match((await run([click, step])).note, /earlier action changed the window.*NOT sent: 2/); assert.equal(names(), 'click');
+  }
+  reset(bubbles); await run([click, { action: 'click', x: 100, y: 600 }]); assert.equal(names(), 'click click', 'a small change does not stop it');
+});
+await test('a malformed call leaves the screenshot for the corrected one', async () => {
+  reset(); m.setLiveSteps(true); const r = result(); m.rememberShown(r); const id = r.details.capture.stateId;
+  assert.throws(() => m.parseLiveSteps([click, { action: 'drag', path: [] }]), /Send it alone/);
+  await assert.rejects(m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([{ ...click, x: 5000 }]), {}), /outside/);
+  await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {}); assert.equal(names(), 'click');
+  assert.throws(() => m.shownFor(id), /already used/);
+});
+await test('two calls on one screenshot at the same time send one', async () => {
+  reset(); m.setLiveSteps(true); const r = result(); m.rememberShown(r); const id = r.details.capture.stateId;
+  const done = await Promise.allSettled([1, 2].map(() => m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {})));
+  assert.equal(done.filter((d) => d.status === 'rejected' && /already used/.test(d.reason.message)).length, 1); assert.equal(names(), 'click');
 });
 await test('nothing follows an input the helper refused, or one whose result failed', async () => {
   reset({ execution: { outcome: 'didnt', error: { code: 'user_active', message: 'No input sent.' }, steps: [{ performed: { inputDispatch: 'none' } }] } });
@@ -184,15 +237,24 @@ await test('text is not typed into a page that came up during the click before i
 });
 await test('the same call twice is sent once', async () => {
   reset(bubbles); m.setLiveSteps(true); const r = result(); m.rememberShown(r); const id = r.details.capture.stateId;
-  await m.runLiveSteps(m.takeShown(id), m.parseLiveSteps([click]), {});
-  assert.throws(() => m.takeShown(id), /already used/);
-  assert.equal(m.takeShown('unknown'), undefined, 'other states keep the ordinary rules');
+  await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {});
+  assert.throws(() => m.shownFor(id), /already used/);
+  assert.equal(m.shownFor('unknown'), undefined, 'other states keep the ordinary rules');
 });
 await test('a failed screenshot after sent steps still reports them', async () => {
   reset({ onSend: () => { m.liveTiming.freshMs = -1; world.onObserve = () => { throw new Error('capture failed'); }; } });
   m.liveTiming.freshWaitMs = 100;
-  const { note } = await run([click, type]).finally(() => { m.liveTiming.freshMs = 300; m.liveTiming.freshWaitMs = 2000; }).catch((e) => ({ note: e.message }));
+  const { note } = await run([click, type]).finally(() => { m.liveTiming.freshMs = freshMs; m.liveTiming.freshWaitMs = 2000; }).catch((e) => ({ note: e.message }));
   assert.match(note, /sent 1 \(click/); assert.doesNotMatch(note, /screenshot is current/);
+});
+await test('a step waits for a picture that is recent enough, and is not sent without one', async () => {
+  const { now } = m.liveRuntime; let clock = 0, slow = 0; m.liveRuntime.now = () => clock; m.liveTiming.freshMs = 300;
+  try {
+    for (const [captures, sent] of [[[200], 'click'], [[900, 200], 'click'], [Array(9).fill(900), '']]) {
+      clock = slow = 0; reset({ onObserve: () => { clock += captures[slow++] ?? 0; } });
+      const { note } = await run([click]); assert.equal(names(), sent, captures.join()); if (!sent) assert.match(note, /no fresh screenshot/);
+    }
+  } finally { m.liveRuntime.now = now; m.liveTiming.freshMs = freshMs; }
 });
 await test('a malformed action stops the call before anything is sent', async () => {
   reset(); assert.throws(() => m.parseLiveSteps([click, { action: 'keypress', keys: 'return' }]), /needs keys/);
@@ -200,7 +262,7 @@ await test('a malformed action stops the call before anything is sent', async ()
 await test('typing alone does not follow a click that was refused or taken over', async () => {
   reset({ execution: { outcome: 'didnt', error: { message: 'x' }, steps: [{ performed: { inputDispatch: 'none' } }] } });
   const first = await run([click]); m.rememberShown(first.result);
-  reset(); await m.runLiveSteps(m.takeShown(first.result.details.capture.stateId), m.parseLiveSteps([type]), {});
+  world.execution = undefined; world.sent = []; await m.runLiveSteps(m.shownFor(first.result.details.capture.stateId), m.parseLiveSteps([type]), {});
   assert.equal(world.sent[0].x, undefined);
 });
 await test('one lost answer about the user does not end the call', async () => {

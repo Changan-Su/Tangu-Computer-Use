@@ -335,7 +335,8 @@ same wait. `liveView` (window-capture paths only) carries `cursor` / `lastAction
 vendor code changes and the one-action rule in `performDesktopTransaction` still holds. The setting is `live_steps` (off by
 default). When it is off, tool names, descriptions and schemas are the same as before. Whether the user is on the window comes
 from the helper command `userInput` (`userInputReaches` in `foreground_activity.swift`). It was added without a protocol bump:
-a helper that lacks it makes the call fail before any input. Checks: `check:live-steps` (offline),
+a helper that lacks it makes the call fail before any input. Checks: `check:live-steps` (offline; add
+`--real-clock` on an idle machine),
 `scripts/live-steps-native.check.mjs` (real helper and the Chatter stand-in).
 
 ### PACKAGE_ROOT — no longer patched, but still guarded
