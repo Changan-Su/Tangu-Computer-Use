@@ -375,11 +375,17 @@ async function quiet(target: { pid: number; windowId: number }, signals: Array<A
   return false;
 }
 
-export const LIVE_RULES = 'When the state offers Live steps, send 1 to 10 actions planned on that one screenshot. This replaces the one-action and typeText-alone rules here. They run in order, and each is compared with the screenshot before it is sent. '
+export const LIVE_RULES = 'When the state offers Live steps, send 1 to 10 actions planned on that one screenshot. This replaces the one-action rule here and in the computer-use skill. They run in order, and each is compared with the screenshot before it is sent. '
   + 'Chain an action only if its target is already visible and the actions before it will not move or replace that target. An action that opens another page or loads something must be the last one: read the returned screenshot before continuing. '
   + 'typeText and keypress without coordinates go to the point clicked last. '
   + 'Before every Return, and before every click after typing such as a Send button, add {action:"check", shown, x, y}: the recipient or title exactly as this screenshot draws it, and the point where it is drawn. Compare it letter by letter with the one asked for, because similar names are different people. If it differs, open the right one instead. One check covers later Returns until the next click, and that click. '
   + 'If the user uses the window or sends a message, the remaining actions are dropped and the result says which. For any other Screenshot only state, ';
+/** What `buildToolResult` in vendor/bridge.ts says about a screenshot-only state, and what it has to say when the state offers Live steps. */
+export const LIVE_WORDING = [
+  ['Use one action with the image coordinates.', 'Send all actions you can already plan on this image in one act_ui call, with the image coordinates.'],
+  ['send typeText alone with this stateId.', 'typeText needs no coordinates.'],
+] as const;
+export const liveWording = (text: string): string => LIVE_WORDING.reduce((t, [one, several]) => t.replaceAll(one, several), text);
 const LIVE_STATE_NOTE = '\nLive steps: you may send several actions planned on this screenshot in one act_ui call.';
 export const checkAction = { type: 'object', properties: {
   action: { const: 'check' },

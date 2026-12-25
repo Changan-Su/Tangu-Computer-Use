@@ -23,7 +23,7 @@ process.env.PI_CU_SOCKET_PATH = path.join(temp, 'no-helper.sock');
 let m;
 try {
   const entry = path.join(temp, 'entry.ts'), outfile = path.join(temp, 'entry.mjs');
-  writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))};`);
+  writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))};`);
   await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', target: 'node20', outfile, logLevel: 'silent',
     banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
     alias: { '@earendil-works/pi-coding-agent': path.join(root, 'src/pi-compat.ts') } });
@@ -312,6 +312,14 @@ await test('off is the default, and off leaves every tool as it was', async () =
   const names_ = (s) => JSON.parse(s).map((t) => t[0]).join();
   assert.equal(names_(spec({ [m.LIVE_SETTING]: true })), names_(spec({})), 'on adds no tool');
   if (process.platform === 'darwin') assert.match(spec({ [m.LIVE_SETTING]: true }), /1 to 10 actions/);
+});
+await test('a state that offers several steps does not ask for one action, any other state keeps its words', async () => {
+  const vendor = readFileSync(path.join(root, 'src/vendor/bridge.ts'), 'utf8');
+  for (const [one] of m.LIVE_WORDING) assert.ok(vendor.includes(one), `vendor/bridge.ts no longer says "${one}"`);
+  const said = 'Screenshot only for @r1. State x. If submitting, submit only once. ' + m.LIVE_WORDING.map(([one]) => one).join(' ');
+  const text = (on) => { m.setLiveSteps(on); reset(); const r = result(); r.content[0].text = said; return m.render(r, { userId: 'u', appId: 'a', collectImage: () => true }); };
+  assert.ok(text(false).includes(said));
+  assert.doesNotMatch(text(true), /one action|alone/i); assert.match(text(true), /submit only once.*in one act_ui call.*several actions/s);
 });
 console.log(failures.length ? `\n${failures.length} failed` : '\nlive steps: all passed');
 process.exit(failures.length ? 1 : 0);
