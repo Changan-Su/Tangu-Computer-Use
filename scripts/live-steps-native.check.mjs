@@ -64,13 +64,15 @@ const pointerAt = async () => { const p = await hand('getMousePosition'); return
 /** Move the real pointer over a window for `ms`. Returns when it first moved. */
 async function wave(window, ms) {
   const from = await pointerAt(), look = await hand('look', { windowId: window.windowNumber, maxDimension: 900, includeImage: true });
-  let first, last, moves = 0;
+  let first, last, seen = from, moves = 0;
+  const times = [];
   for (const end = Date.now() + ms + 3000; Date.now() < end && !(first && Date.now() - first > ms);) {
     await hand('act', { lookId: look.lookId, pid: window.pid, windowId: window.windowNumber, policy: 'foreground', action: 'moveMouse', target: { x: 120 + (moves % 8) * 6, y: 250 }, params: {}, cursorOverlay: false, clickAfterArrival: false }).catch((e) => { last = e; });
-    if (await pointerAt() !== from) { first ??= Date.now(); moves++; }
+    const at = await pointerAt();
+    if (at !== seen) { seen = at; times.push(Date.now()); first ??= times[0]; moves++; }
   }
   if (!first) throw new Error(`the real pointer never moved: ${last?.message}`);
-  return { first, moves };
+  return { first, times, moves };
 }
 
 const statePath = path.join(temp, 'chatter.json'), rows = [];
@@ -113,13 +115,16 @@ const CASES = {
     return { ok: S().sent.length === 1 && events(t + 150).length === 0 && /new message.*NOT sent/.test(text), late: events(t + 150).length, sent: S().sent.length, text };
   },
   async user({ p, runId }) {
-    const run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId });
+    let returned;
+    const run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId }).finally(() => { returned = Date.now(); });
     await until(() => S().sent.length >= 1);
-    const { first, moves } = await wave(chat, 1500), end = Date.now(), text = await run, returned = Date.now();
+    const { first, times, moves } = await wave(chat, 1500), text = await run;
+    // The pointer may pause longer than the quiet time between two moves. What counts is the pause before the call returned.
+    const quietMs = returned - times.findLast((t) => t <= returned);
     await sleep(800);
     // One step may already be on its way when the pointer first moves.
-    return { ok: S().sent.length < 3 && events(first + 500).length === 0 && /user used this window.*NOT sent.*The user has stopped/.test(text) && returned - end >= 700,
-      late: events(first + 500).length, sent: S().sent.length, moves, quietMs: returned - end, text };
+    return { ok: S().sent.length < 3 && moves > 0 && events(first + 500).length === 0 && /user used this window.*NOT sent.*The user has stopped/.test(text) && quietMs >= 800,
+      late: events(first + 500).length, sent: S().sent.length, moves: times.map((t) => t - first).join(), returned: returned - first, quietMs, text };
   },
   async elsewhere({ p, runId }) {
     const run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId });
@@ -160,6 +165,9 @@ try {
 } finally {
   for (const app of [chat, beside]) if (app) await quitFixture(app).catch(() => {});
   await hand('shutdown').catch(() => {});
+  await sleep(300);
+  const { stdout } = await exec('pgrep', ['-f', process.env.PI_CU_SOCKET_PATH.replace('.sock', '')]).catch(() => ({ stdout: '' }));
+  for (const pid of stdout.split(/\s+/).filter((id) => id && Number(id) !== process.pid)) { try { process.kill(Number(pid)); } catch { /* already gone */ } }
   for (const socket of [process.env.PI_CU_SOCKET_PATH, handSocket]) for (const file of [socket, `${socket}.lock`]) fs.rmSync(file, { force: true });
   await m.macosHelper.command('shutdown').catch(() => {});
   if (out) { fs.mkdirSync(out, { recursive: true }); fs.writeFileSync(path.join(out, 'runs.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n'); }
