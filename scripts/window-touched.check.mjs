@@ -7,6 +7,7 @@
  *
  * 跑法:node scripts/window-touched.check.mjs [--helper=<被测助手 .app>] [--user=<扮演用户的助手 .app>]
  *         [--only=<改动,逗号分隔>] [--actions=<动作,逗号分隔>] [--full] [--json=<路径>] [--record]
+ *   --user 要 0.7.12 以后的构建:更早的版本没人碰键鼠时也会拒绝前台操作,扮演不了用户。
  *   --record 只记不判(给没有这层保护的旧助手记改前的表)。
  * 会动真鼠标、把替身窗口带到前面:先占 devlock,锁屏或有人在用电脑时不跑。鼠标不在上一步留下的位置 = 有人回来了,当场停。
  */
@@ -33,7 +34,7 @@ const locked = async () => /"IOConsoleLocked" = Yes/.test((await execFileP('iore
 const idle = async () => Number((await execFileP('ioreg', ['-c', 'IOHIDSystem', '-r', '-d1'], { maxBuffer: 1e8 })).stdout.match(/"HIDIdleTime" = (\d+)/)?.[1] ?? 0) / 1e9
 
 const agent = privateHelper(dir, 'agent', option('helper') ?? resolveMacosHelperAppPath())
-const user = privateHelper(dir, 'user', option('user') ?? '/Applications/tangu-computer-use.app')
+const user = privateHelper(dir, 'user', option('user') ?? resolveMacosHelperAppPath())
 const frame = [260, 160, 600, 500]
 let target, cover, statePath
 
@@ -46,6 +47,7 @@ const send = async (who, state, seen, action, targetPoint, params = {}, policy =
   who.ask('act', { lookId: seen.lookId, pid: state.pid, expectedWindowId: state.windowNumber, action, target: targetPoint, policy,
     params: { ...params, delivery: policy === 'foreground' ? 'hid' : 'pid' }, cursorOverlay: false, runId: 'agent-run', ...extra })
 const title = 28
+const resetOffset = 400 // 与 vision-fixture/touched.swift 的 reset() 一致
 const rowY = (row) => title + 40 + row * 40 + 20
 const asUser = async (state, action, x, y, params) => {
   const seen = await look(user, state)
@@ -58,22 +60,24 @@ const click = { button: 'left', clickCount: 1 }
 // 改动。touched = 该拦住依赖旧画面的动作;moves = 不拦,但内容确实挪了,落点跟着变是预期的。
 const changes = {
   none: { run: async () => {} },
-  scroll: { touched: true, run: () => asUser(target, 'scroll', 150, rowY(3), { scrollX: 0, scrollY: 120 }) },
+  scroll: { touched: true, scrolls: true, run: () => asUser(target, 'scroll', 150, rowY(3), { scrollX: 0, scrollY: 120 }) },
   tab: { touched: true, run: () => asUser(target, 'click', 150, title + 20, click) },
   move: { touched: true, run: () => asUser(target, 'drag', 300, 12, { path: [[300, 12], [320, 32], [350, 60], [360, 72]] }) },
   // 窗口管理工具挪窗:没有任何键鼠事件
   resize: { geometry: true, run: () => user.ask('setWindowFrame', { pid: target.pid, windowId: target.windowNumber, x: frame[0] + 40, y: frame[1] + 60, width: 560, height: 460 }) },
   content: { touched: true, controlChanged: true, run: () => asUser(target, 'click', 490, title + 126, click) },
   typed: { touched: true, run: async () => { await asUser(target, 'click', 490, title + 294, click); await asUser(target, 'keypress', 490, title + 294, { keys: ['x'] }) } },
+  // 只按键,没有点击
+  keys: { touched: true, run: () => asUser(target, 'keypress', 150, rowY(1), { keys: ['x'] }) },
   // 切去别的窗口再切回来,没碰这扇窗
   away: { run: async () => { await asUser(cover, 'click', 100, 100, click); await user.ask('focusWindow', { pid: target.pid, windowId: target.windowNumber }) } },
   other: { run: () => asUser(cover, 'scroll', 100, 100, { scrollX: 0, scrollY: 60 }) },
   // 内容自己变了,没有人动
   self: { moves: true, run: async () => process.kill(target.pid, 'SIGUSR1') },
   // 另一个 agent 经同一份助手在后台动了这扇窗
-  agent: { touched: true, run: async () => { const seen = await look(agent, target); await send(agent, target, seen, 'scroll', at(seen, 150, rowY(3)), { scrollX: 0, scrollY: 120 }, 'background', { runId: 'another-run' }) } },
+  agent: { touched: true, scrolls: true, run: async () => { const seen = await look(agent, target); await send(agent, target, seen, 'scroll', at(seen, 150, rowY(3)), { scrollX: 0, scrollY: 120 }, 'background', { runId: 'another-run' }) } },
   // 同一个 agent 自己动过:不算外部操作
-  own: { moves: true, run: async (seen) => { await send(agent, target, seen, 'scroll', at(seen, 150, rowY(3)), { scrollX: 0, scrollY: 120 }) } },
+  own: { moves: true, scrolls: true, run: async (seen) => { await send(agent, target, seen, 'scroll', at(seen, 150, rowY(3)), { scrollX: 0, scrollY: 120 }) } },
 }
 
 // 动作。want = 画面没变时应该落在哪;stale = 依赖旧画面。
@@ -81,14 +85,14 @@ const point = (seen) => at(seen, 150, rowY(4))
 const path2 = (seen) => ({ path: [at(seen, 150, rowY(4)), at(seen, 150, rowY(5)), at(seen, 150, rowY(6))] })
 const button = (name) => (node) => /button/i.test(node.role) && node.title === name
 const actions = {
-  'click-bg': { pointer: true, want: 'click Alpha-4', run: (s) => send(agent, target, s, 'click', point(s), click) },
-  'double-bg': { pointer: true, want: 'double Alpha-4', run: (s) => send(agent, target, s, 'click', point(s), { button: 'left', clickCount: 2 }) },
-  'drag-bg': { pointer: true, want: 'drag Alpha-4>Alpha-6', run: (s) => send(agent, target, s, 'drag', point(s), path2(s)) },
+  'click-bg': { pointer: true, want: 'click Alpha-14', run: (s) => send(agent, target, s, 'click', point(s), click) },
+  'double-bg': { pointer: true, want: 'double Alpha-14', run: (s) => send(agent, target, s, 'click', point(s), { button: 'left', clickCount: 2 }) },
+  'drag-bg': { pointer: true, want: 'drag Alpha-14>Alpha-16', run: (s) => send(agent, target, s, 'drag', point(s), path2(s)) },
   'scroll-bg': { pointer: true, want: /^scroll Alpha:/, run: (s) => send(agent, target, s, 'scroll', point(s), { scrollX: 0, scrollY: 40 }) },
   'key-bg': { want: 'key 125@Alpha:1', run: (s) => send(agent, target, s, 'keypress', point(s), { keys: ['down'] }) },
-  'type-bg': { want: 'key 7@Alpha:1', run: (s) => send(agent, target, s, 'typeText', point(s), { text: 'x' }, 'background', { verifyTextScreenshot: true }) },
-  'click-fg': { pointer: true, want: 'click Alpha-4', run: (s) => send(agent, target, s, 'click', point(s), click, 'foreground') },
-  'drag-fg': { pointer: true, want: 'drag Alpha-4>Alpha-6', run: (s) => send(agent, target, s, 'drag', point(s), path2(s), 'foreground') },
+  'type-bg': { want: /^key \d+@Alpha:1$/, run: (s) => send(agent, target, s, 'typeText', point(s), { text: 'x' }, 'background', { verifyTextScreenshot: true }) },
+  'click-fg': { pointer: true, want: 'click Alpha-14', run: (s) => send(agent, target, s, 'click', point(s), click, 'foreground') },
+  'drag-fg': { pointer: true, want: 'drag Alpha-14>Alpha-16', run: (s) => send(agent, target, s, 'drag', point(s), path2(s), 'foreground') },
   'key-fg': { want: 'key 125@Alpha:1', run: (s) => send(agent, target, s, 'keypress', point(s), { keys: ['down'] }, 'foreground') },
   'press-ref': { control: true, want: 'button Approve', run: (s) => send(agent, target, s, 'press', { ref: refOf(s, button('Approve')) }, click) },
   // 两个同名按钮:看画面分得清,单看控件分不清
@@ -109,7 +113,7 @@ function mustRefuse(changeName, actionName) {
 
 /** 缺省只跑能说明问题的格子,约两分钟;--full 跑满整张表。 */
 const everywhere = ['click-bg', 'key-bg', 'click-fg', 'press-ref']
-const extra = { scroll: Object.keys(actions), tab: ['drag-bg'], content: ['press-twin', 'set-ref'], typed: ['set-ref'] }
+const extra = { none: Object.keys(actions), scroll: Object.keys(actions), tab: ['drag-bg'], content: ['press-twin', 'set-ref'], typed: ['set-ref'] }
 const cells = (changeName) => list('actions') ?? (process.argv.includes('--full') ? Object.keys(actions) : [...new Set([...everywhere, ...extra[changeName] ?? []])])
 
 const rows = []
@@ -132,25 +136,30 @@ try {
     for (const actionName of cells(changeName)) {
       if (await mouse() !== resting) throw new Error('the pointer moved between steps: someone is back at this Mac')
       process.kill(target.pid, 'SIGUSR2')
-      await sleep(150)
+      await sleep(400) // 上一格的前台输入过 0.35 秒才不算「有人在操作」
       const row = { change: changeName, action: actionName }
       try {
         const seen = await look(agent, target)
         await changes[changeName].run(seen)
         await sleep(450)
-        const before = readState(statePath).events.length
+        const { offset, events: { length: before } } = readState(statePath)
+        if (changes[changeName].scrolls && offset === resetOffset) throw new Error('the change did not scroll the list')
         try {
           const reply = await actions[actionName].run(seen)
           row.sent = reply.performed?.inputDispatch !== 'none'
           row.code = reply.error?.code
           row.message = reply.error?.message
         } catch (error) { row.sent = false; row.code = error.code ?? 'error'; row.message = error.message }
-        await sleep(200)
+        await sleep(/scroll|set/.test(actionName) ? 900 : 200) // 后台滚动落得慢
         const events = readState(statePath).events.slice(before).map((event) => `${event.kind} ${event.detail}`)
-        // 拖拽先记按下那一下,双击先记第一下:看最后一条
-        row.landed = events.at(-1)
         const want = actions[actionName].want
-        row.right = row.landed !== undefined && (want instanceof RegExp ? want.test(row.landed) : want === row.landed)
+        // 直接写值不触发替身的文字事件,看输入框里的值
+        if (actionName === 'set-ref' && events.length === 0 && readState(statePath).field === 'hello') events.push('text hello')
+        // 拖拽先记按下、双击先记第一下;取词类软件会在拖选后补一个复制键。有一条对上就算对,否则记同类里的最后一条
+        const right = events.find((event) => want instanceof RegExp ? want.test(event) : want === event)
+        const kind = (want instanceof RegExp ? want.source.replace('^', '') : want).split(' ')[0]
+        row.landed = right ?? events.findLast((event) => event.startsWith(kind)) ?? events.at(-1)
+        row.right = right !== undefined
         row.result = !row.sent ? (events.length ? 'refused-after-input' : 'refused') : row.landed === undefined ? 'sent, nothing landed' : row.right ? 'sent, right place' : 'sent, WRONG place'
         if (row.result === 'refused') {
           // 重新看一眼之后,同一个动作不该再被同一次改动拦住

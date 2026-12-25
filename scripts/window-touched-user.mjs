@@ -3,20 +3,21 @@
  * 真模型台架旁边的「用户」:等被测助手看过替身窗口,就用另一份助手把窗口里的列表滚一段然后停手;
  * 替身翻了页(模型点中了)再滚一次。每次滚动的时刻写进 --log。配 Genesis live 台架的 cuvision 用。
  *
- * 跑法:node scripts/window-touched-user.mjs --agent-socket=<被测助手的 socket> --state=<替身状态文件> --log=<输出> [--user=<助手 .app>]
+ * 跑法:node scripts/window-touched-user.mjs --agent-socket=<被测助手的 socket> --state=<替身状态文件> --log=<输出> [--user=<助手 .app，0.7.12 以后的构建>]
  * 会动真鼠标。替身退出就结束,最多等 6 分钟。
  */
 import fs from 'node:fs'
 import { connect } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { resolveMacosHelperAppPath } from '../src/vendor/platform/macos/helper-path.mjs'
 import { runtimeProtocolVersion } from './helper-protocol.mjs'
 import { privateHelper } from './private-helper.mjs'
 
 const option = (name) => process.argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3)
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const dir = fs.mkdtempSync(path.join(os.homedir(), 'Library/Caches/forsion-touched-user-'))
-const user = privateHelper(dir, 'user', option('user') ?? '/Applications/tangu-computer-use.app')
+const user = privateHelper(dir, 'user', option('user') ?? resolveMacosHelperAppPath())
 const state = () => { try { return JSON.parse(fs.readFileSync(option('state'), 'utf8')) } catch { return undefined } }
 const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
 /** 被测助手眼下盯着的窗口。socket 还没起来时是 undefined。 */
@@ -32,12 +33,21 @@ const watched = () => new Promise((resolve) => {
 
 const touches = []
 async function touch(why) {
-  const { pid } = state()
+  const { pid, offset: from } = state()
   const windowId = (await user.ask('listWindows', { pid })).find((window) => window.windowId > 0).windowId
-  const seen = await user.ask('look', { windowId, readText: 'never' })
-  const reply = await user.ask('act', { lookId: seen.lookId, pid, expectedWindowId: windowId, action: 'scroll', policy: 'foreground', cursorOverlay: false, runId: 'user',
-    target: { x: seen.image.width * 0.6, y: seen.image.height * 0.5 }, params: { scrollX: 0, scrollY: 90, delivery: 'hid' } })
-  touches.push({ at: new Date().toISOString(), why, outcome: reply.outcome, error: reply.error?.message, offset: state()?.offset })
+  let error
+  // 被测助手刚用过前台时会被当成有人在操作而拒绝，歇一下再试；滚轮方向随系统设置变，没滚动就换个方向
+  for (const scrollY of [90, -90, 90, -90, 90, -90]) {
+    try {
+      const seen = await user.ask('look', { windowId, readText: 'never' })
+      const reply = await user.ask('act', { lookId: seen.lookId, pid, expectedWindowId: windowId, action: 'scroll', policy: 'foreground', cursorOverlay: false, runId: 'user',
+        target: { x: seen.image.width * 0.6, y: seen.image.height * 0.5 }, params: { scrollX: 0, scrollY, delivery: 'hid' } })
+      error = reply.error?.message
+    } catch (failure) { error = failure.message }
+    await sleep(600)
+    if (state()?.offset !== from) break
+  }
+  touches.push({ at: new Date().toISOString(), why, from, offset: state()?.offset, moved: state()?.offset !== from, error })
   fs.writeFileSync(option('log'), JSON.stringify(touches, null, 1))
   console.log(JSON.stringify(touches.at(-1)))
 }

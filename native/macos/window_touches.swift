@@ -27,6 +27,8 @@ final class WindowTouches {
 		var agents: [String: TimeInterval] = [:]
 	}
 
+	/// The process in front, which receives the keys. Called on the main thread.
+	var frontmost: () -> Int32 = { NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0 }
 	/// The window of a process that receives its key events. nil = the process did not say.
 	var focusedWindow: (Int32) -> UInt32? = { _ in nil }
 	/// On-screen windows, front to back.
@@ -91,7 +93,24 @@ final class WindowTouches {
 	/// scroll events. Those must not count as someone else using this window.
 	func willScroll(window: UInt32) { queue.sync { ownScroll = (window, now()) } }
 
-	/// One input event from outside this process. `pid` and `window` are 0 when the event does not name them.
+	/// Record a monitored event. Input that this process posted is skipped.
+	func handle(_ event: NSEvent, at time: TimeInterval) {
+		let source = event.cgEvent
+		let sender = source?.getIntegerValueField(.eventSourceUnixProcessID) ?? 0
+		guard sender != Int64(getpid()) else { return }
+		// In a monitored event, eventTargetUnixProcessID names this process, the one that monitors, not the app that
+		// the input is for. A pointer event does name its window. A key goes to the app in front.
+		if event.type == .keyDown { return input(isKey: true, pid: frontmost(), window: 0, point: .zero, at: time) }
+		// A resting finger sends scroll events that scroll nothing.
+		if event.type == .scrollWheel && event.scrollingDeltaX == 0 && event.scrollingDeltaY == 0 { return }
+		// A scroll leaves this field at 0. The window number is then the only name it has.
+		let named = source?.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent) ?? 0
+		input(isKey: false, replaced: event.type == .scrollWheel && sender != 0, pid: 0,
+		      window: UInt32(truncatingIfNeeded: named != 0 ? named : Int64(max(0, event.windowNumber))), point: source?.location ?? .zero, at: time)
+	}
+
+	/// One input event from outside this process. `pid` = the app that receives a key, 0 for a pointer event.
+	/// `window` is 0 when the event does not name one.
 	/// `replaced` = a scroll that names another process as its source. Hardware names none.
 	func input(isKey: Bool, replaced: Bool = false, pid: Int32, window: UInt32, point: CGPoint, at time: TimeInterval) {
 		queue.async { [self] in
@@ -110,10 +129,10 @@ final class WindowTouches {
 	/// A sheet is a separate window on the same layer and is not matched to its parent.
 	static func targets(among observed: [UInt32: Int32], isKey: Bool, pid: Int32, window: UInt32, point: CGPoint,
 	                    windows: () -> [OverlayCandidate], focusedWindow: (Int32) -> UInt32?) -> [UInt32] {
-		if observed[window] != nil { return [window] }
+		if !isKey, observed[window] != nil { return [window] }
 		if isKey {
 			guard pid != 0 else { return [] }
-			if let focused = window != 0 ? window : focusedWindow(pid) { return observed[focused] != nil ? [focused] : [] }
+			if let focused = focusedWindow(pid) { return observed[focused] != nil ? [focused] : [] }
 			// Without a named window, only a process with a single window leaves no doubt.
 			let own = windows().filter { $0.pid == pid && $0.layer == 0 }
 			return own.count == 1 && observed[own[0].id] != nil ? [own[0].id] : []
@@ -129,15 +148,7 @@ final class WindowTouches {
 	private func install() {
 		guard monitor == nil else { return }
 		monitor = NSEvent.addGlobalMonitorForEvents(matching: Self.events) { [self] event in
-			let source = event.cgEvent
-			let sender = source?.getIntegerValueField(.eventSourceUnixProcessID) ?? 0
-			guard sender != Int64(getpid()) else { return }
-			// A resting finger sends scroll events that scroll nothing.
-			if event.type == .scrollWheel && event.scrollingDeltaX == 0 && event.scrollingDeltaY == 0 { return }
-			input(isKey: event.type == .keyDown, replaced: event.type == .scrollWheel && sender != 0,
-			      pid: Int32(truncatingIfNeeded: source?.getIntegerValueField(.eventTargetUnixProcessID) ?? 0),
-			      window: UInt32(truncatingIfNeeded: event.type == .keyDown ? Int64(max(0, event.windowNumber)) : source?.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent) ?? 0),
-			      point: source?.location ?? .zero, at: event.timestamp)
+			handle(event, at: event.timestamp)
 		}
 		guard monitor != nil else { return }
 		queue.sync { listeningSince = now(); lastUse = now() }

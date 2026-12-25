@@ -90,7 +90,7 @@ func save() {
 	try? JSONSerialization.data(withJSONObject: state).write(to: URL(fileURLWithPath: statePath), options: .atomic)
 }
 func reset() {
-	tab = "Alpha"; offset = 0; selected = 1
+	tab = "Alpha"; offset = 400; selected = 1 // 从中间开始：滚轮方向随系统设置和鼠标工具变，两头都要有余地
 	approve.title = "Approve"; field.stringValue = ""
 	window.setFrame(topLeft(frame), display: true)
 	window.makeFirstResponder(canvas)
@@ -118,7 +118,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 		canvas.addSubview(field)
 		window.setFrame(topLeft(frame), display: true)
 		window.orderFrontRegardless()
-		for (sig, body) in [(SIGUSR2, { reset() }), (SIGUSR1, { offset = 200; canvas.needsDisplay = true; log("self", "200") })] {
+		for (sig, body) in [(SIGUSR2, { reset() }), (SIGUSR1, { offset = 600; canvas.needsDisplay = true; log("self", "600") })] {
 			signal(sig, SIG_IGN)
 			let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
 			source.setEventHandler(handler: body)
