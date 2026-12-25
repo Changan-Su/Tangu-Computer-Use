@@ -9,7 +9,7 @@
  * passes only on a machine that is not busy.
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,13 +17,13 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 const root = path.resolve(import.meta.dirname, '..');
-const { encode } = createRequire(import.meta.url)('jpeg-js');
+const { encode, decode } = createRequire(import.meta.url)('jpeg-js');
 const temp = mkdtempSync(path.join(os.tmpdir(), 'cu-live-steps-'));
 process.env.PI_CU_SOCKET_PATH = path.join(temp, 'no-helper.sock');
 let m;
 try {
   const entry = path.join(temp, 'entry.ts'), outfile = path.join(temp, 'entry.mjs');
-  writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export { buildToolProvider } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))};`);
+  writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))};`);
   await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', target: 'node20', outfile, logLevel: 'silent',
     banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
     alias: { '@earendil-works/pi-coding-agent': path.join(root, 'src/pi-compat.ts') } });
@@ -246,6 +246,33 @@ await test('a failed screenshot after sent steps still reports them', async () =
   m.liveTiming.freshWaitMs = 100;
   const { note } = await run([click, type]).finally(() => { m.liveTiming.freshMs = freshMs; m.liveTiming.freshWaitMs = 2000; }).catch((e) => ({ note: e.message }));
   assert.match(note, /sent 1 \(click/); assert.doesNotMatch(note, /screenshot is current/);
+});
+const macPicture = readFileSync(path.join(root, 'scripts/live-steps-picture.jpg')); // written by macOS, like a window screenshot
+const alike = (a, b) => a.width === b.width && a.height === b.height && a.data.every((v, i) => Math.abs(v - b.data[i]) <= 4);
+await test('the fast decoder gives the same picture as jpeg-js, and leaves other kinds of files to it', async () => {
+  assert.ok(alike(m.decodeBaseline(macPicture), decode(macPicture)), 'every channel within 4');
+  const progressive = Buffer.from(macPicture); progressive[progressive.indexOf(Buffer.from([0xff, 0xc0])) + 1] = 0xc2;
+  const fullColor = encode({ data: Buffer.alloc(40 * 40 * 4, 90), width: 40, height: 40 }, 80).data;
+  for (const file of [progressive, fullColor, Buffer.from('not a picture'), Buffer.alloc(0)]) assert.equal(m.decodeBaseline(file), undefined);
+  assert.equal(m.toFrame({ type: 'image', mimeType: 'image/jpeg', data: Buffer.from(fullColor).toString('base64') }).width, 40, 'jpeg-js takes over');
+});
+await test('a damaged picture is never read differently from jpeg-js', async () => {
+  const start = macPicture.indexOf(Buffer.from([0xff, 0xda])) + 14;
+  for (let cut = start; cut < macPicture.length; cut += 97) assert.equal(m.decodeBaseline(macPicture.subarray(0, cut)), undefined, `cut at ${cut}`);
+  let refused = 0, same = 0;
+  for (let at = start; at < macPicture.length - 2; at += 23) {
+    const file = Buffer.from(macPicture); file[at] ^= 1 << (at % 8);
+    const fast = m.decodeBaseline(file);
+    if (!fast) { refused++; continue; }
+    assert.ok(alike(fast, decode(file, { tolerantDecoding: false })), `byte ${at}`); same++;
+  }
+  console.log(`   ${refused} damaged files refused, ${same} read the same as jpeg-js`);
+});
+await test('a picture is decoded again only when the window changed', async () => {
+  let reads = 0; const count = (r) => { const image = r.content[1], data = image.data; Object.defineProperty(image, 'mimeType', { get() { reads++; return 'image/jpeg'; } }); image.data = data; return r; };
+  const { observe } = m.liveRuntime, { freshMs: limit } = m.liveTiming; reset(); m.liveRuntime.observe = async () => count(result()); m.liveTiming.freshMs = 60_000;
+  try { await run([click]); assert.equal(reads, 0); reset({ page: chat() }); const seen = see(); world.page = chat([[700, 400, 60, 20, 0]]); await m.runLiveSteps(seen, m.parseLiveSteps([click]), {}); assert.ok(reads > 0); assert.equal(names(), 'click'); }
+  finally { m.liveRuntime.observe = observe; m.liveTiming.freshMs = limit; }
 });
 await test('a step waits for a picture that is recent enough, and is not sent without one', async () => {
   const { now } = m.liveRuntime; let clock = 0, slow = 0; m.liveRuntime.now = () => clock; m.liveTiming.freshMs = 300;

@@ -15,6 +15,7 @@
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import type { ToolContext } from '@forsion/tangu-agent';
 import { actReason, expectActSteps } from './actOutcome.ts';
+import { decodeBaseline } from './fastJpeg.ts';
 import { decodeScreenshot } from './pixelInspection.ts';
 import { executeAct, executeObserve, type UiAction } from './vendor/bridge.ts';
 import { macosHelper } from './vendor/platform/macos/helper.ts';
@@ -52,12 +53,16 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 type Shot = Parameters<typeof decodeScreenshot>[0];
 export interface Frame { width: number; height: number; data: Uint8Array; grid: Float32Array }
 export function toFrame(image: Shot): Frame {
-  const { data, width, height } = decodeScreenshot(image);
+  const { data, width, height } = (image.mimeType === 'image/jpeg' ? decodeBaseline(Buffer.from(image.data, 'base64')) : undefined) ?? decodeScreenshot(image);
   const grid = new Float32Array(COLS * ROWS), count = new Uint32Array(COLS * ROWS);
-  for (let y = 0; y < height; y += 2) for (let x = 0; x < width; x += 2) {
-    const cell = ((y * ROWS / height) | 0) * COLS + ((x * COLS / width) | 0), i = (y * width + x) * 4;
-    grid[cell] += 0.3 * data[i] + 0.59 * data[i + 1] + 0.11 * data[i + 2];
-    count[cell]++;
+  const column = Uint8Array.from({ length: width }, (_, x) => x * COLS / width);
+  for (let y = 0; y < height; y += 2) {
+    const row = ((y * ROWS / height) | 0) * COLS;
+    for (let x = 0, i = y * width * 4; x < width; x += 2, i += 8) {
+      const cell = row + column[x];
+      grid[cell] += 0.3 * data[i] + 0.59 * data[i + 1] + 0.11 * data[i + 2];
+      count[cell]++;
+    }
   }
   for (let i = 0; i < grid.length; i++) grid[i] /= count[i] || 1;
   return { width, height, data, grid };
@@ -202,6 +207,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   // Also ends a step that is still waiting to be sent when the user takes over.
   const halt = new AbortController();
   const signal = AbortSignal.any([halt.signal, ...[stop, turn].filter((s): s is AbortSignal => !!s)]);
+  let decoded = { data: seen.image.data, frame: before };
   let last = undefined as AgentToolResult | undefined, frame = undefined as Frame | undefined, stateId = '', at = 0;
   let touched = false as boolean, misses = 0 as number, watching = true;
   const poll = async () => {
@@ -215,7 +221,9 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     const next = seenOf(result);
     if (!next || next.pid !== seen.pid || next.windowId !== seen.windowId) return undefined;
     last = result; stateId = next.stateId; at = when;
-    return frame = toFrame(next.image);
+    // A window that did not change gives the same file again. Decoding it a second time would only make it older.
+    if (next.image.data !== decoded.data) decoded = next.image.data === seen.image.data ? { data: seen.image.data, frame: before } : { data: next.image.data, frame: toFrame(next.image) };
+    return frame = decoded.frame;
   };
   const observe = async (cancel?: AbortSignal) => { const when = now(); return take(await liveRuntime.observe(seen.root, ctx, cancel), when); };
   const fresh = async () => {
