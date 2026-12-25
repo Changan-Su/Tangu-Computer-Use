@@ -123,7 +123,7 @@ interface Execution {
   steps?: Execution[];
 }
 /** The ordinary path reports the receipt on the step, a headless batch also on the whole call. */
-const notSent = (e?: Execution): boolean => (e?.steps?.[0]?.performed ?? e?.performed)?.inputDispatch === 'none';
+const dispatched = (e?: Execution): string | undefined => (e?.steps?.[0]?.performed ?? e?.performed)?.inputDispatch;
 interface Seen { root: string; pid: number; windowId: number; stateId: string; image: Shot }
 
 /** Screenshots shown to the model, by state id. The steps of a call are compared with the exact picture they were planned on. */
@@ -170,6 +170,12 @@ const submits = (s: LiveStep): boolean => !isCheck(s) && (
 /** Leaves text that a later Return or click could send. */
 const writes = (s: UiAction): boolean => (s.action === 'typeText' && !/[\r\n]$/.test(s.text ?? '')) ||
   (s.action === 'keypress' && (s.keys ?? []).some((k) => /^.$|[+]v$/iu.test(String(k).trim())));
+/** Why a step may not go out without a `check`, or ''. */
+const lacksCheck = (s: UiAction, draft: boolean): string => !submits(s) && !(s.action === 'click' && draft) ? ''
+  : `${s.action === 'click' ? 'a click after typing can send the text, so it' : 'a step that submits'} needs a check of the recipient or title after the last click. Compare the name on screen letter by letter with the one asked for`;
+/** The executor's answer to keys without a point when the window has no known caret. It comes before any input. */
+export const NO_FOCUS = 'has no focus to follow. No input sent.';
+const REUSABLE = 'Nothing was sent, so this screenshot and its stateId still work.';
 const pointing = (s: UiAction): boolean => s.action === 'click' || s.action === 'scroll';
 
 /** Calls this module handles. Anything else, such as a drag, keeps the ordinary one-action rule. */
@@ -262,6 +268,17 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   await poll();
   if (misses) await poll();
   if (misses) throw new Error('No input sent. The Computer Use helper did not say whether the user is using this window. If this repeats, restart Forsion to update the helper, or turn off Several steps per turn in Computer Use settings.');
+  // A plan that lacks a check is refused as a whole. The caret stays known too, because `carets` still has this state.
+  if (!interrupted()) {
+    let checked = false, writing = draft;
+    for (const [i, s] of steps.entries()) {
+      if (isCheck(s)) { checked = true; continue; }
+      const lacking = checked ? '' : lacksCheck(s, writing);
+      if (lacking) throw new Error(`No input sent, because ${lacking}. This is about action ${label(s, i)}. ${REUSABLE}`);
+      if (pointing(s)) checked = false;
+      if (writes(s)) writing = true; else if (submits(s)) writing = false;
+    }
+  }
   // Used up only now that a step can go out: after a malformed call, a corrected one may still use the same screenshot.
   if (shown.get(seen.stateId) !== seen) throw used();
   shown.delete(seen.stateId);
@@ -271,9 +288,8 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       const step = steps[index];
       if (isCheck(step)) { check = step; continue; }
       if (reason = interrupted()) break;
-      if (!check && (submits(step) || (step.action === 'click' && draft))) {
-        reason = `${step.action === 'click' ? 'a click after typing can send the text, so it' : 'a step that submits'} needs a check of the recipient or title after the last click. Compare the name on screen letter by letter with the one asked for`; break;
-      }
+      // Another call may have typed in this window since the plan was looked at.
+      if (!check && (reason = lacksCheck(step, draft || drafts.has(windowKey)))) break;
       const settled = frame;
       if (!await fresh()) { reason = 'no fresh screenshot of this window was available to compare with'; break; }
       if (reason = interrupted()) break;
@@ -299,15 +315,25 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       let result: AgentToolResult;
       try { result = await liveRuntime.act(stateId, input, ctx, signal); }
       catch (error) {
+        // Refused before any input, because the call named no point for the keys: the corrected call may use this screenshot.
+        if (!sent.length && error instanceof Error && error.message.includes(NO_FOCUS)) {
+          await poll();
+          if (!signal.aborted && !misses) {
+            if (writes(step) && !drafted[1]) drafts.delete(windowKey);
+            shown.set(seen.stateId, seen);
+            error.message += ` ${REUSABLE}`;
+          }
+        }
         if (!signal.aborted) throw withReport(error, sent, steps, index);
         uncertain = true; reason = interrupted(); break;
       }
       const details = result.details as Details | undefined, execution = details?.execution;
-      if (notSent(execution)) { if (writes(step)) { draft = drafted[0]; if (!drafted[1]) drafts.delete(windowKey); } last = result; reason = execution?.error?.message ?? execution?.steps?.[0]?.error?.message ?? 'the helper did not send it'; break; }
+      if (dispatched(execution) === 'none') { if (writes(step)) { draft = drafted[0]; if (!drafted[1]) drafts.delete(windowKey); } last = result; reason = execution?.error?.message ?? execution?.steps?.[0]?.error?.message ?? 'the helper did not send it'; break; }
       sent.push(label(step, index));
       if (submits(step) && !writes(step)) draft = false;
       if (!draft || (step.action === 'click' && check)) drafts.delete(windowKey);
       if (pointing(step)) { check = undefined; if (step.action === 'click') caret = { x: x!, y: y! }; }
+      else if (x !== undefined && y !== undefined && dispatched(execution) !== 'unknown') caret = { x, y };
       const captured = take(result, details?.capture?.timestamp ?? now());
       if (!captured) last = result;
       const next = steps.slice(index + 1).find((s) => !isCheck(s));

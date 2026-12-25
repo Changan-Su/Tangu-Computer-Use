@@ -120,7 +120,7 @@ for (let round = 1; round <= 3; round++) {
   });
   await test(`page switched in the middle (${round}/3)`, async () => {
     reset({ onSend: () => { world.page = other; } });
-    await run([click, type, { ...click, x: 110 }]);
+    await run([click, type, check, { ...click, x: 110 }]);
     assert.equal(names(), 'click', 'nothing planned on the old page may go out');
   });
 }
@@ -130,9 +130,9 @@ await test('a first step on a blank point is still stopped when the page changed
   assert.equal(names(), '');
 });
 await test('Return needs a check, and a click cancels it', async () => {
-  reset(bubbles); await run([type, enter]); assert.equal(names(), 'typeText');
-  reset(); await run([check, click, enter]); assert.equal(names(), 'click');
-  reset(); await run([{ action: 'typeText', text: 'hi\n' }]); assert.equal(names(), '');
+  for (const steps of [[type, enter], [check, click, enter], [{ action: 'typeText', text: 'hi\n' }], [click, type, check, enter, click, enter]]) {
+    reset(bubbles); await assert.rejects(run(steps), /No input sent, because a step that submits needs a check/); assert.equal(names(), '', 'the whole plan is refused');
+  }
 });
 await test('Return is stopped when the recipient on screen is someone else now', async () => {
   reset({ onSend: (_a, k) => { if (k === 2) world.page = chat([], OTHER_NAME); } });
@@ -143,16 +143,17 @@ await test('Return is stopped when the recipient on screen is someone else now',
 const send = { action: 'click', x: 900, y: 600 };
 const renamed = { onSend: (_a, k) => { if (k === 2) world.page = chat([], OTHER_NAME); } };
 await test('a click after typing can be a Send button: it needs a check, and the name on screen must still be the same', async () => {
-  reset(bubbles); assert.match((await run([click, type, send])).note, /a click after typing can send the text.*NOT sent: 3/); assert.equal(names(), 'click typeText');
+  const lacking = async (steps) => { await assert.rejects(run(steps), /No input sent, because a click after typing can send the text/); assert.equal(names(), ''); };
+  reset(bubbles); await lacking([click, type, send]);
   reset(bubbles); await run([click, check, type, send]); assert.equal(names(), 'click typeText click', 'a check before the text counts until the next click');
-  reset(renamed); await run([click, type, send]); assert.equal(names(), 'click typeText');
+  reset(renamed); await lacking([click, type, send]);
   reset(renamed); assert.match((await run([click, type, check, send])).note, /"Han" changed/); assert.equal(names(), 'click typeText');
-  reset(bubbles); await run([click, type, check, click, send]); assert.equal(names(), 'click typeText click', 'the first click may not have been the Send button');
-  reset(bubbles); await run([click, { action: 'keypress', keys: ['cmd+v'] }, send]); assert.equal(names(), 'click keypress', 'pasting counts as typing');
+  reset(bubbles); await lacking([click, type, check, click, send]); // the first click may not have been the Send button
+  reset(bubbles); await lacking([click, { action: 'keypress', keys: ['cmd+v'] }, send]); // pasting counts as typing
   reset(bubbles); await run([click, type, check, send, type, check, send]); assert.equal(names(), 'click typeText click typeText click');
 });
 await test('text typed by an earlier call still needs a check before a click, also after a new observation', async () => {
-  const next = async (steps) => { world.sent = []; world.onSend = undefined; await run(steps); return names(); };
+  const next = async (steps) => { world.sent = []; world.onSend = undefined; await run(steps).catch((e) => { if (!/needs a check/.test(e.message)) throw e; }); return names(); };
   reset(bubbles); await run([click, type]);
   assert.equal(await next([send]), '');
   assert.equal(await next([check, send]), 'click');
@@ -178,6 +179,57 @@ await test('a malformed call leaves the screenshot for the corrected one', async
   await assert.rejects(m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([{ ...click, x: 5000 }]), {}), /outside/);
   await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {}); assert.equal(names(), 'click');
   assert.throws(() => m.shownFor(id), /already used/);
+});
+/** One call on a state the model has, and the state its result offers next. */
+const offer = () => { m.setLiveSteps(true); const r = result(); m.rememberShown(r); return r.details.capture.stateId; };
+const on = async (id, steps, turn) => { const r = await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps(steps), {}, undefined, turn); m.rememberShown(r.result); return { note: r.note, next: r.result.details.capture.stateId }; };
+const at = (i) => [world.sent.at(i).x, world.sent.at(i).y];
+const noFocus = () => { throw new Error('typeText ' + m.NO_FOCUS + ' Use one action per screenshot.'); };
+await test('a call refused for a missing check keeps the screenshot and the caret, and goes out once when corrected', async () => {
+  reset(bubbles); const { next } = await on((await on(offer(), [click])).next, [type]);
+  await assert.rejects(on(next, [enter]), /needs a check.*stateId still work/); assert.equal(names(), 'click typeText');
+  await on(next, [check, enter]); assert.equal(names(), 'click typeText keypress'); assert.deepEqual(at(2), [100, 220]);
+  await assert.rejects(on(next, [check, enter]), /already used/); assert.equal(world.sent.length, 3);
+});
+await test('keys refused for want of a point keep the screenshot, and leave no draft', async () => {
+  reset(); const id = offer(); world.beforeSend = noFocus;
+  await assert.rejects(on(id, [type]), /no focus.*stateId still work/); assert.equal(world.sent.length, 0);
+  world.beforeSend = undefined; await on(id, [send]); assert.equal(names(), 'click', 'no text was typed, so no check is needed');
+  await assert.rejects(on(id, [send]), /already used/); assert.equal(names(), 'click');
+});
+await test('a point given with keys is the caret for the next call', async () => {
+  reset(bubbles); const { next } = await on(offer(), [{ ...type, x: 300, y: 500 }]);
+  await on(next, [type]); assert.deepEqual(at(1), [300, 500]);
+});
+await test('no other refusal or stop gives back the screenshot or the caret', async () => {
+  const taken = async (id) => { await assert.rejects(on(id, [click]), /already used/); };
+  const forgotten = async (next) => { world.sent = []; world.beforeSend = world.onSend = world.execution = undefined; world.busy = false; await on(next, [type]); assert.equal(world.sent[0].x, undefined, 'no caret'); };
+  const afterClick = async () => (await on(offer(), [click])).next;
+  // the user was on the window while the plan lacked a check
+  reset(); let id = await afterClick(); world.busy = true; setTimeout(() => { world.busy = false; }, 60);
+  let r = await on(id, [enter]); assert.match(r.note, /user used this window/); await taken(id); await forgotten(r.next);
+  // a new message
+  reset(); id = await afterClick(); r = await on(id, [enter], AbortSignal.abort()); assert.match(r.note, /new message/); await taken(id); await forgotten(r.next);
+  // another page came up
+  reset(); id = await afterClick(); world.page = other; r = await on(id, [type]); assert.match(r.note, /something else/); await taken(id); await forgotten(r.next);
+  // the refusal came after a step had gone out
+  reset(); id = offer(); world.beforeSend = (a) => { if (a.action === 'typeText') noFocus(); };
+  await assert.rejects(on(id, [click, type]), (e) => /sent 1 \(click/.test(e.message) && !/still work/.test(e.message)); await taken(id);
+  // the user took over while the refusal came back
+  reset(); id = offer(); world.beforeSend = () => { world.busy = true; setTimeout(() => { world.busy = false; }, 60); noFocus(); };
+  r = await on(id, [type]); assert.match(r.note, /user used this window/); await taken(id);
+  // any other error may have sent something
+  reset(); id = offer(); world.beforeSend = () => { throw new Error('connection lost'); };
+  await assert.rejects(on(id, [type]), (e) => !/still work/.test(e.message)); await taken(id);
+  // keys with a point that were not sent, or may not have been, and a window that opened
+  for (const execution of [{ outcome: 'didnt', error: { message: 'x' }, steps: [{ performed: { inputDispatch: 'none' } }] }, { performed: { inputDispatch: 'unknown' } }, { rootDelta: [{ change: 'appeared', pid: 5 }] }]) {
+    reset({ execution }); r = await on(offer(), [{ ...type, x: 300, y: 500 }]); await forgotten(r.next);
+  }
+});
+await test('calls at the same time still send one when the first is refused for want of a point', async () => {
+  reset(); const id = offer(); let first = true; world.beforeSend = async () => { if (first) { first = false; await new Promise((done) => setTimeout(done, 30)); noFocus(); } };
+  const done = await Promise.allSettled([1, 2, 3].map(() => on(id, [type]))); assert.equal(world.sent.length, 0); assert.equal(done.filter((d) => /already used/.test(d.reason?.message)).length, 2);
+  await on(id, [type]); await assert.rejects(on(id, [type]), /already used/); assert.equal(world.sent.length, 1);
 });
 await test('two calls on one screenshot at the same time send one', async () => {
   reset(); m.setLiveSteps(true); const r = result(); m.rememberShown(r); const id = r.details.capture.stateId;
@@ -315,6 +367,7 @@ await test('off is the default, and off leaves every tool as it was', async () =
 });
 await test('a state that offers several steps does not ask for one action, any other state keeps its words', async () => {
   const vendor = readFileSync(path.join(root, 'src/vendor/bridge.ts'), 'utf8');
+  assert.ok(readFileSync(path.join(root, 'src/vendor/actions.ts'), 'utf8').includes(m.NO_FOCUS));
   for (const [one] of m.LIVE_WORDING) assert.ok(vendor.includes(one), `vendor/bridge.ts no longer says "${one}"`);
   const said = 'Screenshot only for @r1. State x. If submitting, submit only once. ' + m.LIVE_WORDING.map(([one]) => one).join(' ');
   const text = (on) => { m.setLiveSteps(on); reset(); const r = result(); r.content[0].text = said; return m.render(r, { userId: 'u', appId: 'a', collectImage: () => true }); };
