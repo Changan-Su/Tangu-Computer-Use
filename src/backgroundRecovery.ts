@@ -57,7 +57,7 @@ const editKey = randomBytes(32);
 const editTag = (text: string) => createHmac('sha256', editKey).update(text).digest('hex');
 const blocked = 'No further input sent. The target was unavailable twice. Stop and ask the user to check the original window and restore focus.';
 const maxPauses = 5;
-const userBusy = 'No input sent. The user kept using this Mac, so foreground input was paused every time. Stop and ask the user to say when the Mac is free.';
+const userBusy = 'No input sent. The user kept using this computer, so input was paused every time. Stop and ask the user to say when the computer is free.';
 const uncertain = 'No repeat input was sent. The previous input may have reached the application. Check the original window or recipient for confirmation. If still unclear, report the last confirmed step and ask the user to take over.';
 
 function inputStop(id: string) {
@@ -123,7 +123,7 @@ export async function guardNativeRecovery(window: WindowIdentity, requests: Plat
   }
   const request = mutating[0];
   if (sent?.lookId === request.lookId) throw new Error('No input sent. The previous input may have reached the application. Observe this window again before a different action.');
-  if (stop?.pausedLook === request.lookId) throw pausedForUser(new Error('No input sent. The user was using this Mac. Observe this window again before continuing.'));
+  if (stop?.pausedLook === request.lookId) throw pausedForUser(new Error('No input sent. The user was using this computer. Observe this window again before continuing.'));
   if (stop?.refusedLook === request.lookId || (stop?.focusMiss === request.lookId && 'focus' in request.target)) throw new Error('No input sent. Observe this window again before relocating the target once.');
   const refuse = (code: string, thrown = false) => {
     const exhausted = !!(stop?.refusedLook || stop?.focusMiss);

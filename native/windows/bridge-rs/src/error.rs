@@ -20,6 +20,9 @@ pub enum ErrorCode {
     CaptureFailed,
     #[serde(rename = "stale_look")]
     StaleLook,
+    /// Someone else used the window after the look. Nothing was sent.
+    #[serde(rename = "user_active")]
+    UserActive,
     #[serde(rename = "stale_ref")]
     StaleRef,
     #[serde(rename = "coordinate_unavailable_for_root")]
@@ -45,6 +48,7 @@ impl fmt::Display for ErrorCode {
             ErrorCode::UnsupportedPlatform => "unsupported_platform",
             ErrorCode::CaptureFailed => "capture_failed",
             ErrorCode::StaleLook => "stale_look",
+            ErrorCode::UserActive => "user_active",
             ErrorCode::StaleRef => "stale_ref",
             ErrorCode::CoordinateUnavailableForRoot => "coordinate_unavailable_for_root",
             ErrorCode::CoordinateBlocked => "coordinate_blocked",

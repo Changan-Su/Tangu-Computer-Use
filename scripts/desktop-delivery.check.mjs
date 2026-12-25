@@ -778,7 +778,7 @@ try {
         assert.equal(fixture.requests.length,i);
       }
       fixture.replies = [paused()];
-      await assert.rejects(act(await fresh(),[click]), {code:'computer_use_recovery_exhausted',message:/Mac is free/});
+      await assert.rejects(act(await fresh(),[click]), {code:'computer_use_recovery_exhausted',message:/computer is free/});
       assert.equal(fixture.requests.length,5);
       await act(await fresh(),[click]);
       assert.equal(fixture.requests.length,6);
@@ -826,7 +826,7 @@ try {
         look = await fresh();
       }
       fixture.replies = [refused()];
-      await assert.rejects(act(look,[tab]), {code:'computer_use_recovery_exhausted',message:/Mac is free/});
+      await assert.rejects(act(look,[tab]), {code:'computer_use_recovery_exhausted',message:/computer is free/});
       await act(await fresh(),[tab]);
       assert.equal(fixture.requests.length,6);
     } finally { fixture.replies = []; fixture.front = {pid:99,windowId:98}; }

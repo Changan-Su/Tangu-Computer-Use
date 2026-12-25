@@ -31,6 +31,8 @@ public class WindowsOverlayFixture : Form {
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
   [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint pid);
   [DllImport("user32.dll")] static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
+  // Test setup, not the user: the helper's own mark (touches.rs OWN_INPUT) keeps it from making observations out of date.
+  static readonly UIntPtr Setup = new UIntPtr(0x54435531);
 
   static void FocusOnDedicatedDesktop(WindowsOverlayFixture fixture) {
     if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
@@ -39,10 +41,10 @@ public class WindowsOverlayFixture : Form {
     SetWindowLong(fixture.Handle,-20,GetWindowLong(fixture.Handle,-20)&~0x08000000);
     ShowWindow(fixture.Handle,9);
     // Alt+F24 grants the owned fixture the runner's foreground permission.
-    keybd_event(0x12,0,0,UIntPtr.Zero);
-    keybd_event(0x87,0,0,UIntPtr.Zero);
-    keybd_event(0x87,0,2,UIntPtr.Zero);
-    keybd_event(0x12,0,2,UIntPtr.Zero);
+    keybd_event(0x12,0,0,Setup);
+    keybd_event(0x87,0,0,Setup);
+    keybd_event(0x87,0,2,Setup);
+    keybd_event(0x12,0,2,Setup);
     Thread.Sleep(45);
     uint own=GetCurrentThreadId(), active=GetWindowThreadProcessId(GetForegroundWindow(),IntPtr.Zero);
     bool attached=active!=0 && own!=active && AttachThreadInput(own,active,true);

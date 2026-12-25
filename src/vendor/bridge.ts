@@ -1489,7 +1489,7 @@ async function helperAct(
 		trace.escalatedToForeground = true;
 		trace.escalationReason = "verified_window_recovery";
 		if (trace.outcome === "worked") forgetClick(target);
-		else if (unsent) trace.recoveryHint = "No input was sent because the user was using this Mac. Observe the window again after the user stops, then continue.";
+		else if (unsent) trace.recoveryHint = "No input was sent because the user was using this computer. Observe the window again after the user stops, then continue.";
 		else trace.recoveryHint = "Inspect the returned screenshot. If the requested result is still missing, stop and report the blocked step.";
 		return trace;
 	}
@@ -1526,7 +1526,7 @@ async function helperAct(
 		}
 		if (pointer) result.outcome = backgroundPointerOutcome(result, target.pid);
 		// A static picture or an absent value change does not prove that no input was sent.
-		if (!macos && !point && result.performed?.inputDispatch === "none" && canRetryInForeground(action, result.outcome, headless)) {
+		if (!macos && !point && result.performed?.inputDispatch === "none" && result.error?.code !== "user_active" && canRetryInForeground(action, result.outcome, headless)) {
 			const retry = pointer ? await wheelAction(target, action, signal) : action;
 			const foreground = checked(await sendNativeAction(helperActRequest(target, retry, "foreground"), { signal, timeoutMs }));
 			const trace = executionTraceFromAct(foreground, "foreground");

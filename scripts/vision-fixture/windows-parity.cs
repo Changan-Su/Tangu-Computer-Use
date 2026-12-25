@@ -29,6 +29,8 @@ public static class WindowsParityFixture {
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    // Test setup, not the user: the helper's own mark (touches.rs OWN_INPUT) keeps it from making observations out of date.
+    static readonly UIntPtr Setup = new UIntPtr(0x54435531);
 
     [StructLayout(LayoutKind.Sequential)]
     struct NativeRect { public int Left, Top, Right, Bottom; }
@@ -184,7 +186,7 @@ public static class WindowsParityFixture {
     static void Key(byte key, bool up) {
         uint flags = up ? 2u : 0u;
         if (key == 0x5B || key == 0x25 || key == 0x27) flags |= 1u; // Extended Win and arrow keys.
-        keybd_event(key, 0, flags, UIntPtr.Zero);
+        keybd_event(key, 0, flags, Setup);
     }
     static void Shortcut(params byte[] keys) {
         foreach (byte key in keys) Key(key, false);

@@ -26,10 +26,16 @@ struct ElementRecord {
     can_set_value: bool,
     can_scroll: bool,
     runtime_id: Vec<i32>,
+    name: String,
+    value: String,
+    /// Another control of this look has the same role, name and (unless it is just a number) id.
+    ambiguous: bool,
 }
 
 #[derive(Clone, Debug)]
 struct LookRecord {
+    /// Taken before the screenshot.
+    looked_at: Instant,
     pid: u64,
     hwnd: isize,
     frame_x: f64,
@@ -408,6 +414,8 @@ fn live_window_frame(args: &Value) -> Result<Value, ProtocolError> {
 }
 
 fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
+    #[cfg(windows)]
+    windows_bridge::touches::watch();
     let started_at = Instant::now();
     let root_ref = args
         .get("rootRef")
@@ -589,6 +597,7 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         image_payload = None;
     }
     let record = LookRecord {
+        looked_at: base_look.as_ref().map(|look| look.looked_at).unwrap_or(started_at),
         pid: root_pid,
         hwnd: root_hwnd,
         frame_x: base_look.as_ref().map(|look| look.frame_x).unwrap_or(fx),
@@ -654,6 +663,14 @@ fn outline_from_elements(
     let mut records = HashMap::new();
     let sx = image_w / fw.max(1.0);
     let sy = image_h / fh.max(1.0);
+    // An all-digit id is a window handle or a control number: it says nothing about what the control is for.
+    let kind_of = |raw: &Value| ["role", "automationId", "label"].map(|key| raw[key].as_str()
+        .filter(|text| key != "automationId" || !text.bytes().all(|byte| byte.is_ascii_digit()))
+        .unwrap_or("").to_owned());
+    let mut same_kind: HashMap<[String; 3], usize> = HashMap::new();
+    for raw in elements {
+        *same_kind.entry(kind_of(raw)).or_default() += 1;
+    }
     let nodes = elements.iter().map(|raw| {
         let bounds = raw.get("bounds").unwrap_or(&Value::Null);
         let screen_x = number_at(bounds, "x", 0.0);
@@ -686,6 +703,9 @@ fn outline_from_elements(
         if !reference.is_empty() {
             records.insert(reference.clone(), ElementRecord {
                 hwnd, automation_id: automation_id.clone(), class_name, is_secure, can_press, can_set_value, can_scroll, runtime_id: runtime_id.clone(),
+                name: raw["label"].as_str().unwrap_or("").to_owned(),
+                value: displayed_value.to_owned(),
+                ambiguous: same_kind[&kind_of(raw)] > 1,
                 #[cfg(windows)]
                 pointer_offset: bounds.is_object().then_some(((screen_x + screen_w / 2.0 - fx) as i32, (screen_y + screen_h / 2.0 - fy) as i32)),
             });
@@ -899,6 +919,7 @@ fn handle_act(args: &Value) -> Result<Value, ProtocolError> {
         args["runId"].as_str(), target_pid, || {
             #[cfg(windows)]
             if args.get("windowsAddress").and_then(Value::as_bool) == Some(true) {
+                check_untouched(&record)?;
                 if let Some(receipt) = with_physical_input(|| windows_address::handle(args, &parsed, &record))? {
                     return Ok(receipt);
                 }
@@ -913,7 +934,15 @@ fn handle_act(args: &Value) -> Result<Value, ProtocolError> {
     windows_bridge::overlay::complete(indicator, response.as_ref().is_ok_and(|r| {
         r["performed"]["inputDispatch"] != "none" && r["outcome"] != "didnt" && r["error"].is_null()
     }));
-    let mut response = response?;
+    let mut response = match response {
+        // A step rather than an error: the adapter counts it as a pause and lets the agent go on after a new look.
+        Err(error) if matches!(error.code, ErrorCode::UserActive) => return Ok(json!({
+            "outcome": "didnt",
+            "performed": { "inputDispatch": "none" },
+            "error": { "code": error.code.to_string(), "message": error.message },
+        })),
+        response => response?,
+    };
     if let Some(before) = before {
         let (after, source, events) = await_delta_snapshot(target_pid, &before, event_cursor)?;
         response = input::response_with_delta(
@@ -942,6 +971,38 @@ fn start_action_indicator(args: &Value, parsed: &input::ParsedActRequest, record
     windows_bridge::overlay::start(args, record.hwnd, record.pid, point)
 }
 
+/// Coordinates and keys rely on the screenshot. Someone else using the window since then makes it out of date.
+fn check_untouched(record: &LookRecord) -> Result<(), ProtocolError> {
+    #[cfg(windows)]
+    if windows_bridge::touches::since(record.hwnd, record.looked_at) {
+        return Err(ProtocolError::new(
+            "Someone else used this window after it was observed. No input sent. Observe it again.",
+            ErrorCode::UserActive,
+        ));
+    }
+    #[cfg(not(windows))]
+    let _ = record.looked_at;
+    Ok(())
+}
+
+/// A control reference survives someone else using the window as long as it is recognizably the same control.
+fn check_same_control(record: &LookRecord, element: &ElementRecord) -> Result<(), ProtocolError> {
+    if check_untouched(record).is_ok() {
+        return Ok(());
+    }
+    let same = !element.ambiguous
+        && windows_bridge::uia::identity(element.hwnd, &element.runtime_id, &element.automation_id)
+            .map_err(stale_ref_from_uia)
+            .map(|(name, value)| name == element.name && (element.is_secure || value == element.value))?;
+    if same {
+        return Ok(());
+    }
+    Err(ProtocolError::new(
+        "Someone else used this window after it was observed, and this control may have changed. No input sent. Observe it again.",
+        ErrorCode::UserActive,
+    ))
+}
+
 fn act_on_point(
     args: &Value,
     parsed: &input::ParsedActRequest,
@@ -955,6 +1016,7 @@ fn act_on_point(
             ErrorCode::CoordinateUnavailableForRoot,
         ));
     }
+    check_untouched(record)?;
     // Reject forbidden raw input before activation or agent-input
     // bookkeeping. Strict background must preserve the user's window
     // even when the requested coordinate action cannot be delivered.
@@ -997,6 +1059,7 @@ fn act_on_point(
             window::ensure_foreground(record.hwnd)?;
         }
         window::check_observed_frame(record.hwnd, record.pid, frame)?;
+        check_untouched(record)?;
         input::act(&executable, record.hwnd)
     })
 }
@@ -1136,6 +1199,7 @@ fn act_on_ref(
         .cloned()
         .ok_or_else(|| ProtocolError::new("Element reference is stale", ErrorCode::StaleRef))?;
     window::check_ref_target(element.hwnd, record.pid, parsed.policy == "foreground")?;
+    check_same_control(record, &element)?;
     // UIA Invoke represents one primary activation. Context clicks and
     // multi-clicks need the requested physical gesture, even on an invokable ref.
     if non_primary_click(parsed) {
@@ -1830,6 +1894,7 @@ mod tests {
 
     fn look_with_element(id: i32) -> LookRecord {
         LookRecord {
+            looked_at: Instant::now(),
             pid: 1,
             hwnd: 1,
             frame_x: 0.0,
@@ -1852,6 +1917,9 @@ mod tests {
                     can_set_value: true,
                     can_scroll: true,
                     runtime_id: vec![id],
+                    name: String::new(),
+                    value: String::new(),
+                    ambiguous: false,
                 },
             )]),
         }

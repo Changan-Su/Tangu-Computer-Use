@@ -23,7 +23,7 @@ jobs:
     uses: ./.github/workflows/cu-parity-windows.yml
   checks:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -42,6 +42,8 @@ jobs:
           Copy-Item native/windows/bridge-rs/target/release/windows-bridge.exe prebuilt/windows/windows-bridge.exe
           node scripts/windows-vision.check.mjs
           exit $LASTEXITCODE
+      - name: Verify that a window used after the look is observed again
+        run: node scripts/windows-touched.check.mjs native/windows/bridge-rs/target/release/windows-bridge.exe
       - uses: actions/upload-artifact@v4
         if: always()
         with:
