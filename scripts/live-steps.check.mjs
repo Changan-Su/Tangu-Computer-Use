@@ -137,6 +137,12 @@ await test('nothing follows an input the helper refused, or one whose result fai
   reset({ execution: { outcome: 'didnt', error: { code: 'x', message: 'failed' } } });
   await run([click, type]); assert.equal(names(), 'click');
 });
+await test('a click that changes nothing may be followed by typing only', async () => {
+  reset({ execution: { outcome: 'didnt' } }); await run([click, click]); assert.equal(names(), 'click');
+  reset({ execution: { outcome: 'didnt' } }); await run([click, type, check, enter]); assert.equal(names(), 'click typeText', 'invisible text is never submitted');
+  reset({ ...bubbles }); const { onSend } = world; world.onSend = (a, k) => { world.execution = { outcome: a.action === 'click' ? 'didnt' : 'worked' }; if (a.action !== 'click') onSend(a, k); };
+  await run([click, type, check, enter]); assert.equal(names(), 'click typeText keypress');
+});
 await test('an error from the executor keeps its code and is not retried', async () => {
   reset({ beforeSend: () => { throw Object.assign(new Error('locked'), { code: 'screen_locked' }); } });
   await assert.rejects(run([click, type]), (e) => e.code === 'screen_locked' && /NOT sent: 2/.test(e.message));

@@ -282,10 +282,13 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       if (pointing(step)) { check = undefined; if (step.action === 'click') caret = { x: x!, y: y! }; }
       const captured = take(result, details?.capture?.timestamp ?? now());
       if (!captured) last = result;
-      const failed = execution?.error?.message ?? (execution?.outcome === 'didnt' ? `action ${index + 1} had no effect` : '');
+      const next = steps.slice(index + 1).find((s) => !isCheck(s));
+      // Clicking a field that already has the caret changes nothing on screen. The typed text is looked for before any Return.
+      const focusing = step.action === 'click' && (step.clickCount ?? 1) === 1 && (step.button ?? 'left') === 'left' && next?.action === 'typeText';
+      const failed = execution?.error?.message ?? (execution?.outcome === 'didnt' && !focusing ? `action ${index + 1} had no effect` : '');
       const opened = execution?.rootDelta?.some((d) => d.pid === seen.pid && d.change === 'appeared');
       if (failed || opened) caret = undefined;
-      if (!steps.slice(index + 1).some((s) => !isCheck(s))) { index++; break; }
+      if (!next) { index++; break; }
       // Typed text must be visible before anything can submit it.
       const unseen = step.action === 'typeText' && execution?.outcome !== 'worked' && (!captured || cellsChanged(picture, captured, REPAINTED) < 1);
       const why = failed || (!captured ? 'the window gave no new screenshot' : opened ? 'a new window opened' : unseen ? 'the typed text is not visible' : '');

@@ -4,21 +4,24 @@
  * the same moment. Interruptions, each 3 times by default: stop, new message, the user on the window, page switched
  * before the first step, page switched in the middle. The verdict is what the stand-in recorded after the interruption.
  *
- * The user case moves the real pointer over the stand-in, which then has to be in front. It waits until the machine has
- * been idle for a few seconds, and puts the pointer back.
+ * For the user, a second helper process moves the real pointer: the helper under test only knows its own events, so these
+ * count as someone else's. A test program without Accessibility permission cannot do it, macOS drops its events. The run
+ * fails if the pointer did not move. `elsewhere` moves it over another window, which must not stop anything.
  *
- * Usage: node scripts/live-steps-native.check.mjs [--rounds 3] [--cases speed,stop,…] [--out dir]
+ * Usage: node scripts/live-steps-native.check.mjs [--rounds 3] [--cases speed,stop,message,user,elsewhere,page-first,page-middle] [--out dir]
  * PI_COMPUTER_USE_HELPER_APP_PATH selects the helper. Needs Accessibility and Screen Recording. An unlocked screen is
  * required, because macOS refuses background typing on a locked one.
  */
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import { connect } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { build } from 'esbuild';
 import { macScreenLocked } from '../src/macosApp.ts';
+import { runtimeProtocolVersion } from './helper-protocol.mjs';
 import { buildFixture, launchFixture, quitFixture, readState } from './vision-fixtures.mjs';
 
 const exec = promisify(execFile), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -29,6 +32,7 @@ if (await macScreenLocked()) { console.log('SKIP the screen is locked'); process
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-live-native-'));
 process.env.PI_CU_SOCKET_PATH = path.join(os.homedir(), 'Library/Caches', `forsion-live-steps-${process.pid}.sock`);
+const handSocket = process.env.PI_CU_SOCKET_PATH.replace('.sock', '-hand.sock');
 const bundle = path.join(temp, 'plugin.mjs');
 await build({ stdin: { resolveDir: root, loader: 'ts', contents: `export * from './src/liveSteps.ts'; export { buildToolProvider } from './src/tools.ts'; export { macosHelper } from './src/vendor/platform/macos/helper.ts';` },
   bundle: true, platform: 'node', format: 'esm', target: 'node20', outfile: bundle, logLevel: 'silent',
@@ -36,15 +40,41 @@ await build({ stdin: { resolveDir: root, loader: 'ts', contents: `export * from 
   alias: { '@earendil-works/pi-coding-agent': path.join(root, 'src/pi-compat.ts') } });
 const m = await import(pathToFileURL(bundle).href);
 const helper = process.env.PI_COMPUTER_USE_HELPER_APP_PATH;
-await exec('open', ['-n', '-g', helper, '--args', 'serve', '--socket', process.env.PI_CU_SOCKET_PATH]);
+for (const socket of [process.env.PI_CU_SOCKET_PATH, handSocket]) await exec('open', ['-n', '-g', helper, '--args', 'serve', '--socket', socket]);
 
 const settings = { live_steps: true, browser_use: false };
 const tools = m.buildToolProvider({ getScopeSettings: () => settings, isPluginEnabledSync: () => true }).tools();
 const call = (name, args, ctx = {}) => tools.find((t) => t.name === name).execute(args, { userId: 'u', appId: 'a', sessionId: 's', runId: ctx.runId, execMode: 'host', cwd: root, collectImage: () => true, ...ctx });
 const stateId = (text) => /State ([\w-]+)\./.exec(text)?.[1];
 
+const hand = (cmd, args = {}) => new Promise((resolve, reject) => {
+  const socket = connect(handSocket);
+  let text = '';
+  socket.on('error', reject);
+  socket.on('data', (d) => {
+    text += d;
+    if (!text.includes('\n')) return;
+    socket.end();
+    const reply = JSON.parse(text);
+    if (reply.ok) resolve(reply.result); else reject(Object.assign(new Error(reply.error?.message), { code: reply.error?.code }));
+  });
+  socket.write(`${JSON.stringify({ id: 'hand', cmd, ...args, protocolVersion: runtimeProtocolVersion() })}\n`);
+});
+const pointerAt = async () => { const p = await hand('getMousePosition'); return `${Math.round(p.x)},${Math.round(p.y)}`; };
+/** Move the real pointer over a window for `ms`. Returns when it first moved. */
+async function wave(window, ms) {
+  const from = await pointerAt(), look = await hand('look', { windowId: window.windowNumber, maxDimension: 900, includeImage: true });
+  let first, last, moves = 0;
+  for (const end = Date.now() + ms + 3000; Date.now() < end && !(first && Date.now() - first > ms);) {
+    await hand('act', { lookId: look.lookId, pid: window.pid, windowId: window.windowNumber, policy: 'foreground', action: 'moveMouse', target: { x: 120 + (moves % 8) * 6, y: 250 }, params: {}, cursorOverlay: false, clickAfterArrival: false }).catch((e) => { last = e; });
+    if (await pointerAt() !== from) { first ??= Date.now(); moves++; }
+  }
+  if (!first) throw new Error(`the real pointer never moved: ${last?.message}`);
+  return { first, moves };
+}
+
 const statePath = path.join(temp, 'chatter.json'), rows = [];
-let chat;
+let chat, beside;
 const S = () => { for (;;) try { return readState(statePath); } catch { /* being replaced */ } };
 const rect = (kind, label) => S().layout.find((i) => i.kind === kind && i.label === label)?.rect;
 const mid = (r, k) => ({ x: Math.round((r.x + r.w / 2) * k), y: Math.round((r.y + r.h / 2) * k) });
@@ -61,6 +91,7 @@ async function plan(runId) {
   const k = Number(/screenshot is (\d+)x/.exec(first)?.[1]) / 900;
   if (!stateId(first) || !k) throw new Error('no screenshot: ' + first.slice(0, 300));
   const opened = await call('act_ui', { stateId: stateId(first), actions: [{ action: 'click', ...mid(rect('contact', 'Sam'), k) }] }, { runId });
+  if (!await until(() => S().contact === 'Sam' && rect('text', 'Sam') && rect('field', '输入'), 3000)) throw new Error('Sam did not open: ' + opened.slice(0, 400));
   const field = mid(rect('field', '输入'), k), title = mid(rect('text', 'Sam'), k);
   return { k, state: stateId(opened), field, title, actions: [{ action: 'click', ...field }, { action: 'check', shown: 'Sam', ...title },
     ...['one', 'two', 'three'].flatMap((text) => [{ action: 'typeText', text }, { action: 'keypress', keys: ['return'] }])] };
@@ -82,16 +113,19 @@ const CASES = {
     return { ok: S().sent.length === 1 && events(t + 150).length === 0 && /new message.*NOT sent/.test(text), late: events(t + 150).length, sent: S().sent.length, text };
   },
   async user({ p, runId }) {
-    const at = { x: chat.window.x + 640, y: chat.window.y + 250 };
-    // Compile first, so the pointer moves at the moment the first message is out.
-    const exe = path.join(temp, 'move'), src = path.join(temp, 'move.swift');
-    if (!fs.existsSync(exe)) { fs.writeFileSync(src, `import CoreGraphics; import Foundation
-      let a = CommandLine.arguments.compactMap(Double.init), was = CGEvent(source: nil)!.location
-      for i in 0..<Int(a[2]) { CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: a[0] + Double(i % 20), y: a[1]), mouseButton: .left)!.post(tap: .cghidEventTap); usleep(20_000) }
-      CGWarpMouseCursorPosition(was)`); await exec('xcrun', ['swiftc', src, '-o', exe]); }
     const run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId });
-    await until(() => S().sent.length >= 1); const t = Date.now(); const hand = exec(exe, [at.x, at.y, 75].map(String)); const text = await run; const returned = Date.now() - t; await hand; await sleep(800);
-    return { ok: S().sent.length <= 2 && events(t + 600).length === 0 && /user used this window.*NOT sent/.test(text) && returned > 1500 + 700, late: events(t + 600).length, sent: S().sent.length, returned, text };
+    await until(() => S().sent.length >= 1);
+    const { first, moves } = await wave(chat, 1500), end = Date.now(), text = await run, returned = Date.now();
+    await sleep(800);
+    // One step may already be on its way when the pointer first moves.
+    return { ok: S().sent.length < 3 && events(first + 500).length === 0 && /user used this window.*NOT sent.*The user has stopped/.test(text) && returned - end >= 700,
+      late: events(first + 500).length, sent: S().sent.length, moves, quietMs: returned - end, text };
+  },
+  async elsewhere({ p, runId }) {
+    const run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId });
+    await until(() => S().sent.length >= 1);
+    const { first, moves } = await wave(beside, 1200), during = S().sent.length, text = await run;
+    return { ok: S().sent.length === 3 && !/Stopped/.test(text) && S().sent.at(-1).t > first, moves, during, sent: S().sent.length, text };
   },
   async 'page-first'({ p, runId }) {
     await switchTo('Saku'); await until(() => S().contact === 'Saku'); await sleep(150); const t = Date.now();
@@ -112,6 +146,7 @@ try {
   for (const name of opt('cases', Object.keys(CASES).join()).split(',')) for (let round = 1; round <= rounds; round++) {
     if (await macScreenLocked()) { console.log('SKIP the screen was locked'); failed ||= 3; break; }
     chat = await launchFixture(app, statePath, { frame: { x: 200, y: 120, w: 900, h: 640 }, behind: name !== 'user', foreground: name === 'user' });
+    if (name === 'elsewhere') beside = await launchFixture(await buildFixture('cover'), path.join(temp, 'cover.json'), { frame: { x: 1120, y: 120, w: 600, h: 400 } });
     await sleep(500);
     const runId = `${name}-${round}-${process.pid}`;
     const r = await plan(runId).then((p) => CASES[name]({ p, runId })).catch((e) => ({ ok: false, text: e.stack }));
@@ -120,9 +155,12 @@ try {
     if (!r.ok) failed = 1;
     console.log(r.ok ? 'PASS' : 'FAIL', name, round, JSON.stringify({ ...r, ok: undefined, text: undefined }), `\n   ${String(r.text).split('\n')[0].slice(0, 420)}`);
     await quitFixture(chat); chat = undefined;
+    if (beside) await quitFixture(beside); beside = undefined;
   }
 } finally {
-  if (chat) await quitFixture(chat).catch(() => {});
+  for (const app of [chat, beside]) if (app) await quitFixture(app).catch(() => {});
+  await hand('shutdown').catch(() => {});
+  for (const socket of [process.env.PI_CU_SOCKET_PATH, handSocket]) for (const file of [socket, `${socket}.lock`]) fs.rmSync(file, { force: true });
   await m.macosHelper.command('shutdown').catch(() => {});
   if (out) { fs.mkdirSync(out, { recursive: true }); fs.writeFileSync(path.join(out, 'runs.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n'); }
   fs.rmSync(temp, { recursive: true, force: true });
