@@ -136,6 +136,7 @@ async function plan(runId) {
   const k = Number(/screenshot is (\d+)x/.exec(first)?.[1]) / 900;
   if (!stateId(first) || !k) throw new Error('no screenshot: ' + first.slice(0, 300));
   const opened = setup = await call('act_ui', { stateId: stateId(first), actions: [{ action: 'click', ...mid(rect('contact', 'Sam'), k) }] }, { runId });
+  if (!/Live steps/.test(opened)) throw new Error('This state does not offer Live steps: ' + opened.slice(0, 400));
   if (!await until(() => S().contact === 'Sam' && rect('text', 'Sam') && rect('field', '输入'), 3000)) throw new Error('Sam did not open: ' + opened.slice(0, 400));
   const field = mid(rect('field', '输入'), k), title = mid(rect('text', 'Sam'), k);
   return { k, state: stateId(opened), field, title, actions: [{ action: 'click', ...field }, { action: 'check', shown: 'Sam', ...title },
@@ -153,7 +154,7 @@ const CASES = {
     return { ok: S().sent.length === 1 && events(t + 150).length === 0, late: events(t + 150).length, sent: S().sent.length, text };
   },
   async message({ p, runId }) {
-    const turn = new AbortController(), run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId, userTurnSignal: turn.signal });
+    const turn = new AbortController(), run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId, userTurnSignal: turn.signal }).catch((e) => e.message);
     await until(() => S().sent.length >= 1); turn.abort(); const t = Date.now(), text = await run; await sleep(1200);
     return { ok: S().sent.length === 1 && events(t + 150).length === 0 && /new message.*NOT sent/.test(text), late: events(t + 150).length, sent: S().sent.length, text };
   },
@@ -178,6 +179,7 @@ const CASES = {
   async typed({ p, runId }) {
     const look = await hand('look', { windowId: chat.windowNumber, maxDimension: 900, includeImage: true });
     const type = (action, params) => hand('act', { lookId: look.lookId, pid: chat.pid, windowId: chat.windowNumber, policy: 'foreground', action, target: mid(rect('field', '输入'), look.image.width / 900), params: { ...params, delivery: 'hid' }, cursorOverlay: false, clickAfterArrival: false });
+    await type('click', { clickCount: 1 }); await sleep(200);
     await type('typeText', { text: 'a' }); const typed = await until(() => S().events.some((e) => e.kind === 'text' && e.detail === 'input=a'), 2000);
     await type('keypress', { keys: ['backspace'] }); const deleted = await until(() => S().events.at(-1).detail === 'input=', 2000);
     await sleep(600); // `active` covers 0.35 s
@@ -190,7 +192,7 @@ const CASES = {
     return { ok: S().sent.length === 0 && events(t).length === 0, late: events(t).length, sent: S().sent.length, text };
   },
   async 'page-middle'({ p, runId }) {
-    const run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId });
+    const run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId }).catch((e) => e.message);
     await until(() => S().sent.length >= 1); await switchTo('Saku'); const text = await run; await sleep(500);
     const at = S().events.findLast((e) => e.kind === 'contact' && e.detail === 'Saku')?.t, stray = events(at).filter((e) => e.kind !== 'click');
     return { ok: S().contact === 'Saku' && stray.length === 0 && S().sent.every((x) => x.to === 'Sam') && /NOT sent/.test(text), late: stray.length, stray: stray.map((e) => `${e.kind}:${e.detail}+${e.t - at}ms`).join(), text };

@@ -331,8 +331,10 @@ same wait. `liveView` (window-capture paths only) carries `cursor` / `lastAction
 
 ### Live steps (not in vendor)
 
-`src/liveSteps.ts` sends the actions of one screenshot-only `act_ui` call as separate single-action `executeAct` calls, so no
-vendor code changes and the one-action rule in `performDesktopTransaction` still holds. The setting is `live_steps` (off by
+`src/liveSteps.ts` sends the actions of one screenshot-only `act_ui` call as separate single-action `executeAct` calls, so the
+one-action rule in `performDesktopTransaction` still holds. One vendor change: `buildToolResult` in `bridge.ts` puts `lookId` in the
+details of a screenshot-only result, as it already does for other results. Without it no state offers Live steps, and
+`check:live-steps` fails. The setting is `live_steps` (off by
 default). When it is off, tool names, descriptions and schemas are the same as before. Whether the user is on the window comes
 from the helper command `userInput` (`userInputReaches` in `foreground_activity.swift`). It was added without a protocol bump:
 a helper that lacks it makes the call fail before any input. The same answer says whether anyone but this run used the window since

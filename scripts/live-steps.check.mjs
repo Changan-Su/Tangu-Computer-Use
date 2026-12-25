@@ -20,10 +20,11 @@ const root = path.resolve(import.meta.dirname, '..');
 const { encode, decode } = createRequire(import.meta.url)('jpeg-js');
 const temp = mkdtempSync(path.join(os.tmpdir(), 'cu-live-steps-'));
 process.env.PI_CU_SOCKET_PATH = path.join(temp, 'no-helper.sock');
+process.env.TANGU_HOME = temp;
 let m;
 try {
   const entry = path.join(temp, 'entry.ts'), outfile = path.join(temp, 'entry.mjs');
-  writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))};`);
+  writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))}; export { executeFind } from ${JSON.stringify(path.join(root, 'src/vendor/bridge.ts'))}; export { currentPlatformBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/index.ts'))}; export { parseLookResponse } from ${JSON.stringify(path.join(root, 'src/vendor/outline.ts'))}; export { withOverlayRun } from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`);
   await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', target: 'node20', outfile, logLevel: 'silent',
     banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
     alias: { '@earendil-works/pi-coding-agent': path.join(root, 'src/pi-compat.ts') } });
@@ -59,6 +60,7 @@ const result = (execution) => {
   return { content: [{ type: 'text', text: '' }, { type: 'image', data: picture(world.page), mimeType: 'image/jpeg' }],
     details: { pixelsOnly: true, tool: 'act_ui', root: { ref: '@r1' }, target: { app: 'Chatter', pid: 5, windowId }, capture: { stateId, width: W, height: H, timestamp: Date.now() }, lookId: `look-${stateId}`, execution } };
 };
+const realRuntime = { ...m.liveRuntime };
 // A busy machine must not decide the result. How old a picture may be is tested with its own clock below.
 const freshMs = m.liveTiming.freshMs = process.argv.includes('--real-clock') ? 300 : 60_000;
 m.liveTiming.quietMs = 150; m.liveTiming.pollMs = 20; m.liveTiming.quietWaitMs = 600;
@@ -405,6 +407,35 @@ await test('one lost answer about the user does not end the call', async () => {
 });
 await test('no signal about the user means no input', async () => {
   reset({ noSignal: true }); await assert.rejects(run([click]), /No input sent/); assert.equal(world.sent.length, 0);
+});
+
+await test('the results of the real executor offer Live steps, and the fake ones above have no field that those lack', async () => {
+  reset(bubbles);
+  const window = { appName: 'Chatter', bundleId: 'test.chatter', pid: 5, windowId, kind: 'window', rootRef: `cgwindow:5:${windowId}`, title: 'Chatter',
+    framePoints: { x: 0, y: 0, w: W, h: H }, isOnscreen: true, scaleFactor: 1 };
+  let looks = 0; const asked = [];
+  Object.assign(m.currentPlatformBackend, { name: 'macos', ensureReady: async (_, ready) => ready, isBrowserApp: () => false, isChromeFamilyApp: () => false,
+    listApps: async () => [{ ...window, isFrontmost: false }], listRoots: async () => [window], getFrontmost: async () => ({ pid: 99, windowId: 98 }), activateWindow: async () => true,
+    observe: async () => m.parseLookResponse({ lookId: `real-${++looks}`, window, outline: { role: 'AXWindow', title: 'Chatter', children: [] },
+      image: { width: W, height: H, mimeType: 'image/jpeg', jpegBase64: picture(world.page) } }),
+    act: async (request) => { world.sent.push(request); world.onSend?.(request, world.sent.length); return { outcome: 'worked', performed: { delivery: 'pid', grounding: 'coordinates' } }; } });
+  const { observe, act, userOnWindow } = m.liveRuntime;
+  Object.assign(m.liveRuntime, { observe: realRuntime.observe, act: realRuntime.act, userOnWindow: async (_target, since) => { asked.push(since); return { active: false, used: false, since: 1 }; } });
+  try {
+    await m.withOverlayRun('real-executor', async () => {
+      const ctx = { cwd: os.tmpdir() };
+      const root = (await m.executeFind('', { bundleId: 'test.chatter' }, undefined, undefined, ctx)).details.windows[0].windowRef;
+      m.setLiveSteps(true);
+      const first = await m.liveRuntime.observe(root, ctx);
+      assert.match(m.rememberShown(first), /several actions/, 'an observation');
+      const { note, result: last } = await m.runLiveSteps(m.shownFor(first.details.capture.stateId), m.parseLiveSteps([click, type, check, enter]), ctx);
+      assert.equal(names(), 'click typeText keypress', note);
+      assert.match(asked[0], /^real-\d+$/, 'the helper is asked about the observation the model saw');
+      assert.match(m.rememberShown(last), /several actions/, 'the result of an action');
+      const lacks = (fake, real, at) => Object.entries(fake).flatMap(([k, v]) => v === undefined ? [] : real?.[k] === undefined ? [at + k] : v && typeof v === 'object' ? lacks(v, real[k], `${at}${k}.`) : []);
+      assert.deepEqual(lacks(result({ outcome: 'worked' }).details, last.details, ''), []);
+    });
+  } finally { Object.assign(m.liveRuntime, { observe, act, userOnWindow }); }
 });
 
 const store = (settings) => ({ getScopeSettings: () => settings, isPluginEnabledSync: () => true });
