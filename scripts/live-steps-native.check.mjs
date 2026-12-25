@@ -61,18 +61,27 @@ const hand = (cmd, args = {}) => new Promise((resolve, reject) => {
   socket.write(`${JSON.stringify({ id: 'hand', cmd, ...args, protocolVersion: runtimeProtocolVersion() })}\n`);
 });
 const pointerAt = async () => { const p = await hand('getMousePosition'); return `${Math.round(p.x)},${Math.round(p.y)}`; };
-/** Move the real pointer over a window for `ms`. Returns when it first moved. */
+/**
+ * Move the real pointer over a window for `ms`. The times are when the pointer was seen in a new place, read every 15 ms
+ * through the other helper: a move command returns a few hundred milliseconds after the pointer moved.
+ */
 async function wave(window, ms) {
   const from = await pointerAt(), look = await hand('look', { windowId: window.windowNumber, maxDimension: 900, includeImage: true });
-  let first, last, seen = from, moves = 0;
+  let first, last, seen = from, sent = 0, watching = true;
   const times = [];
+  const watcher = (async () => {
+    while (watching) {
+      const p = await m.macosHelper.command('getMousePosition', {}), at = `${Math.round(p.x)},${Math.round(p.y)}`;
+      if (at !== seen) { seen = at; times.push(Date.now()); first ??= times[0]; }
+      await sleep(15);
+    }
+  })();
   for (const end = Date.now() + ms + 3000; Date.now() < end && !(first && Date.now() - first > ms);) {
-    await hand('act', { lookId: look.lookId, pid: window.pid, windowId: window.windowNumber, policy: 'foreground', action: 'moveMouse', target: { x: 120 + (moves % 8) * 6, y: 250 }, params: {}, cursorOverlay: false, clickAfterArrival: false }).catch((e) => { last = e; });
-    const at = await pointerAt();
-    if (at !== seen) { seen = at; times.push(Date.now()); first ??= times[0]; moves++; }
+    await hand('act', { lookId: look.lookId, pid: window.pid, windowId: window.windowNumber, policy: 'foreground', action: 'moveMouse', target: { x: 120 + (sent++ % 8) * 6, y: 250 }, params: {}, cursorOverlay: false, clickAfterArrival: false }).catch((e) => { last = e; });
   }
+  await sleep(60); watching = false; await watcher;
   if (!first) throw new Error(`the real pointer never moved: ${last?.message}`);
-  return { first, times, moves };
+  return { first, times, moves: times.length };
 }
 
 const statePath = path.join(temp, 'chatter.json'), rows = [];
