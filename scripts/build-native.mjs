@@ -21,6 +21,7 @@ const macosSourcePaths = [
 	"hotkey_monitor.swift",
 	"capture_overlays.swift",
 	"window_catalog.swift",
+	"window_touches.swift",
 	"wire_protocol.swift",
 	"bridge.swift",
 ].map((file) => path.join(rootDir, "native", "macos", file));
