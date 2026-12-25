@@ -1042,6 +1042,12 @@ final class Bridge {
 			return ["active": true]
 		case "getUserContext":
 			return try getUserContext()
+		case "userInput":
+			let windowId = UInt32(clamping: try intArg(request, "windowId"))
+			return ["active": userInputReaches(pid: Int32(clamping: try intArg(request, "pid")), window: windowId,
+				quiet: ForegroundInputGap.available(delivery: "hid"), sinceKey: ForegroundInputGap.secondsSinceLast(.keyDown),
+				frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+				under: { topWindow(at: CGEvent(source: nil)?.location ?? .zero, candidates: onScreenWindows(), helperPid: getpid())?.id })]
 		case "beginInputSuppression":
 			return try beginInputSuppression()
 		case "endInputSuppression":

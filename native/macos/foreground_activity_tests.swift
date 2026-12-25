@@ -209,5 +209,13 @@ import CoreGraphics
         check(try snapshot()["active"] as? Bool == true && snapshot()["expiresAt"] as? Double == 6000, "a raise during input does not shorten the input lease")
         activity.leave()
         check(try snapshot()["active"] as? Bool == false && snapshot()["expiresAt"] as? Double == 3950, "input after a raise ends the usual way")
+        func reaches(quiet: Bool = false, sinceKey: Double = 9, front: Int32? = 1, under: UInt32? = 9) -> Bool {
+            userInputReaches(pid: 42, window: 7, quiet: quiet, sinceKey: sinceKey, frontmost: front, under: { under })
+        }
+        check(reaches(under: 7), "pointer input over the window reaches it")
+        check(!reaches(quiet: true, sinceKey: 0, front: 42, under: 7), "a resting pointer over the window is not input")
+        check(reaches(sinceKey: 0.1, front: 42), "keys reach the app in front")
+        check(!reaches(sinceKey: 0.1), "keys typed in another app do not count")
+        check(!reaches(front: 42), "a pointer over another window does not count while this app is in front")
     }
 }
