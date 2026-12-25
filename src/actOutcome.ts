@@ -118,7 +118,7 @@ export async function withActOutcome<T>(name: string, context: ToolContext, exec
     // Exact-window text reports partial_text_input if it already posted any text.
     // These pre-dispatch guards prove zero characters only on that particular request.
     if ((call.pending === 'window_text' || call.pending === 'empty_window_text') && ['unsafe_text_control', 'text_screenshot_changed', 'keyboard_field_changed',
-      'keyboard_window_changed', 'stale_look', 'cancelled'].includes(code as string)) call.pending = undefined;
+      'keyboard_window_changed', 'screen_locked', 'stale_look', 'cancelled'].includes(code as string)) call.pending = undefined;
     throw error;
   } finally {
     if ((failed || !call.steps.length) && (context.signal?.aborted || (turnCanCancel && context.userTurnSignal?.aborted))) call.reason = 'cancelled';

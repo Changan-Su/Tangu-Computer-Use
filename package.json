@@ -86,6 +86,7 @@
     "check:window-touched:windows": "node scripts/windows-touched.check.mjs native/windows/bridge-rs/target/release/windows-bridge.exe",
     "check:untargeted": "node scripts/untargeted-input.check.mjs",
     "check:key-guard": "node scripts/key-guard.check.mjs",
+    "check:locked-typing": "node scripts/locked-typing.check.mjs",
     "check:overlay": "node scripts/overlay-visible.check.mjs",
     "check:mini-foreground": "node scripts/mini-foreground.check.mjs",
     "check:helper-refresh": "node scripts/helper-refresh.check.mjs",
