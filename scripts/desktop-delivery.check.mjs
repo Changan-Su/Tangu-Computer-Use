@@ -738,6 +738,29 @@ try {
     });
   }
 
+  for (const [name, refused] of [['text', {...type,x:20,y:75}], ['Return', {action:'keypress',keys:['Return'],x:20,y:75}]]) {
+    await check('a locked screen refuses ' + name + ' without blocking the window after unlock', async () => {
+      const {root,stateId} = await observe('test.local','pixels');
+      const fresh = async () => (await executeObserve('', {root,mode:'pixels'}, undefined, undefined, pctx)).details.capture.stateId;
+      let state = stateId;
+      try {
+        // Three refusals: two would exhaust an ordinary focus failure.
+        for (let i = 0; i < 3; i++) {
+          fixture.replies = [Object.assign(new Error('The screen is locked'), {code:'screen_locked'})];
+          const reports = [];
+          await assert.rejects(withActOutcome('act_ui', {reportComputerUseOutcome: r => reports.push(r)},
+            async () => act(state,[refused])), /The screen is locked/);
+          assert.equal(reports[0].outcome,'not_sent');
+          state = await fresh();
+        }
+        fixture.replies = [];
+        const before = fixture.requests.length;
+        await act(state,[refused]);
+        assert.equal(fixture.requests.length,before + 1);
+      } finally { fixture.replies = []; }
+    });
+  }
+
   await check('a partial edit cannot be replayed as a full insertion after observing', async () => {
     const {root,stateId} = await observe('test.local','pixels');
     const edit = {...type,x:20,y:75};

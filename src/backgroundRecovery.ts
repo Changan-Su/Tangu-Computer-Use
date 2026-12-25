@@ -157,6 +157,9 @@ export async function guardNativeRecovery(window: WindowIdentity, requests: Plat
     // A multi-key sequence may already have posted a prefix when focus changes.
     else if (requests.length === 1 && code && (['stale_ref','stale_look','focus_lost_before_key','stale_control'].includes(code) ||
       (request.action === 'typeText' && ['keyboard_field_changed','keyboard_window_changed'].includes(code)))) refuse(code, true);
+    // The lock is checked before the first character or key. Keep no failure, so the window works again after the user unlocks.
+    else if (requests.length === 1 && code === 'screen_locked' &&
+      (request.action === 'typeText' || (request.action === 'keypress' && request.params.keys.length === 1))) finishNativeStep({ outcome: 'didnt', performed: { inputDispatch: 'none' }, error: { code } });
     // Windows rejects background raw keys with foreground_required before sending any key.
     else if (!code || (code !== 'foreground_required' && mutating.some(submitSequence)) ||
       ['transport_lost','press_delivery_uncertain','partial_text_input','text_delivery_uncertain','user_active'].includes(code)) {
@@ -390,7 +393,7 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
     if (drafts.size > 128) drafts.delete(drafts.keys().next().value!);
   }
   const rejectedBeforeInput = (code: unknown) => nativeRefusedBeforeInput(code) || ['stale_look','stale_ref','keyboard_window_changed','keyboard_window_unavailable',
-    ...(typedAt ? ['unsafe_text_control','keyboard_field_changed','text_screenshot_changed','cancelled','foreground_required'] : [])].includes(String(code));
+    ...(typedAt ? ['screen_locked','unsafe_text_control','keyboard_field_changed','text_screenshot_changed','cancelled','foreground_required'] : [])].includes(String(code));
   const restore = () => {
     if (typedAt) { if (records.length) drafts.set(id, records); else drafts.delete(id); }
     if (candidate && latest) delete latest.attempt;
