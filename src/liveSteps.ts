@@ -9,14 +9,17 @@
  * - a step covered by a `check` needs the name in it unchanged. Typing and keys without one need the whole window mostly unchanged;
  * - a step that may submit needs a `check` since the last click: Return, typed text with a line break, and any click while
  *   text typed through this module may still be waiting to be sent, because that click can be a Send button.
- * A stop, a new user message, or the user's own input on that window voids every step not sent yet. A screenshot is used
- * by one call only, so repeating a call cannot send its steps twice.
+ * A stop, a new user message, or the user's own input on that window voids every step not sent yet. So does anyone else's
+ * typing, click or scroll in that window since the screenshot the model saw, even when the picture looks the same. The
+ * executor refuses such a step too, but only counts from the newest observation, and this module takes one before each step.
+ * A screenshot is used by one call only, so repeating a call cannot send its steps twice.
  */
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import type { ToolContext } from '@forsion/tangu-agent';
 import { actReason, expectActSteps } from './actOutcome.ts';
 import { decodeBaseline } from './fastJpeg.ts';
 import { decodeScreenshot } from './pixelInspection.ts';
+import { currentOverlayRunId } from './overlayState.ts';
 import { executeAct, executeObserve, type UiAction } from './vendor/bridge.ts';
 import { macosHelper } from './vendor/platform/macos/helper.ts';
 
@@ -43,9 +46,17 @@ export const liveTiming = { freshMs: 300, freshWaitMs: 2000, pollMs: 100, quietM
 export const liveRuntime = {
   observe: (root: string, ctx: ExtensionContext, signal?: AbortSignal) => executeObserve('', { root, mode: 'pixels' }, signal, undefined, ctx),
   act: (stateId: string, action: UiAction, ctx: ExtensionContext, signal?: AbortSignal) => executeAct('', { stateId, actions: [action] }, signal, undefined, ctx),
-  /** Is the user giving input to this window right now? Throws when the helper cannot tell. */
-  userOnWindow: async (target: { pid: number; windowId: number }) =>
-    (await macosHelper.command<{ active: boolean }>('userInput', { ...target }, { timeoutMs: 1000 })).active === true,
+  /**
+   * `active`: is the user giving input to this window right now? `used`: did anyone but this run use it since then?
+   * `since` is the id of an observation, or the time an earlier answer gave for it: the helper keeps only the last few
+   * observations. Throws when the helper cannot tell.
+   */
+  userOnWindow: async (target: { pid: number; windowId: number }, since?: string | number): Promise<{ active: boolean; used?: boolean; since?: number }> => {
+    const answer = await macosHelper.command<{ active: boolean; used?: boolean; since?: number }>('userInput', { ...target, runId: currentOverlayRunId(),
+      ...(typeof since === 'string' ? { lookId: since } : { since }) }, { timeoutMs: 1000 });
+    if (since !== undefined && (typeof answer.used !== 'boolean' || typeof answer.since !== 'number')) throw new Error('The helper cannot tell whether this window was used.');
+    return answer;
+  },
   now: () => Date.now(),
 };
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -113,6 +124,7 @@ interface Details {
   root?: { ref?: string };
   target?: { pid?: number; windowId?: number; bundleId?: string };
   capture?: { stateId?: string; timestamp?: number };
+  lookId?: string;
   execution?: Execution;
 }
 interface Execution {
@@ -124,7 +136,7 @@ interface Execution {
 }
 /** The ordinary path reports the receipt on the step, a headless batch also on the whole call. */
 const dispatched = (e?: Execution): string | undefined => (e?.steps?.[0]?.performed ?? e?.performed)?.inputDispatch;
-interface Seen { root: string; pid: number; windowId: number; stateId: string; image: Shot }
+interface Seen { root: string; pid: number; windowId: number; stateId: string; lookId: string; image: Shot }
 
 /** Screenshots shown to the model, by state id. The steps of a call are compared with the exact picture they were planned on. */
 const shown = new Map<string, Seen>();
@@ -134,10 +146,10 @@ const cap = (box: { size: number; keys(): IterableIterator<string>; delete(key: 
 const seenOf = (result: AgentToolResult): Seen | undefined => {
   const d = result.details as Details | undefined;
   const image = result.content.find((c) => c.type === 'image');
-  if (!d?.pixelsOnly || image?.type !== 'image' || !d.root?.ref || !d.target?.pid || !d.target.windowId || !d.capture?.stateId) return undefined;
+  if (!d?.pixelsOnly || image?.type !== 'image' || !d.root?.ref || !d.target?.pid || !d.target.windowId || !d.capture?.stateId || !d.lookId) return undefined;
   // Native Chrome takes keys only through a click in the same call, which single-action steps cannot give it.
   if (d.target.bundleId === 'com.google.Chrome') return undefined;
-  return { root: d.root.ref, pid: d.target.pid, windowId: d.target.windowId, stateId: d.capture.stateId, image };
+  return { root: d.root.ref, pid: d.target.pid, windowId: d.target.windowId, stateId: d.capture.stateId, lookId: d.lookId, image };
 };
 let enabled = false;
 export const setLiveSteps = (on: boolean): void => { enabled = on; if (!on) { shown.clear(); carets.clear(); offered.clear(); drafts.clear(); } };
@@ -215,13 +227,19 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   const signal = AbortSignal.any([halt.signal, ...[stop, turn].filter((s): s is AbortSignal => !!s)]);
   let decoded = { data: seen.image.data, frame: before };
   let last = undefined as AgentToolResult | undefined, frame = undefined as Frame | undefined, stateId = '', at = 0;
-  let touched = false as boolean, misses = 0 as number, watching = true;
-  const poll = async () => {
+  let touched = false as boolean, others = false as boolean, misses = 0 as number, watching = true;
+  let since: string | number = seen.lookId;
+  /** false = no answer. */
+  const poll = async (): Promise<boolean> => {
     try {
-      const active = await liveRuntime.userOnWindow(target);
+      const answer = await liveRuntime.userOnWindow(target, since);
       misses = 0;
-      if (active) { touched = true; halt.abort(new Error('The user is using this window.')); }
-    } catch { misses++; }
+      since = answer.since!;
+      if (answer.active) touched = true;
+      if (answer.used) others = true;
+      if (touched || others) halt.abort(new Error('Someone else is using this window.'));
+      return true;
+    } catch { misses++; return false; }
   };
   const take = (result: AgentToolResult, when: number): Frame | undefined => {
     const next = seenOf(result);
@@ -232,8 +250,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     return frame = decoded.frame;
   };
   const observe = async (cancel?: AbortSignal) => { const when = now(); return take(await liveRuntime.observe(seen.root, ctx, cancel), when); };
-  const fresh = async () => {
-    const until = now() + liveTiming.freshWaitMs;
+  const fresh = async (until: number) => {
     while (!frame || now() - at > liveTiming.freshMs) {
       if (now() > until || signal.aborted) return signal.aborted;
       try { if (!await observe(signal)) return false; }
@@ -256,6 +273,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     if (stop?.aborted) return 'the run was stopped';
     if (turn?.aborted) return 'the user sent a new message. Read it before doing anything else';
     if (touched) return 'the user used this window';
+    if (others) return 'the user or another program used this window after your screenshot';
     if (misses > 1) return 'the helper could not tell whether the user is using this window';
     return '';
   };
@@ -265,9 +283,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     for (const s of steps.slice(index + 1)) { if (isCheck(s)) return s; if (pointing(s)) return undefined; }
     return undefined;
   };
-  await poll();
-  if (misses) await poll();
-  if (misses) throw new Error('No input sent. The Computer Use helper did not say whether the user is using this window. If this repeats, restart Forsion to update the helper, or turn off Several steps per turn in Computer Use settings.');
+  if (!await poll() && !await poll()) throw new Error('No input sent. The Computer Use helper could not say whether anyone used this window after this screenshot. Observe the window again. If this repeats, restart Forsion to update the helper, or turn off Several steps per turn in Computer Use settings.');
   // A plan that lacks a check is refused as a whole. The caret stays known too, because `carets` still has this state.
   if (!interrupted()) {
     let checked = false, writing = draft;
@@ -291,7 +307,14 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       // Another call may have typed in this window since the plan was looked at.
       if (!check && (reason = lacksCheck(step, draft || drafts.has(windowKey)))) break;
       const settled = frame;
-      if (!await fresh()) { reason = 'no fresh screenshot of this window was available to compare with'; break; }
+      // The executor refuses a step when someone used the window after `frame`. Asked after `frame`, `poll` covers the time before it.
+      // A slow answer can make `frame` too old, so then both are done again.
+      const until = now() + liveTiming.freshWaitMs;
+      do {
+        if (!await fresh(until)) { reason = 'no fresh screenshot of this window was available to compare with'; break; }
+        if (!signal.aborted && !await poll() && !await poll()) { reason = 'the helper could not tell whether someone else used this window'; break; }
+      } while (!signal.aborted && now() - at > liveTiming.freshMs);
+      if (reason) break;
       if (reason = interrupted()) break;
       const scale = frame!.width / before.width;
       if (Math.abs(frame!.height / before.height - scale) > 0.01) { reason = 'the window changed size'; break; }
@@ -356,15 +379,15 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   const parts = [`Live steps: sent ${sent.length ? sent.join(', ') : 'nothing'}.`];
   if (uncertain) parts.push(`Action ${label(steps[index], index)} was interrupted and may have been sent. Do not repeat it blindly.`);
   // The last step can go out just as the user starts to use the window.
-  if (!reason && touched) reason = 'the user used this window';
+  if (!reason && (touched || others)) reason = interrupted();
   if (reason) {
     caret = undefined;
     parts.push(`Stopped because ${reason.replace(/\.\s*$/, '')}.`);
     if (left.length) parts.push(`NOT sent: ${left.join(', ')}.`);
     if (turn?.aborted) actReason('cancelled');
-    if (touched && !turn?.aborted) {
+    if ((touched || others) && !turn?.aborted) {
       const free = await quiet(target, [stop, turn]);
-      parts.push(free ? 'The user has stopped.' : 'The user is still using this window. Ask them to say when it is free.');
+      parts.push(free ? touched ? 'The user has stopped.' : 'Nobody is using it now.' : 'The user is still using this window. Ask them to say when it is free.');
     }
     // The model plans its next steps on this picture, so take it after everything has settled.
     const current = await observe(stop).catch(() => undefined);
@@ -394,7 +417,7 @@ async function quiet(target: { pid: number; windowId: number }, signals: Array<A
   const until = liveRuntime.now() + liveTiming.quietWaitMs;
   let since = liveRuntime.now();
   while (liveRuntime.now() < until && !signals.some((s) => s?.aborted)) {
-    if (await liveRuntime.userOnWindow(target).catch(() => true)) since = liveRuntime.now();
+    if (await liveRuntime.userOnWindow(target).then((a) => a.active, () => true)) since = liveRuntime.now();
     else if (liveRuntime.now() - since >= liveTiming.quietMs) return true;
     await sleep(liveTiming.pollMs);
   }

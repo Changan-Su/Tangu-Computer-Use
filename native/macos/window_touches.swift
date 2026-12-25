@@ -22,6 +22,8 @@ final class WindowTouches {
 
 	private struct Watch {
 		let pid: Int32
+		/// The observation that started this watch. Input before it is not known.
+		let since: TimeInterval
 		var observedAt: TimeInterval
 		var inputAt: TimeInterval?
 		var agents: [String: TimeInterval] = [:]
@@ -66,7 +68,7 @@ final class WindowTouches {
 		queue.sync {
 			lastUse = now()
 			// A window id can be reused by another process.
-			if watches[window]?.pid != pid { watches[window] = Watch(pid: pid, observedAt: time) }
+			if watches[window]?.pid != pid { watches[window] = Watch(pid: pid, since: time, observedAt: time) }
 			if watches.count > Self.maxWindows, let oldest = watches.min(by: { $0.value.observedAt < $1.value.observedAt }) { watches[oldest.key] = nil }
 		}
 	}
@@ -88,6 +90,12 @@ final class WindowTouches {
 			guard let listeningSince, listeningSince <= time, let inputAt = watch.inputAt else { return false }
 			return inputAt >= time
 		}
+	}
+
+	/// Would `touched` know about all input since `time`? Not before the monitor or the watch of this window started. A watch
+	/// starts over when it was dropped for newer windows, or when another process has the window id.
+	func knows(window: UInt32, since time: TimeInterval) -> Bool {
+		queue.sync { watches[window].map { $0.since <= time } == true && listeningSince.map { $0 <= time } == true }
 	}
 
 	/// Call before posting a scroll at the HID tap. A smooth-scrolling utility replaces it with about a second of its own

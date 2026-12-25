@@ -48,15 +48,27 @@ const glyphs = (x, y, mirrored) => Array.from({ length: 6 }, (_, k) => [x + k * 
 const chat = (extra = [], name = NAME) => ({ shade: 240, boxes: [name, [20, 200, 200, 40, 120], ...extra] });
 const other = { shade: 60, boxes: [] };
 let world, n = 0, windowId = 0;
+/** What the helper keeps: when each observation was taken, and when someone else last typed in, clicked or scrolled the window. */
+const observedAt = new Map();
+const tick = () => { let t = performance.now(); while (performance.now() === t); return performance.now(); };
+const useWindow = () => { world.usedAt = tick(); };
 const result = (execution) => {
   const stateId = `s${++n}`;
+  observedAt.set(`look-${stateId}`, tick());
+  if (observedAt.size > 8) observedAt.delete(observedAt.keys().next().value);
   return { content: [{ type: 'text', text: '' }, { type: 'image', data: picture(world.page), mimeType: 'image/jpeg' }],
-    details: { pixelsOnly: true, tool: 'act_ui', root: { ref: '@r1' }, target: { app: 'Chatter', pid: 5, windowId }, capture: { stateId, width: W, height: H, timestamp: Date.now() }, execution } };
+    details: { pixelsOnly: true, tool: 'act_ui', root: { ref: '@r1' }, target: { app: 'Chatter', pid: 5, windowId }, capture: { stateId, width: W, height: H, timestamp: Date.now() }, lookId: `look-${stateId}`, execution } };
 };
 // A busy machine must not decide the result. How old a picture may be is tested with its own clock below.
 const freshMs = m.liveTiming.freshMs = process.argv.includes('--real-clock') ? 300 : 60_000;
 m.liveTiming.quietMs = 150; m.liveTiming.pollMs = 20; m.liveTiming.quietWaitMs = 600;
-m.liveRuntime.userOnWindow = async () => { if (world.noSignal) throw new Error('unknown command'); return world.busy; };
+m.liveRuntime.userOnWindow = async (_target, since) => {
+  if (world.noSignal) throw new Error('unknown command');
+  const from = typeof since === 'string' ? observedAt.get(since) : since;
+  if (since !== undefined && from === undefined) throw new Error('The helper no longer has this observation.');
+  await world.onAsk?.();
+  return { active: world.busy, used: (world.usedAt ?? -1) >= from, since: from };
+};
 m.liveRuntime.observe = async () => { world.onObserve?.(); return result(); };
 m.liveRuntime.act = async (_state, action, _ctx, signal) => {
   await world.beforeSend?.(action, signal);
@@ -124,6 +136,49 @@ for (let round = 1; round <= 3; round++) {
     assert.equal(names(), 'click', 'nothing planned on the old page may go out');
   });
 }
+/** Somebody else's input that leaves the picture as it was. Nothing planned before it may go out, also when the repeated question about the user never falls into that time. */
+for (const [when, sent, over] of [
+  ['after the model looked', '', {}],
+  ['while the first new screenshot is taken', '', { onObserve: () => { world.onObserve = undefined; useWindow(); } }],
+  ['while a step is being sent', 'click', { onSend: () => { world.onSend = undefined; useWindow(); } }],
+  ['before the new screenshot between two steps', 'click', { onSend: () => { world.onSend = undefined; m.liveTiming.freshMs = -1; world.onObserve = () => { world.onObserve = undefined; m.liveTiming.freshMs = freshMs; useWindow(); }; } }],
+]) await test(`someone used the window ${when}, and the picture did not change`, async () => {
+  reset(over); const seen = see();
+  if (!Object.keys(over).length) useWindow();
+  const { pollMs, quietMs } = m.liveTiming; m.liveTiming.pollMs = 400; m.liveTiming.quietMs = 1;
+  const { note, result: last } = await m.runLiveSteps(seen, m.parseLiveSteps([click, type, check, enter]), {}).finally(() => { Object.assign(m.liveTiming, { freshMs, pollMs, quietMs }); });
+  assert.equal(names(), sent);
+  assert.match(note, /Stopped because the user or another program used this window.*NOT sent: .*4 \(keypress\)/);
+  assert.ok(observedAt.get(last.details.lookId) > world.usedAt, 'the returned screenshot is newer than that input');
+});
+await test('a page that changes during a slow answer about the user stops the step', async () => {
+  // The clock moves only in the answers, so a busy machine cannot decide the result.
+  const real = m.liveRuntime.now, { pollMs } = m.liveTiming; let clock = 1000, asked = 0;
+  Object.assign(m.liveTiming, { freshMs: 300, pollMs: 400 }); m.liveRuntime.now = () => clock;
+  reset({ onAsk: () => { if (++asked === 2) { clock += 900; world.page = other; } } });
+  const { note } = await run([click, type]).finally(() => { Object.assign(m.liveTiming, { freshMs, pollMs }); m.liveRuntime.now = real; });
+  assert.equal(names(), ''); assert.match(note, /something else now/);
+});
+await test('answers that are always slow send nothing', async () => {
+  const real = m.liveRuntime.now, { pollMs } = m.liveTiming; let clock = 1000;
+  Object.assign(m.liveTiming, { freshMs: 300, pollMs: 400 }); m.liveRuntime.now = () => clock;
+  reset({ onAsk: () => { clock += 900; } });
+  const { note } = await run([click, type]).finally(() => { Object.assign(m.liveTiming, { freshMs, pollMs }); m.liveRuntime.now = real; });
+  assert.equal(names(), ''); assert.match(note, /no fresh screenshot/);
+});
+await test('the helper keeps few observations, and a long call takes more', async () => {
+  reset({ onObserve: () => { for (let i = 0; i < 9; i++) result(); } }); m.liveTiming.freshMs = 0;
+  await run([click, type, check, enter]).finally(() => { m.liveTiming.freshMs = freshMs; });
+  assert.equal(names(), 'click typeText keypress');
+});
+await test('input before the model looked does not stop anything, nor does a call after a new look', async () => {
+  reset(bubbles); useWindow(); await run([click, type, check, enter]); assert.equal(names(), 'click typeText keypress');
+  reset(bubbles); let seen = see(); useWindow(); await m.runLiveSteps(seen, m.parseLiveSteps([click]), {}); await run([click, type]); assert.equal(names(), 'click typeText');
+});
+await test('an observation the helper no longer has sends nothing and does not use up the screenshot', async () => {
+  reset(); const r = result(); m.setLiveSteps(true); m.rememberShown(r); const id = r.details.capture.stateId; observedAt.delete(r.details.lookId);
+  await assert.rejects(m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {}), /No input sent.*Observe the window again/); assert.equal(names(), ''); assert.ok(m.shownFor(id));
+});
 await test('a first step on a blank point is still stopped when the page changed', async () => {
   reset(); const seen = see(); world.page = { shade: 240, boxes: [[0, 300, 1000, 300, 20]] };
   await m.runLiveSteps(seen, m.parseLiveSteps([{ action: 'click', x: 900, y: 150 }]), {});
@@ -345,7 +400,7 @@ await test('typing alone does not follow a click that was refused or taken over'
   assert.equal(world.sent[0].x, undefined);
 });
 await test('one lost answer about the user does not end the call', async () => {
-  let n_ = 0; reset(bubbles); const real = m.liveRuntime.userOnWindow; m.liveRuntime.userOnWindow = async () => { if (n_++ === 0) throw new Error('timeout'); return false; };
+  let n_ = 0; reset(bubbles); const real = m.liveRuntime.userOnWindow; m.liveRuntime.userOnWindow = async () => { if (n_++ === 0) throw new Error('timeout'); return { active: false, used: false, since: 0 }; };
   await run([click, type]).finally(() => { m.liveRuntime.userOnWindow = real; }); assert.equal(names(), 'click typeText');
 });
 await test('no signal about the user means no input', async () => {
