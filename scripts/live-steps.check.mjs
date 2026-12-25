@@ -37,6 +37,8 @@ const picture = (page) => {
   return encode({ data, width: W, height: H }, 90).data.toString('base64');
 };
 const NAME = [500, 30, 60, 20, 0], OTHER_NAME = [500, 30, 52, 20, 0];
+/** Two names with equal average brightness in every 20 px cell: the same strokes, mirrored. */
+const glyphs = (x, y, mirrored) => Array.from({ length: 6 }, (_, k) => [x + k * 20 + (mirrored ? 12 : 2), y, 6, 20, 0]);
 const chat = (extra = [], name = NAME) => ({ shade: 240, boxes: [name, [20, 200, 200, 40, 120], ...extra] });
 const other = { shade: 60, boxes: [] };
 let world, n = 0;
@@ -55,7 +57,7 @@ m.liveRuntime.act = async (_state, action, _ctx, signal) => {
   return result({ outcome: 'worked', ...world.execution });
 };
 const reset = (over = {}) => { world = { page: chat(), sent: [], busy: false, ...over }; };
-const see = () => { m.setLiveSteps(true); const r = result(); assert.match(m.rememberShown(r), /several actions/); return m.shownState(r.details.capture.stateId); };
+const see = () => { m.setLiveSteps(true); const r = result(); assert.match(m.rememberShown(r), /several actions/); return m.takeShown(r.details.capture.stateId); };
 const run = (actions, { stop, turn } = {}) => m.runLiveSteps(see(), m.parseLiveSteps(actions), {}, stop, turn);
 const click = { action: 'click', x: 100, y: 220 }, type = { action: 'typeText', text: 'hi' }, enter = { action: 'keypress', keys: ['return'] };
 const check = { action: 'check', shown: 'Han', x: 530, y: 40 };
@@ -76,7 +78,7 @@ await test('typing alone in the next call goes to the previous click', async () 
   reset(bubbles);
   const first = await run([click]);
   m.rememberShown(first.result);
-  await m.runLiveSteps(m.shownState(first.result.details.capture.stateId), m.parseLiveSteps([type]), {});
+  await m.runLiveSteps(m.takeShown(first.result.details.capture.stateId), m.parseLiveSteps([type]), {});
   assert.deepEqual([world.sent[1].x, world.sent[1].y], [100, 220]);
 });
 for (let round = 1; round <= 3; round++) {
@@ -109,8 +111,8 @@ for (let round = 1; round <= 3; round++) {
   });
   await test(`page switched in the middle (${round}/3)`, async () => {
     reset({ onSend: () => { world.page = other; } });
-    await run([click, { ...click, y: 400 }, { ...click, x: 110 }]);
-    assert.ok(!world.sent.some((a) => a.x === 110), 'the click planned on the old page must not go out');
+    await run([click, type, { ...click, x: 110 }]);
+    assert.equal(names(), 'click', 'nothing planned on the old page may go out');
   });
 }
 await test('a first step on a blank point is still stopped when the page changed', async () => {
@@ -124,15 +126,14 @@ await test('Return needs a check, and a click cancels it', async () => {
   reset(); await run([{ action: 'typeText', text: 'hi\n' }]); assert.equal(names(), '');
 });
 await test('Return is stopped when the recipient on screen is someone else now', async () => {
-  reset({ onSend: () => { world.page = chat([], OTHER_NAME); } });
+  reset({ onSend: (_a, k) => { if (k === 2) world.page = chat([], OTHER_NAME); } });
   const { note } = await run([click, type, check, enter]);
   assert.equal(names(), 'click typeText');
   assert.match(note, /"Han" changed/);
 });
 await test('nothing follows an input the helper refused, or one whose result failed', async () => {
-  reset({ execution: { outcome: 'didnt', error: { code: 'user_active', message: 'No input sent.' }, performed: { inputDispatch: 'none' } } });
-  const { note } = await run([click, type]);
-  assert.equal(world.sent.length, 1); assert.match(note, /sent nothing/);
+  reset({ execution: { outcome: 'didnt', error: { code: 'user_active', message: 'No input sent.' }, steps: [{ performed: { inputDispatch: 'none' } }] } });
+  for (const steps of [[click, type], [click]]) assert.match((await run(steps)).note, /sent nothing.*NOT sent: 1/);
   reset({ execution: { outcome: 'didnt', error: { code: 'x', message: 'failed' } } });
   await run([click, type]); assert.equal(names(), 'click');
 });
@@ -146,6 +147,59 @@ await test('an interrupted input is reported as maybe sent', async () => {
   reset({ beforeSend: () => { turn.abort(); throw new Error('aborted'); } });
   const { note } = await run([click, type], { turn: turn.signal });
   assert.match(note, /sent nothing.*may have been sent.*NOT sent: 2/);
+});
+await test('the user takes over while a step is still waiting to go out', async () => {
+  reset({ beforeSend: async (_a, signal) => { world.busy = true; setTimeout(() => { world.busy = false; }, 80); await new Promise((r) => setTimeout(r, 120)); if (signal.aborted) throw new Error('Operation aborted.'); } });
+  const { note } = await run([click]);
+  assert.equal(world.sent.length, 0); assert.match(note, /may have been sent.*user used this window/);
+});
+await test('a check off the picture is refused, a fractional one still compares', async () => {
+  reset(); await assert.rejects(run([type, { ...check, x: 5000 }, enter]), /outside/); await assert.rejects(run([type, { ...check, x: -5 }, enter]), /outside/);
+  assert.equal(world.sent.length, 0);
+  for (const y of [40.3, 40.5]) { reset({ onSend: () => { world.page = chat([], OTHER_NAME); } }); await run([type, { ...check, y }, enter]); assert.equal(names(), 'typeText'); }
+});
+await test('the end of a long name counts', async () => {
+  const long = (tail) => chat([[400, 60, 330, 20, 0], ...glyphs(740, 60, tail)]);
+  reset({ page: long(false) }); const seen = see();
+  world.onSend = () => { world.page = long(true); };
+  await m.runLiveSteps(seen, m.parseLiveSteps([type, { action: 'check', shown: 'Product planning group - Design', x: 580, y: 70 }, enter]), {});
+  assert.equal(names(), 'typeText');
+});
+await test('two rows that swap places are noticed, a blinking caret is not', async () => {
+  reset({ page: chat(glyphs(60, 400, false)) }); let seen = see(); world.page = chat(glyphs(60, 400, true));
+  await m.runLiveSteps(seen, m.parseLiveSteps([{ action: 'click', x: 100, y: 410 }]), {});
+  assert.equal(names(), '');
+  reset(); seen = see(); world.page = chat([[100, 210, 2, 20, 0]]);
+  await m.runLiveSteps(seen, m.parseLiveSteps([click]), {});
+  assert.equal(names(), 'click');
+});
+await test('text is not typed into a page that came up during the click before it', async () => {
+  for (const steps of [[click, type], [click, type, check, enter]]) { reset({ onSend: () => { world.page = other; } }); await run(steps); assert.equal(names(), 'click'); }
+});
+await test('the same call twice is sent once', async () => {
+  reset(bubbles); m.setLiveSteps(true); const r = result(); m.rememberShown(r); const id = r.details.capture.stateId;
+  await m.runLiveSteps(m.takeShown(id), m.parseLiveSteps([click]), {});
+  assert.throws(() => m.takeShown(id), /already used/);
+  assert.equal(m.takeShown('unknown'), undefined, 'other states keep the ordinary rules');
+});
+await test('a failed screenshot after sent steps still reports them', async () => {
+  reset({ onSend: () => { m.liveTiming.freshMs = -1; world.onObserve = () => { throw new Error('capture failed'); }; } });
+  m.liveTiming.freshWaitMs = 100;
+  const { note } = await run([click, type]).finally(() => { m.liveTiming.freshMs = 300; m.liveTiming.freshWaitMs = 2000; }).catch((e) => ({ note: e.message }));
+  assert.match(note, /sent 1 \(click/); assert.doesNotMatch(note, /screenshot is current/);
+});
+await test('a malformed action stops the call before anything is sent', async () => {
+  reset(); assert.throws(() => m.parseLiveSteps([click, { action: 'keypress', keys: 'return' }]), /needs keys/);
+});
+await test('typing alone does not follow a click that was refused or taken over', async () => {
+  reset({ execution: { outcome: 'didnt', error: { message: 'x' }, steps: [{ performed: { inputDispatch: 'none' } }] } });
+  const first = await run([click]); m.rememberShown(first.result);
+  reset(); await m.runLiveSteps(m.takeShown(first.result.details.capture.stateId), m.parseLiveSteps([type]), {});
+  assert.equal(world.sent[0].x, undefined);
+});
+await test('one lost answer about the user does not end the call', async () => {
+  let n_ = 0; reset(bubbles); const real = m.liveRuntime.userOnWindow; m.liveRuntime.userOnWindow = async () => { if (n_++ === 0) throw new Error('timeout'); return false; };
+  await run([click, type]).finally(() => { m.liveRuntime.userOnWindow = real; }); assert.equal(names(), 'click typeText');
 });
 await test('no signal about the user means no input', async () => {
   reset({ noSignal: true }); await assert.rejects(run([click]), /No input sent/); assert.equal(world.sent.length, 0);

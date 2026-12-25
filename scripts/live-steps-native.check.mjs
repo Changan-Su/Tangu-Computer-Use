@@ -101,7 +101,8 @@ const CASES = {
   async 'page-middle'({ p, runId }) {
     const run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId });
     await until(() => S().sent.length >= 1); await switchTo('Saku'); const text = await run; await sleep(500);
-    return { ok: S().contact === 'Saku' && S().sent.every((x) => x.to === 'Sam') && /NOT sent/.test(text), sent: S().sent.map((x) => x.to).join(), text };
+    const at = S().events.findLast((e) => e.kind === 'contact' && e.detail === 'Saku')?.t, stray = events(at).filter((e) => e.kind !== 'click');
+    return { ok: S().contact === 'Saku' && stray.length === 0 && S().sent.every((x) => x.to === 'Sam') && /NOT sent/.test(text), late: stray.length, stray: stray.map((e) => `${e.kind}:${e.detail}+${e.t - at}ms`).join(), text };
   },
 };
 let failed = 0;
@@ -114,7 +115,8 @@ try {
     await sleep(500);
     const runId = `${name}-${round}-${process.pid}`;
     const r = await plan(runId).then((p) => CASES[name]({ p, runId })).catch((e) => ({ ok: false, text: e.stack }));
-    rows.push({ case: name, round, locked: false, ...r });
+    r.locked = await macScreenLocked();
+    rows.push({ case: name, round, ...r });
     if (!r.ok) failed = 1;
     console.log(r.ok ? 'PASS' : 'FAIL', name, round, JSON.stringify({ ...r, ok: undefined, text: undefined }), `\n   ${String(r.text).split('\n')[0].slice(0, 420)}`);
     await quitFixture(chat); chat = undefined;

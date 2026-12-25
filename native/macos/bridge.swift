@@ -1046,6 +1046,7 @@ final class Bridge {
 			let windowId = UInt32(clamping: try intArg(request, "windowId"))
 			return ["active": userInputReaches(pid: Int32(clamping: try intArg(request, "pid")), window: windowId,
 				quiet: ForegroundInputGap.available(delivery: "hid"), sinceKey: ForegroundInputGap.secondsSinceLast(.keyDown),
+				sincePointer: ForegroundInputGap.secondsSincePointer(),
 				frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier,
 				under: { topWindow(at: CGEvent(source: nil)?.location ?? .zero, candidates: onScreenWindows(), helperPid: getpid())?.id })]
 		case "beginInputSuppression":
