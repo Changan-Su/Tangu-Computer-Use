@@ -329,6 +329,15 @@ On the native side `act()` now resolves its target first, starts the cursor flig
 finished (≤ 0.45 s, ≤ 2.0 s per `actBatch`, see `ArrivalWait`), and only then takes its before-evidence; AXPress / AX scroll get the
 same wait. `liveView` (window-capture paths only) carries `cursor` / `lastAction` / `actionCount` / `runId` / `turnActive`.
 
+### Live steps (not in vendor)
+
+`src/liveSteps.ts` sends the actions of one screenshot-only `act_ui` call as separate single-action `executeAct` calls, so no
+vendor code changes and the one-action rule in `performDesktopTransaction` still holds. The setting is `live_steps` (off by
+default). When it is off, tool names, descriptions and schemas are the same as before. Whether the user is on the window comes
+from the helper command `userInput` (`userInputReaches` in `foreground_activity.swift`). It was added without a protocol bump:
+a helper that lacks it makes the call fail before any input. Checks: `check:live-steps` (offline),
+`scripts/live-steps-native.check.mjs` (real helper and the Chatter stand-in).
+
 ### PACKAGE_ROOT — no longer patched, but still guarded
 `platform/{macos,windows,linux}/helper.ts` locate `scripts/setup-helper.mjs` via
 `path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..")`. Correct in the source
