@@ -23,7 +23,7 @@ interface ExecStep {
   outcome?: string;
   error?: { code?: string; message?: string };
   evidence?: { addressCheck?: string; confirmedWaypoints?: number; requestedWaypoints?: number };
-  performed?: { delivery?: string; grounding?: string; verification?: string; semanticAction?: string };
+  performed?: { delivery?: string; grounding?: string; verification?: string; semanticAction?: string; inputDispatch?: string };
   accessibilityPress?: boolean;
   pressUnconfirmed?: string;
   pressConfirmed?: boolean;
@@ -137,6 +137,7 @@ function webFieldFocusHint(summary: NonNullable<ReturnType<typeof executionSumma
 
 function tookForeground(step: ExecStep | undefined): boolean {
   if (!step) return false;
+  if (step.performed?.inputDispatch === 'none') return false;
   if (step.escalatedToForeground === true) return true;
   // AX 没有全局输入;窗口仍可能被它自己的无障碍提供方激活,由 rootDelta 单独报告。
   if (step.delivery === 'ax') return false;

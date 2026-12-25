@@ -18,6 +18,7 @@ try {
       export { withOverlayRun } from './src/overlayState.ts';
       export { jevRuntime } from './src/jevRun.ts';
       export { withActOutcome } from './src/actOutcome.ts';
+      export { executionNote, foregroundNote } from './src/foregroundNote.ts';
       export { fixture } from './src/vendor/platform/index.ts';
     `, resolveDir: process.cwd() },
     outfile: out, platform: 'node', bundle: true, format: 'esm',
@@ -91,7 +92,7 @@ try {
       },
     }],
   });
-  const { executeFind, executeObserve, executeAct, executeWaitFor, shutdownComputerUseSession, buildToolProvider, runEnsureApp, syncSettings, withOverlayRun, clickReceipt, jevRuntime, withActOutcome, fixture } =
+  const { executeFind, executeObserve, executeAct, executeWaitFor, shutdownComputerUseSession, buildToolProvider, runEnsureApp, syncSettings, withOverlayRun, clickReceipt, jevRuntime, withActOutcome, executionNote, foregroundNote, fixture } =
     await import(pathToFileURL(out).href);
   const pctx = { cwd: dir, foregroundAllowed: true };
   const tcx = (runId, collectImage = () => true) => ({ runId, collectImage });
@@ -808,6 +809,32 @@ try {
       await act(await fresh(),[click]);
       assert.equal(fixture.requests.length,6);
     } finally { fixture.replies = []; fixture.front = {pid:99,windowId:98}; }
+  });
+
+  await check('a window used by someone else is observed again, twice in one turn if needed, and stays usable', async () => {
+    const {root,stateId} = await observe('test.local','pixels');
+    const outdated = () => ({outcome:'didnt',performed:{delivery:'none',inputDispatch:'none'},error:{code:'user_active',message:'No input sent for this step. The user or another program used this window'}});
+    let look = stateId;
+    try {
+      for (let i=1;i<=2;i++) {
+        fixture.replies = [outdated()];
+        const refused = await act(look,[click]);
+        assert.match(executionNote(refused.details),/used this window/);
+        assert.equal(foregroundNote(refused.details.execution),'');
+        assert.equal(fixture.requests.length,i);
+        // The refused action already returns a new observation. It is usable without another observe call.
+        assert.notEqual(refused.details.capture.stateId,look);
+        look = refused.details.capture.stateId;
+      }
+      // A coordinate scroll sends a zero-distance event first. Both are refused, and the result still carries a new state.
+      fixture.replies = [outdated(), outdated()];
+      const scrolled = await act(look,[{action:'scroll',x:12,y:20,scrollX:0,scrollY:40}]);
+      assert.match(executionNote(scrolled.details),/used this window/);
+      assert.notEqual(scrolled.details.capture.stateId,look);
+      const sent = fixture.requests.length;
+      await act(scrolled.details.capture.stateId,[click]);
+      assert.equal(fixture.requests.length,sent+1);
+    } finally { fixture.replies = []; }
   });
 
   await check('repeated pauses never consume a recovered foreground window', async () => {
