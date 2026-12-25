@@ -21,6 +21,8 @@ pub mod recorder;
 pub mod recorder_logic;
 pub mod refs;
 pub mod state;
+#[cfg(windows)]
+pub mod touches;
 pub mod uia;
 pub mod window;
 #[cfg(windows)]

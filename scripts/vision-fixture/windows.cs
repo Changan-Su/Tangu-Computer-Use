@@ -15,6 +15,8 @@ public class WindowsVisionFixture : Form {
     [DllImport("user32.dll")] static extern bool EnableWindow(IntPtr hwnd, bool enabled);
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hwnd);
     [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    // Test setup, not the user: the helper's own mark (touches.rs OWN_INPUT) keeps it from making observations out of date.
+    static readonly UIntPtr Setup = new UIntPtr(0x54435531);
     readonly string stateFile, commandFile;
     readonly ListView list = new ListView();
     readonly TextBox input = new TextBox();
@@ -34,9 +36,9 @@ public class WindowsVisionFixture : Form {
         // Dedicated runner bootstrap: a hidden PowerShell process otherwise
         // cannot grant the native helper permission to switch between our two
         // test windows. No fixture activation occurs during agent actions.
-        keybd_event(0x12, 0, 0, UIntPtr.Zero);
-        keybd_event(0x87, 0, 0, UIntPtr.Zero); keybd_event(0x87, 0, 2, UIntPtr.Zero);
-        keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        keybd_event(0x12, 0, 0, Setup);
+        keybd_event(0x87, 0, 0, Setup); keybd_event(0x87, 0, 2, Setup);
+        keybd_event(0x12, 0, 2, Setup);
         SetForegroundWindow(window.Handle); window.Activate();
         AllowSetForegroundWindow(0xffffffff);
     }
@@ -119,6 +121,7 @@ public class WindowsVisionFixture : Form {
                     cover.Show(); ActivateForTest(cover);
                 }
                 if (command == "target") { ActivateForTest(this); ActiveControl = list; list.Focus(); }
+                if (command == "user") { keybd_event(0x87, 0, 0, UIntPtr.Zero); keybd_event(0x87, 0, 2, UIntPtr.Zero); }
                 if (command == "disable") EnableWindow(Handle, false);
                 if (command == "enable") EnableWindow(Handle, true);
                 if (command == "capture-control" || command == "capture-covered-control") {

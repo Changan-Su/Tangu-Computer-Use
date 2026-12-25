@@ -402,7 +402,17 @@ mod native {
     }
 
     fn send(inputs: &[INPUT]) -> Result<(), ProtocolError> {
-        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        // Marked as ours, so that touches.rs does not take it for the user.
+        let marked = inputs.iter().map(|input| {
+            let mut input = *input;
+            if input.r#type == INPUT_KEYBOARD {
+                input.Anonymous.ki.dwExtraInfo = crate::touches::OWN_INPUT;
+            } else {
+                input.Anonymous.mi.dwExtraInfo = crate::touches::OWN_INPUT;
+            }
+            input
+        }).collect::<Vec<_>>();
+        let sent = unsafe { SendInput(&marked, std::mem::size_of::<INPUT>() as i32) };
         if sent != 0 {
             *LAST_SEND_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             crate::foreground::took_foreground();
