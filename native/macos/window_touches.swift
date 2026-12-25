@@ -39,7 +39,8 @@ final class WindowTouches {
 	private var watches: [UInt32: Watch] = [:]
 	private var listeningSince: TimeInterval?
 	private var lastUse: TimeInterval = 0
-	private var ownScroll: (window: UInt32, at: TimeInterval)?
+	/// `last` = when its latest replacement event arrived.
+	private var ownScroll: (window: UInt32, at: TimeInterval, last: TimeInterval)?
 	/// Set in the process that runs the main event loop. Without that loop no monitor reports anything.
 	var listens = false
 	private var monitor: Any? // main thread only
@@ -90,20 +91,22 @@ final class WindowTouches {
 	}
 
 	/// Call before posting a scroll at the HID tap. A smooth-scrolling utility replaces it with about a second of its own
-	/// scroll events. Those must not count as someone else using this window.
-	func willScroll(window: UInt32) { queue.sync { ownScroll = (window, now()) } }
+	/// scroll events. Those must not count as someone else using this window. They follow at once and without a pause, so
+	/// a scroll after a pause counts. Another program's scroll that overlaps ours cannot be told apart and does not count.
+	func willScroll(window: UInt32) { queue.sync { let start = now(); ownScroll = (window, start, start) } }
+	private static let replacementPause: TimeInterval = 0.25
 
 	/// Record a monitored event. Input that this process posted is skipped.
 	func handle(_ event: NSEvent, at time: TimeInterval) {
 		let source = event.cgEvent
 		let sender = source?.getIntegerValueField(.eventSourceUnixProcessID) ?? 0
 		guard sender != Int64(getpid()) else { return }
-		// In a monitored event, eventTargetUnixProcessID names this process, the one that monitors, not the app that
-		// the input is for. A pointer event does name its window. A key goes to the app in front.
+		// eventTargetUnixProcessID is always this process here, because this process is the one that monitors. A pointer
+		// event names the window it is for. A key goes to the app in front.
 		if event.type == .keyDown { return input(isKey: true, pid: frontmost(), window: 0, point: .zero, at: time) }
 		// A resting finger sends scroll events that scroll nothing.
 		if event.type == .scrollWheel && event.scrollingDeltaX == 0 && event.scrollingDeltaY == 0 { return }
-		// A scroll leaves this field at 0. The window number is then the only name it has.
+		// This field is 0 for a scroll. The event's window number names the window for both.
 		let named = source?.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent) ?? 0
 		input(isKey: false, replaced: event.type == .scrollWheel && sender != 0, pid: 0,
 		      window: UInt32(truncatingIfNeeded: named != 0 ? named : Int64(max(0, event.windowNumber))), point: source?.location ?? .zero, at: time)
@@ -118,7 +121,10 @@ final class WindowTouches {
 			let open = watches.filter { (pid == 0 || $0.value.pid == pid) && ($0.value.inputAt ?? -1) < $0.value.observedAt }
 			guard !open.isEmpty else { return }
 			for id in Self.targets(among: open.mapValues(\.pid), isKey: isKey, pid: pid, window: window, point: point, windows: windows, focusedWindow: focusedWindow) {
-				if replaced, let ownScroll, ownScroll.window == id, time - ownScroll.at < 1.5 { continue }
+				if replaced, let own = ownScroll, own.window == id, time - own.at < 1.5, time - own.last < Self.replacementPause {
+					ownScroll?.last = time
+					continue
+				}
 				watches[id]!.inputAt = time
 				lastUse = now()
 			}
@@ -132,10 +138,9 @@ final class WindowTouches {
 		if !isKey, observed[window] != nil { return [window] }
 		if isKey {
 			guard pid != 0 else { return [] }
-			if let focused = focusedWindow(pid) { return observed[focused] != nil ? [focused] : [] }
-			// Without a named window, only a process with a single window leaves no doubt.
-			let own = windows().filter { $0.pid == pid && $0.layer == 0 }
-			return own.count == 1 && observed[own[0].id] != nil ? [own[0].id] : []
+			// When the app does not answer, its front window is the one that takes keys.
+			let focused = focusedWindow(pid) ?? windows().first { $0.pid == pid && $0.layer == 0 }?.id
+			return focused.map { observed[$0] != nil ? [$0] : [] } ?? []
 		}
 		let candidates = windows()
 		let hit = window != 0 ? window : topWindow(at: point, candidates: candidates, helperPid: getpid())?.id

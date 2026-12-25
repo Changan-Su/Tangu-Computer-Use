@@ -7,7 +7,7 @@
  *
  * 跑法:node scripts/window-touched.check.mjs [--helper=<被测助手 .app>] [--user=<扮演用户的助手 .app>]
  *         [--only=<改动,逗号分隔>] [--actions=<动作,逗号分隔>] [--full] [--json=<路径>] [--record]
- *   --user 要 0.7.12 以后的构建:更早的版本没人碰键鼠时也会拒绝前台操作,扮演不了用户。
+ *   --user 要用 0.7.12 或更新的构建。更早的版本在没人碰键鼠时也会拒绝前台操作。
  *   --record 只记不判(给没有这层保护的旧助手记改前的表)。
  * 会动真鼠标、把替身窗口带到前面:先占 devlock,锁屏或有人在用电脑时不跑。鼠标不在上一步留下的位置 = 有人回来了,当场停。
  */
@@ -36,7 +36,7 @@ const idle = async () => Number((await execFileP('ioreg', ['-c', 'IOHIDSystem', 
 const agent = privateHelper(dir, 'agent', option('helper') ?? resolveMacosHelperAppPath())
 const user = privateHelper(dir, 'user', option('user') ?? resolveMacosHelperAppPath())
 const frame = [260, 160, 600, 500]
-let target, cover, statePath
+let target, cover, statePath, coverPath
 
 const look = (who, state) => who.ask('look', { windowId: state.windowNumber, readText: 'never', maxDimension: 1600 })
 const nodes = (node, out = []) => { out.push(node); for (const child of node.children ?? []) nodes(child, out); return out }
@@ -71,12 +71,19 @@ const changes = {
   keys: { touched: true, run: () => asUser(target, 'keypress', 150, rowY(1), { keys: ['x'] }) },
   // 切去别的窗口再切回来,没碰这扇窗
   away: { run: async () => { await asUser(cover, 'click', 100, 100, click); await user.ask('focusWindow', { pid: target.pid, windowId: target.windowNumber }) } },
-  other: { run: () => asUser(cover, 'scroll', 100, 100, { scrollX: 0, scrollY: 60 }) },
+  other: { run: async () => {
+    const count = () => readState(coverPath).events.length
+    const before = count()
+    await asUser(cover, 'click', 100, 100, click)
+    await sleep(200)
+    if (count() === before) throw new Error('the input did not reach the other window')
+  } },
   // 内容自己变了,没有人动
   self: { moves: true, run: async () => process.kill(target.pid, 'SIGUSR1') },
   // 另一个 agent 经同一份助手在后台动了这扇窗
   agent: { touched: true, scrolls: true, run: async () => { const seen = await look(agent, target); await send(agent, target, seen, 'scroll', at(seen, 150, rowY(3)), { scrollX: 0, scrollY: 120 }, 'background', { runId: 'another-run' }) } },
   // 同一个 agent 自己动过:不算外部操作
+  'own-fg': { moves: true, scrolls: true, run: (seen) => send(agent, target, seen, 'scroll', at(seen, 150, rowY(3)), { scrollX: 0, scrollY: 120 }, 'foreground') },
   own: { moves: true, scrolls: true, run: async (seen) => { await send(agent, target, seen, 'scroll', at(seen, 150, rowY(3)), { scrollX: 0, scrollY: 120 }) } },
 }
 
@@ -129,7 +136,8 @@ try {
   await agent.start()
   await user.start()
   statePath = path.join(DEFAULT_FIXTURE_DIR, `touched-${process.pid}.json`)
-  cover = await launchFixture(coverApp, path.join(DEFAULT_FIXTURE_DIR, `touched-cover-${process.pid}.json`), { frame: [940, 160, 400, 300] })
+  coverPath = path.join(DEFAULT_FIXTURE_DIR, `touched-cover-${process.pid}.json`)
+  cover = await launchFixture(coverApp, coverPath, { frame: [940, 160, 400, 300] })
   target = await launchFixture(app, statePath, { frame })
   let resting = await mouse()
   for (const changeName of list('only') ?? Object.keys(changes)) {
@@ -142,6 +150,8 @@ try {
         const seen = await look(agent, target)
         await changes[changeName].run(seen)
         await sleep(450)
+        // 开着平滑滚动工具时,一扇窗收到的第一次滚轮会被吞掉,再滚一次
+        if (changes[changeName].scrolls && readState(statePath).offset === resetOffset) { await changes[changeName].run(seen); await sleep(450) }
         const { offset, events: { length: before } } = readState(statePath)
         if (changes[changeName].scrolls && offset === resetOffset) throw new Error('the change did not scroll the list')
         try {

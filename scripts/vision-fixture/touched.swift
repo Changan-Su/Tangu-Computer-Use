@@ -90,7 +90,7 @@ func save() {
 	try? JSONSerialization.data(withJSONObject: state).write(to: URL(fileURLWithPath: statePath), options: .atomic)
 }
 func reset() {
-	tab = "Alpha"; offset = 400; selected = 1 // 从中间开始：滚轮方向随系统设置和鼠标工具变，两头都要有余地
+	tab = "Alpha"; offset = 400; selected = 1 // 列表停在中间，滚轮朝哪个方向都能滚动
 	approve.title = "Approve"; field.stringValue = ""
 	window.setFrame(topLeft(frame), display: true)
 	window.makeFirstResponder(canvas)

@@ -70,31 +70,35 @@ import Foundation
 		focused = [:]
 		t = touches()
 		t.input(isKey: true, pid: 7, window: 0, point: .zero, at: 102)
-		check(!t.touched(window: 1, since: 101, agent: "a") && !t.touched(window: 2, since: 101, agent: "a"), "a key without a known window is not judged when its app has several")
+		check(t.touched(window: 1, since: 101, agent: "a") && !t.touched(window: 2, since: 101, agent: "a"), "a key counts for the app's front window when the app does not name the focused one")
 		t = touches()
-		t.windows = { [win(1, pid: 7, 0, 0, 400, 400), win(5, pid: 7, layer: 101, 0, 0, 80, 80)] }
+		t.windows = { [win(5, pid: 7, layer: 101, 0, 0, 80, 80), win(1, pid: 7, 0, 0, 400, 400)] }
 		t.input(isKey: true, pid: 7, window: 0, point: .zero, at: 102)
-		check(t.touched(window: 1, since: 101, agent: "a"), "it counts when that is the app's only window")
+		check(t.touched(window: 1, since: 101, agent: "a"), "an open menu is not taken for the front window")
 		focused = [7: 3]
 		t = touches()
 		t.input(isKey: true, pid: 7, window: 0, point: .zero, at: 102)
 		check(!t.touched(window: 1, since: 101, agent: "a"), "a key in a window nobody observed does not count")
 
-		// Events as a global monitor delivers them: the target process is the monitoring process itself.
-		func monitored(_ type: CGEventType, window: UInt32, sender: Int64, deltaY: Int32 = 0, target: Int64 = Int64(getpid())) -> NSEvent {
+		// Events in the shape that a global monitor delivers them: the target process is the monitoring process itself.
+		// A scroll leaves the pointer-window field at 0 and names its window only in the window number (raw field 51).
+		func monitored(_ type: CGEventType, window: UInt32, sender: Int64, deltaY: Int32 = 0) -> NSEvent {
 			let event = type == .scrollWheel
 				? CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: deltaY, wheel2: 0, wheel3: 0)!
 				: type == .keyDown ? CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
 				: CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: inside, mouseButton: .left)!
-			event.location = inside
+			event.location = CGPoint(x: 9000, y: 9000) // over no window, so a match by position fails the test
 			event.setIntegerValueField(.eventSourceUnixProcessID, value: sender)
-			event.setIntegerValueField(.eventTargetUnixProcessID, value: target)
-			event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window))
-			return NSEvent(cgEvent: event)!
+			event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(getpid()))
+			event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: type == .scrollWheel ? 0 : Int64(window))
+			event.setIntegerValueField(CGEventField(rawValue: 51)!, value: Int64(window))
+			let result = NSEvent(cgEvent: event)!
+			if type != .keyDown { check(result.windowNumber == Int(window), "the test event names its window") }
+			return result
 		}
 		focused = [7: 1]
 		for (name, event) in [("click", monitored(.leftMouseDown, window: 1, sender: 0)), ("click by another program", monitored(.leftMouseDown, window: 1, sender: 4242)),
-		                      ("scroll", monitored(.scrollWheel, window: 0, sender: 0, deltaY: -30)), ("key", monitored(.keyDown, window: 0, sender: 0))] {
+		                      ("scroll", monitored(.scrollWheel, window: 1, sender: 0, deltaY: -30)), ("scroll by another program", monitored(.scrollWheel, window: 1, sender: 4242, deltaY: -30)), ("key", monitored(.keyDown, window: 0, sender: 0))] {
 			t = touches()
 			t.frontmost = { 7 }
 			t.handle(event, at: 102)
@@ -102,7 +106,7 @@ import Foundation
 			check(!t.touched(window: 2, since: 101, agent: "a"), "a monitored \(name) leaves the other window alone")
 		}
 		for (name, event) in [("click", monitored(.leftMouseDown, window: 1, sender: Int64(getpid()))), ("key", monitored(.keyDown, window: 0, sender: Int64(getpid()))),
-		                      ("resting finger", monitored(.scrollWheel, window: 0, sender: 0))] {
+		                      ("resting finger", monitored(.scrollWheel, window: 1, sender: 0))] {
 			t = touches()
 			t.frontmost = { 7 }
 			t.handle(event, at: 102)
@@ -131,7 +135,7 @@ import Foundation
 		t = touches()
 		clock = 110
 		t.willScroll(window: 1)
-		t.input(isKey: false, replaced: true, pid: 0, window: 1, point: inside, at: 111)
+		for i in 1...60 { t.input(isKey: false, replaced: true, pid: 0, window: 1, point: inside, at: 110 + Double(i) / 60) }
 		check(!t.touched(window: 1, since: 101, agent: "a"), "a utility's replacement of our own scroll does not count")
 		t.input(isKey: false, replaced: true, pid: 0, window: 2, point: CGPoint(x: 600, y: 300), at: 111)
 		check(t.touched(window: 2, since: 101, agent: "a"), "a program's scroll in another window counts")
@@ -140,8 +144,15 @@ import Foundation
 		t = touches()
 		clock = 110
 		t.willScroll(window: 1)
-		t.input(isKey: false, replaced: true, pid: 0, window: 1, point: inside, at: 112)
-		check(t.touched(window: 1, since: 101, agent: "a"), "a later scroll by another program counts")
+		t.input(isKey: false, replaced: true, pid: 0, window: 1, point: inside, at: 110.1)
+		check(!t.touched(window: 1, since: 101, agent: "a"), "the replacement starts right after our own scroll")
+		t.input(isKey: false, replaced: true, pid: 0, window: 1, point: inside, at: 110.6)
+		check(t.touched(window: 1, since: 101, agent: "a"), "a scroll by another program after a pause counts")
+		t = touches()
+		clock = 110
+		t.willScroll(window: 1)
+		for i in 1...100 { t.input(isKey: false, replaced: true, pid: 0, window: 1, point: inside, at: 110 + Double(i) / 60) }
+		check(t.touched(window: 1, since: 101, agent: "a"), "a scroll that goes on for longer than a replacement counts")
 
 		t = touches()
 		lookups = 0

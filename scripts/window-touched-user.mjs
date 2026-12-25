@@ -36,7 +36,7 @@ async function touch(why) {
   const { pid, offset: from } = state()
   const windowId = (await user.ask('listWindows', { pid })).find((window) => window.windowId > 0).windowId
   let error
-  // 被测助手刚用过前台时会被当成有人在操作而拒绝，歇一下再试；滚轮方向随系统设置变，没滚动就换个方向
+  // 被测助手刚操作过前台时，这一步会被拒绝，所以要重试。滚轮方向随系统设置变，列表没动就换方向
   for (const scrollY of [90, -90, 90, -90, 90, -90]) {
     try {
       const seen = await user.ask('look', { windowId, readText: 'never' })
@@ -69,3 +69,4 @@ try {
   await user.stop()
   fs.rmSync(dir, { recursive: true, force: true })
 }
+if (touches.length === 0 || touches.some((touch) => !touch.moved)) process.exitCode = 1
