@@ -575,6 +575,21 @@ mod native {
         })
     }
 
+    /// Name and value as extract_elements reports them.
+    pub fn identity(
+        hwnd: isize,
+        runtime_id_target: &[i32],
+        automation_id: &str,
+    ) -> Result<(String, String), String> {
+        let (_com, _uia, element) = resolve(hwnd, runtime_id_target, automation_id)?;
+        let name = unsafe { element.CurrentName().unwrap_or_default().to_string() };
+        let value = unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .and_then(|pattern| unsafe { pattern.CurrentValue() })
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        Ok((name, value))
+    }
+
     pub fn press(
         hwnd: isize,
         runtime_id_target: &[i32],
@@ -1143,7 +1158,7 @@ mod native {
 
 #[cfg(windows)]
 pub use native::{
-    dock_selection, focus, live_elements, occlusion_ok, press, read_live_text, scroll, set_text, snapshot,
+    dock_selection, focus, identity, live_elements, occlusion_ok, press, read_live_text, scroll, set_text, snapshot,
     uia_extract, ElementSnapshot, PressResult, ScrollResult, SetTextResult,
 };
 
@@ -1194,6 +1209,14 @@ pub fn snapshot(
     _runtime_id: &[i32],
     _automation_id: &str,
 ) -> Result<ElementSnapshot, String> {
+    Err("UIA is only supported on Windows".to_owned())
+}
+#[cfg(not(windows))]
+pub fn identity(
+    _hwnd: isize,
+    _runtime_id: &[i32],
+    _automation_id: &str,
+) -> Result<(String, String), String> {
     Err("UIA is only supported on Windows".to_owned())
 }
 #[cfg(not(windows))]

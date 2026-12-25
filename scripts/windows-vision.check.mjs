@@ -302,6 +302,22 @@ try {
   await until('coordinate click invokes the native button after strict mode is disabled', s => s.presses === beforeResume + 1);
   check('disabling strict background restores foreground routing for an unsupported background click',
     resumed.said.includes('[foreground]') && (await front())?.windowId === state().hwnd, resumed.said);
+  // More than one interruption in a row: a window the user keeps using must stay usable for the agent afterwards.
+  for (let round = 1; round <= 3; round++) {
+    seen = await observe();
+    const presses = state().presses;
+    fs.writeFileSync(commandFile, 'user');
+    await until('the user pressed a key in the window', () => !fs.existsSync(commandFile));
+    await sleep(200);
+    const paused = await act(seen, [{ action: 'click', ...point(80, 32) }]).catch(error => ({ said: error.message, rejected: true }));
+    await sleep(200);
+    check(`a click from before the user's key press is not sent (${round})`, state().presses === presses && /someone else used this window/i.test(paused.said), paused.said);
+  }
+  seen = await observe();
+  const beforeUserLeft = state().presses;
+  const afterUser = await act(seen, [{ action: 'click', ...point(80, 32) }]);
+  await until('the agent goes on after a new observation', s => s.presses === beforeUserLeft + 1);
+  check('a new observation lets the agent go on', true, afterUser.said);
 } finally {
   try { fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ checks, home }, null, 2)); }
   finally {
