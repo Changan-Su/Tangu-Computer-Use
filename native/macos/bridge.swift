@@ -3256,6 +3256,7 @@ final class Bridge {
 				}
 				let app = AXUIElementCreateApplication(pid)
 				let focus = try focusedElementForText(app)
+				if focus == nil { try requireReadableFocus() }
 				let changed = BridgeFailure(message: "No text sent. The requested control no longer has focus in this window. Observe the intended field and its caret before typing.", code: "keyboard_field_changed")
 				if let element, focus.map({ sameElement($0, element) }) != true { throw changed }
 				if boolArg(request, "verifyTextScreenshot") == true {
@@ -4904,8 +4905,19 @@ final class Bridge {
 
 	/// 锁屏时最前面的只能是 loginwindow:物理点击、按键一个都到不了 App(按键会打进锁屏的密码框),pid 投递的照样能到。
 	/// 10-17 凌晨那几轮 live 就是锁着屏跑的(launchservicesd:fPermittedFrontApps 只有 loginwindow)。
+	private func screenLocked() -> Bool {
+		(CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
+	}
+
+	/// While the screen is locked, macOS reports no focused window or control for any app. Looking again cannot help.
+	private func requireReadableFocus() throws {
+		if screenLocked() {
+			throw BridgeFailure(message: "The screen is locked, so this window cannot receive keyboard input. Stop and ask the user to unlock the Mac.", code: "screen_locked")
+		}
+	}
+
 	private func requireUnlockedScreen() throws {
-		if (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true {
+		if screenLocked() {
 			throw BridgeFailure(message: "The screen is locked, so no click or key can reach the app; nothing was sent. Ask the user to unlock the Mac.", code: "screen_locked")
 		}
 	}
@@ -5654,6 +5666,7 @@ final class Bridge {
 		let app = AXUIElementCreateApplication(pid)
 		guard let focused = copyAttribute(app, attribute: kAXFocusedWindowAttribute as CFString).flatMap(asAXElement),
 			exactWindowID(focused) == windowId else {
+			try requireReadableFocus()
 			throw BridgeFailure(message: "Keyboard delivery stopped because the exact window does not hold keyboard focus. Check the screenshot before retrying.", code: "keyboard_window_changed")
 		}
 	}
