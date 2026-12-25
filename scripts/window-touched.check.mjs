@@ -101,7 +101,7 @@ const actions = {
   'click-fg': { pointer: true, want: 'click Alpha-14', run: (s) => send(agent, target, s, 'click', point(s), click, 'foreground') },
   'drag-fg': { pointer: true, want: 'drag Alpha-14>Alpha-16', run: (s) => send(agent, target, s, 'drag', point(s), path2(s), 'foreground') },
   'key-fg': { want: 'key 125@Alpha:1', run: (s) => send(agent, target, s, 'keypress', point(s), { keys: ['down'] }, 'foreground') },
-  'press-ref': { control: true, want: 'button Approve', run: (s) => send(agent, target, s, 'press', { ref: refOf(s, button('Approve')) }, click) },
+  'press-ref': { control: true, want: 'button Approve', run: (s) => send(agent, target, s, 'press', { ref: refOf(s, button('Approve')) ?? refOf(s, button('Reject')) }, click) },
   // 两个同名按钮:看画面分得清,单看控件分不清
   'press-twin': { control: true, twin: true, want: 'button Open-2', run: (s) => send(agent, target, s, 'press', { ref: nodes(s.outline).filter(button('Open')).at(-1).ref }, click) },
   'set-ref': { control: true, field: true, want: 'text hello', run: (s) => send(agent, target, s, 'setText', { ref: refOf(s, (n) => /textfield/i.test(n.role)) }, { text: 'hello' }) },
@@ -160,11 +160,11 @@ try {
           row.code = reply.error?.code
           row.message = reply.error?.message
         } catch (error) { row.sent = false; row.code = error.code ?? 'error'; row.message = error.message }
-        await sleep(/scroll|set/.test(actionName) ? 900 : 200) // 后台滚动落得慢
+        await sleep(actionName === 'scroll-bg' ? 900 : 300) // 后台滚动落得慢
+        // 一扇窗收到的第一次滚轮可能被平滑滚动工具吞掉
+        if (actionName === 'scroll-bg' && row.sent && readState(statePath).events.length === before) { await actions[actionName].run(seen); await sleep(900) }
         const events = readState(statePath).events.slice(before).map((event) => `${event.kind} ${event.detail}`)
         const want = actions[actionName].want
-        // 直接写值不触发替身的文字事件,看输入框里的值
-        if (actionName === 'set-ref' && events.length === 0 && readState(statePath).field === 'hello') events.push('text hello')
         // 拖拽先记按下、双击先记第一下;取词类软件会在拖选后补一个复制键。有一条对上就算对,否则记同类里的最后一条
         const right = events.find((event) => want instanceof RegExp ? want.test(event) : want === event)
         const kind = (want instanceof RegExp ? want.source.replace('^', '') : want).split(' ')[0]

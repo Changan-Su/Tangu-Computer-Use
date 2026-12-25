@@ -89,9 +89,16 @@ func save() {
 		"tab": tab, "offset": Int(offset), "selected": selected, "approve": approve.title, "field": field.stringValue, "events": events]
 	try? JSONSerialization.data(withJSONObject: state).write(to: URL(fileURLWithPath: statePath), options: .atomic)
 }
+// A value set through accessibility sends no change notification, so a timer looks as well.
+var loggedField = ""
+func noteField() {
+	guard field.stringValue != loggedField else { return }
+	loggedField = field.stringValue
+	log("text", loggedField)
+}
 func reset() {
 	tab = "Alpha"; offset = 400; selected = 1 // 列表停在中间，滚轮朝哪个方向都能滚动
-	approve.title = "Approve"; field.stringValue = ""
+	approve.title = "Approve"; field.stringValue = ""; loggedField = ""
 	window.setFrame(topLeft(frame), display: true)
 	window.makeFirstResponder(canvas)
 	canvas.needsDisplay = true
@@ -104,7 +111,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 		if sender === swap { approve.title = approve.title == "Approve" ? "Reject" : "Approve" }
 		log("button", sender === second ? "Open-2" : sender === first ? "Open-1" : sender.title)
 	}
-	func controlTextDidChange(_ note: Notification) { log("text", field.stringValue) }
+	func controlTextDidChange(_ note: Notification) { noteField() }
 	func applicationDidFinishLaunching(_ note: Notification) {
 		window.title = "Touched"
 		window.contentView = canvas
@@ -115,6 +122,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 		}
 		field.frame = NSRect(x: 420, y: 280, width: 140, height: 28)
 		field.delegate = self
+		field.setAccessibilityLabel("Note")
+		Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in noteField() }
 		canvas.addSubview(field)
 		window.setFrame(topLeft(frame), display: true)
 		window.orderFrontRegardless()
