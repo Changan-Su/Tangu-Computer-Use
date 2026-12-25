@@ -108,6 +108,10 @@ function addSubmission(prior: Submission | undefined, inputs: PlatformActRequest
   return { lookId: inputs[0].lookId, controls: controls.every(c => c !== undefined) ? controls as string[] : undefined };
 }
 
+/** The lock is checked before the first character or key, so only a lone text or single-key request proves nothing was sent. */
+const refusedByLock = (requests: PlatformActRequest[], code: unknown): boolean => code === 'screen_locked' && requests.length === 1 &&
+  (requests[0].action === 'typeText' || (requests[0].action === 'keypress' && requests[0].params.keys.length === 1));
+
 /** Called under the native window lock. Observations and hover never clear a failure. */
 export async function guardNativeRecovery(window: WindowIdentity, requests: PlatformActRequest[],
   dispatch: () => Promise<HelperActResult>, look?: LookResponse): Promise<HelperActResult> {
@@ -157,9 +161,8 @@ export async function guardNativeRecovery(window: WindowIdentity, requests: Plat
     // A multi-key sequence may already have posted a prefix when focus changes.
     else if (requests.length === 1 && code && (['stale_ref','stale_look','focus_lost_before_key','stale_control'].includes(code) ||
       (request.action === 'typeText' && ['keyboard_field_changed','keyboard_window_changed'].includes(code)))) refuse(code, true);
-    // The lock is checked before the first character or key. Keep no failure, so the window works again after the user unlocks.
-    else if (requests.length === 1 && code === 'screen_locked' &&
-      (request.action === 'typeText' || (request.action === 'keypress' && request.params.keys.length === 1))) finishNativeStep({ outcome: 'didnt', performed: { inputDispatch: 'none' }, error: { code } });
+    // Keep no failure, so the window works again after the user unlocks.
+    else if (refusedByLock(requests, code)) finishNativeStep({ outcome: 'didnt', performed: { inputDispatch: 'none' }, error: { code } });
     // Windows rejects background raw keys with foreground_required before sending any key.
     else if (!code || (code !== 'foreground_required' && mutating.some(submitSequence)) ||
       ['transport_lost','press_delivery_uncertain','partial_text_input','text_delivery_uncertain','user_active'].includes(code)) {
@@ -392,8 +395,8 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
     drafts.set(id, [...others.slice(-7), {caret, field: typedField, expires: Date.now() + draftLifetime}]);
     if (drafts.size > 128) drafts.delete(drafts.keys().next().value!);
   }
-  const rejectedBeforeInput = (code: unknown) => nativeRefusedBeforeInput(code) || ['stale_look','stale_ref','keyboard_window_changed','keyboard_window_unavailable',
-    ...(typedAt ? ['screen_locked','unsafe_text_control','keyboard_field_changed','text_screenshot_changed','cancelled','foreground_required'] : [])].includes(String(code));
+  const rejectedBeforeInput = (code: unknown) => nativeRefusedBeforeInput(code) || refusedByLock(requests, code) || ['stale_look','stale_ref','keyboard_window_changed','keyboard_window_unavailable',
+    ...(typedAt ? ['unsafe_text_control','keyboard_field_changed','text_screenshot_changed','cancelled','foreground_required'] : [])].includes(String(code));
   const restore = () => {
     if (typedAt) { if (records.length) drafts.set(id, records); else drafts.delete(id); }
     if (candidate && latest) delete latest.attempt;
