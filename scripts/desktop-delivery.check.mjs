@@ -669,9 +669,9 @@ try {
   });
 
   // A screenshot-only chat window. For every message the caller types without coordinates and clicks Send. The composer really draws, loses and clears text, so the guard sees what a model sees.
-  function chatWindow({ paintedButton = true } = {}) {
+  function chatWindow({ paintedButton = true, sendY = 1055 } = {}) {
     const width = 1600, height = 1137, cell = 8;
-    const send = { x: 1394, y: 1055, w: 170, h: 57 };
+    const send = { x: 1394, y: sendY, w: 170, h: 57 };
     const app = { text: '', delivered: [], other: '', caret: true, notice: false, scrolled: false, lit: false, keep: false, focus: 'composer', loseText: false };
     const frame = () => {
       const png = new PNG({ width, height });
@@ -680,7 +680,7 @@ try {
         for (let y = r.y; y < r.y + r.h; y++) for (let x = r.x; x < r.x + r.w; x++) png.data.set([red, green, blue, 255], 4 * (y * width + x));
       };
       const ink = [40, 40, 40];
-      const words = (text, x, y) => { for (const [i] of [...text].entries()) for (let row = 0; row < 24; row += 6) box({ x: x + i * 25, y: y + row, w: text[i] === '1' ? 5 : 21, h: 4 }, ink); };
+      const words = (text, x, y) => { for (const [i, char] of [...text].entries()) for (let row = 0; row < 24; row += 6) box({ x: x + i * 25, y: y + row, w: char === '1' ? 5 : 21, h: 4 }, ink); };
       // A long text wraps, and its first line moves up.
       if ([...app.text].length > 12) words([...app.text].slice(0, 12).join(''), 605, 865);
       words([...app.text].slice([...app.text].length > 12 ? 12 : 0).join(''), 605, 905);
@@ -753,7 +753,7 @@ try {
     { action: 'click', x: chatPoints.send.x + 20, y: chatPoints.send.y + 8 }, { action: 'keypress', keys: ['Return'], ...chatPoints.send },
   ];
   // Return is allowed after any newer text at another point, for example in the second field of a form. That rule does not
-  // look at the picture, so the cases where the newer text is missing or elsewhere cover clicks only.
+  // look at the picture, so the cases where text without coordinates is missing or elsewhere cover clicks only.
   const clickAgain = sendAgain.slice(0, 3);
   const chatShapes = { 'after a click in the text field': chatPoints.composer, 'after a click on the contact only': chatPoints.contact };
   for (const paintedButton of [true, false]) for (const [shape, start] of Object.entries(chatShapes)) {
@@ -948,8 +948,8 @@ try {
       }));
   }
 
-  // The two ways an old text went out twice: the next text is addressed to the field but never appears, or Send was
-  // clicked before the first text, so that text is recorded at Send itself. `keep` leaves the text in the field.
+  // Text sent to the field's own coordinates, and text without coordinates after a click on Send, which is recorded at
+  // Send. `keep` leaves a sent text in the field, so every further submit that gets through delivers it again.
   for (const paintedButton of [true, false]) {
     const name = `Send ${paintedButton ? 'painted' : 'without visible bounds'}`;
     const inField = (text) => ({ action: 'typeText', text, ...chatPoints.composer });
@@ -1075,6 +1075,79 @@ try {
         assert.deepEqual(chat.app.delivered, ['到了', '在楼下', '好', '你慢慢来']);
       }));
     }
+    await checkChat(`a lost addressed text keeps Send closed after a repaint and after text in a search field, ${name}`, () => inChat({ paintedButton }, async (chat) => {
+      const { app, step, refused } = chat;
+      await sendFirst(chat);
+      app.loseText = true;
+      await step(inField('在楼下'));
+      app.scrolled = true;
+      await refused(...clickAgain);
+      app.scrolled = false; app.loseText = false; app.focus = 'other';
+      await chat.look();
+      await step({ action: 'typeText', text: 'Sam', x: 700, y: 310 });
+      await refused(...clickAgain);
+      assert.deepEqual(app.delivered, ['到了']);
+    }));
+    await checkChat(`addressed text whose reply is lost keeps Send closed when it is not in the field, ${name}`, () => inChat({ paintedButton }, async (chat) => {
+      const { app, look, step, refused } = chat;
+      await sendFirst(chat);
+      app.loseText = true;
+      fixture.replies = [Object.assign(new Error('no acknowledgement'), { code: 'transport_lost' })];
+      await assert.rejects(step(inField('在楼下')), /no acknowledgement/);
+      await look();
+      await refused(...clickAgain);
+      assert.deepEqual(app.delivered, ['到了']);
+    }));
+    await checkChat(`text drawn late after a click on Send with an empty field goes out once, ${name}`, () => inChat({ paintedButton }, async ({ app, clickAt, typeHere, look, refused }) => {
+      app.keep = true; app.loseText = true;
+      await clickAt(chatPoints.send);
+      await typeHere('到了');
+      app.text = '到了';
+      await look();
+      await clickAt(chatPoints.send);
+      await refused(...clickAgain);
+      assert.deepEqual(app.delivered, ['到了']);
+    }));
+    await checkChat(`Send just below the text field, clicked while the field was empty, sends the text once, ${name}`, () => inChat({ paintedButton, sendY: 955 }, async ({ app, clickAt, typeHere, refused }) => {
+      const send = { x: 1478, y: 984 };
+      app.keep = true;
+      await clickAt(send);
+      await typeHere('我已经到你家楼下了哦快来');
+      await clickAt(send);
+      await refused({ action: 'click', ...send }, { action: 'click', x: send.x - 30, y: send.y });
+      assert.deepEqual(app.delivered, ['我已经到你家楼下了哦快来']);
+    }));
+    if (paintedButton) await checkChat('a click one pixel beside the first point on Send still covers the whole painted button', () => inChat({}, async ({ app, clickAt, typeHere, refused }) => {
+      app.keep = true;
+      await clickAt(chatPoints.send);
+      await typeHere('到了');
+      await clickAt({ x: chatPoints.send.x - 1, y: chatPoints.send.y });
+      await refused(...sendAgain, { action: 'click', x: 1530, y: 1064 });
+      assert.deepEqual(app.delivered, ['到了']);
+    }));
+    await checkChat(`after a click on Send with an empty field, text typed after a click in the field goes out, ${name}`, () => inChat({ paintedButton }, async (chat) => {
+      const { app, clickAt, typeHere } = chat;
+      await emptySend(chat);
+      app.keep = false; app.text = '';
+      await clickAt(chatPoints.composer);
+      await typeHere('在楼下');
+      await clickAt(chatPoints.send);
+      assert.deepEqual(app.delivered, ['到了', '在楼下']);
+    }));
+    for (const how of ['reaches the window', 'is refused before input']) await checkChat(`text drawn late after a narrow one opens Send although a click in the field ${how}, ${name}`, () => inChat({ paintedButton }, async (chat) => {
+      const { app, clickAt, look, step } = chat;
+      app.caret = false;
+      await sendFirst(chat, '1');
+      app.keep = false; app.text = ''; app.loseText = true;
+      await look();
+      await step(inField('在楼下'));
+      if (how.includes('refused')) fixture.replies = [{ outcome: 'didnt', performed: { delivery: 'none', inputDispatch: 'none' }, error: { code: 'user_active', message: 'busy' } }];
+      await clickAt(chatPoints.composer).catch(() => {});
+      app.text = '在楼下';
+      await look();
+      await clickAt(chatPoints.send);
+      assert.deepEqual(app.delivered, ['1', '在楼下']);
+    }));
     // The typed point is the field or the contact, not a button: clicking it once more must not cost the send.
     for (const [what, point] of Object.entries({ field: chatPoints.composer, contact: chatPoints.contact, 'lower part of the field': { x: 1000, y: 1020 } }))
       for (const how of ['Send', 'Return']) await checkChat(`a second click on the ${what} before ${how} does not stop the message, ${name}`, () => inChat({ paintedButton }, async ({ app, clickAt, typeHere, step }) => {

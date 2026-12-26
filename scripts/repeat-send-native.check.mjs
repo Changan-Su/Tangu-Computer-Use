@@ -122,13 +122,16 @@ async function scene(name, runId) {
       if (name === 'same-text') await step({ action: 'typeText', text: messages[0] });
     } else for (const text of messages) { await type(text); await step({ action: 'click', ...send }); }
     // Return after newer text at another point is decided without the picture, so only the sent messages close it here.
-    // Nor does it count a click at the point where the text was sent, which is Send in the send-first cases.
+    // In the send-first cases the text is recorded at Send, and only repeated clicks there are refused, not Return.
     const clicksOnly = name.startsWith('lost-t') || name === 'same-text' || name.startsWith('send-first');
     await refuse(...(clicksOnly ? again.slice(0, 2) : again), ...(name === 'addressed-lost' ? [{ action: 'keypress', keys: ['Return'], ...field }] : []));
   } catch (e) { error = e.message.slice(0, 200); }
   await sleep(300);
+  const typedAt = acts.filter((a) => a.action === 'typeText').map((a) => a.target), near = (a, b) => Math.abs(a.x - b.x) <= 2 && Math.abs(a.y - b.y) <= 2;
+  if (name.startsWith('addressed') && !typedAt.every((p) => near(p, field))) error ??= 'text did not go to the field';
+  if (name.startsWith('send-first') && !typedAt.every((p) => near(p, send))) error ??= 'text did not go to Send';
   const ok = !error && JSON.stringify(sent()) === JSON.stringify(expected.map((text) => `Sam:${text}`)) && refused.length > 0 && refused.every((r) => r.ok);
-  return { ok, sent: sent(), refused, typedAt: acts.filter((a) => a.action === 'typeText').map((a) => a.target), send, error };
+  return { ok, sent: sent(), refused, typedAt, send, error };
 }
 
 const rows = [];

@@ -237,12 +237,12 @@ interface Draft {
   atCaret?: { acknowledged: boolean };
   /** The text is so short that it can change as little of the picture as a blinking caret. */
   short?: boolean;
-  /** Attempts that this text ends, until the picture shows whether it appeared (noteTextShown). */
+  /** Attempts that this text ends unless the picture shows that it did not appear (settleEnds). */
   ends?: Draft[];
-  /** The text that was to end this attempt did not appear in the picture. */
+  /** The picture showed that the text meant to end this attempt did not appear. */
   textMissing?: boolean;
-  /** Another input followed the text, so a later change of the picture need not be the text. */
-  touched?: boolean;
+  /** The window before a text whose reply was lost. The next look shows whether it appeared. */
+  unanswered?: PictureGrid;
   expires: number;
 }
 const drafts = new Map<string, Draft[]>();
@@ -300,11 +300,13 @@ export function hasUnconfirmedSubmitAt(window: WindowIdentity, point: Point): bo
 
 // Cells of the coarse picture. A blinking caret changes several, but only one or two columns of them.
 const cellDelta = 12, textCells = 6, textColumns = 3;
-// Below this width, in Latin letters (other characters count twice), a text can change no more columns than a caret.
+// Below this width a text can change no more columns than a caret. Characters up to U+00FF count once, others twice.
 const shortText = 4;
 const isShort = (text: string) => [...text.replace(/\s/g, '')].reduce((width, char) => width + (char < '\u0100' ? 1 : 2), 0) < shortText;
 // Glyphs of one text lie at most this many cells apart. A change over more of the window than this share is not typing.
 const glyphGap = 2, typedShare = 0.1;
+// How far right of the earlier text a text that appears late is looked for.
+const lateColumns = 12;
 
 type Cells = Set<number>;
 const looksLikeText = (cells: number[], cols: number) => cells.length > textCells && new Set(cells.map(i => i % cols)).size >= textColumns;
@@ -368,47 +370,62 @@ function replacesSubmitted(earlier: Draft, next: Draft): boolean {
 }
 
 /**
- * Whether the picture shows that `next`, sent to the place of `earlier`, is not in the field: nothing changed there by
- * more than a blinking caret, or the field only looks as it did before `earlier`. Without comparable pictures, after a
- * repaint of much of the window, or for a text as small as a caret when anything changed, the answer is no.
+ * Whether the picture shows that `next` is not in the field of `earlier`: its place changed by no more than a blinking
+ * caret, or looks as it did before `earlier`. Without comparable pictures, after a repaint of much of the window, or for
+ * a text as small as a caret when anything changed, the answer is no.
+ * `late` checks a later look after the text was already found missing. Then only a change where the earlier text
+ * started counts as the text, because a focus ring, a repaint or another field can change the rest.
  */
-function textMissing(earlier: Draft, next: Draft, now: PictureGrid | undefined): boolean {
+function textMissing(earlier: Draft, next: Draft, now: PictureGrid | undefined, late = false): boolean {
   const read = readGrids([next.typed?.before, now]);
-  if (!read) return false;
+  if (!read) return late;
   const {cols, rows, pictures: [before, after]} = read;
-  // A repaint of much of the window hides whether text came with it. Before any other input that is no proof of a loss.
-  if (changedCells(before, after).size > before.length * typedShare) return !!next.touched;
+  if (!late && changedCells(before, after).size > before.length * typedShare) return false;
   const old = readGrids([now, earlier.typed?.before, earlier.typed?.after]);
-  const oldText = old && changedCells(old.pictures[1], old.pictures[2]);
-  const oldRows = new Set([...oldText ?? []].map(i => Math.floor(i / cols)));
+  const oldText = [...old ? changedCells(old.pictures[1], old.pictures[2]) : []];
+  const oldRows = new Set(oldText.map(i => Math.floor(i / cols)));
   const button = earlier.atCaret ? earlier.caret : earlier.attempt?.button, bounds = earlier.attempt?.bounds;
-  // Text sent to the earlier submit point itself, unless that text was already seen elsewhere: the point can be a second field.
-  const typedAtButton = !earlier.atCaret && onButton(next.caret, button, bounds);
+  const samePlace = sameRow(next.caret, earlier.caret) && Math.abs(next.caret.x - earlier.caret.x) < 0.12;
+  // The point of an earlier click can be a second field, unless the earlier text already appeared elsewhere (atCaret).
+  const typedAtButton = !earlier.atCaret && samePlace && onButton(next.caret, button, bounds);
+  const textCols = oldText.filter(i => !onButton(cellPoint(i, cols, rows), button, bounds)).map(i => i % cols);
+  const left = Math.min(...textCols) - 1, right = Math.max(...textCols) + lateColumns;
   const inField = (i: number) => {
-    if (next.touched) return !!oldText?.has(i); // A focus ring is no text. The field starts where the old text did.
+    if (late) return oldRows.has(Math.floor(i / cols)) && i % cols >= left && i % cols <= right;
     if (typedAtButton) return true;
     const point = cellPoint(i, cols, rows);
-    return !onButton(point, button, bounds) && (!oldRows.size || sameRow(point, next.caret) ||
+    return !onButton(point, button, bounds) && (!oldRows.size || (samePlace && sameRow(point, next.caret)) ||
       [...oldRows].some(row => Math.abs((row + 0.5) / rows - point.y) <= 0.04));
   };
-  const visible = (cells: Cells) => next.short && !next.touched ? cells.size > 0 : columnCount(cells, cols) >= textColumns;
+  const visible = (cells: Cells) => next.short && !late ? cells.size > 0 : columnCount(cells, cols) >= textColumns;
   return !visible(changedCells(before, after, inField)) || (!!old && !visible(changedCells(old.pictures[1], after, inField)));
 }
 
 /**
- * Whether the text of a draft appeared somewhere other than the point it was sent to. `box` is a painted shape around
- * that point: a button that repaints with its field, or the field itself with the text inside. Without a shape, text on
- * the row of the point can be in the clicked field, so the answer is no.
+ * Whether the text of a draft appeared somewhere other than the point it was sent to, in the picture after it or in the
+ * current one. `box` is a painted shape around that point: a button that repaints with its field, or the field itself
+ * with the text inside. Without a shape, the text must be clearly away from the point.
  */
-function textElsewhere(draft: Draft, box: OutlineRect | undefined): boolean {
-  const read = readGrids([draft.typed?.before, draft.typed?.after]);
-  if (!read) return false;
-  const {cols, rows, pictures: [before, after]} = read;
-  const changed = changedCells(before, after), inBox = (i: number) => !!box && contains(box, cellPoint(i, cols, rows));
-  const inside = [...changed].filter(inBox);
-  if (box && looksLikeText(inside, cols) && inside.length < box.w * cols * box.h * rows / 2) return false;
-  const places = changedPlaces(changed, cols).map(place => place.filter(i => !box || !nearField(box, cellPoint(i, cols, rows)))).filter(place => looksLikeText(place, cols));
-  return places.length > 0 && (!!box || places.every(place => place.every(i => !sameRow(cellPoint(i, cols, rows), draft.caret))));
+function textElsewhere(draft: Draft, box: OutlineRect | undefined, now: PictureGrid | undefined): boolean {
+  return [draft.typed?.after, now].some(picture => {
+    const read = readGrids([draft.typed?.before, picture]);
+    if (!read) return false;
+    const {cols, rows, pictures: [before, after]} = read;
+    const at = (i: number) => cellPoint(i, cols, rows);
+    const changed = changedCells(before, after), inside = [...changed].filter(i => box && contains(box, at(i)));
+    if (box && looksLikeText(inside, cols) && inside.length < box.w * cols * box.h * rows / 2) return false;
+    const places = changedPlaces(changed, cols).map(place => place.filter(i => !box || !nearField(box, at(i)))).filter(place => looksLikeText(place, cols));
+    return places.length > 0 && (!!box || places.every(place => place.every(i =>
+      Math.abs(at(i).x - draft.caret.x) >= 0.12 || Math.abs(at(i).y - draft.caret.y) > 0.04)));
+  });
+}
+
+/** Bring back the attempts that `latest` was to end when the picture shows that its text did not appear. */
+function settleEnds(records: Draft[], latest: Draft, before: PictureGrid, after: PictureGrid): Draft[] {
+  latest.typed = {before, after};
+  const missing = (latest.ends ?? []).filter(draft => textMissing(draft, latest, after)).map(draft => ({...draft, textMissing: true}));
+  delete latest.ends;
+  return missing.length ? [...records.filter(draft => draft !== latest), ...missing, latest] : records;
 }
 
 /**
@@ -419,17 +436,11 @@ function textElsewhere(draft: Draft, box: OutlineRect | undefined): boolean {
  */
 export function noteTextShown(window: WindowIdentity, before: PictureGrid | undefined, after: PictureGrid | undefined): void {
   const id = receiptKey(window);
-  let records = id ? activeDrafts(id) : [];
-  const latest = records.at(-1);
+  const live = id ? activeDrafts(id) : [];
+  const latest = live.at(-1);
   if (!id || !latest || latest.attempt || !before || !after) return;
-  latest.typed = {before, after};
-  const missing = latest.ends?.filter(draft => textMissing(draft, latest, after)) ?? [];
-  delete latest.ends;
-  if (missing.length) {
-    for (const draft of missing) draft.textMissing = true;
-    records = [...records.slice(0, -1), ...missing, latest];
-    drafts.set(id, records);
-  }
+  const records = settleEnds(live, latest, before, after);
+  drafts.set(id, records);
   const replaced = records.filter(draft => replacesSubmitted(draft, latest));
   const last = replaced.at(-1), button = last?.attempt?.button;
   if (!last) return;
@@ -442,8 +453,8 @@ export function noteTextShown(window: WindowIdentity, before: PictureGrid | unde
   drafts.set(id, records.filter(draft => !replaced.includes(draft)));
 }
 
-function duplicateDraftAttempt(draft: Draft): Error {
-  const receipt = (draft.attempt ?? draft.atCaret)?.acknowledged
+function duplicateDraftAttempt(attempt: Draft['attempt'] | Draft['atCaret']): Error {
+  const receipt = attempt?.acknowledged
     ? 'The previous possible submission was dispatched and remains unconfirmed.'
     : 'The previous possible submission reached the helper and its delivery is uncertain.';
   // The host ends the turn without tools after this error, so do not ask for another observation.
@@ -456,7 +467,7 @@ export function checkDraftRecovery(window: WindowIdentity, pointer?: Point): voi
   const stop = id && inputStop(id);
   if (stop && (stop.blocked || stop.submission || stop.partial)) throw recoveryExhausted(stop.blocked ? blocked : uncertain);
   const pending = id && activeDrafts(id).find(d => d.attempt && (!pointer || replayedClick(d, pointer) || nearButton(d.caret, pointer)));
-  if (pending) throw duplicateDraftAttempt(pending);
+  if (pending) throw duplicateDraftAttempt(pending.attempt);
 }
 
 // The presentation may change between fused, visual, semantic and pixels. Use the
@@ -502,18 +513,21 @@ function resolveDraftTarget(look: LookResponse, target: PlatformActRequest['targ
   return {point, controlId, bounds, textField, field, painted: painted && scaled(painted)};
 }
 
-/** Immediately before native dispatch, under the window write lock. Retain only points and receipt flags. */
+/** Immediately before native dispatch, under the window write lock. Retain points, receipt flags, coarse brightness grids and a keyed digest of the text. */
 export async function guardDraftSubmission(window: WindowIdentity, look: LookResponse,
   requests: PlatformActRequest[], dispatch: () => Promise<HelperActResult>): Promise<HelperActResult> {
   const id = receiptKey(window);
   if (!id) return dispatch();
   let records = activeDrafts(id);
   const latest = records.at(-1);
-  // The text can be drawn after the first screenshot. The one this input was chosen from may show it.
-  if (latest && readGrids([latest.typed?.before, look.image?.grid]) && records.some(draft => draft.textMissing)) {
-    records = records.filter(draft => !draft.textMissing || textMissing(draft, latest, look.image?.grid));
-    drafts.set(id, records);
+  const picture = look.image?.grid;
+  if (latest?.unanswered && picture) {
+    records = settleEnds(records, latest, latest.unanswered, picture);
+    delete latest.unanswered;
   }
+  // The text can be drawn after the first screenshot. The one this input was chosen from may show it.
+  if (latest && records.some(draft => draft.textMissing)) records = records.filter(draft => !draft.textMissing || textMissing(draft, latest, picture, true));
+  if (records.length) drafts.set(id, records);
   let candidate: Draft['attempt'];
   let atCaret: Draft['atCaret'];
   let outsideEditingRow = false;
@@ -527,9 +541,9 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
     const {point, controlId, bounds, textField, field, painted} = resolveDraftTarget(look,input.target,click && !!latest,latest);
     const enter = enters(input);
     for (const draft of records) {
-      if (click && draft.atCaret && point && (nearButton(draft.caret, point) || (painted && contains(painted, draft.caret)))) throw duplicateDraftAttempt(draft);
+      if (click && draft.atCaret && point && (nearButton(draft.caret, point) || (painted && contains(painted, draft.caret)))) throw duplicateDraftAttempt(draft.atCaret);
       if (!draft.attempt) continue;
-      if (click && replayedClick(draft, point, controlId, bounds)) throw duplicateDraftAttempt(draft);
+      if (click && replayedClick(draft, point, controlId, bounds)) throw duplicateDraftAttempt(draft.attempt);
       if (enter) {
         // Coordinates bind keys to a window, not a field. Require a focus receipt or a newer
         // literal edit in the other input area; neither a click nor a repaint proves a focus change.
@@ -537,7 +551,7 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
         const otherEdit = latest && latest !== draft && !latest.attempt && !draft.textMissing;
         const newEditPoint = otherEdit && (!point || (sameRow(latest.caret, draft.caret)
           ? nearButton(latest.caret, point) : sameRow(latest.caret, point)));
-        if (!(focused && (!point || nearButton(focused, point))) && !newEditPoint) throw duplicateDraftAttempt(draft);
+        if (!(focused && (!point || nearButton(focused, point))) && !newEditPoint) throw duplicateDraftAttempt(draft.attempt);
       }
     }
     if (click && requests.length === 1) clickedAt = point;
@@ -553,8 +567,10 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
       candidate = {button: click ? point : undefined, controlId: click ? controlId : undefined, bounds: click ? bounds : undefined, acknowledged: false};
       latest.attempt = candidate; // Keep the attempt if the reply is lost after dispatch, including focused HID Return.
       latest.expires = Date.now() + draftLifetime;
-    } else if (latest && click && !textField && !controlId && !bounds && point && (input.params.clickCount ?? 1) === 1 &&
-      point.x === latest.caret.x && point.y === latest.caret.y && textElsewhere(latest, painted)) {
+    }
+    // Text without coordinates goes to the last clicked point. When it appeared elsewhere, that point can be the submit button.
+    if (latest && click && !textField && !controlId && !bounds && point && (input.params.clickCount ?? 1) === 1 &&
+      nearButton(latest.caret, point) && textElsewhere(latest, painted, picture)) {
       latest.atCaret = atCaret = {acknowledged: false};
       latest.expires = Date.now() + draftLifetime;
     }
@@ -563,9 +579,11 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
   // Input can already be visible when the transport loses the reply. Roll back only after a proven refusal.
   if (typedAt) {
     const point = typedAt;
-    const others = records.filter(d => d.attempt && !d.textMissing && (!sameRow(d.caret, point) || Math.abs(d.caret.x - point.x) >= 0.12));
-    const ends = records.filter(d => (d.attempt || d.atCaret) && !others.includes(d)).slice(-7);
-    for (const draft of records) delete draft.ends; // Settled, or no picture came.
+    const near = (d: Draft) => sameRow(d.caret, point) && Math.abs(d.caret.x - point.x) < 0.12;
+    const kept = records.filter(d => d.attempt && !d.textMissing && !near(d));
+    const others = kept.map(d => d.atCaret ? {...d, atCaret: undefined} : d);
+    const ends = records.filter(d => d.atCaret || (d.attempt && !kept.includes(d))).slice(-7)
+      .map(d => ({...d, ends: undefined, attempt: kept.includes(d) ? undefined : d.attempt}));
     // More text for a draft that was already seen in the field, sent to the submit point again.
     const more = latest && !latest.attempt && latest.sentAt && !typedField && nearButton(latest.sentAt, point) ? latest : undefined;
     const draft: Draft = {caret: more?.caret ?? point, field: more?.field ?? typedField, sentAt: more?.sentAt, tag: typedTag, short: typedShort, ends, expires: Date.now() + draftLifetime};
@@ -584,16 +602,19 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
   try { result = await dispatch(); }
   catch (error) {
     if (rejectedBeforeInput((error as {code?: unknown} | null)?.code)) restore();
+    else if (typedAt) { const draft = drafts.get(id)?.at(-1); if (draft) draft.unanswered = picture; }
     throw error;
   }
   const step = result?.steps ? result.steps[0] : result;
   const performed = step?.performed;
   const delivery: string | undefined = performed?.delivery;
   if (performed?.inputDispatch === 'none' || (delivery === 'none' && performed?.inputDispatch !== 'unknown') || (!performed && rejectedBeforeInput(step?.error?.code))) restore();
-  else if (candidate) candidate.acknowledged = (delivery === 'pid' || delivery === 'hid' || delivery === 'ax') && !!(performed?.grounding || performed?.verification);
-  else if (atCaret) atCaret.acknowledged = (delivery === 'pid' || delivery === 'hid' || delivery === 'ax') && !!(performed?.grounding || performed?.verification);
+  else {
+    const acknowledged = (delivery === 'pid' || delivery === 'hid' || delivery === 'ax') && !!(performed?.grounding || performed?.verification);
+    if (candidate) candidate.acknowledged = acknowledged;
+    if (atCaret) atCaret.acknowledged = acknowledged;
+  }
   if (atCaret && latest && performed?.focused && !step?.error) delete latest.atCaret; // The point is a text field.
-  if (latest && !typedAt) latest.touched = true;
   if (candidate && latest && !step?.error && ((!candidate.bounds && !candidate.controlId && performed?.focused) ||
     (outsideEditingRow && !candidate.bounds && step?.outcome === 'worked' && performed?.grounding === 'coordinates' &&
       (delivery === 'pid' || delivery === 'hid') && performed.verification !== 'pixels'))) {

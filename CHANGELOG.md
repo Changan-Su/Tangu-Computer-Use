@@ -3,7 +3,9 @@
 ## Unreleased
 
 - 在只能看截图的 macOS 窗口里，可以用同一个「发送」按钮接连发几条不同的消息。条件是截图上能看出上一条已从输入框清掉、新的一条显示在同一位置；看不出来或内容和上一条相同，就不会再点「发送」，由你确认。
+- 堵上只看截图的 macOS 窗口里两种会把旧消息再发一次的情况：新的字打进同一个输入框却没显示出来；输入框还空着时先点过一次「发送」，打字后又重复点「发送」。
 - In a screenshot-only macOS window, several different messages can go out through the same Send button. The screenshots must show that the previous message left the text field and the new one appeared in its place. If they do not, or the text is the same as before, Send is not clicked again and you are asked to check.
+- Two cases in which a screenshot-only macOS window could send an earlier message again are closed: new text typed into the same field that never appeared, and repeated clicks on Send after Send was first clicked while the field was still empty.
 
 ## 0.7.12
 
