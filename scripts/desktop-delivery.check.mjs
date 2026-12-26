@@ -102,7 +102,8 @@ try {
   const failures = [];
   let casesRun = 0;
   // The chat replays mostly wait for repeated screenshots and share one in-memory window, so a plain run starts them in
-  // separate processes next to the other cases. `--chat i/n` runs only that share of them.
+  // separate processes next to the other cases. `--chat i/n` runs only that share of them, `--only text` those with it in the name.
+  const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : '';
   const chatShare = process.argv.includes('--chat') ? process.argv[process.argv.indexOf('--chat') + 1].split('/').map(Number) : undefined;
   const shares = 6;
   const chatRuns = chatShare ? [] : Array.from({ length: shares }, (_, i) => new Promise((resolve) => {
@@ -116,7 +117,7 @@ try {
   }
   let chatCases = 0;
   async function checkChat(name, test) {
-    if (!chatShare || chatCases++ % chatShare[1] !== chatShare[0]) return;
+    if (!chatShare || !name.includes(only) || chatCases++ % chatShare[1] !== chatShare[0]) return;
     casesRun++;
     try { await withOverlayRun(name, test); console.log('PASS ' + name); }
     catch (error) { failures.push(error); console.error('FAIL ' + name, error); }
@@ -775,11 +776,14 @@ try {
       'only another part of the window changed': (app) => { app.notice = !app.notice; },
       'only the Send button repainted': (app) => { app.lit = !app.lit; },
       'the message list scrolled during both edits': (app) => { app.scrolled = !app.scrolled; },
+      'a small part of the window repainted during both edits': (app) => { app.notice = true; },
+      'the app put the sent text back': (app) => { app.text = '到了'; },
     };
     for (const [what, change] of Object.entries(unseen)) await checkChat(`new text that never appeared cannot reopen Send ${name}: ${what}`, () =>
       inChat({ paintedButton }, async ({ app, clickAt, typeHere, refused }) => {
         await clickAt(start);
-        if (what.includes('both')) app.afterInput = (request) => { if (request.action === 'typeText') change(app); };
+        // A small part is back to its old look before the next text.
+        if (what.includes('both')) app.afterInput = (request) => { if (request.action === 'typeText') change(app); else app.notice = false; };
         await typeHere('到了');
         await clickAt(chatPoints.send);
         app.loseText = true;
@@ -892,6 +896,17 @@ try {
         await typeHere('到了');
         await refused(...clickAgain);
         assert.deepEqual(app.delivered, ['到了']);
+      }));
+    await checkChat(`the same text again cannot reopen Send when the field held other text before it ${name}`, () =>
+      inChat({ paintedButton }, async ({ app, clickAt, typeHere, look, refused }) => {
+        app.text = '嗯嗯嗯';
+        await look();
+        await clickAt(start);
+        await typeHere('我到楼下了');
+        await clickAt(chatPoints.send);
+        await typeHere('我到楼下了');
+        await refused(...clickAgain);
+        assert.deepEqual(app.delivered, ['嗯嗯嗯我到楼下了']);
       }));
     if (start === chatPoints.composer) {
       await checkChat(`two lost texts after a lost receipt keep Send closed ${name}`, () =>
