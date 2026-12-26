@@ -954,6 +954,9 @@ for (const legacy of [false, true]) {
   A.equal(one('act_ui', press14, otherState).text, '正在点击', '控件名只认拥有这个 stateId 的结果')
   A.equal(one('act_ui', { stateId: 'x9', actions: [{ action: 'press', ref: '@e14' }] }, otherState).text, '正在 Chatter 中点击「Delete」')
   A.equal(one('act_ui', { stateId: 'x9', actions: [{ action: 'press', ref: '@e1' }] }, otherState).text, '正在 Chatter 中点击「Main」', '@e1 不能匹配到 @e14 那行')
+  const liveActs = { stateId: 'x1', actions: [{ action: 'click', x: 1, y: 2 }, { action: 'check', shown: 'Sam', x: 3, y: 4 }, { action: 'typeText', text: 'hi' }, { action: 'keypress', keys: ['return'] }] }
+  A.equal(one('act_ui', liveActs, [], D, 'en', 'Live steps: sent 1 (click at 1,2), 3 (typeText), 4 (keypress).\n[execution] {"outcome":"worked"}\nScreenshot only').text, 'Pressed Return (3 steps)')
+  A.match(one('act_ui', liveActs, [], D, 'en', 'Live steps: sent 1 (click at 1,2). Stopped because the user used this window. NOT sent: 3 (typeText), 4 (keypress).').text, /step 2 of 3/i)
   A.equal(one('act_ui', { stateId: 'x1', actions: [{ action: 'teleport' }] }), null, '认不出的动作 → 空,让宿主照旧显示')
   // 评审第 5 条:stateId 归属只认结构化的行首模板 —— 控件标签 / read_text 的原文里恰好有「stateId x1」不算
   const spoofLabel = [{ tool: 'observe_ui', args: {}, result: 'Observed fused Evil — Main. Returned the latest outline state.\n\nOutline (2 nodes, stateId x9):\n@e1 AXWindow "Main"\n  @e14 AXButton "stateId x1" {press}' }]

@@ -277,3 +277,19 @@ final class ForegroundActivity {
     }
     deinit { timer?.cancel() }
 }
+
+/// Is the user giving input to this window right now? Input in the last 0.35 s counts, and the helper's own events do not.
+/// Keys go to the app in front. Pointer input goes to the window under the pointer.
+func userInputReaches(pid: Int32, window: UInt32, quiet: Bool, sinceKey: Double, sincePointer: Double, frontmost: Int32?, under: () -> UInt32?) -> Bool {
+    guard !quiet else { return false }
+    if frontmost == pid, sinceKey < 0.35 { return true }
+    return sincePointer < 0.35 && under() == window
+}
+
+extension ForegroundInputGap {
+    /// 0 while a button is held, even if the pointer rests.
+    static func secondsSincePointer() -> Double {
+        if [CGMouseButton.left, .right, .center].contains(where: { CGEventSource.buttonState(.hidSystemState, button: $0) }) { return 0 }
+        return OwnInputLedger.types.filter { ![.keyDown, .keyUp, .flagsChanged].contains($0) }.map(secondsSinceLast).min() ?? .infinity
+    }
+}
