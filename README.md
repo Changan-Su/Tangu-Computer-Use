@@ -199,7 +199,7 @@ Ask: **“Use Jev: open the daily recommendations and play the third song. Repor
   different messages through the same Send button in Chatter all go out. Clicking Send again is refused without new
   text, when the new text never appeared, when it is the same text, and when the reply to the first click was lost.
   It also covers text typed at the field's own coordinates, Send clicked once while the field was still empty,
-  and a message typed after opening a search result and sent with Return.
+  and a message typed after opening a search result: Return sends it once, and is refused when the text never appeared.
 - `TANGU_JEV_EVIDENCE_DIR=<dir>` keeps every Jev request's images and answers (never the key; the screenshots and
   `expect` show whatever is on screen, typed text included, so use it for test runs only).
 - `TANGU_ENGINE_ROOT=<built tangu-agent> npm run check:jev-feedback-live -- <output-dir>` checks GPT-6 Luna's
