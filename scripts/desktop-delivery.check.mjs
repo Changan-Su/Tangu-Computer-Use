@@ -681,18 +681,19 @@ try {
       };
       const ink = [40, 40, 40];
       const words = (text, x, y, color = ink) => { for (const [i, char] of [...text].entries()) for (let row = 0; row < 24; row += 6) box({ x: x + i * 25, y: y + row, w: char === '1' ? 5 : 21, h: 4 }, color); };
+      if (app.above) words(app.above, 605, 870);
       // A long text wraps, and its first line moves up.
       if ([...app.text].length > 12) words([...app.text].slice(0, 12).join(''), 605, 865);
       words([...app.text].slice([...app.text].length > 12 ? 12 : 0).join(''), 605, 905);
       if (app.caret) box({ x: 605 + [...app.text].length * 25, y: 900, w: 3, h: 36 }, ink);
       if (search) {
         // The search field is white while it has the focus. Its placeholder keeps its color when the background changes.
-        // The text filters the contacts below it.
+        // The text filters the contacts below it and moves them down, under a heading.
         if (app.focus !== 'other') box({ x: 210, y: 57, w: 350, h: 50 }, [225, 225, 225]);
         if (app.other) words(app.other, 255, 72);
         else words('搜索', 255, 72, [130, 130, 130]);
         if (app.focus === 'other') box({ x: 254 + [...app.other].length * 25, y: 66, w: 3, h: 30 }, ink);
-        for (let row = 0; row < (app.other ? 1 : 9); row++) words('韩梅梅周五见', 255, 200 + row * 100);
+        for (let row = 0; row < (app.other ? 1 : 9); row++) words('韩梅梅周五见', 255, (app.other ? 226 : 176) + row * 100);
       } else words(app.other, 605, 300);
       if (app.notice) box({ x: 640, y: 420, w: 300, h: 60 }, [90, 90, 90]);
       if (app.scrolled) box({ x: 620, y: 292, w: 900, h: 600 }, [90, 90, 90]);
@@ -711,7 +712,7 @@ try {
     };
     const frames = new Map();
     const paint = () => {
-      const key = JSON.stringify([app.text, app.other, app.caret, app.notice, app.scrolled, app.lit, search && app.focus]);
+      const key = JSON.stringify([app.text, app.other, app.caret, app.notice, app.scrolled, app.lit, app.above, search && app.focus]);
       if (!frames.has(key)) frames.set(key, frame());
       fixture.waitImage = frames.get(key);
     };
@@ -1037,6 +1038,7 @@ try {
     const opened = {
       'the searched text is still in its field': (app) => { app.other = '韩梅梅'; },
       'the earlier text moved into the composer': (app) => { app.text = '韩梅梅'; },
+      'the earlier text moved into the line above the message': (app) => { app.above = '韩梅梅'; },
     };
     for (const what of Object.keys(opened)) unclear[what] = ({ typeHere }) => typeHere('周五见');
     for (const [what, after] of Object.entries(unclear)) await checkChat(`Return stays closed after a search result: ${what}`, () => inChat({ search: true }, async (chat) => {
@@ -1045,12 +1047,17 @@ try {
       await chat.refused(enter);
       assert.deepEqual(chat.app.delivered, []);
     }));
-    for (const again of [false, true]) await checkChat(`after a search submitted with Return, the message ${again ? 'does not go out when its result was clicked again' : 'goes out once'}`, () => inChat({ search: true }, async (chat) => {
+    await checkChat('Return stays closed after a search result when Return was pressed in the search field', () => inChat({ search: true }, async (chat) => {
       await search(chat, { submitted: true });
       await chat.typeHere('周五见');
-      if (again) await chat.clickAt(searchPoints.result); else await chat.step(enter);
       await chat.refused(enter);
-      assert.deepEqual(chat.app.delivered, again ? [] : ['周五见']);
+      assert.deepEqual(chat.app.delivered, []);
+    }));
+    await checkChat('Return stays closed after a click on a contact that did not appear with the searched text', () => inChat({ search: true }, async (chat) => {
+      await search(chat, { click: () => chat.clickAt({ x: 333, y: 700 }) });
+      await chat.typeHere('周五见');
+      await chat.refused(enter);
+      assert.deepEqual(chat.app.delivered, []);
     }));
     await checkChat('two Returns in one key press stay closed after a search result', () => inChat({ search: true }, async (chat) => {
       await search(chat);

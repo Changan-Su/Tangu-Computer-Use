@@ -453,19 +453,25 @@ function textGone(empty: Buffer, typed: Buffer, look: Buffer, cells: number[], c
 /**
  * Where the text of `next` appeared, when the pictures show that Return on the row of `point` cannot submit the text of
  * `earlier` again. This covers a search result that opens a page with its own field: text without coordinates is recorded
- * at the result, so its point does not show that it is in the other field. All must hold: the click or key after the
- * earlier text was acknowledged; the texts differ; the earlier text appeared on the row it was sent to and is gone from
- * there; the new text is the only new text in the window, is on the row of `point`, away from everything that changed
- * with the earlier text, does not continue other text, and is still there. Otherwise the answer is nothing.
+ * at the result, so its point does not show that it is in the other field. All must hold:
+ * - The click after the earlier text was acknowledged. It was on another row, on something that appeared with that text
+ *   and is not an evenly filled block, as a search result is and a submit button is not.
+ * - The texts differ. The earlier one appeared on the row it was sent to and is gone from there.
+ * - The new text is the only new text in the window, is on the row of `point`, away from everything that changed with the
+ *   earlier text, has no other text right before or above it, and is still there.
+ * Otherwise the answer is nothing.
  */
 function shownInOtherField(earlier: Draft, next: Draft, point: Point, now: PictureGrid | undefined): Point | undefined {
-  if (!earlier.attempt?.acknowledged || next.atCaret || !earlier.tag || earlier.tag === next.tag) return;
+  const clicked = earlier.attempt?.acknowledged ? earlier.attempt.button : undefined;
+  if (!clicked || sameRow(clicked, earlier.caret) || next.atCaret || !earlier.tag || earlier.tag === next.tag) return;
   const read = readGrids([earlier.typed?.before, earlier.typed?.after, next.typed?.before, next.typed?.after, now]);
   if (!read) return;
   const {cols, rows, pictures: [empty, typed, before, after, current]} = read;
   const at = (i: number) => cellPoint(i, cols, rows);
   const old = changedCells(empty, typed), oldText = [...old].filter(i => Math.abs(at(i).y - earlier.caret.y) <= 0.04);
   if (!looksLikeText(oldText, cols)) return;
+  const atClick = (i: number) => Math.abs(i % cols + 0.5 - clicked.x * cols) <= textColumns && Math.abs(Math.floor(i / cols) + 0.5 - clicked.y * rows) <= textColumns;
+  if (!changedPlaces(old, cols).some(cells => cells.some(atClick) && looksLikeText(cells, cols) && !filledBlock(cells, typed, cols))) return;
   if (![before, current].every(look => textGone(empty, typed, look, oldText, cols))) return;
   const changed = changedCells(before, after);
   if (changed.size > before.length * typedShare) return;
@@ -473,15 +479,19 @@ function shownInOtherField(earlier: Draft, next: Draft, point: Point, now: Pictu
   const place = places[0];
   if (places.length !== 1 || columnCount([...changedCells(after, current)].filter(i => place.includes(i)), cols) >= textColumns) return;
   const columns = place.map(i => i % cols), lines = place.map(i => Math.floor(i / cols));
-  const left = Math.min(...columns), top = Math.min(...lines), bottom = Math.max(...lines);
-  const shown = {x: (left + Math.max(...columns) + 1) / 2 / cols, y: (top + bottom + 1) / 2 / rows};
+  const left = Math.min(...columns), right = Math.max(...columns), top = Math.min(...lines), bottom = Math.max(...lines);
+  const shown = {x: (left + right + 1) / 2 / cols, y: (top + bottom + 1) / 2 / rows};
   if (!sameRow(shown, point) || sameRow(shown, earlier.caret)) return;
   if (changedPlaces(new Set([...place, ...old]), cols).some(cells => cells.includes(place[0]) && cells.some(i => old.has(i)))) return;
-  // Text right before the new one can be the earlier text, moved here with its field. A border and a caret take fewer columns.
-  const beside: number[] = [];
-  for (let row = top; row <= bottom; row++) for (let col = Math.max(0, left - 2 * textColumns); col < left; col++) beside.push(row * cols + col);
-  const shade = beside.map(i => before[i]).sort((a, b) => a - b)[beside.length >> 1];
-  return columnCount(beside.filter(i => Math.abs(before[i] - shade) > cellDelta), cols) < textColumns ? shown : undefined;
+  // Text there can be the earlier one, moved with its field. A border and a caret take fewer columns.
+  const inked = (fromRow: number, toRow: number, fromCol: number, toCol: number) => {
+    const cells: number[] = [];
+    for (let row = Math.max(0, fromRow); row <= toRow; row++) for (let col = Math.max(0, fromCol); col <= toCol; col++) cells.push(row * cols + col);
+    const shade = cells.map(i => before[i]).sort((a, b) => a - b)[cells.length >> 1];
+    return columnCount(cells.filter(i => Math.abs(before[i] - shade) > cellDelta), cols) >= textColumns;
+  };
+  if (inked(top, bottom, left - 2 * textColumns, left - 1) || inked(top - 2, top - 1, left - 2 * textColumns, right)) return;
+  return shown;
 }
 
 /** Bring back the attempts that `latest` was to end when the picture shows that its text did not appear. */
