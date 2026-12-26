@@ -194,8 +194,16 @@ const pointing = (s: UiAction): boolean => s.action === 'click' || s.action === 
 export const isLiveCall = (args: Record<string, unknown>): boolean => args.expect === undefined && Array.isArray(args.actions)
   && args.actions.some((a) => ['check', 'click', 'scroll', 'typeText', 'keypress'].includes(String(a?.action)));
 
+/** The ordinary path does not know `check`, so a call that has one must not reach it. */
+export function refuseCheck(args: Record<string, unknown>): void {
+  if (!Array.isArray(args.actions) || !args.actions.some((a) => a?.action === 'check')) return;
+  throw new Error('No input sent. ' + (args.expect !== undefined ? 'A check cannot be combined with expect. Omit expect.'
+    : 'A check works only on a stateId whose result offered Live steps. Observe the window with mode "pixels" and plan on that screenshot. If that result does not offer Live steps either, send one action without check.'));
+}
+
 export function parseLiveSteps(actions: unknown): LiveStep[] {
   if (!Array.isArray(actions) || !actions.length || actions.length > MAX_STEPS) throw new Error(`No input sent. Pass 1 to ${MAX_STEPS} actions.`);
+  if (!actions.some((a) => a?.action !== 'check')) throw new Error(`No input sent. A check sends nothing by itself. Put it in the same call, before the action it protects. ${REUSABLE}`);
   return actions.map((a: Record<string, unknown>, i) => {
     const at = Number.isFinite(a?.x) && Number.isFinite(a?.y);
     if (a?.action === 'check') {

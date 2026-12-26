@@ -293,6 +293,17 @@ await test('two calls on one screenshot at the same time send one', async () => 
   const done = await Promise.allSettled([1, 2].map(() => m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {})));
   assert.equal(done.filter((d) => d.status === 'rejected' && /already used/.test(d.reason.message)).length, 1); assert.equal(names(), 'click');
 });
+await test('a check without an action is refused and leaves the screenshot usable', async () => {
+  reset(); const id = see().stateId;
+  await assert.rejects(async () => m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([check]), {}), /No input sent\. A check sends nothing by itself.*still work/); assert.equal(names(), '');
+  await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([check, enter]), {}); assert.equal(names(), 'keypress');
+});
+await test('a check that the ordinary path would receive is refused with the way out', () => {
+  assert.throws(() => m.refuseCheck({ stateId: 'outline', actions: [check, enter] }), /No input sent\..*mode "pixels"/);
+  assert.throws(() => m.refuseCheck({ stateId: 's', actions: [enter, check], expect: {} }), /Omit expect/);
+  for (const actions of [[enter], undefined, [null]]) m.refuseCheck({ actions });
+  assert.match(readFileSync(path.join(root, 'src/tools.ts'), 'utf8'), /if \(spec\.name === 'act_ui' && liveSteps\(\)\) refuseCheck\(args\);\s+result = await spec\.exec/);
+});
 await test('nothing follows an input the helper refused, or one whose result failed', async () => {
   reset({ execution: { outcome: 'didnt', error: { code: 'user_active', message: 'No input sent.' }, steps: [{ performed: { inputDispatch: 'none' } }] } });
   for (const steps of [[click, type], [click]]) assert.match((await run(steps)).note, /sent nothing.*NOT sent: 1/);

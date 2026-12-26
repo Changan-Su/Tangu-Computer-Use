@@ -34,7 +34,7 @@ import { executionNote, expectNote, foregroundNote, goneHint, imageNote, noRoots
 import { runJev, parseJevArgs } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
 import { inspectScreenshot } from './pixelInspection.ts';
-import { checkAction, isLiveCall, LIVE_RULES, liveWording, LIVE_SETTING, parseLiveSteps, rememberShown, runLiveSteps, setLiveSteps, shownFor, supportsLiveSteps } from './liveSteps.ts';
+import { checkAction, isLiveCall, LIVE_RULES, liveWording, LIVE_SETTING, parseLiveSteps, refuseCheck, rememberShown, runLiveSteps, setLiveSteps, shownFor, supportsLiveSteps } from './liveSteps.ts';
 import { reportLaunchForeground, watchRunAbort, withOverlayRun } from './overlayState.ts';
 
 const execFileP = promisify(execFile);
@@ -757,7 +757,10 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
           const run = await runLiveSteps(seen, parseLiveSteps(args.actions), pctx, context.signal, context.userTurnSignal);
           result = run.result;
           liveNote = run.note + '\n';
-        } else result = await spec.exec!('', args, tcx.signal, undefined, pctx);
+        } else {
+          if (spec.name === 'act_ui' && liveSteps()) refuseCheck(args);
+          result = await spec.exec!('', args, tcx.signal, undefined, pctx);
+        }
         if (spec.name === 'act_ui') reconcileActResult((result.details as {execution?: {verification?: {status?: string}}})?.execution);
       } catch (e: any) {
         explainGone(e, args);
