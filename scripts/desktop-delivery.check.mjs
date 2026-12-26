@@ -5,7 +5,8 @@ import { PNG } from 'pngjs';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { execFile } from 'node:child_process';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'cu-delivery-'));
 try {
@@ -100,7 +101,23 @@ try {
   const type = { action: 'typeText', text: 'Example' };
   const failures = [];
   let casesRun = 0;
+  // The chat replays mostly wait for repeated screenshots and share one in-memory window, so a plain run starts them in
+  // separate processes next to the other cases. `--chat i/n` runs only that share of them, `--only text` those with it in the name.
+  const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : '';
+  const chatShare = process.argv.includes('--chat') ? process.argv[process.argv.indexOf('--chat') + 1].split('/').map(Number) : undefined;
+  const shares = 6;
+  const chatRuns = chatShare ? [] : Array.from({ length: shares }, (_, i) => new Promise((resolve) => {
+    execFile(process.execPath, [fileURLToPath(import.meta.url), '--chat', `${i}/${shares}`], { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => resolve({ error, output: stdout + stderr }));
+  }));
   async function check(name, test) {
+    if (chatShare) return;
+    casesRun++;
+    try { await withOverlayRun(name, test); console.log('PASS ' + name); }
+    catch (error) { failures.push(error); console.error('FAIL ' + name, error); }
+  }
+  let chatCases = 0;
+  async function checkChat(name, test) {
+    if (!chatShare || !name.includes(only) || chatCases++ % chatShare[1] !== chatShare[0]) return;
     casesRun++;
     try { await withOverlayRun(name, test); console.log('PASS ' + name); }
     catch (error) { failures.push(error); console.error('FAIL ' + name, error); }
@@ -651,6 +668,310 @@ try {
     } finally { Object.assign(size, {w:100,h:100}); }
   });
 
+  // A screenshot-only chat window. For every message the caller types without coordinates and clicks Send. The composer really draws, loses and clears text, so the guard sees what a model sees.
+  function chatWindow({ paintedButton = true } = {}) {
+    const width = 1600, height = 1137, cell = 8;
+    const send = { x: 1394, y: 1055, w: 170, h: 57 };
+    const app = { text: '', delivered: [], other: '', caret: true, notice: false, scrolled: false, lit: false, keep: false, focus: 'composer', loseText: false };
+    const frame = () => {
+      const png = new PNG({ width, height });
+      png.data.fill(255);
+      const box = (r, [red, green, blue]) => {
+        for (let y = r.y; y < r.y + r.h; y++) for (let x = r.x; x < r.x + r.w; x++) png.data.set([red, green, blue, 255], 4 * (y * width + x));
+      };
+      const ink = [40, 40, 40];
+      const words = (text, x, y) => { for (const [i] of [...text].entries()) for (let row = 0; row < 24; row += 6) box({ x: x + i * 25, y: y + row, w: 21, h: 4 }, ink); };
+      // A long text wraps, and its first line moves up.
+      if ([...app.text].length > 12) words([...app.text].slice(0, 12).join(''), 605, 865);
+      words([...app.text].slice([...app.text].length > 12 ? 12 : 0).join(''), 605, 905);
+      if (app.caret) box({ x: 605 + [...app.text].length * 25, y: 900, w: 3, h: 36 }, ink);
+      words(app.other, 605, 300);
+      if (app.notice) box({ x: 640, y: 420, w: 300, h: 60 }, [90, 90, 90]);
+      if (app.scrolled) box({ x: 620, y: 292, w: 900, h: 600 }, [90, 90, 90]);
+      if (paintedButton) box(send, app.text || app.lit ? [7, 193, 96] : [200, 200, 200]);
+      const cols = Math.ceil(width / cell), rows = Math.ceil(height / cell), grid = Buffer.alloc(cols * rows);
+      for (let row = 0; row < rows; row++) for (let col = 0; col < cols; col++) {
+        let sum = 0, count = 0;
+        for (let y = row * cell; y < Math.min(height, (row + 1) * cell); y++) for (let x = col * cell; x < Math.min(width, (col + 1) * cell); x++) {
+          const at = 4 * (y * width + x);
+          sum += (png.data[at] + png.data[at + 1] + png.data[at + 2]) / 3;
+          count++;
+        }
+        grid[row * cols + col] = sum / count;
+      }
+      return { width, height, mimeType: 'image/png', jpegBase64: PNG.sync.write(png).toString('base64'), grid: { cols, rows, cell, data: grid.toString('base64') } };
+    };
+    const frames = new Map();
+    const paint = () => {
+      const key = JSON.stringify([app.text, app.other, app.caret, app.notice, app.scrolled, app.lit]);
+      if (!frames.has(key)) frames.set(key, frame());
+      fixture.waitImage = frames.get(key);
+    };
+    const receive = (request) => {
+      const { x, y } = request.target;
+      if (request.action === 'typeText' && !app.loseText) app[app.focus === 'other' ? 'other' : 'text'] += request.params.text;
+      const onSend = request.action === 'click' && x >= send.x && x < send.x + send.w && y >= send.y && y < send.y + send.h;
+      if ((onSend || request.action === 'keypress') && app.text) { app.delivered.push(app.text); if (!app.keep) app.text = ''; }
+      app.afterInput?.(request);
+    };
+    return { app, paint, receive };
+  }
+  const chatPoints = { contact: { x: 300, y: 995 }, composer: { x: 700, y: 920 }, send: { x: 1478, y: 1064 } };
+  const chatReply = (request) => ({ outcome: 'unknown', performed: { delivery: 'pid', grounding: 'coordinates', ...(request.action === 'typeText' ? {} : { verification: 'pixels' }) } });
+  async function inChat(options, session) {
+    const size = fixture.target.framePoints, chat = chatWindow(options);
+    Object.assign(size, { w: 1600, h: 1137 });
+    fixture.outline = { role: 'AXWindow', pictureOnly: true };
+    fixture.front = { pid: 99, windowId: 98 };
+    fixture.trackObservation = chat.paint;
+    fixture.replies = [];
+    fixture.receive = (request) => { chat.receive(request); if (!fixture.replies.length) fixture.replies.push(chatReply(request)); };
+    chat.paint();
+    try {
+      let { root, stateId: state } = await observe('test.local', 'pixels');
+      const step = async (action) => { state = (await act(state, [action])).details.capture.stateId; };
+      const clickAt = (point) => step({ action: 'click', ...point });
+      const typeHere = (text) => step({ action: 'typeText', text }); // No coordinates, as the model sends it.
+      const look = async () => { state = (await executeObserve('', { root, mode: 'pixels' }, undefined, undefined, pctx)).details.capture.stateId; };
+      const refused = async (...inputs) => {
+        for (const input of inputs) {
+          await look();
+          const before = fixture.requests.length;
+          await assert.rejects(act(state, [input]), (error) => error.code === 'computer_use_recovery_exhausted' && /No repeat input was sent/.test(error.message));
+          assert.equal(fixture.requests.length, before, 'nothing reached the helper');
+        }
+      };
+      await session({ app: chat.app, clickAt, typeHere, look, refused, step });
+    } finally {
+      Object.assign(size, { w: 100, h: 100 });
+      for (const key of ['outline', 'waitImage', 'trackObservation', 'receive']) delete fixture[key];
+      fixture.replies = [];
+    }
+  }
+  const sendAgain = [
+    { action: 'click', ...chatPoints.send }, { action: 'click', x: chatPoints.send.x - 30, y: chatPoints.send.y },
+    { action: 'click', x: chatPoints.send.x + 20, y: chatPoints.send.y + 8 }, { action: 'keypress', keys: ['Return'], ...chatPoints.send },
+  ];
+  // Return is allowed after any newer text at another point, for example in the second field of a form. That rule does not
+  // look at the picture, so the cases where the newer text is missing or elsewhere cover clicks only.
+  const clickAgain = sendAgain.slice(0, 3);
+  const chatShapes = { 'after a click in the text field': chatPoints.composer, 'after a click on the contact only': chatPoints.contact };
+  for (const paintedButton of [true, false]) for (const [shape, start] of Object.entries(chatShapes)) {
+    const name = `${shape}, Send ${paintedButton ? 'painted' : 'without visible bounds'}`;
+    for (const count of [1, 2, 3]) await checkChat(`message ${count} of a series goes out once through the same Send button ${name}`, () =>
+      inChat({ paintedButton }, async ({ app, clickAt, typeHere, refused }) => {
+        await clickAt(start);
+        const messages = ['到了', '在楼下', '你慢慢来'].slice(0, count);
+        for (const text of messages) { await typeHere(text); await clickAt(chatPoints.send); }
+        assert.deepEqual(app.delivered, messages);
+        // Unaddressed text goes to the last clicked point: the first message to the field or contact, the others to Send.
+        assert.deepEqual(fixture.requests.filter(r => r.action === 'typeText').map(r => r.target), messages.map((_, i) => i ? chatPoints.send : start));
+        // Without new text the button and Return stay closed after every message, also a few pixels away.
+        await refused(...sendAgain);
+        assert.deepEqual(app.delivered, messages);
+      }));
+    const unseen = {
+      'nothing changed': () => {},
+      'only the caret blinked': (app) => { app.caret = !app.caret; },
+      'only another part of the window changed': (app) => { app.notice = !app.notice; },
+      'only the Send button repainted': (app) => { app.lit = !app.lit; },
+      'the message list scrolled during both edits': (app) => { app.scrolled = true; },
+      'a small part of the window repainted during both edits': (app) => { app.notice = true; },
+      'the app put the sent text back': (app) => { app.text = '到了'; },
+    };
+    for (const [what, change] of Object.entries(unseen)) await checkChat(`new text that never appeared cannot reopen Send ${name}: ${what}`, () =>
+      inChat({ paintedButton }, async ({ app, clickAt, typeHere, refused }) => {
+        await clickAt(start);
+        // The window is back to its old look before the next text.
+        if (what.includes('both')) app.afterInput = (request) => { if (request.action === 'typeText') change(app); else app.notice = app.scrolled = false; };
+        await typeHere('到了');
+        await clickAt(chatPoints.send);
+        app.loseText = true;
+        app.afterInput = (request) => { if (request.action === 'typeText') change(app); };
+        await typeHere('在楼下');
+        await refused(...clickAgain);
+        assert.deepEqual(app.delivered, ['到了']);
+      }));
+    await checkChat(`refused text cannot reopen Send ${name}`, () =>
+      inChat({ paintedButton }, async ({ app, clickAt, typeHere, look, refused }) => {
+        await clickAt(start);
+        await typeHere('到了');
+        await clickAt(chatPoints.send);
+        app.loseText = true;
+        fixture.replies = [Object.assign(new Error('the field changed'), { code: 'keyboard_field_changed' })];
+        await assert.rejects(typeHere('在楼下'), /the field changed/);
+        await look();
+        await refused(...sendAgain);
+        assert.deepEqual(app.delivered, ['到了']);
+      }));
+    await checkChat(`a lost receipt keeps Send closed ${name}`, () =>
+      inChat({ paintedButton }, async ({ app, clickAt, typeHere, refused }) => {
+        await clickAt(start);
+        await typeHere('到了');
+        fixture.replies = [Object.assign(new Error('no acknowledgement'), { code: 'transport_lost' })];
+        await assert.rejects(clickAt(chatPoints.send), /no acknowledgement/);
+        await refused(...sendAgain);
+        assert.deepEqual(app.delivered, ['到了']);
+      }));
+    await checkChat(`retyping at the Send point keeps the next message protected ${name}`, () =>
+      inChat({ paintedButton }, async ({ app, clickAt, typeHere, step, refused }) => {
+        await clickAt(start);
+        await typeHere('到了');
+        await clickAt(chatPoints.send);
+        await typeHere('在楼下');
+        await step({ action: 'typeText', text: '等你', ...chatPoints.send });
+        await clickAt(chatPoints.send);
+        assert.deepEqual(app.delivered, ['到了', '在楼下等你']);
+        await refused(...sendAgain);
+        assert.deepEqual(app.delivered, ['到了', '在楼下等你']);
+      }));
+    if (start === chatPoints.contact) {
+      await checkChat(`new text at the field's own coordinates opens Send once ${name}`, () =>
+        inChat({ paintedButton }, async ({ app, clickAt, typeHere, step, refused }) => {
+          await clickAt(start);
+          await typeHere('到了');
+          await clickAt(chatPoints.send);
+          await step({ action: 'typeText', text: '在楼下', ...chatPoints.composer });
+          await clickAt(chatPoints.send);
+          assert.deepEqual(app.delivered, ['到了', '在楼下']);
+          await refused(...sendAgain);
+          assert.deepEqual(app.delivered, ['到了', '在楼下']);
+        }));
+      await checkChat(`new text after a lost receipt cannot reopen Send ${name}`, () =>
+        inChat({ paintedButton }, async ({ app, clickAt, typeHere, look, step, refused }) => {
+          await clickAt(start);
+          await typeHere('到了');
+          fixture.replies = [Object.assign(new Error('no acknowledgement'), { code: 'transport_lost' })];
+          await assert.rejects(clickAt(chatPoints.send), /no acknowledgement/);
+          await look();
+          await step({ action: 'typeText', text: '在楼下', ...chatPoints.composer });
+          await refused(...clickAgain);
+          assert.deepEqual(app.delivered, ['到了']);
+        }));
+    }
+    // The form keeps the submitted text on screen, so every further click that gets through delivers it again.
+    const typeAgain = (text, point) => ({ action: 'typeText', text, ...point });
+    const kept = {
+      'the next text is lost twice': async ({ app, typeHere, step }) => {
+        app.loseText = true;
+        await typeHere('在楼下');
+        await step(typeAgain('在楼下', chatPoints.send));
+      },
+      'a small part of the window repaints with every text and the next text is lost': async ({ app, typeHere }) => {
+        app.loseText = true;
+        await typeHere('在楼下');
+      },
+      'the old text only disappears with the next text, which is lost': async ({ app, typeHere }) => {
+        app.loseText = true;
+        app.afterInput = (request) => { if (request.action === 'typeText') app.text = ''; };
+        await typeHere('在楼下');
+      },
+      'the next text is appended to the old one': async ({ typeHere }) => { await typeHere('在楼下'); },
+      'the next text wraps and moves the old one': async ({ typeHere }) => { await typeHere('在等你呢'); },
+    };
+    if (start === chatPoints.contact) kept['the next text is lost, then lost again in the clicked field'] = async ({ app, clickAt, typeHere }) => {
+      app.loseText = true;
+      await typeHere('在楼下');
+      await clickAt(chatPoints.composer);
+      await typeHere('在楼下');
+    };
+    for (const [what, next] of Object.entries(kept)) await checkChat(`text that stays after Send is not sent twice ${name}: ${what}`, () =>
+      inChat({ paintedButton }, async (chat) => {
+        const { app, clickAt, typeHere, refused } = chat, first = what.includes('wraps') ? '我已经到你家楼下了哦快来' : '到了';
+        app.keep = true;
+        // Something small changes with each text and is back to its old look before the next one.
+        if (what.includes('repaints')) app.afterInput = (request) => { app.notice = request.action === 'typeText'; };
+        await clickAt(start);
+        await typeHere(first);
+        await clickAt(chatPoints.send);
+        await next(chat);
+        await refused(...clickAgain);
+        assert.deepEqual(app.delivered, [first]);
+      }));
+    await checkChat(`the same text again cannot reopen Send ${name}`, () =>
+      inChat({ paintedButton }, async ({ app, clickAt, typeHere, refused }) => {
+        await clickAt(start);
+        await typeHere('到了');
+        await clickAt(chatPoints.send);
+        await typeHere('到了');
+        await refused(...clickAgain);
+        assert.deepEqual(app.delivered, ['到了']);
+      }));
+    await checkChat(`the same text again cannot reopen Send when the field held other text before it ${name}`, () =>
+      inChat({ paintedButton }, async ({ app, clickAt, typeHere, look, refused }) => {
+        app.text = '嗯嗯嗯';
+        await look();
+        await clickAt(start);
+        await typeHere('我到楼下了');
+        await clickAt(chatPoints.send);
+        await typeHere('我到楼下了');
+        await refused(...clickAgain);
+        assert.deepEqual(app.delivered, ['嗯嗯嗯我到楼下了']);
+      }));
+    if (start === chatPoints.composer) {
+      await checkChat(`two lost texts after a lost receipt keep Send closed ${name}`, () =>
+        inChat({ paintedButton }, async ({ app, clickAt, typeHere, look, step, refused }) => {
+          app.keep = true;
+          await clickAt(start);
+          await typeHere('到了');
+          fixture.replies = [Object.assign(new Error('no acknowledgement'), { code: 'transport_lost' })];
+          await assert.rejects(clickAt(chatPoints.send), /no acknowledgement/);
+          await look();
+          app.loseText = true;
+          await step(typeAgain('在楼下', chatPoints.send));
+          await step(typeAgain('等你', chatPoints.send));
+          await refused(...clickAgain);
+          assert.deepEqual(app.delivered, ['到了']);
+        }));
+      await checkChat(`a search before opening the contact does not widen the way back to Send ${name}`, () =>
+        inChat({ paintedButton }, async ({ app, clickAt, typeHere, step, refused }) => {
+          app.keep = true;
+          app.focus = 'other';
+          await step(typeAgain('Sam', { x: 700, y: 310 }));
+          await clickAt(chatPoints.contact);
+          app.focus = 'composer';
+          await typeHere('到了');
+          await clickAt(chatPoints.send);
+          await refused(...sendAgain, { action: 'click', x: chatPoints.send.x - 60, y: chatPoints.send.y });
+          assert.deepEqual(app.delivered, ['到了']);
+        }));
+    }
+    await checkChat(`text typed into another field cannot reopen Send ${name}`, () =>
+      inChat({ paintedButton }, async ({ app, clickAt, typeHere, refused }) => {
+        await clickAt(start);
+        await typeHere('到了');
+        await clickAt(chatPoints.send);
+        app.focus = 'other';
+        await typeHere('在楼下');
+        await refused(...clickAgain);
+        assert.deepEqual(app.delivered, ['到了']);
+      }));
+  }
+
+  // Two fields of a form: a click on the second one is not known to be a submit, but nothing confirms the opposite either.
+  for (const [gap, second] of [['far apart', { x: 700, y: 600 }], ['one above the other', { x: 710, y: 370 }]]) {
+    const fill = async ({ app, clickAt, typeHere }) => {
+      app.focus = 'other';
+      await clickAt({ x: 700, y: 310 });
+      await typeHere('Sam');
+      await clickAt(second);
+      app.focus = 'composer';
+      await typeHere('abc');
+    };
+    await checkChat('Return in the second of two fields goes out, ' + gap, () => inChat({ paintedButton: false }, async (chat) => {
+      await fill(chat);
+      await chat.step({ action: 'keypress', keys: ['Return'], ...second });
+      assert.deepEqual(chat.app.delivered, ['abc']);
+    }));
+    await checkChat('a third field after two others can be clicked and submitted, ' + gap, () => inChat({ paintedButton: false }, async (chat) => {
+      await fill(chat);
+      await chat.clickAt({ x: second.x + 6, y: second.y + 45 });
+      await chat.typeHere('x');
+      await chat.clickAt(chatPoints.send);
+      assert.deepEqual(chat.app.delivered, ['abcx']);
+    }));
+  }
+
   await check('lost focus twice across observations stops before any keyboard event', async () => {
     fixture.front = {pid:fixture.target.pid,windowId:fixture.target.windowId + 1};
     try {
@@ -1150,6 +1471,10 @@ try {
 
   console.log(`${casesRun - failures.length} passed, ${failures.length} failed`);
   if (failures.length) process.exitCode = 1;
+  for (const { error, output } of await Promise.all(chatRuns)) {
+    process.stdout.write(output);
+    if (error) process.exitCode = 1;
+  }
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
