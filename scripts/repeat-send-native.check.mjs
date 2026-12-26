@@ -12,12 +12,15 @@
  *   addressed-lost   the second text is typed at the text field's coordinates and lost. Send and Return stay closed.
  *   send-first       Send is clicked while the field is empty, then one message is typed and sent. Send stays closed.
  *   send-first-three the same with three messages. All three go out, then Send stays closed.
+ *   search           a contact is searched and opened from the results, then one message is typed without coordinates and
+ *                    sent with Return in the text field. It goes out once, then Return stays closed.
+ *   search-lost      the same, but the message never reaches the window. Return stays closed.
  *   lost-receipt     the first click on Send lands, but its reply is lost. Send stays closed.
  *
  * The verdict is what the stand-in recorded: a refused step must leave no event there, because a click on an empty
  * composer sends nothing and the messages alone would not show it.
  *
- * Usage: node scripts/repeat-send-native.check.mjs [--rounds 2] [--cases contact,field,lost-text,lost-twice,same-text,lost-receipt,addressed,addressed-lost,send-first,send-first-three] [--plugin <other checkout>] [--out dir]
+ * Usage: node scripts/repeat-send-native.check.mjs [--rounds 2] [--cases contact,field,lost-text,lost-twice,same-text,lost-receipt,addressed,addressed-lost,send-first,send-first-three,search,search-lost] [--plugin <other checkout>] [--out dir]
  * PI_COMPUTER_USE_HELPER_APP_PATH selects the helper. Needs Accessibility, Screen Recording and an unlocked screen.
  */
 import { execFile } from 'node:child_process';
@@ -93,7 +96,13 @@ async function scene(name, runId) {
       refused.push({ action: action.action, x: action.x, ok: /No repeat input was sent/.test(reply) && inputs() === before && acts.length === sentBefore, reply: reply.slice(0, 160) });
     }
   };
-  await step({ action: 'click', ...at('contact', 'Sam') });
+  const search = name.startsWith('search');
+  if (search) {
+    await step({ action: 'click', ...at('field', '搜索') });
+    await step({ action: 'typeText', text: 'Sam' });
+  }
+  const contact = at('contact', 'Sam');
+  await step({ action: 'click', ...contact });
   if (S().contact !== 'Sam') throw new Error('Sam did not open');
   const field = at('field', '输入');
   if (name === 'field' || name.startsWith('addressed')) await step({ action: 'click', ...field });
@@ -107,7 +116,14 @@ async function scene(name, runId) {
   const type = (text) => step({ action: 'typeText', text, ...(name.startsWith('addressed') ? field : {}) });
   let expected = messages, error;
   try {
-    if (!['contact', 'field', 'addressed', 'send-first-three'].includes(name)) {
+    if (search) {
+      const enter = { action: 'keypress', keys: ['ENTER'], ...field }, lost = name === 'search-lost';
+      expected = lost ? [] : messages.slice(0, 1);
+      if (lost) fault = 'lost-text';
+      await type(messages[0]);
+      if (!lost) await step(enter);
+      await refuse(enter, ...(lost ? [] : [{ ...enter, ...send }]));
+    } else if (!['contact', 'field', 'addressed', 'send-first-three'].includes(name)) {
       expected = messages.slice(0, 1);
       await type(messages[0]);
       if (name === 'lost-receipt') fault = name;
@@ -124,11 +140,12 @@ async function scene(name, runId) {
     // Return after newer text at another point is decided without the picture, so only the sent messages close it here.
     // In the send-first cases the text is recorded at Send, and only repeated clicks there are refused, not Return.
     const clicksOnly = name.startsWith('lost-t') || name === 'same-text' || name.startsWith('send-first');
-    await refuse(...(clicksOnly ? again.slice(0, 2) : again), ...(name === 'addressed-lost' ? [{ action: 'keypress', keys: ['Return'], ...field }] : []));
+    if (!search) await refuse(...(clicksOnly ? again.slice(0, 2) : again), ...(name === 'addressed-lost' ? [{ action: 'keypress', keys: ['Return'], ...field }] : []));
   } catch (e) { error = e.message.slice(0, 200); }
   await sleep(300);
   const typedAt = acts.filter((a) => a.action === 'typeText').map((a) => a.target), near = (a, b) => Math.abs(a.x - b.x) <= 2 && Math.abs(a.y - b.y) <= 2;
   if (name.startsWith('addressed') && !typedAt.every((p) => near(p, field))) error ??= 'text did not go to the field';
+  if (search && !near(typedAt.at(-1), contact)) error ??= 'the message was not recorded at the search result';
   if (name.startsWith('send-first') && !typedAt.every((p) => near(p, send))) error ??= 'text did not go to Send';
   const ok = !error && JSON.stringify(sent()) === JSON.stringify(expected.map((text) => `Sam:${text}`)) && refused.length > 0 && refused.every((r) => r.ok);
   return { ok, sent: sent(), refused, typedAt, send, error };
@@ -140,7 +157,7 @@ await exec('open', ['-n', '-g', helper, '--args', 'serve', '--socket', socket]);
 try {
   for (let i = 0; i < 75; i++) { if (await command('diagnostics').then((d) => d.screenRecording && d.accessibility, () => false)) break; await sleep(200); }
   const app = await buildFixture('chatter');
-  scenes: for (let round = 1; round <= rounds; round++) for (const name of opt('cases', 'contact,field,lost-text,lost-twice,same-text,lost-receipt,addressed,addressed-lost,send-first,send-first-three').split(',')) {
+  scenes: for (let round = 1; round <= rounds; round++) for (const name of opt('cases', 'contact,field,lost-text,lost-twice,same-text,lost-receipt,addressed,addressed-lost,send-first,send-first-three,search,search-lost').split(',')) {
     if (await macScreenLocked()) { console.log('SKIP the screen was locked'); failed ||= 3; break scenes; }
     chat = await launchFixture(app, statePath, { frame: { x: 200, y: 120, w: 900, h: 640 }, behind: true });
     await sleep(500);

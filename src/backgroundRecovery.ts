@@ -429,6 +429,46 @@ function textElsewhere(draft: Draft, box: OutlineRect | undefined, now: PictureG
   });
 }
 
+/** Whether two pictures differ over `cells` by no more than an even shade, as when a field loses the focus, and a caret. */
+function sameLook(a: Buffer, b: Buffer, cells: number[], cols: number): boolean {
+  const shades = cells.map(i => b[i] - a[i]), even = [...shades].sort((x, y) => x - y)[shades.length >> 1];
+  return columnCount(cells.filter((_, n) => Math.abs(shades[n] - even) > cellDelta), cols) < textColumns;
+}
+
+/**
+ * Where the text of `next` appeared, when the pictures show that Return on the row of `point` cannot submit the text of
+ * `earlier` again. This covers a search result that opens a page with its own field: text without coordinates is recorded
+ * at the result, so its point does not show that it is in the other field. All must hold: the click or key after the
+ * earlier text was acknowledged; the texts differ; the earlier text appeared on the row it was sent to and is gone from
+ * there; the new text is the only new text in the window, is on the row of `point`, away from everything that changed
+ * with the earlier text, does not continue other text, and is still there. Otherwise the answer is nothing.
+ */
+function shownInOtherField(earlier: Draft, next: Draft, point: Point, now: PictureGrid | undefined): Point | undefined {
+  if (!earlier.attempt?.acknowledged || next.atCaret || !earlier.tag || earlier.tag === next.tag) return;
+  const read = readGrids([earlier.typed?.before, earlier.typed?.after, next.typed?.before, next.typed?.after, now]);
+  if (!read) return;
+  const {cols, rows, pictures: [empty, typed, before, after, current]} = read;
+  const at = (i: number) => cellPoint(i, cols, rows);
+  const old = changedCells(empty, typed), oldText = [...old].filter(i => Math.abs(at(i).y - earlier.caret.y) <= 0.04);
+  if (!looksLikeText(oldText, cols)) return;
+  if ([before, current].some(look => !sameLook(empty, look, oldText, cols) || sameLook(typed, look, oldText, cols))) return;
+  const changed = changedCells(before, after);
+  if (changed.size > before.length * typedShare) return;
+  const places = changedPlaces(changed, cols).filter(cells => looksLikeText(cells, cols) && !filledBlock(cells, after, cols));
+  const place = places[0];
+  if (places.length !== 1 || columnCount([...changedCells(after, current)].filter(i => place.includes(i)), cols) >= textColumns) return;
+  const columns = place.map(i => i % cols), lines = place.map(i => Math.floor(i / cols));
+  const left = Math.min(...columns), top = Math.min(...lines), bottom = Math.max(...lines);
+  const shown = {x: (left + Math.max(...columns) + 1) / 2 / cols, y: (top + bottom + 1) / 2 / rows};
+  if (!sameRow(shown, point) || sameRow(shown, earlier.caret)) return;
+  if (changedPlaces(new Set([...place, ...old]), cols).some(cells => cells.includes(place[0]) && cells.some(i => old.has(i)))) return;
+  // Text right before the new one can be the earlier text, moved here with its field. A border and a caret take fewer columns.
+  const beside: number[] = [];
+  for (let row = top; row <= bottom; row++) for (let col = Math.max(0, left - 2 * textColumns); col < left; col++) beside.push(row * cols + col);
+  const shade = beside.map(i => before[i]).sort((a, b) => a - b)[beside.length >> 1];
+  return columnCount(beside.filter(i => Math.abs(before[i] - shade) > cellDelta), cols) < textColumns ? shown : undefined;
+}
+
 /** Bring back the attempts that `latest` was to end when the picture shows that its text did not appear. */
 function settleEnds(records: Draft[], latest: Draft, before: PictureGrid, after: PictureGrid): Draft[] {
   latest.typed = {before, after};
@@ -545,6 +585,8 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
   let typedTag: string | undefined;
   let typedShort = false;
   let clickedAt: Point | undefined;
+  let shownAt: Point | undefined;
+  let recordedAt: Point | undefined;
   for (const input of requests) {
     const click = (input.action === 'click' || input.action === 'press') && (!input.params.button || input.params.button === 'left');
     const {point, controlId, bounds, textField, field, painted} = resolveDraftTarget(look,input.target,click && !!latest,latest);
@@ -560,7 +602,9 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
         const otherEdit = latest && latest !== draft && !latest.attempt && !draft.textMissing;
         const newEditPoint = otherEdit && (!point || (sameRow(latest.caret, draft.caret)
           ? nearButton(latest.caret, point) : sameRow(latest.caret, point)));
-        if (!(focused && (!point || nearButton(focused, point))) && !newEditPoint) throw duplicateDraftAttempt(draft.attempt);
+        if ((focused && (!point || nearButton(focused, point))) || newEditPoint) continue;
+        shownAt = otherEdit && point && requests.length === 1 ? shownInOtherField(draft, latest, point, picture) : undefined;
+        if (!shownAt) throw duplicateDraftAttempt(draft.attempt);
       }
     }
     if (click && requests.length === 1) clickedAt = point;
@@ -576,6 +620,7 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
       candidate = {button: click ? point : undefined, controlId: click ? controlId : undefined, bounds: click ? bounds : undefined, acknowledged: false};
       latest.attempt = candidate; // Keep the attempt if the reply is lost after dispatch, including focused HID Return.
       latest.expires = Date.now() + draftLifetime;
+      if (shownAt) { recordedAt = latest.caret; latest.caret = shownAt; } // A click beside the text is a repeat of this Return.
     }
     // Text without coordinates goes to the last clicked point. When it appeared elsewhere, that point can be the submit button.
     if (latest && click && !textField && !controlId && !bounds && point && (input.params.clickCount ?? 1) === 1 &&
@@ -605,6 +650,7 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
   const restore = () => {
     if (typedAt) { if (records.length) drafts.set(id, records); else drafts.delete(id); }
     if (candidate && latest) delete latest.attempt;
+    if (recordedAt && latest) latest.caret = recordedAt;
     if (atCaret && latest) delete latest.atCaret;
   };
   let result: HelperActResult;

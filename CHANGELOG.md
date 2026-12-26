@@ -4,6 +4,8 @@
 
 - 堵上只看截图的 macOS 窗口里两种会把旧消息再发一次的情况：新的字打进同一个输入框却没显示出来；输入框还空着时先点过一次「发送」，打字后又重复点「发送」。
 - Two cases in which a screenshot-only macOS window could send an earlier message again are closed: new text typed into the same field that never appeared, and repeated clicks on Send after Send was first clicked while the field was still empty.
+- 在只能看截图的 macOS 窗口里，搜到联系人、点开、打字再按回车，消息现在能发出去，不再误报上一次发送没有确认。截图要能看出搜索的字已经不在搜索框里、消息显示在另一个输入框里；看不出来就照旧停下来请你确认。
+- In a screenshot-only macOS window, searching for a contact, opening the result, typing a message and pressing Return now sends the message instead of reporting an earlier send as unconfirmed. The screenshots must show that the search text left its field and that the message is in another one. If they do not, the action still stops and you are asked to check.
 
 ## 0.7.13
 

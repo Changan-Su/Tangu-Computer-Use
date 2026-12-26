@@ -669,7 +669,7 @@ try {
   });
 
   // A screenshot-only chat window. For every message the caller types without coordinates and clicks Send. The composer really draws, loses and clears text, so the guard sees what a model sees.
-  function chatWindow({ paintedButton = true, sendY = 1055, faint = false } = {}) {
+  function chatWindow({ paintedButton = true, sendY = 1055, faint = false, search = false } = {}) {
     const width = 1600, height = 1137, cell = 8;
     const send = { x: 1394, y: sendY, w: 170, h: 57 };
     const app = { text: '', delivered: [], other: '', caret: true, notice: false, scrolled: false, lit: false, keep: false, focus: 'composer', loseText: false };
@@ -685,7 +685,12 @@ try {
       if ([...app.text].length > 12) words([...app.text].slice(0, 12).join(''), 605, 865);
       words([...app.text].slice([...app.text].length > 12 ? 12 : 0).join(''), 605, 905);
       if (app.caret) box({ x: 605 + [...app.text].length * 25, y: 900, w: 3, h: 36 }, ink);
-      words(app.other, 605, 300);
+      if (search) {
+        // The search field is white while it has the focus, and its text filters the contacts below it.
+        if (app.focus !== 'other') box({ x: 210, y: 57, w: 350, h: 50 }, [225, 225, 225]);
+        words(app.other, 255, 72);
+        for (let row = 0; row < (app.other ? 1 : 9); row++) words('韩梅梅周五见', 255, 200 + row * 100);
+      } else words(app.other, 605, 300);
       if (app.notice) box({ x: 640, y: 420, w: 300, h: 60 }, [90, 90, 90]);
       if (app.scrolled) box({ x: 620, y: 292, w: 900, h: 600 }, [90, 90, 90]);
       if (paintedButton) box(send, faint ? (app.text ? [220, 220, 220] : [250, 250, 250]) : app.text || app.lit ? [7, 193, 96] : [200, 200, 200]);
@@ -703,7 +708,7 @@ try {
     };
     const frames = new Map();
     const paint = () => {
-      const key = JSON.stringify([app.text, app.other, app.caret, app.notice, app.scrolled, app.lit]);
+      const key = JSON.stringify([app.text, app.other, app.caret, app.notice, app.scrolled, app.lit, search && app.focus]);
       if (!frames.has(key)) frames.set(key, frame());
       fixture.waitImage = frames.get(key);
     };
@@ -711,11 +716,13 @@ try {
       const { x, y } = request.target;
       if (request.action === 'typeText' && !app.loseText) app[app.focus === 'other' ? 'other' : 'text'] += request.params.text;
       const onSend = request.action === 'click' && x >= send.x && x < send.x + send.w && y >= send.y && y < send.y + send.h;
-      if ((onSend || request.action === 'keypress') && app.text) { app.delivered.push(app.text); if (!app.keep) app.text = ''; }
+      if ((onSend || (request.action === 'keypress' && !app.loseReturn)) && app.text) { app.delivered.push(app.text); if (!app.keep) app.text = ''; }
       app.afterInput?.(request);
     };
     return { app, paint, receive };
   }
+  // A window with a search field above the contacts. A click on a contact clears the search and focuses the composer.
+  const searchPoints = { search: { x: 304, y: 82 }, result: { x: 333, y: 238 }, composer: { x: 680, y: 925 } };
   const chatPoints = { contact: { x: 300, y: 995 }, composer: { x: 700, y: 920 }, send: { x: 1478, y: 1064 } };
   const chatReply = (request) => ({ outcome: 'unknown', performed: { delivery: 'pid', grounding: 'coordinates', ...(request.action === 'typeText' ? {} : { verification: 'pixels' }) } });
   async function inChat(options, session) {
@@ -946,6 +953,118 @@ try {
         await refused(...clickAgain);
         assert.deepEqual(app.delivered, ['到了']);
       }));
+  }
+
+  // Search for a contact, open it from the results and type without coordinates. The text is recorded at the clicked result,
+  // but it appears in the composer. Return at the composer sends it once.
+  {
+    const enter = { action: 'keypress', keys: ['ENTER'], ...searchPoints.composer };
+    const search = async ({ app, clickAt, typeHere }, { click = clickAt, opened } = {}) => {
+      app.focus = 'other';
+      await clickAt(searchPoints.search);
+      await typeHere('韩梅梅');
+      app.afterInput = (request) => { if (request.action === 'click') { app.other = ''; app.focus = 'composer'; opened?.(app); } };
+      await click(searchPoints.result);
+      app.afterInput = undefined;
+    };
+    await checkChat('a message typed after opening a search result goes out once with Return', () => inChat({ search: true }, async (chat) => {
+      const { app, typeHere, step, refused } = chat;
+      await search(chat);
+      await typeHere('周五见');
+      await step(enter);
+      assert.deepEqual(app.delivered, ['周五见']);
+      assert.deepEqual(fixture.requests.at(-2).target, searchPoints.result); // Where the text is recorded.
+      await refused(enter);
+      assert.deepEqual(app.delivered, ['周五见']);
+    }));
+    await checkChat('every message typed after opening a search result goes out once with Return', () => inChat({ search: true }, async (chat) => {
+      const messages = ['周五见', '在楼下', '你慢慢来'];
+      await search(chat);
+      for (const [i, text] of messages.entries()) {
+        if (i) await chat.clickAt(searchPoints.composer);
+        await chat.typeHere(text);
+        await chat.step(enter);
+      }
+      await chat.refused(enter, { ...enter, ...chatPoints.send });
+      assert.deepEqual(chat.app.delivered, messages);
+    }));
+    // The app keeps the sent text in the field, so a repeat would deliver it again.
+    await checkChat('after Return in a chat opened from a search result, Send beside the text is a repeat', () => inChat({ search: true, sendY: 880 }, async (chat) => {
+      chat.app.keep = true;
+      await search(chat);
+      await chat.typeHere('周五见');
+      await chat.step(enter);
+      await chat.refused(enter, { action: 'click', x: 1478, y: 909 });
+      assert.deepEqual(chat.app.delivered, ['周五见']);
+    }));
+    await checkChat('a Return refused before input leaves the message after a search result open', () => inChat({ search: true }, async (chat) => {
+      await search(chat);
+      await chat.typeHere('周五见');
+      chat.app.loseReturn = true;
+      fixture.replies = [Object.assign(new Error('the look is stale'), { code: 'stale_look' })];
+      await assert.rejects(chat.step(enter), /the look is stale/);
+      chat.app.loseReturn = false;
+      await chat.look();
+      await chat.step(enter);
+      await chat.refused(enter);
+      assert.deepEqual(chat.app.delivered, ['周五见']);
+    }));
+    // The pictures do not show that the new text is alone in a field that never held the earlier one.
+    const next = (change) => async ({ app, typeHere }) => {
+      app.loseText = true;
+      app.afterInput = (request) => { if (request.action === 'typeText') change?.(app); };
+      await typeHere('周五见');
+    };
+    const unclear = {
+      'the message was lost': next(),
+      'the message was lost and the caret blinked': next((app) => { app.caret = !app.caret; }),
+      'the message was lost and Send repainted': next((app) => { app.lit = true; }),
+      'the message was lost and another part of the window changed': next((app) => { app.notice = true; }),
+      'the message went into the search field': async ({ app, typeHere }) => { app.focus = 'other'; await typeHere('周五见'); },
+      'the message is also written elsewhere': async ({ app, typeHere }) => {
+        app.afterInput = (request) => { if (request.action === 'typeText') app.other = '周五见'; };
+        await typeHere('周五见');
+      },
+      'the message is the searched text': ({ typeHere }) => typeHere('韩梅梅'),
+      'the searched text came back': async ({ app, typeHere }) => { await typeHere('周五见'); app.other = '韩梅梅'; },
+      'the message is gone again': async ({ app, typeHere }) => { await typeHere('周五见'); app.text = ''; },
+      'the result was clicked again after the message': async ({ clickAt, typeHere }) => { await typeHere('周五见'); await clickAt(searchPoints.result); },
+    };
+    // What the click on the result leaves in the window before the message is typed.
+    const opened = {
+      'the searched text is still in its field': (app) => { app.other = '韩梅梅'; },
+      'the earlier text moved into the composer': (app) => { app.text = '韩梅梅'; },
+    };
+    for (const what of Object.keys(opened)) unclear[what] = ({ typeHere }) => typeHere('周五见');
+    for (const [what, after] of Object.entries(unclear)) await checkChat(`Return stays closed after a search result: ${what}`, () => inChat({ search: true }, async (chat) => {
+      await search(chat, { opened: opened[what] });
+      await after(chat);
+      await chat.refused(enter);
+      assert.deepEqual(chat.app.delivered, []);
+    }));
+    await checkChat('Return stays closed after a search result when the reply to its click is lost', () => inChat({ search: true }, async (chat) => {
+      await search(chat, { click: async (point) => {
+        fixture.replies = [Object.assign(new Error('no acknowledgement'), { code: 'transport_lost' })];
+        await assert.rejects(chat.clickAt(point), /no acknowledgement/);
+        await chat.look();
+      } });
+      await chat.step({ action: 'typeText', text: '周五见', ...searchPoints.result });
+      await chat.refused(enter);
+      assert.deepEqual(chat.app.delivered, []);
+    }));
+  }
+
+  // The same Return in a chat that keeps the sent text in its field.
+  for (const [what, texts] of Object.entries({ 'is appended to the old one': ['到了', '在楼下'], 'wraps and moves the old one': ['我已经到你家楼下了哦快来', '在等你呢'] })) {
+    for (const [shape, start] of Object.entries(chatShapes)) await checkChat(`Return does not send a kept text again ${shape}: the next text ${what}`, () => inChat({}, async ({ app, clickAt, typeHere, refused }) => {
+      app.keep = true;
+      await clickAt(start);
+      await typeHere(texts[0]);
+      await clickAt(chatPoints.send);
+      await typeHere(texts[1]);
+      await refused({ action: 'keypress', keys: ['Return'], ...chatPoints.composer });
+      assert.deepEqual(app.delivered, [texts[0]]);
+    }));
   }
 
   // Text sent to the field's own coordinates, and text without coordinates after a click on Send, which is recorded at
