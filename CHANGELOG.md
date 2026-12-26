@@ -1,5 +1,10 @@
 # 更新日志
 
+## Unreleased
+
+- 堵上只看截图的 macOS 窗口里两种会把旧消息再发一次的情况：新的字打进同一个输入框却没显示出来；输入框还空着时先点过一次「发送」，打字后又重复点「发送」。
+- Two cases in which a screenshot-only macOS window could send an earlier message again are closed: new text typed into the same field that never appeared, and repeated clicks on Send after Send was first clicked while the field was still empty.
+
 ## 0.7.13
 
 - 看过一扇窗口之后，如果你在里面滚动、换标签、点击或打过字，下一步操作不会再按旧画面发出去，会先重新看一眼。macOS 和 Windows 都一样，只记窗口和时间，不记按键内容。
