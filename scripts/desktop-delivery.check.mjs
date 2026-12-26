@@ -682,7 +682,7 @@ try {
       const ink = [40, 40, 40];
       const words = (text, x, y, color = ink) => { for (const [i, char] of [...text].entries()) for (let row = 0; row < 24; row += 6) box({ x: x + i * 25, y: y + row, w: char === '1' ? 5 : 21, h: 4 }, color); };
       if (app.above) words(app.above, 605, 865);
-      if (app.echo) words(app.text, 1100, 300);
+      if (app.echo) words(app.text, 1100, 1010);
       // A long text wraps, and its first line moves up.
       if ([...app.text].length > 12) words([...app.text].slice(0, 12).join(''), 605, 865);
       words([...app.text].slice([...app.text].length > 12 ? 12 : 0).join(''), 605, 905);
@@ -695,8 +695,8 @@ try {
         else words('搜索', 255, 72, [130, 130, 130]);
         if (app.focus === 'other') box({ x: 254 + [...app.other].length * 25, y: 66, w: 3, h: 30 }, ink);
         if (labelled) {
-          box({ x: 280, y: 214, w: 110, h: 48 }, app.other ? [7, 193, 96] : [200, 200, 200]);
-          words('发送', 310, 226, app.other ? [255, 255, 255] : [150, 150, 150]);
+          // Only a label without a fill, which becomes dark. Glyphs vary in brightness.
+          for (let i = 0; i < 6; i++) { const shade = app.other ? 20 + i * 30 : 240; box({ x: 296 + i * 14, y: 222 + (i % 2) * 8, w: 10, h: 18 }, [shade, shade, shade]); }
         } else for (let row = 0; row < (app.other ? 1 : 9); row++) words('韩梅梅周五见', 255, (app.other ? 226 : 176) + row * 100);
       } else words(app.other, 605, 300);
       if (app.notice) box({ x: 640, y: 420, w: 300, h: 60 }, [90, 90, 90]);
