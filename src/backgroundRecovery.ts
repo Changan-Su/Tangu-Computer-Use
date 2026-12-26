@@ -429,10 +429,18 @@ function textElsewhere(draft: Draft, box: OutlineRect | undefined, now: PictureG
   });
 }
 
-/** Whether two pictures differ over `cells` by no more than an even shade, as when a field loses the focus, and a caret. */
-function sameLook(a: Buffer, b: Buffer, cells: number[], cols: number): boolean {
-  const shades = cells.map(i => b[i] - a[i]), even = [...shades].sort((x, y) => x - y)[shades.length >> 1];
-  return columnCount(cells.filter((_, n) => Math.abs(shades[n] - even) > cellDelta), cols) < textColumns;
+// A field that loses the focus can change its background by this much.
+const fieldShade = 40;
+
+/**
+ * Whether the text that turned `empty` into `typed` over `cells` is gone from `look`. The background can have changed by
+ * one shade. A placeholder keeps its color, so its cells change by less than that shade. A caret is left out.
+ */
+function textGone(empty: Buffer, typed: Buffer, look: Buffer, cells: number[], cols: number): boolean {
+  const shade = cells.map(i => look[i] - empty[i]).sort((a, b) => a - b)[cells.length >> 1];
+  const looksAs = (known: Buffer) => columnCount(cells.filter(i => look[i] - known[i] < Math.min(0, shade) - cellDelta ||
+    look[i] - known[i] > Math.max(0, shade) + cellDelta), cols) < textColumns;
+  return Math.abs(shade) <= fieldShade && looksAs(empty) && !looksAs(typed);
 }
 
 /**
@@ -451,7 +459,7 @@ function shownInOtherField(earlier: Draft, next: Draft, point: Point, now: Pictu
   const at = (i: number) => cellPoint(i, cols, rows);
   const old = changedCells(empty, typed), oldText = [...old].filter(i => Math.abs(at(i).y - earlier.caret.y) <= 0.04);
   if (!looksLikeText(oldText, cols)) return;
-  if ([before, current].some(look => !sameLook(empty, look, oldText, cols) || sameLook(typed, look, oldText, cols))) return;
+  if (![before, current].every(look => textGone(empty, typed, look, oldText, cols))) return;
   const changed = changedCells(before, after);
   if (changed.size > before.length * typedShare) return;
   const places = changedPlaces(changed, cols).filter(cells => looksLikeText(cells, cols) && !filledBlock(cells, after, cols));
@@ -603,7 +611,7 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
         const newEditPoint = otherEdit && (!point || (sameRow(latest.caret, draft.caret)
           ? nearButton(latest.caret, point) : sameRow(latest.caret, point)));
         if ((focused && (!point || nearButton(focused, point))) || newEditPoint) continue;
-        shownAt = otherEdit && point && requests.length === 1 ? shownInOtherField(draft, latest, point, picture) : undefined;
+        shownAt = otherEdit && point && requests.length === 1 && !submitSequence(input) ? shownInOtherField(draft, latest, point, picture) : undefined;
         if (!shownAt) throw duplicateDraftAttempt(draft.attempt);
       }
     }

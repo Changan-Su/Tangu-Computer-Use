@@ -117,7 +117,9 @@ async function scene(name, runId) {
   let expected = messages, error;
   try {
     if (search) {
-      const enter = { action: 'keypress', keys: ['ENTER'], ...field }, lost = name === 'search-lost';
+      // Return goes to the line of the text. The field is much taller, and its center counts as another row.
+      const line = { x: Math.round(680 * width / 1600), y: Math.round(925 * width / 1600) };
+      const enter = { action: 'keypress', keys: ['ENTER'], ...line }, lost = name === 'search-lost';
       expected = lost ? [] : messages.slice(0, 1);
       if (lost) fault = 'lost-text';
       await type(messages[0]);

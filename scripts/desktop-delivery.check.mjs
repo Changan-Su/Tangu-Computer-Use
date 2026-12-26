@@ -680,15 +680,18 @@ try {
         for (let y = r.y; y < r.y + r.h; y++) for (let x = r.x; x < r.x + r.w; x++) png.data.set([red, green, blue, 255], 4 * (y * width + x));
       };
       const ink = [40, 40, 40];
-      const words = (text, x, y) => { for (const [i, char] of [...text].entries()) for (let row = 0; row < 24; row += 6) box({ x: x + i * 25, y: y + row, w: char === '1' ? 5 : 21, h: 4 }, ink); };
+      const words = (text, x, y, color = ink) => { for (const [i, char] of [...text].entries()) for (let row = 0; row < 24; row += 6) box({ x: x + i * 25, y: y + row, w: char === '1' ? 5 : 21, h: 4 }, color); };
       // A long text wraps, and its first line moves up.
       if ([...app.text].length > 12) words([...app.text].slice(0, 12).join(''), 605, 865);
       words([...app.text].slice([...app.text].length > 12 ? 12 : 0).join(''), 605, 905);
       if (app.caret) box({ x: 605 + [...app.text].length * 25, y: 900, w: 3, h: 36 }, ink);
       if (search) {
-        // The search field is white while it has the focus, and its text filters the contacts below it.
+        // The search field is white while it has the focus. Its placeholder keeps its color when the background changes.
+        // The text filters the contacts below it.
         if (app.focus !== 'other') box({ x: 210, y: 57, w: 350, h: 50 }, [225, 225, 225]);
-        words(app.other, 255, 72);
+        if (app.other) words(app.other, 255, 72);
+        else words('搜索', 255, 72, [130, 130, 130]);
+        if (app.focus === 'other') box({ x: 254 + [...app.other].length * 25, y: 66, w: 3, h: 30 }, ink);
         for (let row = 0; row < (app.other ? 1 : 9); row++) words('韩梅梅周五见', 255, 200 + row * 100);
       } else words(app.other, 605, 300);
       if (app.notice) box({ x: 640, y: 420, w: 300, h: 60 }, [90, 90, 90]);
@@ -959,10 +962,11 @@ try {
   // but it appears in the composer. Return at the composer sends it once.
   {
     const enter = { action: 'keypress', keys: ['ENTER'], ...searchPoints.composer };
-    const search = async ({ app, clickAt, typeHere }, { click = clickAt, opened } = {}) => {
+    const search = async ({ app, clickAt, typeHere, step }, { click = clickAt, opened, submitted } = {}) => {
       app.focus = 'other';
       await clickAt(searchPoints.search);
       await typeHere('韩梅梅');
+      if (submitted) await step({ ...enter, ...searchPoints.search });
       app.afterInput = (request) => { if (request.action === 'click') { app.other = ''; app.focus = 'composer'; opened?.(app); } };
       await click(searchPoints.result);
       app.afterInput = undefined;
@@ -1028,7 +1032,6 @@ try {
       'the message is the searched text': ({ typeHere }) => typeHere('韩梅梅'),
       'the searched text came back': async ({ app, typeHere }) => { await typeHere('周五见'); app.other = '韩梅梅'; },
       'the message is gone again': async ({ app, typeHere }) => { await typeHere('周五见'); app.text = ''; },
-      'the result was clicked again after the message': async ({ clickAt, typeHere }) => { await typeHere('周五见'); await clickAt(searchPoints.result); },
     };
     // What the click on the result leaves in the window before the message is typed.
     const opened = {
@@ -1040,6 +1043,19 @@ try {
       await search(chat, { opened: opened[what] });
       await after(chat);
       await chat.refused(enter);
+      assert.deepEqual(chat.app.delivered, []);
+    }));
+    for (const again of [false, true]) await checkChat(`after a search submitted with Return, the message ${again ? 'does not go out when its result was clicked again' : 'goes out once'}`, () => inChat({ search: true }, async (chat) => {
+      await search(chat, { submitted: true });
+      await chat.typeHere('周五见');
+      if (again) await chat.clickAt(searchPoints.result); else await chat.step(enter);
+      await chat.refused(enter);
+      assert.deepEqual(chat.app.delivered, again ? [] : ['周五见']);
+    }));
+    await checkChat('two Returns in one key press stay closed after a search result', () => inChat({ search: true }, async (chat) => {
+      await search(chat);
+      await chat.typeHere('周五见');
+      await chat.refused({ ...enter, keys: ['ENTER', 'ENTER'] });
       assert.deepEqual(chat.app.delivered, []);
     }));
     await checkChat('Return stays closed after a search result when the reply to its click is lost', () => inChat({ search: true }, async (chat) => {
