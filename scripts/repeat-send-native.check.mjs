@@ -1,0 +1,140 @@
+#!/usr/bin/env node
+/**
+ * Several messages through the same Send button, against the real helper and the Chatter stand-in, without a model. The
+ * steps are the ones a model sent in a recorded session: click, type without coordinates, click Send, type, click Send.
+ *
+ *   contact, field   three messages after a click on the contact only, or in the text field. All three go out. Then Send
+ *                    is clicked again without new text, also 30 pixels away, and Return is pressed there. All refused.
+ *   lost-text        the second text is reported as sent but never reaches the window. Send stays closed.
+ *   lost-receipt     the first click on Send lands, but its reply is lost. Send stays closed.
+ *
+ * The verdict is what the stand-in recorded: a refused step must leave no event there, because a click on an empty
+ * composer sends nothing and the messages alone would not show it.
+ *
+ * Usage: node scripts/repeat-send-native.check.mjs [--rounds 2] [--cases contact,field,lost-text,lost-receipt] [--plugin <other checkout>] [--out dir]
+ * PI_COMPUTER_USE_HELPER_APP_PATH selects the helper. Needs Accessibility, Screen Recording and an unlocked screen.
+ */
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { build } from 'esbuild';
+import { macScreenLocked } from '../src/macosApp.ts';
+import { buildFixture, launchFixture, quitFixture, readState } from './vision-fixtures.mjs';
+
+const exec = promisify(execFile), sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const opt = (name, fallback) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
+const root = path.resolve(opt('plugin', path.resolve(import.meta.dirname, '..')));
+const rounds = Number(opt('rounds', 2)), out = opt('out'), helper = process.env.PI_COMPUTER_USE_HELPER_APP_PATH;
+if (!helper) { console.error('Set PI_COMPUTER_USE_HELPER_APP_PATH to a helper app that has its permissions.'); process.exit(2); }
+if (await macScreenLocked()) { console.log('SKIP the screen is locked'); process.exit(3); }
+
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-repeat-send-')), statePath = path.join(temp, 'state.json');
+const socket = process.env.PI_CU_SOCKET_PATH = path.join(os.homedir(), 'Library/Caches', `forsion-repeat-send-${process.pid}.sock`);
+const bundle = path.join(temp, 'plugin.mjs');
+await build({ stdin: { resolveDir: root, loader: 'ts', contents: `export { buildToolProvider } from './src/tools.ts'; export { macosHelper } from './src/vendor/platform/macos/helper.ts';` },
+  bundle: true, platform: 'node', format: 'esm', target: 'node20', outfile: bundle, logLevel: 'silent',
+  banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
+  alias: { '@earendil-works/pi-coding-agent': path.join(root, 'src/pi-compat.ts') } });
+const { buildToolProvider, macosHelper } = await import(pathToFileURL(bundle).href);
+
+const tools = buildToolProvider({ getScopeSettings: () => ({ browser_use: false }), isPluginEnabledSync: () => true }).tools();
+const call = (runId, name, args) => tools.find((tool) => tool.name === name).execute(args, { userId: 'u', appId: 'a', sessionId: 's', runId, execMode: 'host', cwd: root, collectImage: () => true });
+const stateOf = (text) => /State ([\w-]+)\./.exec(text)?.[1];
+const S = () => { for (;;) try { return readState(statePath); } catch { /* being replaced */ } };
+const inputs = () => S().events.filter((event) => ['click', 'key', 'text', 'send'].includes(event.kind)).length;
+const sent = () => S().sent.map((message) => `${message.to}:${message.text}`);
+
+// Every input that the plugin sends to the helper. `fault` stands in for a delivery that fails without the plugin's knowledge.
+const command = macosHelper.command.bind(macosHelper);
+let fault, acts = [];
+macosHelper.command = async (cmd, args, ...rest) => {
+  if (cmd !== 'act') return command(cmd, args, ...rest);
+  acts.push({ action: args.action, target: args.target });
+  const apply = fault;
+  fault = undefined;
+  if (apply === 'lost-text') return { outcome: 'unknown', performed: { delivery: 'pid', grounding: 'coordinates', textMethod: 'window-unicode' } };
+  const result = await command(cmd, args, ...rest);
+  if (apply === 'lost-receipt') throw Object.assign(new Error('no acknowledgement'), { code: 'transport_lost' });
+  return result;
+};
+
+async function scene(name, runId) {
+  const first = await call(runId, 'ensure_app', { app: 'ChatterFixture', bundleId: 'com.forsion.cu-fixture.chatter', mode: 'pixels' });
+  const width = Number(/screenshot is (\d+)x/.exec(first)?.[1]);
+  if (!stateOf(first) || !width) throw new Error('no screenshot: ' + first.slice(0, 300));
+  const at = (kind, label) => {
+    const r = S().layout.find((item) => item.kind === kind && item.label === label)?.rect;
+    if (!r) throw new Error(`the stand-in shows no ${kind} ${label}`);
+    return { x: Math.round((r.x + r.w / 2) * width / 900), y: Math.round((r.y + r.h / 2) * width / 900) };
+  };
+  let state = stateOf(first);
+  const step = async (action) => {
+    const text = await call(runId, 'act_ui', { stateId: state, actions: [action] });
+    state = stateOf(text) ?? state;
+    return text;
+  };
+  const refused = [];
+  const refuse = async (...actions) => {
+    for (const action of actions) {
+      const root = /@r\d+/.exec(first)[0];
+      state = stateOf(await call(runId, 'observe_ui', { root, mode: 'pixels' }));
+      const before = inputs(), sentBefore = acts.length;
+      const reply = await step(action).catch((error) => error.message);
+      await sleep(300);
+      refused.push({ action: action.action, x: action.x, ok: /No repeat input was sent/.test(reply) && inputs() === before && acts.length === sentBefore, reply: reply.slice(0, 160) });
+    }
+  };
+  await step({ action: 'click', ...at('contact', 'Sam') });
+  if (S().contact !== 'Sam') throw new Error('Sam did not open');
+  if (name === 'field') await step({ action: 'click', ...at('field', '输入') });
+  const send = at('button', '发送(S)');
+  const again = [{ action: 'click', ...send }, { action: 'click', x: send.x - 30, y: send.y }, { action: 'keypress', keys: ['Return'], ...send }];
+  const messages = ['到了', '在楼下', '你慢慢来'];
+  let expected = messages, error;
+  try {
+    if (name === 'lost-text' || name === 'lost-receipt') {
+      expected = messages.slice(0, 1);
+      await step({ action: 'typeText', text: messages[0] });
+      if (name === 'lost-receipt') fault = name;
+      await step({ action: 'click', ...send }).catch((e) => { if (name !== 'lost-receipt') throw e; });
+      if (name === 'lost-text') { fault = name; await step({ action: 'typeText', text: messages[1] }); }
+    } else for (const text of messages) { await step({ action: 'typeText', text }); await step({ action: 'click', ...send }); }
+    await refuse(...again);
+  } catch (e) { error = e.message.slice(0, 200); }
+  await sleep(300);
+  const ok = !error && JSON.stringify(sent()) === JSON.stringify(expected.map((text) => `Sam:${text}`)) && refused.length === again.length && refused.every((r) => r.ok);
+  return { ok, sent: sent(), refused, typedAt: acts.filter((a) => a.action === 'typeText').map((a) => a.target), send, error };
+}
+
+const rows = [];
+let failed = 0, chat;
+await exec('open', ['-n', '-g', helper, '--args', 'serve', '--socket', socket]);
+try {
+  for (let i = 0; i < 75; i++) { if (await command('diagnostics').then((d) => d.screenRecording && d.accessibility, () => false)) break; await sleep(200); }
+  const app = await buildFixture('chatter');
+  scenes: for (let round = 1; round <= rounds; round++) for (const name of opt('cases', 'contact,field,lost-text,lost-receipt').split(',')) {
+    if (await macScreenLocked()) { console.log('SKIP the screen was locked'); failed ||= 3; break scenes; }
+    chat = await launchFixture(app, statePath, { frame: { x: 200, y: 120, w: 900, h: 640 }, behind: true });
+    await sleep(500);
+    acts = []; fault = undefined;
+    const started = Date.now();
+    const row = await scene(name, `${name}-${round}-${process.pid}`).catch((error) => ({ ok: false, error: error.stack }));
+    rows.push({ case: name, round, ms: Date.now() - started, locked: await macScreenLocked(), ...row });
+    if (!row.ok) failed = 1;
+    console.log(row.ok ? 'PASS' : 'FAIL', name, round, JSON.stringify(rows.at(-1)));
+    await quitFixture(chat); chat = undefined;
+  }
+} finally {
+  if (chat) await quitFixture(chat).catch(() => {});
+  await command('shutdown').catch(() => {});
+  await sleep(300);
+  const { stdout } = await exec('pgrep', ['-f', socket]).catch(() => ({ stdout: '' }));
+  for (const pid of stdout.split(/\s+/).filter((id) => id && Number(id) !== process.pid)) { try { process.kill(Number(pid)); } catch { /* already gone */ } }
+  for (const file of [socket, `${socket}.lock`]) fs.rmSync(file, { force: true });
+  if (out) { fs.mkdirSync(out, { recursive: true }); fs.writeFileSync(path.join(out, 'runs.jsonl'), rows.map((row) => JSON.stringify(row)).join('\n') + '\n'); }
+  fs.rmSync(temp, { recursive: true, force: true });
+}
+process.exit(failed);

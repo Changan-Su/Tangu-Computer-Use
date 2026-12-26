@@ -1,5 +1,5 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
-import { clickReceipt, frameFingerprint, guardDraftSubmission, guardNativeRecovery, noteMissingFocus, hasLiveDraft, hasUnconfirmedSubmitAt, isPausedForUser, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
+import { clickReceipt, frameFingerprint, guardDraftSubmission, guardNativeRecovery, noteMissingFocus, hasLiveDraft, hasUnconfirmedSubmitAt, noteTextShown, isPausedForUser, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { windowsAppName, windowsSearchNames } from "../windowsApp.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
@@ -2799,6 +2799,8 @@ function recordScreenshotFeedback(state: OperationState, before: LookResponse, a
 	// Native window binding verifies keyboard focus again at delivery.
 	const target = after.target;
 	if (currentPlatformBackend.name !== "macos" || target.bundleId === "com.google.Chrome" || !target.isOnscreen) return;
+	if (action?.action === "typeText" && !execution.error && execution.outcome !== "didnt" &&
+		exactObservedWindow(before, target) && exactObservedWindow(after.look, target)) noteTextShown(target, image.grid, next.grid);
 	if (action?.action !== "click" || (action.button ?? "left") !== "left" || (action.clickCount ?? 1) !== 1 || action.x === undefined || action.y === undefined) return;
 	if (execution.error || execution.outcome === "didnt" || execution.rootDelta?.some(delta => delta.change === "appeared" || delta.change === "closed")) return;
 	const run = currentOverlayRunId();

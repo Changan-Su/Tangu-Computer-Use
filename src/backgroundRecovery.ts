@@ -226,6 +226,10 @@ interface Draft {
   caret: Point;
   /** The edited text input, as window fractions, when the native target exposed one. */
   field?: OutlineRect;
+  /** Where the text was seen to appear: indexes of the changed picture cells. Never the text or its pixels. */
+  shown?: { cols: number; cells: Set<number> };
+  /** The submit point of the attempt this draft replaced in the same field. */
+  sentAt?: Point;
   attempt?: { button?: Point; bounds?: OutlineRect; controlId?: string; acknowledged: boolean; otherField?: Point };
   expires: number;
 }
@@ -280,6 +284,45 @@ export function hasLiveDraft(window: WindowIdentity): boolean {
 export function hasUnconfirmedSubmitAt(window: WindowIdentity, point: Point): boolean {
   const id = receiptKey(window);
   return !!id && activeDrafts(id).some(draft => draft.attempt?.button && replayedClick(draft, point));
+}
+
+// A blinking caret can change several cells, but only one or two columns. A change over much of the
+// window is not typing: a message list that scrolls would otherwise look like text in every field.
+const textCells = 6, textColumns = 3, typedShare = 0.1;
+
+/**
+ * The window before and after a text input that was sent. New text that appears where the text of an acknowledged
+ * attempt had appeared replaces that text in the same field, so the next submit is a new one. The typed point cannot
+ * tell: text without coordinates follows the last click, which may be the submit button itself. Anything less keeps
+ * the earlier attempt closed: no visible text, text elsewhere, or an attempt whose receipt was lost.
+ */
+export function noteTextShown(window: WindowIdentity, before: PictureGrid | undefined, after: PictureGrid | undefined): void {
+  const id = receiptKey(window);
+  const records = id ? activeDrafts(id) : [];
+  const latest = records.at(-1);
+  if (!id || !latest || latest.attempt || !before || !after ||
+    before.cols !== after.cols || before.rows !== after.rows || before.cell !== after.cell) return;
+  const a = Buffer.from(before.data, 'base64'), b = Buffer.from(after.data, 'base64');
+  const {cols, rows} = after;
+  if (a.length !== cols * rows || b.length !== a.length) return;
+  const cells = new Set<number>();
+  for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 12) cells.add(i);
+  if (cells.size > a.length * typedShare) return;
+  latest.shown = {cols, cells};
+  const replaced = records.filter(({attempt, shown}) => {
+    if (!attempt?.acknowledged || !shown || shown.cols !== cols) return false;
+    // A submit button often repaints when its field gets text. That says nothing about the field.
+    const common = [...cells].filter(i => {
+      if (!shown.cells.has(i)) return false;
+      const point = {x: (i % cols + 0.5) / cols, y: (Math.floor(i / cols) + 0.5) / rows};
+      const {button, bounds} = attempt;
+      return !(bounds && nearField(bounds, point)) && !(button && Math.abs(point.x - button.x) <= 0.08 && Math.abs(point.y - button.y) <= 0.04);
+    });
+    return common.length > textCells && new Set(common.map(i => i % cols)).size >= textColumns;
+  });
+  if (!replaced.length) return;
+  latest.sentAt = replaced.at(-1)?.attempt?.button;
+  drafts.set(id, records.filter(draft => !replaced.includes(draft)));
 }
 
 function duplicateDraftAttempt(draft: Draft): Error {
@@ -389,10 +432,16 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
   if (clickedAt) for (const draft of records) { if (draft.attempt) delete draft.attempt.otherField; }
   // Input can already be visible when the transport loses the reply. Roll back only after a proven refusal.
   if (typedAt) {
-    const caret = typedAt;
-    const others = records.filter(d => d.attempt && (!sameRow(d.caret, caret) || Math.abs(d.caret.x - caret.x) >= 0.12));
+    // Text sent to the point of the last submit click went to the focused field, not into the button. Keep the
+    // earlier edit's place for it, and keep that attempt until the new text is seen there (noteTextShown).
+    const point = typedAt;
+    const submitPoint = (d: Draft) => d.attempt?.button ?? d.sentAt;
+    const submitted = typedField ? undefined : records.findLast(d => { const at = submitPoint(d); return !!at && nearButton(at, point); });
+    const caret = submitted?.caret ?? point;
+    if (submitted) typedField = submitted.field;
+    const others = records.filter(d => d.attempt && (d === submitted || !sameRow(d.caret, caret) || Math.abs(d.caret.x - caret.x) >= 0.12));
     drafts.delete(id);
-    drafts.set(id, [...others.slice(-7), {caret, field: typedField, expires: Date.now() + draftLifetime}]);
+    drafts.set(id, [...others.slice(-7), {caret, field: typedField, sentAt: submitted && submitPoint(submitted), expires: Date.now() + draftLifetime}]);
     if (drafts.size > 128) drafts.delete(drafts.keys().next().value!);
   }
   const rejectedBeforeInput = (code: unknown) => nativeRefusedBeforeInput(code) || refusedByLock(requests, code) || ['stale_look','stale_ref','keyboard_window_changed','keyboard_window_unavailable',

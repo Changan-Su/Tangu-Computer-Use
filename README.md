@@ -195,6 +195,9 @@ Ask: **“Use Jev: open the daily recommendations and play the third song. Repor
   play the third daily song in Melody and send its hottest comment to *Sakura* in Chatter (look-alike
   contacts included), judged from the apps' own state files; each run keeps `recording.mp4` and a
   `过程.md` timeline with every Jev request.
+- `PI_COMPUTER_USE_HELPER_APP_PATH=<helper .app> npm run check:repeat-send` — real macOS helper, no model: three
+  messages through the same Send button in Chatter all go out, and Send stays closed without new visible text, after
+  text that never appeared and after a lost receipt.
 - `TANGU_JEV_EVIDENCE_DIR=<dir>` keeps every Jev request's images and answers (never the key; the screenshots and
   `expect` show whatever is on screen, typed text included, so use it for test runs only).
 - `TANGU_ENGINE_ROOT=<built tangu-agent> npm run check:jev-feedback-live -- <output-dir>` checks GPT-6 Luna's

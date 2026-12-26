@@ -1,5 +1,10 @@
 # 更新日志
 
+## Unreleased
+
+- 在只能看截图的 macOS 窗口里，可以用同一个「发送」按钮接连发几条消息：上一条的点击有回执、新字也在原来的位置显示出来后，下一次点击不再被当成重复提交。没打新字、新字没显示出来或上一次点击的回执丢失时，仍然不会再点。
+- In a screenshot-only macOS window, several messages can go out through the same Send button: once the previous click was acknowledged and new text appears where the previous text was, the next click is no longer refused as a repeat. Send is still not clicked again without new text, when the new text did not appear, or when the reply to the previous click was lost.
+
 ## 0.7.12
 
 - macOS 上后台点击更快：连续操作时复用窗口清单，不再每次截图前都重新枚举全部窗口。
