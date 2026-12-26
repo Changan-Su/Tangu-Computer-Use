@@ -8,12 +8,16 @@
  *   lost-text        the second text is reported as sent but never reaches the window. Send stays closed.
  *   lost-twice       the same, then the text field is clicked and the text is lost once more.
  *   same-text        the first text is typed again after it went out. Send stays closed.
+ *   addressed        three messages typed at the text field's coordinates, one of them a single character. All go out.
+ *   addressed-lost   the second text is typed at the text field's coordinates and lost. Send and Return stay closed.
+ *   send-first       Send is clicked while the field is empty, then one message is typed and sent. Send stays closed.
+ *   send-first-three the same with three messages. All three go out, then Send stays closed.
  *   lost-receipt     the first click on Send lands, but its reply is lost. Send stays closed.
  *
  * The verdict is what the stand-in recorded: a refused step must leave no event there, because a click on an empty
  * composer sends nothing and the messages alone would not show it.
  *
- * Usage: node scripts/repeat-send-native.check.mjs [--rounds 2] [--cases contact,field,lost-text,lost-twice,same-text,lost-receipt] [--plugin <other checkout>] [--out dir]
+ * Usage: node scripts/repeat-send-native.check.mjs [--rounds 2] [--cases contact,field,lost-text,lost-twice,same-text,lost-receipt,addressed,addressed-lost,send-first,send-first-three] [--plugin <other checkout>] [--out dir]
  * PI_COMPUTER_USE_HELPER_APP_PATH selects the helper. Needs Accessibility, Screen Recording and an unlocked screen.
  */
 import { execFile } from 'node:child_process';
@@ -91,15 +95,21 @@ async function scene(name, runId) {
   };
   await step({ action: 'click', ...at('contact', 'Sam') });
   if (S().contact !== 'Sam') throw new Error('Sam did not open');
-  if (name === 'field') await step({ action: 'click', ...at('field', '输入') });
+  const field = at('field', '输入');
+  if (name === 'field' || name.startsWith('addressed')) await step({ action: 'click', ...field });
   const send = at('button', '发送(S)');
   const again = [{ action: 'click', ...send }, { action: 'click', x: send.x - 30, y: send.y }, { action: 'keypress', keys: ['Return'], ...send }];
-  const messages = ['到了', '在楼下', '你慢慢来'];
+  const messages = ['到了', name === 'addressed' ? '好' : '在楼下', '你慢慢来'];
+  if (name.startsWith('send-first')) {
+    await step({ action: 'click', ...send });
+    if (sent().length) throw new Error('the empty field sent something');
+  }
+  const type = (text) => step({ action: 'typeText', text, ...(name.startsWith('addressed') ? field : {}) });
   let expected = messages, error;
   try {
-    if (!['contact', 'field'].includes(name)) {
+    if (!['contact', 'field', 'addressed', 'send-first-three'].includes(name)) {
       expected = messages.slice(0, 1);
-      await step({ action: 'typeText', text: messages[0] });
+      await type(messages[0]);
       if (name === 'lost-receipt') fault = name;
       await step({ action: 'click', ...send }).catch((e) => { if (name !== 'lost-receipt') throw e; });
       if (name.startsWith('lost-t')) { fault = 'lost-text'; await step({ action: 'typeText', text: messages[1] }); }
@@ -108,10 +118,13 @@ async function scene(name, runId) {
         fault = 'lost-text';
         await step({ action: 'typeText', text: messages[1] });
       }
+      if (name === 'addressed-lost') { fault = 'lost-text'; await type(messages[1]); }
       if (name === 'same-text') await step({ action: 'typeText', text: messages[0] });
-    } else for (const text of messages) { await step({ action: 'typeText', text }); await step({ action: 'click', ...send }); }
+    } else for (const text of messages) { await type(text); await step({ action: 'click', ...send }); }
     // Return after newer text at another point is decided without the picture, so only the sent messages close it here.
-    await refuse(...(name.startsWith('lost-t') || name === 'same-text' ? again.slice(0, 2) : again));
+    // Nor does it count a click at the point where the text was sent, which is Send in the send-first cases.
+    const clicksOnly = name.startsWith('lost-t') || name === 'same-text' || name.startsWith('send-first');
+    await refuse(...(clicksOnly ? again.slice(0, 2) : again), ...(name === 'addressed-lost' ? [{ action: 'keypress', keys: ['Return'], ...field }] : []));
   } catch (e) { error = e.message.slice(0, 200); }
   await sleep(300);
   const ok = !error && JSON.stringify(sent()) === JSON.stringify(expected.map((text) => `Sam:${text}`)) && refused.length > 0 && refused.every((r) => r.ok);
@@ -124,7 +137,7 @@ await exec('open', ['-n', '-g', helper, '--args', 'serve', '--socket', socket]);
 try {
   for (let i = 0; i < 75; i++) { if (await command('diagnostics').then((d) => d.screenRecording && d.accessibility, () => false)) break; await sleep(200); }
   const app = await buildFixture('chatter');
-  scenes: for (let round = 1; round <= rounds; round++) for (const name of opt('cases', 'contact,field,lost-text,lost-twice,same-text,lost-receipt').split(',')) {
+  scenes: for (let round = 1; round <= rounds; round++) for (const name of opt('cases', 'contact,field,lost-text,lost-twice,same-text,lost-receipt,addressed,addressed-lost,send-first,send-first-three').split(',')) {
     if (await macScreenLocked()) { console.log('SKIP the screen was locked'); failed ||= 3; break scenes; }
     chat = await launchFixture(app, statePath, { frame: { x: 200, y: 120, w: 900, h: 640 }, behind: true });
     await sleep(500);
