@@ -1006,6 +1006,22 @@ try {
       await chat.refused(enter, { action: 'click', x: 1478, y: 909 }, { action: 'click', x: 940, y: 917 });
       assert.deepEqual(chat.app.delivered, ['周五见']);
     }));
+    // Return aimed at Send: far from the text it stays closed. Close to the text it goes out, and Send is a repeat.
+    await checkChat('after a search result, Return at a distant Send stays closed', () => inChat({ search: true, sendY: 880 }, async (chat) => {
+      await search(chat);
+      await chat.typeHere('周五见');
+      await chat.refused({ ...enter, x: 1478, y: 909 });
+      assert.deepEqual(chat.app.delivered, []);
+    }));
+    for (const x of [780, 1000]) await checkChat(`after a search result, Return beside the text counts as a click there: ${x}`, () => inChat({ search: true }, async (chat) => {
+      const text = x === 780 ? '周五见' : '周五见在楼下你慢慢来哦好';
+      chat.app.keep = true;
+      await search(chat);
+      await chat.typeHere(text);
+      await chat.step({ ...enter, x, y: 917 });
+      await chat.refused(enter, { action: 'click', x, y: 917 }, { action: 'click', x: x + 30, y: 917 }, { action: 'click', x: x + 200, y: 917 });
+      assert.deepEqual(chat.app.delivered, [text]);
+    }));
     await checkChat('a Return refused before input leaves the message after a search result open', () => inChat({ search: true }, async (chat) => {
       await search(chat);
       await chat.typeHere('周五见');

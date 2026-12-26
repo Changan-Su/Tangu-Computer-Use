@@ -432,7 +432,7 @@ function textElsewhere(draft: Draft, box: OutlineRect | undefined, now: PictureG
 // A field that loses the focus can change its background by this many brightness levels of 255.
 const fieldShade = 40;
 // A click counts as one on a search result only when the search changed text in at least this many places, one below another.
-const listPlaces = 3;
+const listPlaces = 5;
 
 /**
  * Whether the text that turned `empty` into `typed` over `cells` is gone from `look`. The background can have changed by
@@ -453,21 +453,21 @@ function textGone(empty: Buffer, typed: Buffer, look: Buffer, cells: number[], c
 }
 
 /**
- * Whether the pictures show that Return on the row of `point` sends only the text of `next`. This covers a search result
- * that opens a page with its own field: text without coordinates is recorded at the result, so its point does not show
- * that it is in the other field. All must hold:
+ * The point in the text of `next` that is closest to `point`, when the pictures show that Return at `point` sends only
+ * that text. This covers a search result that opens a page with its own field: text without coordinates is recorded at
+ * the result, so its point does not show that it is in the other field. All must hold:
  * - The text of `earlier` was a search. The click after it was acknowledged and was on another row, on a list whose text
- *   changed with it. A submit button can change with its field too, but it is not a list.
+ *   changed with it. Submit buttons can change with their field too, but hardly so many in one column.
  * - The searched text appeared on the row it was sent to and is gone from there.
- * - The text of `next` differs and was recorded at the result. It is the only new text in the window, is on the row of
- *   `point`, away from everything that changed with the search, and is still there. Its place, the place right before it
- *   and the one right above it were empty, so the field did not hold the searched text. A placeholder counts as text.
+ * - The text of `next` differs and was recorded at the result. It is the only new text in the window, is near `point`, is
+ *   away from everything that changed with the search, and is still there. Its place, the place right before it and the
+ *   one right above it were empty, so the field did not hold the searched text. A placeholder counts as text.
  */
-function opensOwnField(earlier: Draft, next: Draft, point: Point, now: PictureGrid | undefined): boolean {
+function opensOwnField(earlier: Draft, next: Draft, point: Point, now: PictureGrid | undefined): Point | undefined {
   const clicked = earlier.attempt?.acknowledged ? earlier.attempt.button : undefined;
-  if (!clicked || sameRow(clicked, earlier.caret) || !nearButton(clicked, next.caret) || next.atCaret || !earlier.tag || earlier.tag === next.tag) return false;
+  if (!clicked || sameRow(clicked, earlier.caret) || !nearButton(clicked, next.caret) || next.atCaret || !earlier.tag || earlier.tag === next.tag) return;
   const read = readGrids([earlier.typed?.before, earlier.typed?.after, next.typed?.before, next.typed?.after, now]);
-  if (!read) return false;
+  if (!read) return;
   const {cols, rows, pictures: [empty, typed, before, after, current]} = read;
   const at = (i: number) => cellPoint(i, cols, rows);
   const extent = (cells: number[]) => {
@@ -475,22 +475,23 @@ function opensOwnField(earlier: Draft, next: Draft, point: Point, now: PictureGr
     return {left: Math.min(...columns), right: Math.max(...columns), top: Math.min(...lines), bottom: Math.max(...lines)};
   };
   const old = changedCells(empty, typed), oldText = [...old].filter(i => Math.abs(at(i).y - earlier.caret.y) <= 0.04);
-  if (!looksLikeText(oldText, cols) || ![before, current].every(look => textGone(empty, typed, look, oldText, cols))) return false;
+  if (!looksLikeText(oldText, cols) || ![before, current].every(look => textGone(empty, typed, look, oldText, cols))) return;
   const atClick = (i: number) => Math.abs(i % cols + 0.5 - clicked.x * cols) <= textColumns && Math.abs(Math.floor(i / cols) + 0.5 - clicked.y * rows) <= textColumns;
   // An entry that the search removed leaves an even background, so only the clicked one must still be text.
   const results = changedPlaces(old, cols).filter(cells => looksLikeText(cells, cols) && !(filledBlock(cells, empty, cols) && filledBlock(cells, typed, cols)));
   const result = results.find(cells => cells.some(atClick) && !filledBlock(cells, typed, cols));
-  if (!result) return false;
+  if (!result) return;
   const list = extent(result), below = results.map(extent).filter(e => e.left <= list.right && e.right >= list.left && !sameRow({x: 0, y: (e.top + 0.5) / rows}, earlier.caret));
-  if (below.length < listPlaces) return false;
+  if (below.length < listPlaces) return;
   const changed = changedCells(before, after);
-  if (changed.size > before.length * typedShare) return false;
+  if (changed.size > before.length * typedShare) return;
   const places = changedPlaces(changed, cols).filter(cells => looksLikeText(cells, cols) && !filledBlock(cells, after, cols));
   const place = places[0];
-  if (places.length !== 1 || columnCount([...changedCells(after, current)].filter(i => place.includes(i)), cols) >= textColumns) return false;
+  if (places.length !== 1 || columnCount([...changedCells(after, current)].filter(i => place.includes(i)), cols) >= textColumns) return;
   const {left, right, top, bottom} = extent(place), row = {x: 0, y: (top + bottom + 1) / 2 / rows};
-  if (!sameRow(row, point) || sameRow(row, earlier.caret)) return false;
-  if (changedPlaces(new Set([...place, ...old]), cols).some(cells => cells.includes(place[0]) && cells.some(i => old.has(i)))) return false;
+  const inText = {x: Math.min(Math.max(point.x, (left + 0.5) / cols), (right + 0.5) / cols), y: point.y};
+  if (!sameRow(row, point) || Math.abs(point.x - inText.x) >= 0.12 || sameRow(row, earlier.caret)) return;
+  if (changedPlaces(new Set([...place, ...old]), cols).some(cells => cells.includes(place[0]) && cells.some(i => old.has(i)))) return;
   // A border and a caret take fewer columns than text.
   const inked = (fromRow: number, toRow: number, fromCol: number, toCol: number) => {
     const cells: number[] = [];
@@ -499,7 +500,8 @@ function opensOwnField(earlier: Draft, next: Draft, point: Point, now: PictureGr
     return columnCount(cells.filter(i => Math.abs(before[i] - shade) > cellDelta), cols) >= textColumns;
   };
   const start = left - 2 * textColumns;
-  return !inked(top, bottom, left, right) && !inked(top, bottom, start, left - 1) && !inked(top - 2, top - 1, start, right);
+  if (inked(top, bottom, left, right) || inked(top, bottom, start, left - 1) || inked(top - 2, top - 1, start, right)) return;
+  return inText;
 }
 
 /** Bring back the attempts that `latest` was to end when the picture shows that its text did not appear. */
@@ -638,8 +640,9 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
           ? nearButton(latest.caret, point) : sameRow(latest.caret, point)));
         if ((focused && (!point || nearButton(focused, point))) || newEditPoint) continue;
         // The pictures can show it too, when the earlier text was only a search.
-        if (!otherEdit || !point || requests.length !== 1 || submitSequence(input) || !opensOwnField(draft, latest, point, picture)) throw duplicateDraftAttempt(draft.attempt);
-        ownField = point;
+        if (!otherEdit || !point || requests.length !== 1 || submitSequence(input)) throw duplicateDraftAttempt(draft.attempt);
+        ownField = opensOwnField(draft, latest, point, picture);
+        if (!ownField) throw duplicateDraftAttempt(draft.attempt);
       }
     }
     if (click && requests.length === 1) clickedAt = point;
@@ -655,7 +658,12 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
       candidate = {button: click ? point : undefined, controlId: click ? controlId : undefined, bounds: click ? bounds : undefined, acknowledged: false};
       latest.attempt = candidate; // Keep the attempt if the reply is lost after dispatch, including focused HID Return.
       latest.expires = Date.now() + draftLifetime;
-      if (ownField) { recordedAt = latest.caret; latest.caret = ownField; } // From here on, as if the text had been sent to this point.
+      if (ownField && point) {
+        // From here on, as if the text had been sent to its place. A Return beside it can be aimed at Send, so a click there is a repeat.
+        recordedAt = latest.caret;
+        latest.caret = ownField;
+        if (!nearButton(ownField, point)) candidate.button = point;
+      }
     }
     // Text without coordinates goes to the last clicked point. When it appeared elsewhere, that point can be the submit button.
     if (latest && click && !textField && !controlId && !bounds && point && (input.params.clickCount ?? 1) === 1 &&
