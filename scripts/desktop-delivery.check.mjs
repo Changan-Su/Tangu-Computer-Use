@@ -687,7 +687,7 @@ try {
       if (app.caret) box({ x: 605 + [...app.text].length * 25, y: 900, w: 3, h: 36 }, ink);
       words(app.other, 605, 300);
       if (app.notice) box({ x: 640, y: 420, w: 300, h: 60 }, [90, 90, 90]);
-      if (app.scrolled) box({ x: 620, y: 120, w: 900, h: 600 }, [90, 90, 90]);
+      if (app.scrolled) box({ x: 620, y: 292, w: 900, h: 600 }, [90, 90, 90]);
       if (paintedButton) box(send, app.text || app.lit ? [7, 193, 96] : [200, 200, 200]);
       const cols = Math.ceil(width / cell), rows = Math.ceil(height / cell), grid = Buffer.alloc(cols * rows);
       for (let row = 0; row < rows; row++) for (let col = 0; col < cols; col++) {
@@ -775,15 +775,15 @@ try {
       'only the caret blinked': (app) => { app.caret = !app.caret; },
       'only another part of the window changed': (app) => { app.notice = !app.notice; },
       'only the Send button repainted': (app) => { app.lit = !app.lit; },
-      'the message list scrolled during both edits': (app) => { app.scrolled = !app.scrolled; },
+      'the message list scrolled during both edits': (app) => { app.scrolled = true; },
       'a small part of the window repainted during both edits': (app) => { app.notice = true; },
       'the app put the sent text back': (app) => { app.text = '到了'; },
     };
     for (const [what, change] of Object.entries(unseen)) await checkChat(`new text that never appeared cannot reopen Send ${name}: ${what}`, () =>
       inChat({ paintedButton }, async ({ app, clickAt, typeHere, refused }) => {
         await clickAt(start);
-        // A small part is back to its old look before the next text.
-        if (what.includes('both')) app.afterInput = (request) => { if (request.action === 'typeText') change(app); else app.notice = false; };
+        // The window is back to its old look before the next text.
+        if (what.includes('both')) app.afterInput = (request) => { if (request.action === 'typeText') change(app); else app.notice = app.scrolled = false; };
         await typeHere('到了');
         await clickAt(chatPoints.send);
         app.loseText = true;
