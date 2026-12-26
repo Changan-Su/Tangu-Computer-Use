@@ -401,10 +401,18 @@ function textMissing(earlier: Draft, next: Draft, now: PictureGrid | undefined, 
   return !visible(changedCells(before, after, inField)) || (!!old && !visible(changedCells(old.pictures[1], after, inField)));
 }
 
+/** Whether a place turned into an evenly filled block, as a button does when its field gets text. Glyphs vary from cell to cell. */
+function filledBlock(place: number[], after: Buffer, cols: number): boolean {
+  const columns = place.map(i => i % cols), rows = place.map(i => Math.floor(i / cols));
+  const area = (Math.max(...columns) - Math.min(...columns) + 1) * (Math.max(...rows) - Math.min(...rows) + 1);
+  const levels = place.map(i => after[i]).sort((a, b) => a - b), middle = levels[levels.length >> 1];
+  return place.length >= area * 0.9 && levels.filter(level => Math.abs(level - middle) <= 8).length >= levels.length / 2;
+}
+
 /**
  * Whether the text of a draft appeared somewhere other than the point it was sent to, in the picture after it or in the
  * current one. `box` is a painted shape around that point: a button that repaints with its field, or the field itself
- * with the text inside. Without a shape, the text must be clearly away from the point.
+ * with the text inside. Without a shape, the text must be clearly away from the point, where only a filled block may change.
  */
 function textElsewhere(draft: Draft, box: OutlineRect | undefined, now: PictureGrid | undefined): boolean {
   return [draft.typed?.after, now].some(picture => {
@@ -415,8 +423,9 @@ function textElsewhere(draft: Draft, box: OutlineRect | undefined, now: PictureG
     const changed = changedCells(before, after), inside = [...changed].filter(i => box && contains(box, at(i)));
     if (box && looksLikeText(inside, cols) && inside.length < box.w * cols * box.h * rows / 2) return false;
     const places = changedPlaces(changed, cols).map(place => place.filter(i => !box || !nearField(box, at(i)))).filter(place => looksLikeText(place, cols));
-    return places.length > 0 && (!!box || places.every(place => place.every(i =>
-      Math.abs(at(i).x - draft.caret.x) >= 0.12 || Math.abs(at(i).y - draft.caret.y) > 0.04)));
+    if (box) return places.length > 0;
+    const away = places.filter(place => place.every(i => Math.abs(at(i).x - draft.caret.x) >= 0.12 || Math.abs(at(i).y - draft.caret.y) > 0.04));
+    return away.length > 0 && places.every(place => away.includes(place) || filledBlock(place, after, cols));
   });
 }
 

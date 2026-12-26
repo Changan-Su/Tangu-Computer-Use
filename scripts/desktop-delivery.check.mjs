@@ -669,7 +669,7 @@ try {
   });
 
   // A screenshot-only chat window. For every message the caller types without coordinates and clicks Send. The composer really draws, loses and clears text, so the guard sees what a model sees.
-  function chatWindow({ paintedButton = true, sendY = 1055 } = {}) {
+  function chatWindow({ paintedButton = true, sendY = 1055, faint = false } = {}) {
     const width = 1600, height = 1137, cell = 8;
     const send = { x: 1394, y: sendY, w: 170, h: 57 };
     const app = { text: '', delivered: [], other: '', caret: true, notice: false, scrolled: false, lit: false, keep: false, focus: 'composer', loseText: false };
@@ -688,7 +688,7 @@ try {
       words(app.other, 605, 300);
       if (app.notice) box({ x: 640, y: 420, w: 300, h: 60 }, [90, 90, 90]);
       if (app.scrolled) box({ x: 620, y: 292, w: 900, h: 600 }, [90, 90, 90]);
-      if (paintedButton) box(send, app.text || app.lit ? [7, 193, 96] : [200, 200, 200]);
+      if (paintedButton) box(send, faint ? (app.text ? [220, 220, 220] : [250, 250, 250]) : app.text || app.lit ? [7, 193, 96] : [200, 200, 200]);
       const cols = Math.ceil(width / cell), rows = Math.ceil(height / cell), grid = Buffer.alloc(cols * rows);
       for (let row = 0; row < rows; row++) for (let col = 0; col < cols; col++) {
         let sum = 0, count = 0;
@@ -1056,6 +1056,16 @@ try {
       await clickAt(chatPoints.composer);
       await clickAt(chatPoints.send);
       await refused(...clickAgain);
+      assert.deepEqual(app.delivered, ['到了']);
+    }));
+    // The faint button changes with its field, but its outline cannot be read from the picture.
+    if (paintedButton) await checkChat('text typed after a click on Send with an empty field goes out once when a faint Send repaints', () => inChat({ faint: true, sendY: 955 }, async ({ app, clickAt, typeHere, refused }) => {
+      const send = { x: 1478, y: 984 };
+      app.keep = true;
+      await clickAt(send);
+      await typeHere('到了');
+      await clickAt(send);
+      await refused({ action: 'click', ...send }, { action: 'click', x: send.x - 30, y: send.y });
       assert.deepEqual(app.delivered, ['到了']);
     }));
     for (const [where, next] of Object.entries({ 'without coordinates': undefined, 'at the field': chatPoints.composer })) {
