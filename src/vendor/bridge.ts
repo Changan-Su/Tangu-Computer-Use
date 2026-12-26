@@ -2786,7 +2786,8 @@ function solePressKey(actions: UiAction[], execution: ExecutionTrace, target: Re
 	return keys.size === 1 ? key : undefined;
 }
 
-// Pixel changes describe the window image. They cannot confirm a send or identify a focused field.
+// Pixel changes describe the window image. They cannot confirm a send. Only the draft guard reads more from them:
+// whether new text took the place of text that was already submitted (noteTextShown).
 function recordScreenshotFeedback(state: OperationState, before: LookResponse, after: CaptureResult, action: UiAction | undefined, execution: ExecutionTrace): void {
 	const image = before.image;
 	const next = after.look.image;

@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 /**
- * Several messages through the same Send button, against the real helper and the Chatter stand-in, without a model. The
- * steps are the ones a model sent in a recorded session: click, type without coordinates, click Send, type, click Send.
+ * Several messages through the same Send button, against the real helper and the Chatter stand-in, without a model:
+ * click, type without coordinates, click Send, type, click Send.
  *
  *   contact, field   three messages after a click on the contact only, or in the text field. All three go out. Then Send
  *                    is clicked again without new text, also 30 pixels away, and Return is pressed there. All refused.
  *   lost-text        the second text is reported as sent but never reaches the window. Send stays closed.
+ *   lost-twice       the same, then the text field is clicked and the text is lost once more.
+ *   same-text        the first text is typed again after it went out. Send stays closed.
  *   lost-receipt     the first click on Send lands, but its reply is lost. Send stays closed.
  *
  * The verdict is what the stand-in recorded: a refused step must leave no event there, because a click on an empty
  * composer sends nothing and the messages alone would not show it.
  *
- * Usage: node scripts/repeat-send-native.check.mjs [--rounds 2] [--cases contact,field,lost-text,lost-receipt] [--plugin <other checkout>] [--out dir]
+ * Usage: node scripts/repeat-send-native.check.mjs [--rounds 2] [--cases contact,field,lost-text,lost-twice,same-text,lost-receipt] [--plugin <other checkout>] [--out dir]
  * PI_COMPUTER_USE_HELPER_APP_PATH selects the helper. Needs Accessibility, Screen Recording and an unlocked screen.
  */
 import { execFile } from 'node:child_process';
@@ -95,17 +97,24 @@ async function scene(name, runId) {
   const messages = ['到了', '在楼下', '你慢慢来'];
   let expected = messages, error;
   try {
-    if (name === 'lost-text' || name === 'lost-receipt') {
+    if (!['contact', 'field'].includes(name)) {
       expected = messages.slice(0, 1);
       await step({ action: 'typeText', text: messages[0] });
       if (name === 'lost-receipt') fault = name;
       await step({ action: 'click', ...send }).catch((e) => { if (name !== 'lost-receipt') throw e; });
-      if (name === 'lost-text') { fault = name; await step({ action: 'typeText', text: messages[1] }); }
+      if (name.startsWith('lost-t')) { fault = 'lost-text'; await step({ action: 'typeText', text: messages[1] }); }
+      if (name === 'lost-twice') {
+        await step({ action: 'click', ...at('field', '输入') });
+        fault = 'lost-text';
+        await step({ action: 'typeText', text: messages[1] });
+      }
+      if (name === 'same-text') await step({ action: 'typeText', text: messages[0] });
     } else for (const text of messages) { await step({ action: 'typeText', text }); await step({ action: 'click', ...send }); }
-    await refuse(...again);
+    // Return after newer text at another point is decided without the picture, so only the sent messages close it here.
+    await refuse(...(name.startsWith('lost-t') || name === 'same-text' ? again.slice(0, 2) : again));
   } catch (e) { error = e.message.slice(0, 200); }
   await sleep(300);
-  const ok = !error && JSON.stringify(sent()) === JSON.stringify(expected.map((text) => `Sam:${text}`)) && refused.length === again.length && refused.every((r) => r.ok);
+  const ok = !error && JSON.stringify(sent()) === JSON.stringify(expected.map((text) => `Sam:${text}`)) && refused.length > 0 && refused.every((r) => r.ok);
   return { ok, sent: sent(), refused, typedAt: acts.filter((a) => a.action === 'typeText').map((a) => a.target), send, error };
 }
 
@@ -115,7 +124,7 @@ await exec('open', ['-n', '-g', helper, '--args', 'serve', '--socket', socket]);
 try {
   for (let i = 0; i < 75; i++) { if (await command('diagnostics').then((d) => d.screenRecording && d.accessibility, () => false)) break; await sleep(200); }
   const app = await buildFixture('chatter');
-  scenes: for (let round = 1; round <= rounds; round++) for (const name of opt('cases', 'contact,field,lost-text,lost-receipt').split(',')) {
+  scenes: for (let round = 1; round <= rounds; round++) for (const name of opt('cases', 'contact,field,lost-text,lost-twice,same-text,lost-receipt').split(',')) {
     if (await macScreenLocked()) { console.log('SKIP the screen was locked'); failed ||= 3; break scenes; }
     chat = await launchFixture(app, statePath, { frame: { x: 200, y: 120, w: 900, h: 640 }, behind: true });
     await sleep(500);
