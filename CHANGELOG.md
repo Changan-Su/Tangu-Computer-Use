@@ -2,10 +2,17 @@
 
 ## Unreleased
 
-- 在只能看截图的 macOS 窗口里，可以用同一个「发送」按钮接连发几条不同的消息。条件是截图上能看出上一条已从输入框清掉、新的一条显示在同一位置；看不出来或内容和上一条相同，就不会再点「发送」，由你确认。
 - 堵上只看截图的 macOS 窗口里两种会把旧消息再发一次的情况：新的字打进同一个输入框却没显示出来；输入框还空着时先点过一次「发送」，打字后又重复点「发送」。
-- In a screenshot-only macOS window, several different messages can go out through the same Send button. The screenshots must show that the previous message left the text field and the new one appeared in its place. If they do not, or the text is the same as before, Send is not clicked again and you are asked to check.
 - Two cases in which a screenshot-only macOS window could send an earlier message again are closed: new text typed into the same field that never appeared, and repeated clicks on Send after Send was first clicked while the field was still empty.
+
+## 0.7.13
+
+- 看过一扇窗口之后，如果你在里面滚动、换标签、点击或打过字，下一步操作不会再按旧画面发出去，会先重新看一眼。macOS 和 Windows 都一样，只记窗口和时间，不记按键内容。
+- 在只能看截图的 macOS 窗口里，可以用同一个「发送」按钮接连发几条不同的消息。条件是截图上能看出上一条已从输入框清掉、新的一条显示在同一位置；看不出来或内容和上一条相同，就不会再点「发送」，由你确认。
+- 锁屏时后台打字会直接说明屏幕锁着，请你解锁，不再反复重试；解锁后同一扇窗口可以接着用。
+- If you scroll, switch tabs, click or type in a window after it was looked at, the next action is no longer sent from the old picture; the window is looked at again first. This works on macOS and Windows. Only the window and the time are kept, never what you typed.
+- In a screenshot-only macOS window, several different messages can go out through the same Send button. The screenshots must show that the previous message left the text field and the new one appeared in its place. If they do not, or the text is the same as before, Send is not clicked again and you are asked to check.
+- Typing in the background while the screen is locked now says so and asks you to unlock, instead of trying again and again. The same window can be used after unlocking.
 
 ## 0.7.12
 
