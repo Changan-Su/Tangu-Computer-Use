@@ -434,10 +434,17 @@ const fieldShade = 40;
 
 /**
  * Whether the text that turned `empty` into `typed` over `cells` is gone from `look`. The background can have changed by
- * one shade. A placeholder keeps its color, so its cells change by less than that shade. A caret is left out.
+ * one shade, which is read right beside the text. A placeholder keeps its color, so its cells change by less than that
+ * shade. A caret is left out.
  */
 function textGone(empty: Buffer, typed: Buffer, look: Buffer, cells: number[], cols: number): boolean {
-  const shade = cells.map(i => look[i] - empty[i]).sort((a, b) => a - b)[cells.length >> 1];
+  const text = new Set(cells), beside = new Set<number>();
+  for (const i of cells) for (let dx = -glyphGap; dx <= glyphGap; dx++) {
+    const col = i % cols + dx;
+    if (col >= 0 && col < cols && !text.has(i + dx)) beside.add(i + dx);
+  }
+  if (!beside.size) return false;
+  const shade = [...beside].map(i => look[i] - empty[i]).sort((a, b) => a - b)[beside.size >> 1];
   const looksAs = (known: Buffer) => columnCount(cells.filter(i => look[i] - known[i] < Math.min(0, shade) - cellDelta ||
     look[i] - known[i] > Math.max(0, shade) + cellDelta), cols) < textColumns;
   return Math.abs(shade) <= fieldShade && looksAs(empty) && !looksAs(typed);
