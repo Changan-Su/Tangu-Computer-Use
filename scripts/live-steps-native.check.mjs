@@ -211,6 +211,8 @@ try {
     const before = await idle();
     if (before < 3) { console.log('SKIP somebody is using this Mac'); failed ||= 3; break scenes; }
     setup = undefined; acts = [];
+    // The second helper takes the highlight that the first one draws on the window for a cover, and refuses its own real click.
+    settings.cursor_overlay = name !== 'typed';
     const runId = `${name}-${round}-${process.pid}`;
     const r = await plan(runId).then((p) => CASES[name]({ p, runId })).catch((e) => ({ ok: false, text: e.stack }));
     r.locked = await macScreenLocked();
