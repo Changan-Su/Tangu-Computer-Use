@@ -72,14 +72,15 @@ m.liveRuntime.userOnWindow = async (_target, since) => {
   return { active: world.busy, used: (world.usedAt ?? -1) >= from, since: from };
 };
 m.liveRuntime.observe = async () => { world.onObserve?.(); return result(); };
-m.liveRuntime.act = async (_state, action, _ctx, signal) => {
+m.liveRuntime.act = async (_state, action, ctx, signal) => {
+  world.paces.push(ctx?.livePace);
   await world.beforeSend?.(action, signal);
   world.sent.push(action);
   await world.onSend?.(action, world.sent.length);
   return result({ outcome: 'worked', ...world.execution });
 };
 /** Every scene has its own window, so text typed in one does not count as a draft in the next. */
-const reset = (over = {}) => { windowId++; world = { page: chat(), sent: [], busy: false, ...over }; };
+const reset = (over = {}) => { windowId++; world = { page: chat(), sent: [], paces: [], busy: false, ...over }; };
 const see = () => { m.setLiveSteps(true); const r = result(); assert.match(m.rememberShown(r), /several actions/); return m.shownFor(r.details.capture.stateId); };
 const run = (actions, { stop, turn } = {}) => m.runLiveSteps(see(), m.parseLiveSteps(actions), {}, stop, turn);
 const click = { action: 'click', x: 100, y: 220 }, type = { action: 'typeText', text: 'hi' }, enter = { action: 'keypress', keys: ['return'] };
@@ -550,6 +551,19 @@ await test('live control: text that swallowed the next command is not typed', as
 await test('live control: without the model nothing is sent, and later the sent steps are named', async () => {
   reset(); await assert.rejects(control([new Error('token_quota_exceeded')]), /No input sent.*token_quota_exceeded/);
   reset(); const { note } = await control([['click 100 220\n'], new Error('offline')]); assert.equal(names(), 'click'); assert.match(note, /offline.*1\. click/);
+});
+await test('live control: text and keys go where the last click was, also in a later turn, until someone else uses the window', async () => {
+  reset(); await control([['click 100 220\n'], ['type hi\n'], ['key tab\n'], ['done\n']]);
+  assert.deepEqual(world.sent.map((a) => [a.action, a.x, a.y]), [['click', 100, 220], ['typeText', 100, 220], ['keypress', 100, 220]]);
+  reset({ onSend: (_a, k) => { if (k === 1) useWindow(); } }); await control([['click 100 220\n', 'click 300 220\n'], ['type hi\n'], ['done\n']]);
+  assert.deepEqual(world.sent.map((a) => [a.action, a.x]), [['click', 100], ['typeText', undefined]]);
+});
+await test('live control: a click that changed nothing is answered with a hint, and only this loop asks for the quick pace', async () => {
+  reset({ execution: { frameChange: 'similar' } }); const { asked } = await control([['click 100 220\n'], ['double 100 220\n'], ['done\n']]);
+  assert.match(asked[1].text, /Almost nothing changed after "click 100 220".*use double/); assert.equal(world.sent[1].clickCount, 2);
+  assert.ok(world.paces.length && world.paces.every((p) => p === true));
+  reset(); m.setLiveSteps(true); const r = result(); m.rememberShown(r);
+  await m.runLiveSteps(m.shownFor(r.details.capture.stateId), [{ action: 'click', x: 100, y: 220 }], {}); assert.deepEqual(world.paces, [undefined]);
 });
 await test('live control: stop hands the task back with the reason', async () => {
   reset(); const { note } = await control([['stop two people have this name\n']]); assert.equal(names(), ''); assert.match(note, /two people have this name/);
