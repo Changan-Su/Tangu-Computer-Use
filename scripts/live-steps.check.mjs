@@ -1599,6 +1599,18 @@ await test('live session: a window that gives no picture at first is looked at a
     await running;
   }, { app: 'Notes', ensure: () => { if (++looks === 1) throw new Error('still opening'); return '- @r2 Notes'; } });
 });
+await test('leftover citation marks are not typed, brackets that belong to the text are', async () => {
+  for (const [raw, clean] of [['周五见】【。', '周五见。'], ['到了】', '到了'], ['见附件【3†source】。', '见附件。'], ['【通知】【重要】明天放假', '【通知】【重要】明天放假'], ['【通知', '【通知']])
+    assert.equal(m.withoutCitationMarks(raw), clean);
+  for (const [first, typed] of [['给 Team 发 周五见。', '周五见。'], ['给 Team 发 周五见】【。', '周五见】【。']]) {
+    await session(['type 周五见】【。\nsay 好了'], async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      assert.equal(world.sent[0].text, typed);
+      send('end');
+      await running;
+    }, { first, scene: bubbles });
+  }
+});
 await test('live session: a busy model is waited for and the call goes on', async () => {
   const busyMs = m.sessionTiming.busyMs;
   try {

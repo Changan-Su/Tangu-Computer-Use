@@ -103,6 +103,14 @@ export function named(task: string, name: string): boolean {
   return new RegExp((wordy.test(chars[0]) ? `(?<![${WORDY}])` : '') + body + (wordy.test(chars.at(-1)!) ? `(?![${WORDY}])` : ''), 'u')
     .test(task.normalize('NFKC').toLowerCase().replace(/[\u200b-\u200f\u2060\ufeff]/g, ''));
 }
+/** GPT models sometimes leave parts of a citation mark (】【, 【3†source】) in plain text. Paired brackets belong to the text. */
+export function withoutCitationMarks(text: string): string {
+  const chars = [...text.replace(/【[^【】]*†[^【】]*】/gu, '')], open: number[] = [], drop = new Set<number>();
+  chars.forEach((c, i) => { if (c === '【') open.push(i); else if (c === '】' && open.pop() === undefined) drop.add(i); });
+  // An opening bracket alone may be closed in the next piece of text. After a stray closing one it is a leftover.
+  if (drop.size) for (const i of open) drop.add(i);
+  return chars.filter((_, i) => !drop.has(i)).join('');
+}
 const NO_POINT = 'requires either ref or both x and y';
 /** Is this the input that may already have gone out? A second click on Send repeats a message as surely as a second Return. */
 const repeats = (s: LiveStep, sent?: LiveStep): boolean => !!sent && !isCheck(s) && !isCheck(sent) && s.action === sent.action && (s.action === 'click'
@@ -142,6 +150,12 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   const notes: string[] = [], windowKey = `${start.pid}:${start.windowId}`, kept = left.get(windowKey);
   left.delete(windowKey);
   let caretKept = false;
+  const cleaned = (c: Command | undefined): Command | undefined => {
+    const raw = c?.action === 'typeText' ? (c as { text?: string }).text : undefined;
+    if (!raw || goal.includes(raw)) return c;
+    const text = withoutCitationMarks(raw);
+    return text === raw ? c : text ? { ...c, text } as Command : undefined;
+  };
   const places = new Map<string, CheckStep>();
   /** `check <name>` without a place means the place where this name was checked before. */
   const recheck = (line: string) => { const name = voice && /^\s*check\s+(?!\d)(.+)$/i.exec(line)?.[1]; return name ? places.get(plain(name)) : undefined; };
@@ -202,7 +216,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     let noted = false, ended = false, late = false, taken = 0, held = '', terminal: Exit | undefined, failure: unknown;
     const clock = setTimeout(() => { late = true; cut.abort(); }, Math.max(1_000, Math.min(controlLimits.replyMs, controlLimits.ms - (now() - began))));
     cut.signal.addEventListener('abort', () => { clearTimeout(clock); wake(); }, { once: true });
-    const parser = new LineActionParser(line => parseCommand(line, { width, height }) ?? recheck(line), !!voice, CUT_OFF,
+    const parser = new LineActionParser(line => cleaned(parseCommand(line, { width, height }) ?? recheck(line)), !!voice, CUT_OFF,
       line => trace({ turn: turns, unread: line.slice(0, 120) }));
     let reply = '';
     const prompt = voice ? voice.prompt(seen, { width, height }, note) : {
