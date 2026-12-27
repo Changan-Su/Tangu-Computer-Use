@@ -16,7 +16,7 @@ import { cellsChanged, isCheck, liveRuntime, NO_FOCUS, rememberShown, runLiveSte
 export const CONTROL_SETTING = 'live_control';
 export const controlLimits = { turns: 24, ms: 95_000, replyMs: 40_000, steps: 10, same: 3, visits: 3, notes: 20, noteChars: 240, waitMs: 600 };
 type Ask = NonNullable<ToolContext['askModel']>;
-type Exit = { action: 'done' | 'stop' | 'say' | 'app' | 'handoff' | 'bye' | 'uncertain'; text: string };
+type Exit = { action: 'done' | 'stop' | 'say' | 'app' | 'handoff' | 'bye' | 'uncertain' | 'busy'; text: string };
 export type Command = LiveStep | { action: 'wait' } | { action: 'note'; text: string } | Exit;
 export interface VoiceTurn {
   prompt(seen: Seen, size: { width: number; height: number }, hint: string): Pick<Parameters<Ask>[0], 'instructions' | 'text' | 'images'>;
@@ -103,6 +103,11 @@ export function named(task: string, name: string): boolean {
   return new RegExp((wordy.test(chars[0]) ? `(?<![${WORDY}])` : '') + body + (wordy.test(chars.at(-1)!) ? `(?![${WORDY}])` : ''), 'u')
     .test(task.normalize('NFKC').toLowerCase().replace(/[\u200b-\u200f\u2060\ufeff]/g, ''));
 }
+const NO_POINT = 'requires either ref or both x and y';
+/** Is this the input that may already have gone out? A second click on Send repeats a message as surely as a second Return. */
+const repeats = (s: LiveStep, sent?: LiveStep): boolean => !!sent && !isCheck(s) && !isCheck(sent) && s.action === sent.action && (s.action === 'click'
+  ? Math.hypot(s.x! - sent.x!, s.y! - sent.y!) < 16
+  : s.action !== 'scroll' && (s.text ?? s.keys?.join(' ')) === (sent.text ?? sent.keys?.join(' ')));
 const submits = (s: LiveStep): boolean => !isCheck(s) && s.action === 'keypress' && /RETURN$/.test(s.keys?.[0] ?? '');
 /** Longer replies that end without a line break may have been cut off in the middle of a command. */
 const CUT_OFF = 1_200;
@@ -136,15 +141,16 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   let point: { x: number; y: number } | undefined;
   const notes: string[] = [], windowKey = `${start.pid}:${start.windowId}`, kept = left.get(windowKey);
   left.delete(windowKey);
+  let caretKept = false;
   let decoded: { image: Seen['image']; frame: Frame } | undefined;
   const frameOf = (image: Seen['image']): Frame => (decoded?.image.data === image.data ? decoded : decoded = { image, frame: toFrame(image) }).frame;
   /** Pictures since the last typed text. Coming back to one of them means that the loop goes back and forth. */
   let visited: Array<{ frame: Frame; times: number }> = [];
-  let seen = start, note = '', last: AgentToolResult | undefined, same = 0, previous = '', waits = 0, refused = 0, wake = () => {};
+  let doubted: LiveStep | undefined, seen = start, note = '', last: AgentToolResult | undefined, same = 0, previous = '', waits = 0, refused = 0, wake = () => {};
   if (kept && now() - kept.at < LEFT_MS && kept.width === frameOf(start.image).width && kept.height === frameOf(start.image).height) {
     // Anyone who used the window in between may have moved the caret.
     const used = await liveRuntime.userOnWindow({ pid: start.pid, windowId: start.windowId }, kept.lookId).then((a) => a.active || a.used, () => true);
-    if (!used) point = { x: kept.x, y: kept.y };
+    if (!used) { point = { x: kept.x, y: kept.y }; caretKept = true; }
     if (!used) note = 'The text field used last still has the caret. To write there, type without clicking it again.';
   }
   for (const s of ending) s.addEventListener('abort', () => wake(), { once: true, signal: over });
@@ -156,9 +162,13 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     return (!!voice || initial.size > 0) && (await windows())?.some((id) => !initial.has(id));
   };
   /** The user wrote a new message: keep the place of the caret for the run that carries it out. */
-  const steered = (what: string): Promise<ControlRun> | { action: 'interrupted' } => {
+  const keepCaret = () => {
     const { width, height } = frameOf(seen.image);
-    if (point && log.some((l) => l.startsWith('typeText'))) { left.set(windowKey, { ...point, width, height, at: now(), lookId: seen.lookId }); if (left.size > 50) left.delete(left.keys().next().value!); }
+    if (point && (caretKept || log.some((l) => l.startsWith('typeText')))) { left.set(windowKey, { ...point, width, height, at: now(), lookId: seen.lookId }); if (left.size > 50) left.delete(left.keys().next().value!); }
+    else left.delete(windowKey);
+  };
+  const steered = (what: string): Promise<ControlRun> | { action: 'interrupted' } => {
+    keepCaret();
     return voice ? { action: 'interrupted' } : back(what);
   };
   const report = (what: string): string => `Live control ${what} Steps sent: ${log.length ? log.map((l, i) => `${i + 1}. ${l}`).join('; ') : 'none'}.${notes.length ? ` Read on the way: ${notes.join(' | ')}.` : ''}`;
@@ -190,7 +200,8 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const clock = setTimeout(() => { late = true; cut.abort(); }, Math.max(1_000, Math.min(controlLimits.replyMs, controlLimits.ms - (now() - began))));
     cut.signal.addEventListener('abort', () => { clearTimeout(clock); wake(); }, { once: true });
     const parser = new LineActionParser(line => parseCommand(line, { width, height }), !!voice, CUT_OFF,
-      line => { if (!voice) trace({ turn: turns, unread: line.slice(0, 120) }); });
+      line => trace({ turn: turns, unread: line.slice(0, 120) }));
+    let reply = '';
     const prompt = voice ? voice.prompt(seen, { width, height }, note) : {
       instructions: CONTROL_INSTRUCTIONS,
       text: `Task: ${goal}${log.length ? `\n\nSent so far:\n${log.map((l, i) => `${i + 1}. ${l}`).join('\n')}` : ''}${notes.length ? `\n\nYour notes from earlier screens:\n${notes.join('\n')}` : ''}${note ? `\n\nHint: ${note}` : ''}\n\nScreenshot: ${width}x${height} pixels.`,
@@ -198,7 +209,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     };
     void ask({
       ...prompt, thinking: 'low', maxTokens: 4_096, signal: AbortSignal.any([cut.signal, over, ...ending]),
-      onText: (delta) => { if (!cut.signal.aborted) { queue.push(...parser.feed(delta)); wake(); } },
+      onText: (delta) => { reply += delta; if (!cut.signal.aborted) { queue.push(...parser.feed(delta)); wake(); } },
     }).then(() => { queue.push(...parser.flush()); }, (error) => { failure = error; }).finally(() => { clearTimeout(clock); ended = true; wake(); });
     // A window that opened late is not in the result of the click. Asking here takes no extra time.
     const added = turns ? windowAdded() : known.then(ids => ids && false);
@@ -225,8 +236,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (opened) { cut.abort(); return back('stopped because the app opened another window. Call find_roots for this app and look at that window first.'); }
     if (!first) {
       cut.abort();
+      trace({ turn: turns, firstMs: thought, empty: true, ended, late, reply: reply.slice(0, 400), failure: failure ? String(failure).slice(0, 120) : undefined });
+      if (voice && (late || failure)) return { action: 'busy', text: failure ? String((failure as Error).message ?? failure) : 'no answer in time' };
       if (late) return back('stopped because the model did not answer in time. Check the attached screenshot, then continue from it.');
-      if (!voice) trace({ turn: turns, firstMs: thought, empty: true, ended, rest: parser.rest.slice(0, 120), failure: failure ? String(failure).slice(0, 120) : undefined });
       if (failure && !log.length) throw new Error(`No input sent. Live control could not reach the model: ${(failure as Error).message}. Use actions instead.`);
       if (failure) return back(`stopped because the model could not be reached (${(failure as Error).message}). Continue from the attached screenshot with actions.`);
       if (++refused > 2) return back('stopped because the replies were not usable commands. Continue from the attached screenshot with actions.');
@@ -254,6 +266,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     /** A recipient that the task does not name is asked about once before Return: it may be another person with a similar name. */
     const admit = (s: LiveStep): LiveStep | undefined => {
       if (isCheck(s)) { shownName = s.shown; return s; }
+      if (repeats(s, doubted)) { terminal = { action: 'uncertain', text: '' }; return undefined; }
       const review = voice?.confirm(s, shownName);
       if (review?.note) { held = review.note; return undefined; }
       if (review?.ask) { terminal = { action: 'say', text: review.ask }; return undefined; }
@@ -294,20 +307,29 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       cut.abort();
       const message = error instanceof Error ? error.message : String(error);
       // Refused before any input for a reason the loop can correct itself.
-      if (!stop?.aborted && ++refused <= 2 && (message.startsWith('No input sent, because') || message.includes(NO_FOCUS))) {
-        note = message.replace(/ Nothing was sent, so this screenshot.*$/, '');
+      if (!stop?.aborted && ++refused <= 2 && (message.startsWith('No input sent, because') || message.includes(NO_FOCUS) || message.includes(NO_POINT))) {
+        note = message.includes(NO_POINT) ? 'Nothing was sent: no text field has the caret. Click the text field first, then write the keys or text.' : message.replace(/ Nothing was sent, so this screenshot.*$/, '');
         if (await look()) continue;
       }
       if (error instanceof Error && log.length && !voice) error.message += ` [${report('was interrupted.')} Do not repeat them.]`;
       throw error;
     }
     cut.abort();
-    if (!voice) trace({ turn: turns, firstMs: thought, stepsMs: now() - asked - thought, steps: steps.map((s) => s.action), reason: run.reason });
+    trace({ turn: turns, reply: voice ? reply.slice(0, 400) : undefined, firstMs: thought, stepsMs: now() - asked - thought, steps: steps.map((s) => s.action), reason: run.reason });
     const key = steps.map(words).join('\n');
     same = key === previous ? same + 1 : 1; previous = key;
     const followed = follow(run.result);
     if (run.touched) point = undefined;
-    if (voice && run.uncertain) return { action: 'uncertain', text: '' };
+    if (voice) keepCaret();
+    if (voice && run.uncertain) {
+      // Never sent twice. The next picture shows whether it went out.
+      const maybe = steps.filter((s) => !isCheck(s))[log.length - sentFrom];
+      if (maybe) { doubted = maybe; voice.record('Note', `May have been sent, never repeat: ${maybe.action === 'typeText' ? 'typed text' : words(maybe)}`); }
+      if (turn?.aborted) continue;
+      note = 'The last input may have been sent. If the newest picture shows its effect, go on from there. If not, ask with say. Never write it again.';
+      if (run.touched || !await look()) return back('stopped because the last input is unconfirmed.');
+      continue;
+    }
     if (run.uncertain || run.taken) return run.uncertain && turn?.aborted && !run.touched ? steered(`stopped. ${run.note}`) : back(`stopped. ${run.note}`);
     const cycle = voice && followed && sentFrom < log.length && voice.afterAction(seen, log.slice(sentFrom).join('|'));
     if (turn?.aborted) continue;

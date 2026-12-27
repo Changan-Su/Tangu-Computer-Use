@@ -1048,11 +1048,14 @@ await test('live session: noise that never becomes words pauses the task and the
 await test('live session: unknown input receipt wins over a correction and missing execution evidence stops the loop', async () => {
   for (const execution of [{ performed: { inputDispatch: 'unknown' } }, { steps: [{ performed: { inputDispatch: 'unknown' } }] }, { outcome: undefined }]) {
     let correct;
-    await session(['click 100 220\nclick 140 220', 'click 100 220\nbye'], async ({ running, asked, send }) => {
+    await session(['click 100 220\nclick 140 220', 'say Which one?'], async ({ running, asked, send, spoken }) => {
       correct = send;
-      assert.match(await running, /may have been sent.*not repeat/);
+      await until(() => spoken.length);
       assert.equal(names(), 'click');
-      assert.equal(asked.length, 1);
+      assert.equal(asked.length, 2);
+      assert.match(asked[1].text, /May have been sent, never repeat: click 100 220[\s\S]*try again/);
+      send('end');
+      await running;
     }, { scene: { execution, onSend: () => correct('try again') } });
   }
 });
@@ -1235,10 +1238,13 @@ await test('live session: no window list, ambiguous roots and a replaced target 
     assert.match(await running, /verify/);
     assert.equal(asked.length, 0);
   }, { app: 'Notes', ensure: () => { throw new Error('unavailable'); } });
-  await session(['click 100 220'], async ({ running }) => {
+  await session(['click 100 220', 'click 100 220'], async ({ running, spoken, send }) => {
     m.liveRuntime.windows = async () => { throw new Error('unknown'); };
-    assert.match(await running, /stopped/);
+    await until(() => spoken.length);
+    assert.match(spoken[0], /got stuck/);
     assert.equal(names(), '');
+    send('end');
+    await running;
   });
   await session([], async ({ running, asked }) => {
     assert.match(await running, /verify/);
@@ -1378,9 +1384,7 @@ await test('live session: first post-action frame is fresh, motion is chronologi
       return r;
     };
     await until(() => spoken.length);
-    assert.equal(reviews.length, 1);
-    assert.equal(reviews[0].signal.aborted, true);
-    assert.equal(asked[0].instructions, reviews[0].instructions);
+    assert.equal(reviews.length, 0, 'one request for each picture');
     assert.match(asked[1].text, /Motion:.*\nSent:/);
     assert.equal(asked[1].images.at(-1), imageOf(world.page));
     assert.equal(asked[1].images.at(-2), imageOf(other));
@@ -1393,10 +1397,12 @@ await test('live session: only a timely, well-formed review can pause the next i
   assert.equal(m.parseReflectionJson('{"task_completed":false,"should_continue":"false"}'), undefined);
   const complete = '{"task_completed":true,"need_continue":false,"next_step":"verified"}';
   assert.equal(m.parseReflectionJson('~~~json\n' + complete + '\n~~~').task_completed, true);
-  await session(['click 100 220', async () => { await delay(10); return 'click 200 220\nsay wrong'; }],
-    async ({ running, send, spoken }) => {
+  // Only a loop that comes back to an earlier step is reviewed.
+  await session(['click 100 220', 'click 300 220', 'click 100 220', async () => { await delay(10); return 'click 200 220\nsay wrong'; }],
+    async ({ running, send, spoken, reviews }) => {
       await until(() => spoken.length);
-      assert.equal(names(), 'click');
+      assert.equal(reviews.length, 1);
+      assert.equal(names(), 'click click click');
       assert.notEqual(spoken[0], 'wrong');
       send('end');
       await running;
@@ -1533,11 +1539,65 @@ await test('live session: observe user takeover before using a checked input', (
   }));
 await test('live session: unresolved and partial deliveries never repeat', async () => {
   for (const execution of [{ outcome: 'unknown' }, { error: { code: 'partial_text_input' } }]) {
-    await session(['type hello\ntype again'], async ({ running }) => {
-      assert.match(await running, /may have been sent/);
+    await session(['type hello\ntype again', 'type hello'], async ({ running, spoken, asked, send }) => {
+      await until(() => spoken.length);
+      assert.match(spoken[0], /may have been sent.*not repeat/);
+      assert.match(asked[1].text, /May have been sent, never repeat: typed text/);
       assert.equal(names(), 'typeText');
+      send('end');
+      await running;
     }, { scene: { execution } });
   }
+});
+await test('live session: a busy model is waited for and the call goes on', async () => {
+  const busyMs = m.sessionTiming.busyMs;
+  try {
+    m.sessionTiming.busyMs = [5, 5];
+    const busy = () => { throw new Error('429 Rate limit exceeded'); };
+    await session([busy, busy, 'click 100 220\nsay Ready'], async ({ running, spoken, send }) => {
+      await until(() => spoken.length === 2);
+      assert.match(spoken[0], /busy/);
+      assert.equal(spoken[1], 'Ready');
+      assert.equal(names(), 'click');
+      send('end');
+      await running;
+    });
+    await session([busy, busy, busy, 'say Here'], async ({ running, spoken, send }) => {
+      await until(() => spoken.length === 2);
+      assert.match(spoken[1], /got stuck/);
+      send('go on');
+      await until(() => spoken.length === 3);
+      assert.equal(spoken[2], 'Here');
+      send('end');
+      await running;
+    });
+  } finally { m.sessionTiming.busyMs = busyMs; }
+});
+await test('live session: a question keeps the task, so the answer may leave out the name', () =>
+  session(['click 500 640\ntype 到了\nsay 现在发吗？', 'check 530 40 Team\nkey return\nsay 好了'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    send('不发这条，改成发一条我晚点到');
+    await until(() => spoken.length === 2);
+    assert.match(asked[1].text, /Correction: "不发这条/);
+    assert.match(asked[1].text, /still has the caret/);
+    assert.equal(names(), 'click typeText keypress');
+    assert.ok(world.sent.at(-1).x !== undefined || world.sent.at(-1).ref, 'Return goes to the field used before');
+    send('end');
+    await running;
+  }, { first: '给 Team 发到了' }));
+await test('live session: keys without a field send the model back to click it first', async () => {
+  await session(['type hi', 'say Ready'], async ({ running, spoken, asked, send }) => {
+    const act = m.liveRuntime.act; let once = false;
+    m.liveRuntime.act = async (...args) => {
+      if (!once) { once = true; throw new Error('typeText requires either ref or both x and y. Foreground input is unavailable for this operation, so focus cannot be used.'); }
+      return act(...args);
+    };
+    await until(() => spoken.length);
+    assert.match(asked[1].text, /Click the text field first/);
+    assert.deepEqual(spoken, ['Ready']);
+    send('end');
+    await running;
+  });
 });
 await test('live session: a failed stream open is unknown and never reaches the model', async () => {
   const fail = () => assert.fail('unexpected activity');

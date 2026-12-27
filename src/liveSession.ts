@@ -92,7 +92,7 @@ export class SessionSafety {
   private protectedField?: string;
   /** What was typed since the last click or Return, by window. */
   private typed = new Map<string, string>();
-  private noted = new Set<string>();
+  private noted = new Map<string, number>();
 
   get approvedQuestion() { return this.approved ? '\n' + this.approved.question : ''; }
 
@@ -151,15 +151,16 @@ export class SessionSafety {
       return;
     }
     const latest = goal.split('\nCorrection: ').at(-1)!;
-    const once = (key: string, note: string) => {
-      if (this.noted.has(key)) return;
-      this.noted.add(key);
+    const once = (key: string, note: string, times = 1) => {
+      const seenBefore = this.noted.get(key) ?? 0;
+      if (seenBefore >= times) return;
+      this.noted.set(key, seenBefore + 1);
       return { note };
     };
     const button = risk === 'send' && risks.send.test(checked);
     const draft = risk === 'send' && !!typed && normalize(checked) === normalize(typed);
     if (button || draft) {
-      const back = once('recipient', `Nothing was sent: the check read "${checked}", which is ${draft ? 'the text just typed' : 'a button'}. Check the name of the person or chat in the window header, then send. In a search field click the result instead.`);
+      const back = once('recipient', `Nothing was sent: the check read "${checked}", which is ${draft ? 'the text just typed' : 'a button'}. Write \`check <x> <y> <name>\` with the name of the person or chat at the top of the conversation, then the step that sends. In a search field click the result instead.`, 2);
       if (back) return back;
     } else if (risk === 'send' ? asksToSend(goal, checked) : requestsAction(latest, risk) && (!checked || namesTarget(latest, checked))) return;
     if (risk === 'send' && !named(goal, checked) && asksToSend(goal)) {

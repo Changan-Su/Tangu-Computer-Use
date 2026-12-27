@@ -13,6 +13,11 @@ import { normalize, PartialSpeech, sessionTiming, stopWords } from './skydiveSes
 type Ask = NonNullable<ToolContext['askModel']>;
 const sameWindow = (a: Seen, b: Seen) => a.pid === b.pid && a.windowId === b.windowId;
 
+const pause = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => {
+  const timer = setTimeout(resolve, ms);
+  signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+});
+
 export function detectCycle(signatures: string[]) {
   for (const k of [1, 2, 3]) {
     if (signatures.length >= 2 * k && signatures.slice(-k).every((s, i) => s === signatures[signatures.length - 2 * k + i])) return k;
@@ -125,6 +130,9 @@ export class SkyDiveRuntime {
   private partial?: { text: string; app?: string };
   private speaking = false;
   private resume = false;
+  /** The task waits for an answer. Noise must not start it again. */
+  private asking = false;
+  private app?: string;
   private gap?: ReturnType<typeof setTimeout>;
   private target?: Seen;
   private root?: string;
@@ -176,7 +184,7 @@ export class SkyDiveRuntime {
     this.speaking = false;
     this.preview?.cancel();
     this.preview = this.partial = undefined;
-    this.resume = !!this.goal;
+    this.resume = !!this.goal && !this.asking;
     this.wake();
   }
 
@@ -240,6 +248,7 @@ export class SkyDiveRuntime {
         }
         this.resume = false;
         const words = this.pending.splice(0);
+        if (words.length) this.asking = false;
         for (const text of words) {
           this.memory.append(this.goal ? 'Correction' : 'User', text);
           this.goal = this.goal ? this.goal + '\nCorrection: ' + text : text;
@@ -273,10 +282,17 @@ export class SkyDiveRuntime {
     }
   }
 
+  private async askCaller(text: string) {
+    await this.say(text);
+    this.memory.append('Said', text);
+    this.asking = true;
+  }
+
   private async runGoal(turn: AbortSignal, app?: string, prepared?: Preview): Promise<string | undefined> {
     const signal = AbortSignal.any([this.stop, turn]);
     const t = sessionText(this.lastWords);
     const signatures: string[] = [];
+    let trouble = 0, busy = 0;
     for (let switches = 0; switches < controlLimits.turns; switches++) {
       signal.throwIfAborted();
       const candidate = prepared?.plannedWindow;
@@ -293,7 +309,8 @@ export class SkyDiveRuntime {
       }
       signal.throwIfAborted();
       if (!seen || (!app && expected && !sameWindow(seen, expected))) return t.picture;
-      const selected = app ?? (candidate && prepared?.app);
+      if (app) { this.app = app; app = undefined; this.memory.append('App', this.app); }
+      const selected = candidate && prepared?.app;
       if (selected) this.memory.append('App', selected);
       this.target = seen;
       await this.safety.checkApproval(seen);
@@ -311,7 +328,8 @@ export class SkyDiveRuntime {
         let streamed = false;
         finishFrames = recordFramesDuringThink(this.target!, this.memory, request.signal!);
         const response = model({ ...request, onText: delta => { streamed = true; request.onText?.(delta); } });
-        if (postAction) {
+        // A review costs a second request for the same picture, so it runs only when the loop repeats itself.
+        if (postAction && signatures.indexOf(signatures.at(-1)!) < signatures.length - 1) {
           postAction = false;
           reflector = new PostActionReflector();
           void reflector.evaluate(this.ask, this.memory, this.goal, signatures.length, request.signal!);
@@ -343,9 +361,30 @@ export class SkyDiveRuntime {
           return detectCycle(signatures) !== 0;
         },
       };
-      const run = await runLiveControl(seen, this.goal + this.safety.approvedQuestion, this.ctx, plan, this.stop, turn, voice);
-      if ('result' in run) return t.blocked;
-      if (run.action === 'uncertain') return t.uncertain;
+      let run: Awaited<ReturnType<typeof runLiveControl>> | undefined;
+      let problem = '';
+      try { run = await runLiveControl(seen, this.goal + this.safety.approvedQuestion, this.ctx, plan, this.stop, turn, voice); }
+      catch (error) {
+        signal.throwIfAborted();
+        problem = (error as Error)?.message ?? String(error);
+      }
+      if (run && 'result' in run) problem = run.note;
+      else if (run?.action === 'busy') {
+        if (busy >= sessionTiming.busyMs.length) return void await this.askCaller(t.stuck);
+        if (!busy) await this.say(t.busy);
+        await pause(sessionTiming.busyMs[busy++], signal);
+        switches--;
+        continue;
+      }
+      if (problem) {
+        // One more look, also at a window that was replaced. Then the caller decides.
+        this.memory.append('Note', 'The last attempt stopped: ' + problem.slice(0, 300));
+        if (++trouble > 1) return void await this.askCaller(t.stuck);
+        app = this.app;
+        continue;
+      }
+      if (!run || 'result' in run) return t.blocked;
+      if (run.action === 'uncertain') return void await this.askCaller(t.uncertain);
       if (run.action === 'interrupted' || signal.aborted) return;
       if (run.action === 'bye') return t.ended;
       if (run.action === 'handoff') return t.handoff.replace('{reason}', () => run.text);
@@ -357,7 +396,9 @@ export class SkyDiveRuntime {
       await this.say(spoken);
       this.safety.spoken(spoken, this.target);
       this.memory.append('Said', spoken);
-      this.goal = '';
+      // An answer to a question belongs to the same task.
+      if (/[?？]$/.test(spoken.trim())) this.asking = true;
+      else this.goal = '';
       return;
     }
     return t.blocked;

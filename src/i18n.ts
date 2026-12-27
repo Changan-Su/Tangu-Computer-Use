@@ -16,6 +16,8 @@ const en = {
   picture: 'I could not verify the current window. No further input was sent.',
   blocked: 'Live control stopped. Check the current window before continuing. Never repeat previous inputs.',
   uncertain: 'The last action may have been sent. Do not repeat it.',
+  busy: 'The model is busy. I will go on in a moment.',
+  stuck: 'I got stuck on this step and stopped. Tell me how to go on.',
   handoff: 'Handoff: {reason}',
 };
 
@@ -36,6 +38,8 @@ const zh: typeof en = {
   picture: '无法核对当前窗口，已停止后续操作。',
   blocked: '实时操控已停止。请先核对当前窗口，不要重复之前的操作。',
   uncertain: '最后一步可能已经执行，请勿重复操作。',
+  busy: '模型那边有点忙，我等一下接着做。',
+  stuck: '这一步我没做成，先停下了。你说怎么继续。',
   handoff: '交给主模型处理：{reason}',
 };
 

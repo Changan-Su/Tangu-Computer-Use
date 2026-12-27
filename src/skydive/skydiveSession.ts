@@ -2,7 +2,7 @@
 import { matchInstantPartialPrep } from './parser.ts';
 
 /** `gapMs`: partial words that stop without a final one were noise or a cough. */
-export const sessionTiming = { stableMs: 300, gapMs: 5_000, idleMs: 600_000, thinkFrameMs: 180 };
+export const sessionTiming = { stableMs: 300, gapMs: 5_000, idleMs: 600_000, thinkFrameMs: 180, busyMs: [3_000, 6_000, 12_000, 20_000, 30_000] };
 
 const voiceFillers = new Set('嗯 啊 呃 哦 唉 喂 うん ん あ あー ああ えー ええ えっと えーと うーん あの はい 음 어 아 응 흠 그 네 예 uh um hm hmm ah oh okay ok yeah yep yes no can too p a i'.split(' '));
 const incompletePrefixes = new Set('你好 你好帮 你好帮我 你好帮我把 你好请 你好请帮我 帮我 帮我把 帮我看 帮我看看 请帮我 请帮我把 请问 我说的是 我说 我想 那个 就是'.split(' '));
@@ -33,7 +33,7 @@ export class PartialSpeech {
     const app = matchInstantPartialPrep(text);
     const compact = cleaned.replace(/[\s。,.!?…~、]+/gu, '');
     if (!app && (incompletePrefixes.has(compact) || cleaned.length < (this.attempts ? 3 : 5)
-      || this.attempts >= 5 || (this.attempts && cleaned.length - this.lastLength < 4))) return;
+      || this.attempts >= 2 || (this.attempts && cleaned.length - this.lastLength < 4))) return;
     this.timer = setTimeout(() => {
       this.attempts++;
       this.lastLength = cleaned.length;
