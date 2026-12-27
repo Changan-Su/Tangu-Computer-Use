@@ -882,6 +882,7 @@ async function session(replies, exercise, { first = 'Read this window', app, rev
   m.sessionTiming.stableMs = 15;
   m.sessionTiming.idleMs = 3000;
   m.sessionTiming.gapMs = 400;
+  m.sessionTiming.lookAgainMs = 5;
   const stop = new AbortController(), spoken = [], asked = [], reviews = [], switches = [], observations = [], queued = [];
   let opened = 0, closed = 0, seq = 0, receive;
   const input = {
@@ -1587,6 +1588,16 @@ await test('live session: unresolved and partial deliveries never repeat', async
       await running;
     }, { scene: { execution } });
   }
+});
+await test('live session: a window that gives no picture at first is looked at again', async () => {
+  let looks = 0;
+  await session(['say Ready'], async ({ running, spoken, send }) => {
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['Ready']);
+    assert.equal(looks, 2);
+    send('end');
+    await running;
+  }, { app: 'Notes', ensure: () => { if (++looks === 1) throw new Error('still opening'); return '- @r2 Notes'; } });
 });
 await test('live session: a busy model is waited for and the call goes on', async () => {
   const busyMs = m.sessionTiming.busyMs;

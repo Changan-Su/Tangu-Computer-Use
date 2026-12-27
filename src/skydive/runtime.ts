@@ -296,7 +296,7 @@ export class SkyDiveRuntime {
     const signal = AbortSignal.any([this.stop, turn]);
     const t = sessionText(this.lastWords);
     const signatures: string[] = [];
-    let trouble = 0, busy = 0;
+    let trouble = 0, busy = 0, unseen = 0;
     for (let switches = 0; switches < controlLimits.turns; switches++) {
       signal.throwIfAborted();
       const candidate = prepared?.plannedWindow;
@@ -305,14 +305,16 @@ export class SkyDiveRuntime {
       try {
         const root = app ? startRoot(await this.ensure(app, signal)) : expected?.root ?? this.root ?? '';
         signal.throwIfAborted();
-        if (root === undefined) return t.picture;
-        seen = await seeWindow(root, this.ctx, signal);
-      } catch {
-        signal.throwIfAborted();
-        return t.picture;
-      }
+        if (root !== undefined) seen = await seeWindow(root, this.ctx, signal);
+      } catch { /* Looked at again below. */ }
       signal.throwIfAborted();
-      if (!seen || (!app && expected && !sameWindow(seen, expected))) return t.picture;
+      if (!seen || (!app && expected && !sameWindow(seen, expected))) {
+        // A window that is still opening or was replaced gives no picture for a moment. No input depends on this look.
+        if (++unseen > 2) return t.picture;
+        app ??= this.app;
+        await pause(sessionTiming.lookAgainMs, signal);
+        continue;
+      }
       if (app) { this.app = app; app = undefined; this.memory.append('App', this.app); }
       const selected = candidate && prepared?.app;
       if (selected) this.memory.append('App', selected);
