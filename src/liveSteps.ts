@@ -231,6 +231,7 @@ const label = (s: LiveStep, i: number): string => `${i + 1} (${isCheck(s) ? 'che
 /** `reason`: why the rest was dropped. `uncertain`: a step may have been sent. `opened`: a step opened another window. `taken`: someone is still using the window. */
 export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean; opened: boolean; canFinish: boolean }
 export interface LiveFeed {
+  voice?: boolean;
   more: () => Promise<LiveStep | undefined>;
   /** Read notes and a terminal line only. A replacement page invalidates every pending input. */
   tail: () => Promise<void>;
@@ -367,6 +368,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       const picture = frame!;
       const drafted = [draft, drafts.has(windowKey)] as const;
       if (writes(step)) { draft = true; drafts.add(windowKey); cap(drafts, 200); }
+      const dispatchedAt = feed?.voice ? now() : 0;
       let result: AgentToolResult;
       try { result = await liveRuntime.act(stateId, input, ctx, signal); }
       catch (error) {
@@ -385,7 +387,9 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       const details = result.details as Details | undefined, execution = details?.execution;
       const receipt = dispatched(execution);
       if (receipt === 'none') { if (writes(step)) { draft = drafted[0]; if (!drafted[1]) drafts.delete(windowKey); } last = result; reason = execution?.error?.message ?? execution?.steps?.[0]?.error?.message ?? 'the helper did not send it'; break; }
-      if (feed && receipt === 'unknown') {
+      const missingReceipt = feed?.voice && !execution?.performed && !execution?.steps?.[0]?.performed &&
+        execution?.outcome !== 'worked';
+      if (feed && (receipt === 'unknown' || missingReceipt || (feed.voice && (execution?.error ?? execution?.steps?.[0]?.error)?.code === 'partial_text_input'))) {
         last = result; uncertain = true; reason = 'the helper could not tell whether the last action went out'; break;
       }
       sent.push(label(step, index));
@@ -394,7 +398,14 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       if (!draft || (step.action === 'click' && check)) drafts.delete(windowKey);
       if (pointing(step)) { check = undefined; if (step.action === 'click') caret = { x: x!, y: y! }; }
       else if (x !== undefined && y !== undefined && receipt !== 'unknown') caret = { x, y };
-      const captured = take(result, details?.capture?.timestamp ?? now());
+      // A stale post-action picture cannot confirm the input or anchor another step.
+      let timestamp = details?.capture?.timestamp;
+      if (feed?.voice && !(timestamp && timestamp >= dispatchedAt) && !signal.aborted) {
+        result = await liveRuntime.observe(seen.root, ctx, stop);
+        timestamp = (result.details as Details | undefined)?.capture?.timestamp;
+        if (!timestamp || timestamp < dispatchedAt) throw new Error('No fresh picture after input. Do not repeat the action.');
+      }
+      const captured = take(result, timestamp ?? now());
       if (!captured) last = result;
       let next = steps.slice(index + 1).find((s) => !isCheck(s));
       if (!next && feed && !signal.aborted && captured && execution && execution.outcome !== 'didnt' && !execution.error && !execution.steps?.[0]?.error && !execution.rootDelta?.length) {

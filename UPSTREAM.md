@@ -364,6 +364,36 @@ Because a window can now open after the click has returned, the loop asks for th
 the receipt of a key that is already out when the call is aborted, so the draft guard knows whether an interrupted Return was delivered. Checks: the `live control`
 scenes of `check:live-steps`; times with `scripts/click-latency.probe.mjs --live`.
 
+### Live session and MiniSkydive
+
+On macOS, `live_control` also enables `live_session({ first, app? })`. Start it during a voice call for work in an app.
+Typed requests use `ensure_app({ app, goal })`. The plugin needs the host's `askModel`, `liveInput.open()` and `say`.
+The session handles corrections, speaks short answers, and gives research, files and long writing back to the main model.
+It closes on request, on engine cancellation, or after ten minutes of silence. Waiting for speech costs no model call.
+
+The following TypeScript files in `src/skydive/` are adapted from
+[MiniSkydive](https://github.com/MiG-NJU/MiniSkydive/tree/ea8252910bd03098c0fe0563aabea74e0f2f65fd/src/skydive_agent)
+at `ea8252910bd03098c0fe0563aabea74e0f2f65fd`. See [LICENSE.miniskydive](LICENSE.miniskydive) for Apache-2.0.
+
+| Source under `src/skydive_agent/` | Port | Forsion changes |
+| --- | --- | --- |
+| `agent/runtime.py` | `runtime.ts` | Serialized goals, interruptible previews, one-to-three-step cycle detection and sampled motion frames. The shared loop in `src/liveControl.ts` streams commands and uses post-action window pictures. |
+| `api/skydive_session.py` | `skydiveSession.ts` | Host transcripts, filler and prefix filters, a 300 ms debounce and cancellation on corrections. |
+| `context/memory.py` | `memory.ts` | In-memory, append-only text with a pinned opening and block eviction. Requests carry up to three earlier pictures followed by the latest. Mode hints and partial speech are ephemeral. |
+| `actions/parser.py` | `parser.ts` | Incremental plain command lines, the existing Live control grammar and exact running-app matches. Unsupported lines invalidate the rest of the plan. |
+| `agent/prompts.py` | `prompts.ts` | Window pixels, background input, spoken replies, app selection, handoff and exit. |
+| `agent/reflector.py` | `reflector.ts` | A JSON review runs alongside the next fast request. Late or malformed reviews are ignored. |
+
+`src/liveSession.ts` adapts the host capabilities and checks sensitive commands against spoken requests and confirmations.
+The model must identify sensitive controls on the picture. The plugin also checks command labels, drafts and keyboard shortcuts.
+All input goes through `runLiveSteps` in the background. An unknown dispatch ends the session. A partial can select a unique
+running window through `ensure_app` without launching or activating it. Its buffered reply is eligible only after a matching
+final transcript, an identical window picture and a check for intervening user input.
+
+The host supplies a single text field and up to four images per call. It exposes neither interleaved message history nor
+cache prefill. The port does not store history on disk or include upstream input drivers, capture, audio, model clients,
+shell commands, server or ink. Run the offline scenes with `npm run check:live-steps`.
+
 ### PACKAGE_ROOT — no longer patched, but still guarded
 `platform/{macos,windows,linux}/helper.ts` locate `scripts/setup-helper.mjs` via
 `path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..")`. Correct in the source

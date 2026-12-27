@@ -9,7 +9,7 @@
  * passes only on a machine that is not busy.
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,7 +25,19 @@ let m;
 try {
   const entry = path.join(temp, 'entry.ts'), outfile = path.join(temp, 'entry.mjs');
   writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export * from ${JSON.stringify(path.join(root, 'src/liveControl.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))}; export { executeFind } from ${JSON.stringify(path.join(root, 'src/vendor/bridge.ts'))}; export { currentPlatformBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/index.ts'))}; export { parseLookResponse } from ${JSON.stringify(path.join(root, 'src/vendor/outline.ts'))}; export { withOverlayRun } from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`);
+  appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSession.ts'))}; export { default as plugin } from ${JSON.stringify(path.join(root, 'src/index.ts'))};`);
+  appendFileSync(entry, `export { runEnsureApp } from ${JSON.stringify(path.join(root, 'src/tools.ts'))};`);
+  for (const file of ['memory', 'reflector', 'runtime', 'parser']) {
+    appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/skydive', file + '.ts'))};`);
+  }
   await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', target: 'node20', outfile, logLevel: 'silent',
+    plugins: [{ name: 'no-installer', setup(b) {
+      b.onLoad({ filter: /\/onboarding\.ts$/ }, () => ({ contents: `
+        export const ensureHelperCurrent = async () => { throw new Error('Unexpected setup'); };
+        export const guideMissingPermissions = async () => undefined;
+        export const autoInstallFailed = () => false;
+      ` }));
+    } }],
     banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
     alias: { '@earendil-works/pi-coding-agent': path.join(root, 'src/pi-compat.ts') } });
   m = await import(pathToFileURL(outfile).href);
@@ -815,9 +827,651 @@ await test('live control: off leaves the tools as they were, on needs a host tha
   assert.equal(spec({ [m.CONTROL_SETTING]: false }), spec({})); assert.doesNotMatch(spec({}) + spec({ [m.LIVE_SETTING]: true }), /Live control|"goal"|hostModel/);
   if (process.platform !== 'darwin') return;
   const on = JSON.parse(spec({ [m.CONTROL_SETTING]: true })), act = on.find((t) => t[0] === 'act_ui');
+  assert.equal(on.pop()[0], 'live_session');
   assert.equal(act[2].hostModel, true); assert.deepEqual(on.filter((t) => t[2].hostModel).map((t) => t[0]), ['act_ui', 'ensure_app']); assert.ok(act[1].function.parameters.properties.root);
   assert.deepEqual(m.shownRoots('Observed X.\n- @r3 window A — see @r9\n- @r4 window B'), ['@r3', '@r4']); assert.ok(act[1].function.parameters.properties.goal);
   assert.equal(on.map((t) => t[0]).join(), JSON.parse(spec({})).map((t) => t[0]).join());
+});
+await test('live session: only Live control adds a voice tool with a model and an input stream', async () => {
+  const settings = { live_control: true };
+  const provider = m.buildToolProvider(store(settings));
+  const tool = provider.tools().find(t => t.name === 'live_session');
+  assert.doesNotMatch(spec({}) + spec({ live_steps: true }), /live_session|liveInput/);
+  if (process.platform !== 'darwin') return assert.equal(tool, undefined);
+  assert.ok(tool);
+  assert.equal(provider.tools().filter(t => t.name === 'live_session').length, 1);
+  assert.equal(tool.mode, 'host');
+  assert.equal(tool.capabilities.hostModel, true);
+  assert.equal(tool.capabilities.liveInput, true);
+  assert.equal(tool.capabilities.approval, 'command');
+  assert.equal(tool.capabilities.parallel, false);
+  assert.ok(tool.capabilities.defaultTimeoutMs > 600_000);
+  const def = tool.definition.function;
+  assert.deepEqual(def.parameters.required, ['first']);
+  assert.deepEqual(Object.keys(def.parameters.properties).sort(), ['app', 'first']);
+  assert.match(def.description, /voice hint/i);
+  assert.match(def.description, /typed.*ensure_app.*goal/i);
+  assert.equal(tool.isEnabledFor({ capabilities: { hostExec: false } }), false);
+  settings.live_control = false;
+  assert.equal(tool.isEnabledFor({ capabilities: { hostExec: true } }), false);
+  for (const line of ['say hi', 'app Map', 'bye', 'handoff research']) assert.equal(m.parseCommand(line, { width: W, height: H }), undefined);
+});
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const until = async (condition, label = 'event') => {
+  const deadline = Date.now() + 1500;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('Timed out awaiting ' + label);
+    await delay(4);
+  }
+};
+const imageOf = page => 'data:image/jpeg;base64,' + picture(page);
+
+async function session(replies, exercise, { first = 'Read this window', app, review, ensure, scene = {} } = {}) {
+  reset(scene);
+  m.setLiveSteps(true);
+  const originals = { ...m.liveRuntime }, timing = { ...m.sessionTiming };
+  const observe = m.currentPlatformBackend.observe;
+  m.currentPlatformBackend.observe = async request => {
+    if (!request.sampleOnly || request.target.pid !== 5 || request.maxDimension !== 640) throw new Error('Unexpected read');
+    const jpegBase64 = picture(world.page);
+    world.samples = (world.samples ?? 0) + 1;
+    return { window: request.target, image: { jpegBase64 } };
+  };
+  m.sessionTiming.stableMs = 15;
+  m.sessionTiming.idleMs = 3000;
+  const stop = new AbortController(), spoken = [], asked = [], reviews = [], switches = [], observations = [], queued = [];
+  let opened = 0, closed = 0, seq = 0, receive;
+  const input = {
+    next(signal) {
+      signal.throwIfAborted();
+      if (queued.length) return Promise.resolve(queued.shift());
+      assert.equal(receive, undefined, 'one reader');
+      return new Promise((resolve, reject) => {
+        const abort = () => { receive = undefined; reject(signal.reason); };
+        signal.addEventListener('abort', abort, { once: true });
+        receive = words => {
+          receive = undefined;
+          signal.removeEventListener('abort', abort);
+          if (words instanceof Error) reject(words); else resolve(words);
+        };
+      });
+    },
+    close() { closed++; },
+  };
+  const send = (text, final = true, id = ++seq) => {
+    const words = text instanceof Error ? text : { text, final, seq: id };
+    if (receive) receive(words); else queued.push(words);
+  };
+  const askModel = async q => {
+    q.signal.throwIfAborted();
+    const reflect = q.text.includes('[MODE: LOW_THINK_REFLECT]');
+    const reply = reflect ? review : replies[asked.length];
+    (reflect ? reviews : asked).push(q);
+    if (reflect && !reply) return { text: '{}' };
+    if (reply === undefined) throw new Error('Unexpected model call ' + asked.length);
+    const text = typeof reply === 'function' ? await reply(q) : reply;
+    return { text: text ?? '' };
+  };
+  m.liveRuntime.observe = async (root, ctx, signal) => {
+    observations.push(root);
+    const r = await originals.observe(root, ctx, signal);
+    if (root) r.details.root.ref = root;
+    if (root === '@r2') r.details.target.windowId += 1000;
+    return r;
+  };
+  const delivery = [];
+  m.liveRuntime.act = async (...args) => {
+    delivery.push([args[2].foregroundAllowed, args[2].livePace]);
+    return originals.act(...args);
+  };
+  const ctx = { signal: stop.signal, liveInput: { open() { opened++; return input; } }, say: line => { spoken.push(line); }, askModel };
+  const running = m.runLiveSession({ first, app }, ctx, { foregroundAllowed: true }, async (name, signal, preview) => {
+    switches.push([name, !!preview]);
+    return ensure ? ensure(name, signal, preview) : name === 'Notes' ? '- @r2 Notes' : '- @r1 App';
+  });
+  running.catch(() => {});
+  try {
+    await exercise({ running, send, stop, asked, spoken, reviews, switches, observations });
+    assert.equal(opened, 1);
+    assert.equal(closed, 1);
+    for (const mode of delivery) assert.deepEqual(mode, [false, true], 'only background Live steps');
+  } finally {
+    stop.abort();
+    await running.catch(() => {});
+    Object.assign(m.liveRuntime, originals);
+    m.currentPlatformBackend.observe = observe;
+    Object.assign(m.sessionTiming, timing);
+  }
+}
+
+await test('live session: capability checks precede setup and the main prompt follows the switch', async () => {
+  const settings = {};
+  let definition;
+  m.plugin.activate({ sdk: { pluginStore: store(settings) }, registerPlugin(p) { definition = p; }, log() {} });
+  const prompt = () => definition.promptSection({ execMode: 'host' });
+  const original = prompt();
+  assert.doesNotMatch(original, /live_session/);
+  settings.live_control = true;
+  if (process.platform !== 'darwin') return assert.equal(prompt(), original);
+  assert.match(prompt(), /voice hint.*live_session.*typed chat.*ensure_app.*goal/i);
+  assert.equal(definition.promptSection({ execMode: 'sandbox' }), '');
+  const tool = definition.toolProvider.tools().find(t => t.name === 'live_session');
+  const fail = () => assert.fail('missing capability must have no side effects');
+  for (const missing of ['say', 'liveInput', 'askModel']) {
+    const ctx = { say: fail, liveInput: { open: fail }, askModel: fail, [missing]: undefined };
+    assert.match(await tool.execute({ first: '查看窗口' }, ctx), new RegExp(missing + '.*未执行'));
+    assert.match(await tool.execute({ first: 'Read' }, ctx), new RegExp(missing + '.*Nothing'));
+  }
+  assert.match(m.sessionProblem({ first: ' ' }, { say: fail, liveInput: { open: fail }, askModel: fail }), /Provide/);
+  settings.live_control = false;
+  assert.equal(prompt(), original);
+  assert.match(await tool.execute({ first: 'Read' }, {}), /off/);
+});
+await test('live session: stream complete lines before the model finishes, keep notes, then wait for words', () =>
+  session([async q => {
+    q.onText('cli'); q.onText('ck 100 220');
+    await delay(5);
+    assert.equal(names(), '');
+    q.onText('\nnote saved value\n');
+    await until(() => names() === 'click', 'streamed click');
+    q.onText('say "Ready."\n');
+  }, 'say Answer.', 'bye'], async ({ running, send, spoken, asked, observations }) => {
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['Ready.']);
+    assert.equal(names(), 'click');
+    const looks = observations.length;
+    await delay(40);
+    assert.equal(asked.length, 1);
+    assert.equal(observations.length, looks);
+    world.page = other;
+    send('What changed?');
+    await until(() => spoken.length === 2);
+    const q = asked[1];
+    assert.equal(q.instructions, asked[0].instructions);
+    assert.match(q.instructions, /FAST_ACTION[\s\S]*say[\s\S]*handoff[\s\S]*bye/);
+    assert.match(q.text, /Read this window[\s\S]*Sent: "click 100 220"[\s\S]*Note: "saved value"[\s\S]*Said: "Ready."[\s\S]*What changed/);
+    assert.equal(q.images.at(-1), imageOf(other));
+    assert.ok(q.images.length <= 4 && q.images.length >= 2);
+    send('Finish this call');
+    assert.match(await running, /ended/);
+    assert.deepEqual(spoken, ['Ready.', 'Answer.']);
+  }, { scene: bubbles }));
+await test('live session: a final correction drops unsent inputs but keeps the task and acknowledged input', async () => {
+  let correct;
+  await session(['click 100 220\ntype old\nsay wrong', 'say Changed.', 'bye'], async ({ running, send, spoken, asked }) => {
+    correct = send;
+    await until(() => spoken.length);
+    assert.equal(names(), 'click');
+    assert.deepEqual(spoken, ['Changed.']);
+    assert.match(asked[1].text, /Draft one[\s\S]*Sent: "click 100 220"[\s\S]*Correction: "make it two"/);
+    send('please end');
+    await running;
+  }, { first: 'Draft one', scene: { onSend: () => correct('make it two') } });
+});
+await test('live session: unknown input receipt wins over a correction and missing execution evidence stops the loop', async () => {
+  for (const execution of [{ performed: { inputDispatch: 'unknown' } }, { steps: [{ performed: { inputDispatch: 'unknown' } }] }, { outcome: undefined }]) {
+    let correct;
+    await session(['click 100 220\nclick 140 220', 'click 100 220\nbye'], async ({ running, asked, send }) => {
+      correct = send;
+      assert.match(await running, /may have been sent.*not repeat/);
+      assert.equal(names(), 'click');
+      assert.equal(asked.length, 1);
+    }, { scene: { execution, onSend: () => correct('try again') } });
+  }
+});
+await test('live session: held partial uses the same picture and normalized final exactly once', () =>
+  session(['say Ready', 'click 100 220\nsay Done', 'bye'], async ({ running, send, spoken, asked }) => {
+    await until(() => spoken.length);
+    send('um', false);
+    send('你好帮我把', false);
+    await delay(35);
+    assert.equal(asked.length, 1);
+    send('choose old', false);
+    send('Choose   row', false);
+    send('stale request', false, 1);
+    send('choose row.', false);
+    await until(() => asked.length === 2);
+    assert.match(asked[1].text, /Partial speech: "Choose   row"/);
+    assert.equal(names(), '');
+    assert.deepEqual(spoken, ['Ready']);
+    send('choose row！');
+    await until(() => spoken.length === 2);
+    assert.equal(asked.length, 2);
+    assert.equal(names(), 'click');
+    send('please finish');
+    await running;
+    assert.doesNotMatch(asked.at(-1).text, /Partial speech|choose old|stale request/);
+  }));
+await test('live session: an in-flight partial streams only after final approval', () =>
+  session(['say Ready', async q => {
+    q.onText('click 100 220\n');
+    await until(() => names() === 'click', 'adoption');
+    q.onText('say Done\n');
+  }], async ({ running, send, spoken, asked }) => {
+    await until(() => spoken.length);
+    send('choose row', false);
+    await until(() => asked.length === 2);
+    await delay(25);
+    assert.equal(names(), '');
+    send('choose row');
+    await until(() => spoken.length === 2);
+    assert.equal(names(), 'click');
+    assert.equal(asked.length, 2);
+    send('end');
+    await running;
+  }));
+for (const invalid of ['words', 'picture', 'user', 'unknown']) await test('live session: discard preview on changed ' + invalid, () =>
+  session(['say Ready', 'click 100 220\nsay wrong', 'say Correct', 'bye'], async ({ running, send, spoken, asked }) => {
+    await until(() => spoken.length);
+    send('choose row', false);
+    await until(() => asked.length === 2);
+    if (invalid === 'picture') world.page = other;
+    if (invalid === 'user') useWindow();
+    if (invalid === 'unknown') world.noSignal = true;
+    send(invalid === 'words' ? 'choose list' : 'choose row');
+    await until(() => spoken.length === 2);
+    assert.equal(names(), '');
+    assert.equal(asked.length, 3);
+    assert.equal(asked[1].signal.aborted, true);
+    assert.equal(asked[2].images.at(-1), imageOf(world.page));
+    assert.doesNotMatch(asked[2].text, /Partial speech/);
+    send('finish');
+    await running;
+  }));
+await test('live session: interrupt slow planning with a stop, an engine abort or a read failure', async () => {
+  for (const how of ['stop', 'engine', 'read', 'malformed']) {
+    await session([q => new Promise(resolve => q.signal.addEventListener('abort', () => resolve('click 100 220')))],
+      async ({ running, send, stop, asked }) => {
+        await until(() => asked.length);
+        if (how === 'engine') {
+          stop.abort();
+          await assert.rejects(running, { name: 'AbortError' });
+        } else {
+          if (how === 'malformed') send('choose row', 'false');
+          else send(how === 'read' ? new Error('unavailable') : 'stop');
+          assert.match(await running, how === 'stop' ? /ended/ : /input failed/);
+        }
+        assert.equal(asked[0].signal.aborted, true);
+        assert.equal(names(), '');
+      });
+  }
+});
+await test('live session: idle timeout closes the input without requesting another picture or model turn', async () => {
+  assert.equal(m.sessionTiming.idleMs, 600_000);
+  const ms = m.sessionTiming.idleMs;
+  try {
+    await session(['say 好了'], async ({ running, send, asked, spoken, observations }) => {
+      await until(() => spoken.length);
+      m.sessionTiming.idleMs = 40;
+      send('再看一遍', false);
+      assert.match(await running, /十分钟/);
+      assert.equal(asked.length, 1);
+      assert.equal(observations.length, 1);
+    }, { first: '读一下' });
+  } finally { m.sessionTiming.idleMs = ms; }
+});
+
+await test('live session: app resolves a new window through ensure_app and handoff returns the reason', () =>
+  session(['app "Notes"\nclick 100 220', 'handoff research a file'], async ({ running, asked, switches, observations }) => {
+    assert.match(await running, /Handoff: research a file/);
+    assert.deepEqual(switches, [['Mail', false], ['Notes', false]]);
+    assert.deepEqual(observations, ['@r1', '@r2']);
+    assert.equal(names(), '');
+    assert.match(asked[1].text, /App: "Mail"[\s\S]*App: "Notes"[\s\S]*@r2/);
+  }, { app: 'Mail' }));
+await test('live session: instant preparation accepts only an exact running app and never launches or focuses it', async () => {
+  for (const text of ['do not open Notes', 'open Notes and send', 'open Notes or Mail', '打开备忘录并删除', 'open notes.txt']) {
+    assert.equal(m.matchInstantPartialPrep(text), undefined);
+  }
+  assert.equal(m.matchInstantPartialPrep('请帮我打开备忘录。'), 'Notes');
+  if (process.platform === 'darwin') {
+    const app = { appName: 'Notes', pid: 123 };
+    const voice = { runningOnly: false };
+    const discovery = { listApps: async () => [app], find: async () => ({
+      details: { windows: [{ pid: app.pid, windowRef: '@r2', windowId: 2 }] },
+      content: [{ type: 'text', text: '- @r9 unrelated title' }],
+    }) };
+    const resolved = await m.runEnsureApp({ app: 'Notes', mode: 'roots' }, {}, {}, discovery, voice);
+    assert.deepEqual(m.shownRoots(resolved), ['@r2']);
+    assert.deepEqual(m.shownRoots(await m.runEnsureApp({ app: '/Notes' }, {}, {}, discovery, voice)), []);
+    for (const apps of [[], [app, app], [app]]) {
+      const discovery = { listApps: async () => apps, find: async (_, query) => {
+        assert.deepEqual(query, { pid: 123 });
+        return { details: { windows: [{ pid: 123, windowRef: '@r2', windowId: 2 }] }, content: [] };
+      } };
+      const found = await m.runEnsureApp({ app: 'Notes', mode: 'roots' }, {}, { foregroundAllowed: false }, discovery, { runningOnly: true });
+      assert.deepEqual(m.shownRoots(found), apps.length === 1 ? ['@r2'] : []);
+    }
+  }
+  await session(['say Ready', 'click 100 220', 'say Corrected'], async ({ running, send, switches, spoken, asked, observations }) => {
+    await until(() => spoken.length);
+    send('open Notes', false);
+    await until(() => asked.length === 2);
+    assert.deepEqual(switches, [['Notes', true]]);
+    assert.equal(observations.at(-1), '@r2');
+    assert.equal(names(), '');
+    send('stay here');
+    await until(() => spoken.length === 2);
+    assert.equal(observations.at(-1), '@r1');
+    assert.equal(names(), '');
+    send('end');
+    await running;
+  });
+});
+await test('live session: partial cancellation stops the old chain, rejects filler and deduplicates growth', async () => {
+  let interrupt;
+  await session(['click 100 220\ntype stale', 'say wrong', 'say right'], async ({ running, asked, send, spoken }) => {
+    interrupt = send;
+    await until(() => asked.length === 2);
+    assert.equal(names(), 'click');
+    send('choose second!', false);
+    send('choose second a', false);
+    await delay(45);
+    assert.equal(asked.length, 2);
+    send('choose second again', false);
+    await until(() => asked.length === 3);
+    assert.equal(asked[1].signal.aborted, true);
+    assert.deepEqual(spoken, []);
+    send('choose second again');
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['right']);
+    assert.equal(asked.length, 3);
+    send('end');
+    await running;
+  }, { scene: { onSend: () => interrupt('choose second', false) } });
+});
+await test('live session: a partial stop cancels the current step without planning or speaking', async () => {
+  let interrupt;
+  await session(['click 100 220\nclick 200 220\nsay done'], async ({ running, asked, send, spoken }) => {
+    interrupt = send;
+    await until(() => names() === 'click');
+    await delay(40);
+    assert.equal(names(), 'click');
+    assert.deepEqual(spoken, []);
+    assert.equal(asked.length, 1);
+    send('stop');
+    await running;
+  }, { scene: { onSend: () => interrupt('stop', false) } });
+});
+await test('live session: no window list, ambiguous roots and a replaced target cannot authorize clicks', async () => {
+  await session([], async ({ running, asked }) => {
+    assert.match(await running, /verify/);
+    assert.equal(asked.length, 0);
+  }, { app: 'Notes', ensure: () => { throw new Error('unavailable'); } });
+  await session(['click 100 220'], async ({ running }) => {
+    m.liveRuntime.windows = async () => { throw new Error('unknown'); };
+    assert.match(await running, /stopped/);
+    assert.equal(names(), '');
+  });
+  await session([], async ({ running, asked }) => {
+    assert.match(await running, /verify/);
+    assert.equal(asked.length, 0);
+  }, { app: 'Notes', ensure: () => '- @r1 A\n- @r2 B' });
+  await session(['say Ready', 'click 100 220'], async ({ running, spoken, send }) => {
+    await until(() => spoken.length);
+    windowId++;
+    send('next');
+    assert.match(await running, /verify/);
+    assert.equal(names(), '');
+  });
+});
+await test('live session: parser stops at an invalid command and never executes unsupported verbs', async () => {
+  for (const command of ['run_bash echo', 'open_url https://invalid', 'circle 1 1 1', 'key cmd+tab', 'click 99999 200', 'type draftsay stop', 'say ""']) {
+    await session([command + '\nclick 100 220', 'handoff blocked'], async ({ running }) => {
+      assert.match(await running, /blocked/);
+      assert.equal(names(), '');
+    });
+  }
+});
+for (const [command, question] of [
+  ['check 530 40 Team\nkey return', /send.*Team/],
+  ['check 530 40 Delete\nclick 100 220', /delete/],
+  ['check 530 40 Pay\nclick 100 220', /payment/],
+  ['check 530 40 Password\ntype private', /private information/],
+  ['key cmd+delete', /delete/],
+]) await test('live session: confirm ' + command.split('\n').at(-1) + ' only on a matching final', () =>
+  session([command + '\nsay bad', command + '\nsay OK', 'bye'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    assert.match(spoken[0], question);
+    assert.equal(names(), '');
+    send('yes', false);
+    await delay(30);
+    assert.equal(names(), '');
+    assert.equal(asked.length, 1);
+    send('yes');
+    await until(() => spoken.length === 2);
+    assert.equal(spoken[1], 'OK');
+    assert.equal(world.sent.length, 1);
+    send('please finish');
+    await running;
+    if (question.source === 'private information') assert.doesNotMatch(asked.at(-1).text, /Sent: "typeText private"/);
+  }));
+await test('live session: an explicit message passes, negation and a similar recipient do not', async () => {
+  for (const [first, allow] of [['Send hi to Team', true], ['Do not send hi to Team', false], ['Send hi to Teams', false]]) {
+    await session(['type hi\ncheck 530 40 Team\nkey return\nsay Sent'], async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      assert.equal(names(), allow ? 'typeText keypress' : 'typeText');
+      if (allow) assert.equal(spoken[0], 'Sent');
+      else assert.match(spoken[0], /send.*Team/);
+      send('end');
+      await running;
+    }, { first, scene: bubbles });
+  }
+});
+await test('live session: a draft click needs a checked recipient and approval on the post-typing picture', () =>
+  session(['type draft\ncheck 530 40 Team\nclick 100 220', 'check 530 40 Team\nclick 100 220\nsay Sent'],
+    async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      assert.match(spoken[0], /send.*Team/);
+      assert.equal(names(), 'typeText');
+      send('yes');
+      await until(() => spoken.length === 2);
+      assert.equal(names(), 'typeText click');
+      send('end');
+      await running;
+    }, { scene: bubbles }));
+await test('live session: a changed target, changed picture or unrelated yes cannot authorize payment', async () => {
+  for (const kind of ['target', 'picture', 'unrelated', 'no']) {
+    await session([kind === 'unrelated' ? 'say Ready?' : 'check 530 40 Pay\nclick 100 220',
+      'check 530 40 ' + (kind === 'target' ? 'Buy' : 'Pay') + '\nclick 100 220\nsay wrong'],
+    async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      if (kind === 'picture') world.page = other;
+      send(kind === 'no' ? 'no' : 'yes');
+      await until(() => spoken.length === 2);
+      assert.match(spoken[1], /payment/);
+      assert.equal(names(), '');
+      send('end');
+      await running;
+    });
+  }
+});
+await test('live session: draft and recipient checks survive voice turns', async () => {
+  await session(['type draft\nsay Ready', 'click 100 220', 'say Missing check'], async ({ running, send, spoken, asked }) => {
+    await until(() => spoken.length);
+    send('continue');
+    await until(() => spoken.length === 2);
+    assert.match(asked.at(-1).text, /needs a check/);
+    assert.equal(names(), 'typeText');
+    send('end');
+    await running;
+  });
+  await session(['check 530 40 Team\nkey return', 'say Changed'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    assert.equal(names(), '');
+    assert.match(asked[1].text, /place.*Team.*changed/);
+    send('end');
+    await running;
+  }, { first: 'Send hi to Team', scene: { onObserve() {
+    if (++world.count === 2) world.page = chat([], OTHER_NAME);
+  }, count: 0 } });
+});
+await test('live session: keep the opening prefix, roll older turns in blocks and never persist probes', () => {
+  const memory = new m.SharedKVCacheMemory(180);
+  const query = () => memory.messagesWithEphemeralUser('FAST_ACTION', 'ephemeral');
+  memory.append('User', 'pinned opening');
+  const initial = query().text.split('[MODE:')[0];
+  for (let i = 0; i < 80; i++) {
+    memory.append('User', 'task ' + i);
+    memory.append('Note', 'value ' + i);
+    memory.appendFrame({ stateId: String(i), root: '@r1', image: { data: String(i) } });
+  }
+  const latest = query();
+  assert.ok(latest.text.startsWith(initial));
+  assert.match(latest.text, /Earlier events[\s\S]*task 79[\s\S]*value 79/);
+  assert.doesNotMatch(latest.text, /task 1"/);
+  assert.deepEqual(latest.images.map(t => t.split(',').at(-1)), ['76', '77', '78', '79']);
+  memory.messagesWithEphemeralUser('LOW_THINK_REFLECT', 'never save', { image: { data: 'preview' } });
+  assert.deepEqual(query(), latest);
+});
+await test('live session: first post-action frame is fresh, motion is chronological and a slow review never blocks', () =>
+  session([async q => {
+    m.sessionTiming.thinkFrameMs = 5;
+    world.page = other;
+    await until(() => world.samples > 0);
+    world.page = chat();
+    q.onText('click 100 220\n');
+  }, 'say Done'], async ({ running, send, spoken, asked, reviews }) => {
+    const act = m.liveRuntime.act;
+    m.liveRuntime.act = async (...args) => {
+      const r = await act(...args);
+      r.details.capture.timestamp = 1;
+      r.content[1].data = picture(chat());
+      return r;
+    };
+    await until(() => spoken.length);
+    assert.equal(reviews.length, 1);
+    assert.equal(reviews[0].signal.aborted, true);
+    assert.equal(asked[0].instructions, reviews[0].instructions);
+    assert.match(asked[1].text, /Motion:.*\nSent:/);
+    assert.equal(asked[1].images.at(-1), imageOf(world.page));
+    assert.equal(asked[1].images.at(-2), imageOf(other));
+    assert.equal(names(), 'click');
+    send('end');
+    await running;
+  }, { review: () => new Promise(() => {}), scene: bubbles }));
+await test('live session: only a timely, well-formed review can pause the next input', async () => {
+  assert.equal(m.parseReflectionJson('bad json'), undefined);
+  assert.equal(m.parseReflectionJson('{"task_completed":false,"should_continue":"false"}'), undefined);
+  const complete = '{"task_completed":true,"need_continue":false,"next_step":"verified"}';
+  assert.equal(m.parseReflectionJson('~~~json\n' + complete + '\n~~~').task_completed, true);
+  await session(['click 100 220', async () => { await delay(10); return 'click 200 220\nsay wrong'; }],
+    async ({ running, send, spoken }) => {
+      await until(() => spoken.length);
+      assert.equal(names(), 'click');
+      assert.notEqual(spoken[0], 'wrong');
+      send('end');
+      await running;
+    }, { review: () => complete });
+});
+await test('live session: cycles of one, two and three steps pause the fast loop', async () => {
+  assert.equal(m.detectCycle(['a', 'b', 'c', 'b']), 0);
+  for (const n of [1, 2, 3]) {
+    const steps = Array.from({ length: n }, (_, i) => 'click ' + (100 + i * 20) + ' 220');
+    await session([...steps, ...steps, 'click 300 220\nsay wrong'], async ({ running, send, spoken, asked }) => {
+      await until(() => spoken.length);
+      assert.equal(asked.length, 2 * n);
+      assert.equal(world.sent.length, 2 * n);
+      assert.notEqual(spoken[0], 'wrong');
+      send('end');
+      await running;
+    });
+  }
+});
+
+await test('live session: a spoken confirmation is one-use and tied to the recipient and user activity', async () => {
+  for (const kind of ['same', 'different', 'touched']) {
+    const target = kind === 'different' ? 'Others' : 'Team';
+    await session(['say Should I send this to Team?', 'check 530 40 ' + target + '\nkey return\nkey return\nsay wrong'],
+      async ({ running, send, spoken }) => {
+        await until(() => spoken.length);
+        if (kind === 'touched') useWindow();
+        send('yes');
+        await until(() => spoken.length === 2);
+        assert.equal(names(), kind === 'same' ? 'keypress' : '');
+        assert.match(spoken[1], /send.*(Team|Others)/);
+        send('end');
+        await running;
+      });
+  }
+});
+await test('live session: mentioning a payment or a secret does not request the action', async () => {
+  for (const [first, action, question] of [
+    ['What does Pay mean?', 'check 530 40 Pay\nclick 100 220', /payment/],
+    ['查看密码框', 'check 530 40 密码\ntype private', /私密信息/],
+    ['Which one is Delete?', 'check 530 40 Delete\nclick 100 220', /delete/],
+  ]) {
+    await session([action + '\nsay wrong'], async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      assert.equal(names(), '');
+      assert.match(spoken[0], question);
+      send('end');
+      await running;
+    }, { first });
+  }
+});
+await test('live session: new words interrupt a loading wait', async () => {
+  const wait = m.controlLimits.waitMs;
+  try {
+    m.controlLimits.waitMs = 3000;
+    await session(['wait\n', 'done'], async ({ running, send, asked, spoken }) => {
+      await until(() => asked[0]?.signal.aborted);
+      send('just read it');
+      await until(() => spoken.length);
+      assert.deepEqual(spoken, ['Done.']);
+      assert.match(asked[1].text, /Correction: "just read it"/);
+      send('end');
+      await running;
+    });
+  } finally { m.controlLimits.waitMs = wait; }
+});
+await test('live session: only a matching final selects the running preview window', () =>
+  session(['say Ready', 'say Notes'], async ({ running, send, asked, switches, spoken, observations }) => {
+    await until(() => spoken.length);
+    send('open Notes', false);
+    await until(() => asked.length === 2);
+    send('OPEN NOTES.');
+    await until(() => spoken.length === 2);
+    assert.deepEqual(switches, [['Notes', true]]);
+    assert.deepEqual(observations.slice(-2), ['@r2', '@r2']);
+    assert.equal(asked.length, 2);
+    send('end');
+    await running;
+  }));
+await test('live session: a failed preview read never implies permission or a missing app', () =>
+  session(['say Ready', 'say Resolved'], async ({ running, send, asked, switches, spoken }) => {
+    await until(() => spoken.length);
+    send('open Notes', false);
+    await until(() => switches.length === 1);
+    assert.equal(asked.length, 1);
+    send('stay here');
+    await until(() => spoken.length === 2);
+    assert.deepEqual(switches, [['Notes', true]]);
+    assert.equal(names(), '');
+    send('end');
+    await running;
+  }, { ensure: () => { throw new Error('lookup failed'); } }));
+await test('live session: observe user takeover before using a checked input', () =>
+  session([async () => { useWindow(); return 'click 100 220'; }, 'say Paused'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    assert.match(asked[1].text, /used this window/);
+    assert.equal(names(), '');
+    send('end');
+    await running;
+  }));
+await test('live session: unresolved and partial deliveries never repeat', async () => {
+  for (const execution of [{ outcome: 'unknown' }, { error: { code: 'partial_text_input' } }]) {
+    await session(['type hello\ntype again'], async ({ running }) => {
+      assert.match(await running, /may have been sent/);
+      assert.equal(names(), 'typeText');
+    }, { scene: { execution } });
+  }
+});
+await test('live session: a failed stream open is unknown and never reaches the model', async () => {
+  const fail = () => assert.fail('unexpected activity');
+  const message = await m.runLiveSession({ first: 'Read' }, { askModel: fail, say: fail,
+    liveInput: { open() { throw new Error('stream failed'); } } }, {}, fail);
+  assert.match(message, /input failed/);
 });
 await test('a state that offers several steps does not ask for one action, any other state keeps its words', async () => {
   const vendor = readFileSync(path.join(root, 'src/vendor/bridge.ts'), 'utf8');

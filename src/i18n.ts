@@ -1,0 +1,42 @@
+// Spoken fallbacks follow the caller's language.
+const en = {
+  done: 'Done.',
+  unclear: 'What should I do next?',
+  send: 'Should I send this message to {target}?',
+  remove: 'Should I delete this item?',
+  pay: 'Should I confirm this payment?',
+  secret: 'Should I enter this private information?',
+  missing: 'Live session needs {missing}. Nothing was sent.',
+  disabled: 'Live control is off or unavailable.',
+  invalid: 'Provide first as a spoken request and app as an optional app name.',
+  idle: 'Live session ended after ten minutes of silence.',
+  ended: 'Live session ended at the caller’s request.',
+  input: 'Live input failed. Do not repeat any previous input.',
+  picture: 'I could not verify the current window. No further input was sent.',
+  blocked: 'Live control stopped. Check the current window before continuing. Never repeat previous inputs.',
+  uncertain: 'The last action may have been sent. Do not repeat it.',
+  handoff: 'Handoff: {reason}',
+};
+
+const zh: typeof en = {
+  done: '好了。',
+  unclear: '接下来要我做什么？',
+  send: '要把这条消息发给{target}吗？',
+  remove: '要删除这项内容吗？',
+  pay: '要确认付款吗？',
+  secret: '要输入这项私密信息吗？',
+  missing: '实时语音操控需要 {missing}，未执行任何操作。',
+  disabled: '实时操控未开启或不可用。',
+  invalid: '请在 first 中填写语音请求，app 可填写应用名称。',
+  idle: '十分钟内没有收到语音，实时操控已结束。',
+  ended: '已按你的要求结束实时语音操控。',
+  input: '语音输入读取失败，请勿重复之前的操作。',
+  picture: '无法核对当前窗口，已停止后续操作。',
+  blocked: '实时操控已停止。请先核对当前窗口，不要重复之前的操作。',
+  uncertain: '最后一步可能已经执行，请勿重复操作。',
+  handoff: '交给主模型处理：{reason}',
+};
+
+export function sessionText(words: string) {
+  return /\p{Script=Han}/u.test(words) ? zh : en;
+}

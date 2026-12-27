@@ -41,6 +41,7 @@
     "native/linux/bridge-rs",
     "LICENSE",
     "LICENSE.upstream",
+    "LICENSE.miniskydive",
     "README.md"
   ],
   "scripts": {

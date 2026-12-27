@@ -36,6 +36,8 @@ import { supportsJev } from './jev.ts';
 import { inspectScreenshot } from './pixelInspection.ts';
 import { checkAction, isLiveCall, LIVE_RULES, liveWording, LIVE_SETTING, parseLiveSteps, refuseCheck, rememberShown, runLiveSteps, setLiveSteps, shownFor, supportsLiveSteps } from './liveSteps.ts';
 import { CONTROL_NOTE, CONTROL_RULES, CONTROL_SETTING, CONTROL_START, goalProperty, runLiveControl, seeWindow, shownRoots } from './liveControl.ts';
+import { runLiveSession, SESSION_CAPABILITIES, SESSION_PROMPT, sessionProblem } from './liveSession.ts';
+import { sessionText } from './i18n.ts';
 import { reportLaunchForeground, watchRunAbort, withOverlayRun } from './overlayState.ts';
 
 const execFileP = promisify(execFile);
@@ -240,6 +242,17 @@ const toolSpecs = (compact: boolean, panels = false, live = false, control = fal
     description: 'Evaluate targeted JavaScript in a CDP browser-page state; returned output is strictly bounded. Prefer observe/search/read; return selected fields, aggregates, or bounded slices.',
     parameters: obj({ stateId, expression: S('JavaScript expression', 65_536) }, ['stateId', 'expression']),
   },
+  ...(control ? [{
+    name: 'live_session', sideEffect: 'system', approval: 'command', timeoutMs: 86_400_000,
+    description: SESSION_PROMPT + ' Returns a handoff reason for research, files or long writing. Never repeat sent or uncertain inputs.',
+    parameters: obj({
+      app: S('The requested app. Omit for the current window.'),
+      first: { ...S('The first spoken request, including exact names and constraints.', 4000), minLength: 1 },
+    }, ['first']),
+    run: (args, tcx, pctx) => runLiveSession({ first: args.first, app: args.app }, tcx, pctx,
+      (app, signal, preview) => runEnsureApp({ app, mode: 'roots' }, { ...tcx, signal },
+        preview ? { ...pctx, foregroundAllowed: false } : pctx, nativeDiscovery, { runningOnly: !!preview })),
+  } satisfies ToolSpec] : []),
 ];
 
 /** 把 pluginStore 的设置注入 vendor 的配置。
@@ -420,7 +433,7 @@ export async function runWindowsEnsureApp(args: Record<string, any>, tcx: ToolCo
   return `${roots}\n${seen}${next}`;
 }
 
-export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, pctx: ExtensionContext, discovery = nativeDiscovery): Promise<string> {
+export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, pctx: ExtensionContext, discovery = nativeDiscovery, voice?: { runningOnly: boolean }): Promise<string> {
   if (process.platform === 'win32') return runWindowsEnsureApp(args, tcx, pctx);
   const foregroundRoot = args.foregroundRoot;
   const unavailable = (message: string): string => {
@@ -438,16 +451,25 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
   const mode = args.mode ?? 'visual';
   if (!['visual', 'pixels', 'roots'].includes(mode)) throw new Error('Choose visual, pixels, or roots.');
   const absolute = app.startsWith('/');
+  if (voice && (absolute || /[\r\n]/.test(app))) return unavailable('Choose an app name.');
   if (absolute && bundleId) return unavailable('Choose one app path or one bundleId.');
   let pathPids = absolute ? await macAppPathPids(app, tcx.signal) : [];
   const appName = app.replace(/\/+$/, '').split('/').pop()!.replace(/\.app$/i, '');
   const apps = () => discovery.listApps(tcx.signal);
   const running = await apps();
   const byName = running.filter(a => a.appName.toLowerCase() === appName.toLowerCase());
+  if (voice?.runningOnly) {
+    if (byName.length !== 1 || absolute || bundleId || foregroundRoot) return unavailable('No unique running app.');
+    const found = await spec_executeFind(pctx, tcx, appName, '', discovery.find, byName[0].pid);
+    const window = found?.windows[0];
+    if (found?.windows.length !== 1 || !window?.windowId || window.pid !== byName[0].pid) return unavailable('No unique running window.');
+    return `- ${window.windowRef}`;
+  }
   if (!bundleId && !app.startsWith('/') && new Set(byName.map(a => a.bundleId)).size > 1)
     return unavailable('Several running apps have that name. Choose a bundleId: ' + byName.map(a => a.bundleId).join(', '));
   if (!bundleId && (!byName.length || app.startsWith('/'))) {
-    const matches = await macAppIdentifiers(app, tcx.signal).catch(() => {
+    const matches = await macAppIdentifiers(app, tcx.signal).catch((error) => {
+      if (voice) throw error;
       tcx.signal?.throwIfAborted();
       return [];
     });
@@ -562,6 +584,11 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
         return `[foreground] Brought ${name} ${foregroundRoot} forward.`;
       }
       if (found.windows.length) {
+        if (voice) {
+          const [window] = found.windows;
+          if (found.windows.length !== 1 || !window.windowId) return unavailable('No unique window.');
+          return `- ${window.windowRef}`;
+        }
         const running = await apps();
         const fm = running.find((a) => a.isFrontmost);
         // 给的名字对不上任何在跑的 App(本地化名、别名)时,退而看前台 App 是不是找到的窗口的主人。
@@ -676,6 +703,7 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
     !!profile.capabilities.hostExec
     && store.isPluginEnabledSync(PLUGIN_ID)
     && isSupportedPlatform()
+    && (spec.name !== 'live_session' || liveControl())
     && (!spec.nativeAppOnly || process.platform === 'darwin' || process.platform === 'win32')
     && (!spec.jevOnly || (supportsJev() && store.getScopeSettings(PLUGIN_ID, 'global').jev_enabled === true))
     // 直接读设置,不读 vendor 的配置对象:后者要等这个进程里调过一次工具才同步,在那之前「浏览器工具」关了也照样列出来。
@@ -685,7 +713,9 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
     name: spec.name,
     mode: 'host',
     isEnabledFor: gate(spec),
-    capabilities: { sideEffect: spec.sideEffect, parallel: false, concurrencyKey: 'computer-use', defaultTimeoutMs: spec.timeoutMs, approval: spec.approval, ...((spec.name === 'act_ui' || spec.name === 'ensure_app') && liveControl() ? { hostModel: true } : {}) },
+    capabilities: { sideEffect: spec.sideEffect, parallel: false, concurrencyKey: 'computer-use', defaultTimeoutMs: spec.timeoutMs, approval: spec.approval,
+      ...(spec.name === 'live_session' ? SESSION_CAPABILITIES
+        : (spec.name === 'act_ui' || spec.name === 'ensure_app') && liveControl() ? { hostModel: true } : {}) },
     definition: { type: 'function', function: { name: spec.name, description: spec.description, parameters: spec.parameters } },
     // 叠层(helper 协议 20):这次调用里发出的每条 act / actBatch 都带这一轮的 runId(AsyncLocalStorage,见 overlayState.ts);
     // 这一轮被中止时尽力发一次 overlayTurn end(工具自己超时不算;返回时摘掉监听)。工具说明和结果文字不受影响。
@@ -698,6 +728,11 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       turn?.throwIfAborted();
       const signal = turn && context.signal ? AbortSignal.any([turn, context.signal]) : turn ?? context.signal;
       const tcx = signal === context.signal ? context : { ...context, signal };
+      if (spec.name === 'live_session') {
+        if (!gate(spec)({ capabilities: { hostExec: tcx.execMode !== 'sandbox' } } as AppProfile)) return sessionText(typeof args.first === 'string' ? args.first : '').disabled;
+        const problem = sessionProblem(args, tcx);
+        if (problem) return problem;
+      }
       if (spec.jevOnly) {
         if (!gate(spec)({ capabilities: { hostExec: tcx.execMode !== 'sandbox' } } as AppProfile)) return 'Jev is disabled or unavailable on this platform.';
         parseJevArgs(args);
