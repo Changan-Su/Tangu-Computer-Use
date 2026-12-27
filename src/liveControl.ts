@@ -21,7 +21,7 @@ export type Command = LiveStep | { action: 'wait' } | { action: 'note'; text: st
 export interface VoiceTurn {
   prompt(seen: Seen, size: { width: number; height: number }, hint: string): Pick<Parameters<Ask>[0], 'instructions' | 'text' | 'images'>;
   record(kind: 'Sent' | 'Note', text: string): void;
-  confirm(step: LiveStep, checked: string): string | undefined;
+  confirm(step: LiveStep, checked: string): { note?: string; ask?: string } | undefined;
   finishThinking(): 'done' | 'stop' | undefined;
   afterAction(seen: Seen, signature: string): boolean;
 }
@@ -186,7 +186,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (turns >= controlLimits.turns || now() - began > controlLimits.ms) return back('ran out of time and is not finished. Check the attached screenshot, then continue from it.');
     const from = frameOf(seen.image), { width, height } = from;
     const queue: Command[] = [], cut = new AbortController();
-    let noted = false, ended = false, late = false, taken = 0, unnamed = '', terminal: Exit | undefined, failure: unknown;
+    let noted = false, ended = false, late = false, taken = 0, held = '', terminal: Exit | undefined, failure: unknown;
     const clock = setTimeout(() => { late = true; cut.abort(); }, Math.max(1_000, Math.min(controlLimits.replyMs, controlLimits.ms - (now() - began))));
     cut.signal.addEventListener('abort', () => { clearTimeout(clock); wake(); }, { once: true });
     const parser = new LineActionParser(line => parseCommand(line, { width, height }), !!voice, CUT_OFF,
@@ -254,11 +254,12 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     /** A recipient that the task does not name is asked about once before Return: it may be another person with a similar name. */
     const admit = (s: LiveStep): LiveStep | undefined => {
       if (isCheck(s)) { shownName = s.shown; return s; }
-      const question = voice?.confirm(s, shownName);
-      if (question) { terminal = { action: 'say', text: question }; return undefined; }
+      const review = voice?.confirm(s, shownName);
+      if (review?.note) { held = review.note; return undefined; }
+      if (review?.ask) { terminal = { action: 'say', text: review.ask }; return undefined; }
       taken++;
       if (s.action === 'click' || (voice && s.action === 'scroll')) shownName = '';
-      else if (submits(s) && shownName && !named(goal, shownName) && !accepted.has(plain(shownName))) { accepted.add(plain(shownName)); unnamed = shownName; return undefined; }
+      else if (submits(s) && shownName && !named(goal, shownName) && !accepted.has(plain(shownName))) { accepted.add(plain(shownName)); held = `Return was not pressed: the task does not name "${shownName}". If this is not the one the task means, open the right one first. If it is, send the check and Return again.`; return undefined; }
       return s;
     };
     let shownName = '';
@@ -272,8 +273,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     let step: LiveStep | undefined = admit(first as LiveStep);
     for (; step; step = await more()) { steps.push(step); if (!isCheck(step)) break; }
     if (voice && !step && terminal) { cut.abort(); return terminal; }
-    const unnamedNote = () => `Return was not pressed: the task does not name "${unnamed}". If this is not the one the task means, open the right one first. If it is, send the check and Return again.`;
-    if (!step) { cut.abort(); note = unnamed ? unnamedNote() : 'A check sends nothing by itself. Write the command it protects after it.'; if (++refused > 2) return back('stopped because the replies were not usable commands.'); if (!await look()) return back('stopped because this window no longer gives a screenshot.'); continue; }
+    if (!step) { cut.abort(); note = held || 'A check sends nothing by itself. Write the command it protects after it.'; if (++refused > 2) return back('stopped because the replies were not usable commands.'); if (!await look()) return back('stopped because this window no longer gives a screenshot.'); continue; }
     let run: Awaited<ReturnType<typeof runLiveSteps>>;
     const sentFrom = log.length;
     const sent = (i: number) => {
@@ -317,7 +317,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (cycle) return { action: 'stop', text: '' };
     if (same >= controlLimits.same) return back('stopped because the same step was repeated without progress.');
     // The last picture was taken after the last step, and the main model looks at it too. A step that changed nothing gets another round.
-    if (terminal && !run.reason && !unnamed && (run.canFinish || (voice && terminal.action !== 'done'))) {
+    if (terminal && !run.reason && !held && (run.canFinish || (voice && terminal.action !== 'done'))) {
       const opened = await windowAdded();
       stop?.throwIfAborted();
       if (turn?.aborted) continue;
@@ -337,7 +337,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     }
     if (again >= controlLimits.visits) return back('stopped because it kept returning to the same screen. The task may already be done.');
     const acted = steps.filter((s) => !isCheck(s)).at(-1)!;
-    if (unnamed) note = unnamedNote();
+    if (held) note = held;
     else if (again > 1) note = 'You have been on this same screen before. If every part of the task is done, write done now. If not, do something that you have not tried.';
     else if (run.reason) note = `Stopped after these steps because ${run.reason}. Look at the new screenshot before going on.`;
     else {

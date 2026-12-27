@@ -2,6 +2,7 @@ import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from './pi-compat.ts';
 import { isCheck, liveRuntime, type LiveStep, type Seen } from './liveSteps.ts';
 import { sessionText } from './i18n.ts';
+import { named } from './liveControl.ts';
 import { SkyDiveRuntime } from './skydive/runtime.ts';
 import { normalize } from './skydive/skydiveSession.ts';
 
@@ -56,6 +57,30 @@ function namesTarget(words: string, target: string) {
   return !!escaped && new RegExp('(?<![a-z0-9_])' + escaped + '(?![a-z0-9_])', 'u').test(normalize(words));
 }
 
+const toSend = /\b(?:send|post|submit|reply|publish|message|text|tell)(?:ing)?(?!\w)(?!\s+me\b)|(?<![开沙出触激引])发(?!现|生|票|起|展|型|烧|呆|觉|明)|(?:回复|提交|告诉|通知)(?!我)|[跟和对].+?说/i;
+const no = /\b(?:don['’]?t|do not|never|not|without|no)\b|不要|不用|不许|禁止|暂不|别(?!的|人)|不(?!对|是|过|错|好意思)/i;
+/** In the opening request "don't send anything else" and "不要重复发送" only narrow the message. */
+const narrows = /\b(?:else|others?|again|twice|repeat|duplicate|more than|extra|additional)\b|其他|其它|别的|别人|重复|多余|额外/i;
+const forbids = (clause: string) => { const at = clause.search(no); return at >= 0 && toSend.test(clause.slice(at)); };
+const clauses = (text: string) => normalize(text).split(/[,.;:!?，。；：！？、\n]+/u).map(c => c.trim()).filter(Boolean);
+/** A later correction may name another person: "send it to Alex instead". */
+const newRecipient = /\b(?:send|reply|message|text|write|tell)\b[^,.;]*?\bto\s+(?!him\b|her\b|them\b|me\b)[\p{L}\p{N}]|(?:发给|回复|告诉|通知)\s*(?!\s|我|[他她它]|了|消息|一)[\p{L}\p{N}]|给\s*(?!\s|我|[他她它])[\p{L}\p{N}\s]+?[发回]/iu;
+
+/** The request may come from the main model ("In Chat, open Sam and send …") or from speech, so a send need not start the sentence. */
+export function asksToSend(goal: string, recipient?: string) {
+  const [first, ...later] = goal.split('\nCorrection: ');
+  if (recipient !== undefined && !named(goal, recipient)) return false;
+  let on = clauses(first).some(c => toSend.test(c)) && !clauses(first).some(c => forbids(c) && !narrows.test(c));
+  for (const words of later) {
+    for (const c of clauses(words)) {
+      if (forbids(c)) on = false;
+      else if (toSend.test(c)) on = true;
+    }
+    if (recipient !== undefined && newRecipient.test(normalize(words)) && !named(words, recipient)) return false;
+  }
+  return on;
+}
+
 interface Permission { signature?: string; seen: Seen; question: string }
 
 /** A spoken approval covers one matching action, target and window on the same picture. */
@@ -65,12 +90,16 @@ export class SessionSafety {
   private approved?: Permission;
   private pending?: Permission;
   private protectedField?: string;
+  /** What was typed since the last click or Return, by window. */
+  private typed = new Map<string, string>();
+  private noted = new Set<string>();
 
   get approvedQuestion() { return this.approved ? '\n' + this.approved.question : ''; }
 
   begin(words: string) {
     this.approved = yes.test(normalize(words)) ? this.pending : undefined;
     this.pending = this.offered = undefined;
+    this.noted.clear();
   }
 
   spoken(text: string, seen: Seen) {
@@ -91,19 +120,24 @@ export class SessionSafety {
 
   sent(seen: Seen, command: string) {
     const key = windowKey(seen);
+    if (command.startsWith('typeText ')) this.typed.set(key, (this.typed.get(key) ?? '') + command.replace(/^typeText (?:\d+ \d+ )?/, ''));
+    else if (/^(?:click|double) |^keypress .*RETURN$/.test(command)) this.typed.delete(key);
     if (command.startsWith('typeText ') || /^keypress .*\+v$/i.test(command)) this.drafts.add(key);
     if (/^keypress .*RETURN$/.test(command)) this.drafts.delete(key);
     if (this.protectedField === key && command.startsWith('typeText ')) return 'typeText [private]';
     return command;
   }
 
-  question(seen: Seen, step: LiveStep, checked: string, goal: string) {
+  /** `note` sends the model back to correct its own step. `ask` is a question for the user. */
+  review(seen: Seen, step: LiveStep, checked: string, goal: string): { note?: string; ask?: string } | undefined {
     if (isCheck(step)) return;
     const key = step.keys?.[0] ?? '';
     const submit = /RETURN$/.test(key) || (step.action === 'click' && this.drafts.has(windowKey(seen)));
     const field = riskOf(checked);
     if (step.action === 'click') this.protectedField = field === 'secret' ? windowKey(seen) : undefined;
     const typing = step.action === 'typeText' || /\+v$/i.test(key);
+    const typed = this.typed.get(windowKey(seen));
+    if (/BACKSPACE$/.test(key) && typed !== undefined) return;
     const risk = /BACKSPACE$/.test(key) ? 'remove'
       : typing && (field === 'secret' || this.protectedField === windowKey(seen)) ? 'secret'
       : (step.action === 'click' || submit) && field !== 'secret' && field || (submit && checked ? 'send' : undefined);
@@ -117,11 +151,29 @@ export class SessionSafety {
       return;
     }
     const latest = goal.split('\nCorrection: ').at(-1)!;
-    if (requestsAction(latest, risk) && (risk === 'send' ? namesTarget(latest, checked) && !risks.send.test(checked)
-      : !checked || namesTarget(latest, checked))) return;
-    const question = sessionText(goal)[risk].replace('{target}', () => checked);
+    const once = (key: string, note: string) => {
+      if (this.noted.has(key)) return;
+      this.noted.add(key);
+      return { note };
+    };
+    const button = risk === 'send' && risks.send.test(checked);
+    const draft = risk === 'send' && !!typed && normalize(checked) === normalize(typed);
+    if (button || draft) {
+      const back = once('recipient', `Nothing was sent: the check read "${checked}", which is ${draft ? 'the text just typed' : 'a button'}. Check the name of the person or chat in the window header, then send. In a search field click the result instead.`);
+      if (back) return back;
+    } else if (risk === 'send' ? asksToSend(goal, checked) : requestsAction(latest, risk) && (!checked || namesTarget(latest, checked))) return;
+    if (risk === 'send' && !named(goal, checked) && asksToSend(goal)) {
+      const back = once('recipient', `Nothing was sent: the request does not name "${checked}". Open the exact person or chat it names first. If that name is not in the window, ask with say.`);
+      if (back) return back;
+    }
+    if (/BACKSPACE$/.test(key) && this.drafts.has(windowKey(seen))) {
+      const back = once('delete', 'Delete was not pressed. To replace a draft, click its field, press cmd+a and type the new text.');
+      if (back) return back;
+    }
+    const words = sessionText(goal);
+    const question = button || draft ? words.blind : words[risk].replace('{target}', () => checked);
     this.offered = { signature, seen, question };
-    return question;
+    return { ask: question };
   }
 }
 

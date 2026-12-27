@@ -333,7 +333,7 @@ export class SkyDiveRuntime {
           if (review && !review.should_continue) return review.task_completed ? 'done' : 'stop';
         },
         record: (kind, text) => this.memory.append(kind, kind === 'Sent' ? this.safety.sent(this.target!, text) : text),
-        confirm: (step, checked) => this.safety.question(this.target!, step, checked, this.goal),
+        confirm: (step, checked) => this.safety.review(this.target!, step, checked, this.goal),
         afterAction: (frame, signature) => {
           this.target = frame;
           this.memory.appendFrame(frame);

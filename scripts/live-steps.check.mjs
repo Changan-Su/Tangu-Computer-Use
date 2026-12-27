@@ -1285,7 +1285,8 @@ for (const [command, question] of [
   }));
 await test('live session: an explicit message passes, negation and a similar recipient do not', async () => {
   for (const [first, allow] of [['Send hi to Team', true], ['Do not send hi to Team', false], ['Send hi to Teams', false]]) {
-    await session(['type hi\ncheck 530 40 Team\nkey return\nsay Sent'], async ({ running, spoken, send }) => {
+    // A name that is close is refused once with a note to the model, then asked about.
+    await session(['type hi\ncheck 530 40 Team\nkey return\nsay Sent', ...(/Teams/.test(first) ? ['check 530 40 Team\nkey return'] : [])], async ({ running, spoken, send }) => {
       await until(() => spoken.length);
       assert.equal(names(), allow ? 'typeText keypress' : 'typeText');
       if (allow) assert.equal(spoken[0], 'Sent');
@@ -1431,6 +1432,40 @@ await test('live session: a spoken confirmation is one-use and tied to the recip
         await running;
       });
   }
+});
+await test('live session: a request to send is recognised wherever the verb stands', () => {
+  for (const goal of ['在 Chatter 中给名为 Sakura 的联系人发送消息，内容为“到了”。先确认界面中显示的收件人正是 Sakura，再发送，并核实发送结果。',
+    '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。', '跟 Sakura 说我到了', '告诉 Sakura 我到了',
+    'In Chatter, open Sakura and send exactly "on my way". Do not send anything else.', 'Tell Sakura I am here',
+    '给 Sakura 发三条消息\nCorrection: 等一下，后面两条都不要发了，改成发一条，我晚点到。', '给 Sakura 发到了\nCorrection: 内容改成晚点到',
+    '给 Alex 发到了\nCorrection: 不对，发给 Sakura']) assert.equal(m.asksToSend(goal, 'Sakura'), true, goal);
+  for (const goal of ['打开 Sakura 的聊天', '给 Sakura 写一条消息，先不发送', 'Draft a reply to Sakura, but do not send it', '看看 Sakura 发现了什么',
+    '给 Sakura 发到了\nCorrection: 先别发', '给 Sakura 发到了\nCorrection: 不对，发给 Alex', 'Send hi to Sakura\nCorrection: send it to Alex instead',
+    '给 Alex 发到了', '给 Sakura2 发到了', 'What did Sakura tell me', '不要给 Sakura 发消息', 'Open Sakura without sending anything', '给 Sakura 发到了\nCorrection: 不要再发了']) assert.equal(m.asksToSend(goal, 'Sakura'), false, goal);
+});
+await test('live session: a check on the draft or a button goes back to the model, not to the caller', async () => {
+  for (const wrong of ['到了', '发送']) {
+    await session(['type 到了\ncheck 530 40 ' + wrong + '\nkey return', 'check 530 40 Team\nkey return', 'say 好了'],
+      async ({ running, send, spoken, asked }) => {
+        await until(() => spoken.length);
+        assert.equal(names(), 'typeText keypress');
+        assert.deepEqual(spoken, ['好了']);
+        assert.match(asked[1].text, /Nothing was sent: the check read/);
+        send('end');
+        await running;
+      }, { first: '在 Chatter 中给名为 Team 的联系人发送消息，内容为“到了”。' });
+  }
+});
+await test('live session: another person is reopened first and asked about only if the model insists', async () => {
+  const other = 'check 530 40 Tea\nkey return';
+  await session([other, other], async ({ running, send, spoken, asked }) => {
+    await until(() => spoken.length);
+    assert.equal(names(), '');
+    assert.match(asked[1].text, /does not name/, asked[1].text.slice(-700));
+    assert.match(spoken[0], /Tea/);
+    send('end');
+    await running;
+  }, { first: 'Send hi to Team' });
 });
 await test('live session: mentioning a payment or a secret does not request the action', async () => {
   for (const [first, action, question] of [
