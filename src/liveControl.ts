@@ -11,7 +11,7 @@ import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import { isCheck, liveRuntime, NO_FOCUS, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type LiveStep, type Seen } from './liveSteps.ts';
 
 export const CONTROL_SETTING = 'live_control';
-export const controlLimits = { turns: 24, ms: 95_000, same: 3, waitMs: 600 };
+export const controlLimits = { turns: 24, ms: 95_000, replyMs: 40_000, steps: 10, same: 3, waitMs: 600 };
 type Ask = NonNullable<ToolContext['askModel']>;
 type Command = LiveStep | { action: 'wait' } | { action: 'done' | 'stop'; text: string };
 
@@ -31,7 +31,7 @@ Write a check before every key return, and before every click after typing. It n
 Never repeat a step that already worked. A message that is visible in the conversation has been sent.`;
 
 const KEYS: Record<string, string> = { return: 'RETURN', enter: 'RETURN', escape: 'ESCAPE', esc: 'ESCAPE', tab: 'TAB', delete: 'BACKSPACE', backspace: 'BACKSPACE', up: 'UP', down: 'DOWN', left: 'LEFT', right: 'RIGHT', space: 'SPACE' };
-const JOINED = /\S(?:check\s+\d+\s+\d+\s|(?:click|double)\s+\d+\s+\d+|scroll\s+\d+\s+\d+\s+-?\d+|key\s+(?:return|enter|tab|escape)\b)/i;
+const JOINED = /\S(?:check\s+\d+\s+\d+\s|check\s+\S.*\s\d+\s+\d+$|(?:click|double)\s+\d+\s+\d+|scroll\s+\d+\s+\d+\s+-?\d+|key\s+(?:return|enter|tab|escape)\b)/i;
 /** undefined = not a command. Such a line ends the reply, because what follows was planned with it. */
 export function parseCommand(line: string, size: { width: number; height: number }): Command | undefined {
   const t = line.trim();
@@ -68,6 +68,10 @@ const GOAL_HELP = 'A fast loop watches the window, carries out the steps and ret
 const trace = (row: Record<string, unknown>): void => { const file = process.env.PI_CU_LIVE_TRACE; if (file) try { appendFileSync(file, JSON.stringify(row) + '\n'); } catch { /* the trace never stops a run */ } };
 
 export interface ControlRun { note: string; result: AgentToolResult }
+const plain = (text: string): string => text.normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+const submits = (s: LiveStep): boolean => !isCheck(s) && s.action === 'keypress' && /RETURN$/.test(s.keys?.[0] ?? '');
+/** Longer replies that end without a line break may have been cut off in the middle of a command. */
+const CUT_OFF = 1_200;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** Look at the window first. undefined = it gives no picture that steps can be compared with. */
@@ -81,11 +85,18 @@ export async function seeWindow(root: string, ctx: ExtensionContext, signal?: Ab
 
 /** `stop` ends the run. `turn` fires when the user sends another message. */
 export async function runLiveControl(start: Seen, goal: string, ctx: ExtensionContext, ask: Ask, stop?: AbortSignal, turn?: AbortSignal): Promise<ControlRun> {
+  const over = new AbortController();
+  try { return await control(over.signal, start, goal, ctx, ask, stop, turn); } finally { over.abort(); }
+}
+
+async function control(over: AbortSignal, start: Seen, goal: string, ctx: ExtensionContext, ask: Ask, stop?: AbortSignal, turn?: AbortSignal): Promise<ControlRun> {
   const { now } = liveRuntime, began = now(), log: string[] = [], ending = [stop, turn].filter((s): s is AbortSignal => !!s);
   ctx = { ...ctx, livePace: true };
   let point: { x: number; y: number } | undefined;
   let seen = start, note = '', last: AgentToolResult | undefined, same = 0, previous = '', waits = 0, refused = 0, wake = () => {};
-  for (const s of ending) s.addEventListener('abort', () => wake(), { once: true });
+  for (const s of ending) s.addEventListener('abort', () => wake(), { once: true, signal: over });
+  const windows = (): Promise<number[] | undefined> => liveRuntime.windows({ pid: start.pid, windowId: start.windowId }).catch(() => undefined);
+  const known = new Set(await windows()), accepted = new Set<string>();
   const report = (what: string): string => `Live control ${what} Steps sent: ${log.length ? log.map((l, i) => `${i + 1}. ${l}`).join('; ') : 'none'}.`;
   const back = async (what: string): Promise<ControlRun> => {
     last ??= await liveRuntime.observe(seen.root, ctx, stop);
@@ -110,9 +121,11 @@ export async function runLiveControl(start: Seen, goal: string, ctx: ExtensionCo
     if (turns >= controlLimits.turns || now() - began > controlLimits.ms) return back('ran out of time and is not finished. Check the attached screenshot, then continue from it.');
     const { width, height } = toFrame(seen.image);
     const queue: Command[] = [], cut = new AbortController();
-    let ended = false, broken = false, buffer = '', failure: unknown;
+    let ended = false, broken = false, late = false, buffer = '', length = 0, taken = 0, unnamed = '', halted: Command | undefined, failure: unknown;
+    const clock = setTimeout(() => { late = true; cut.abort(); wake(); }, Math.max(1_000, Math.min(controlLimits.replyMs, controlLimits.ms - (now() - began))));
     const read = (final: boolean) => {
       const lines = buffer.split('\n'); buffer = final ? '' : lines.pop()!;
+      if (final && length > CUT_OFF) lines.pop();
       for (const line of lines) {
         if (broken || !line.trim()) continue;
         const command = parseCommand(line, { width, height });
@@ -121,21 +134,25 @@ export async function runLiveControl(start: Seen, goal: string, ctx: ExtensionCo
       wake();
     };
     void ask({
-      instructions: CONTROL_INSTRUCTIONS, thinking: 'low', maxTokens: 800, signal: AbortSignal.any([cut.signal, ...ending]),
+      instructions: CONTROL_INSTRUCTIONS, thinking: 'low', maxTokens: 4_096, signal: AbortSignal.any([cut.signal, over, ...ending]),
       text: `Task: ${goal}${log.length ? `\n\nSent so far:\n${log.map((l, i) => `${i + 1}. ${l}`).join('\n')}` : ''}${note ? `\n\nNote: ${note}` : ''}\n\nScreenshot: ${width}x${height} pixels.`,
-      images: [`data:${seen.image.mimeType};base64,${seen.image.data}`],
-      onText: (delta) => { buffer += delta; read(false); },
-    }).then(() => read(true), (error) => { failure = error; }).finally(() => { ended = true; wake(); });
+      images: [`data:${seen.image.mimeType ?? 'image/jpeg'};base64,${seen.image.data}`],
+      onText: (delta) => { length += delta.length; buffer += delta; read(false); },
+    }).then(() => read(true), (error) => { failure = error; }).finally(() => { clearTimeout(clock); ended = true; wake(); });
+    // A window that opened late is not in the result of the click. Asking here takes no extra time.
+    const added = turns ? windows().then((ids) => !!ids && known.size > 0 && ids.some((id) => !known.has(id))) : Promise.resolve(false);
     note = '';
     const next = async (): Promise<Command | undefined> => {
-      while (!queue.length && !ended && !broken && !ending.some((s) => s.aborted)) await new Promise<void>((resolve) => { wake = resolve; });
-      return queue.shift();
+      while (!queue.length && !ended && !broken && !late && !ending.some((s) => s.aborted)) await new Promise<void>((resolve) => { wake = resolve; });
+      return late || broken && !queue.length ? undefined : queue.shift();
     };
     const asked = now(), first = await next(), thought = now() - asked;
     stop?.throwIfAborted();
     if (turn?.aborted) { cut.abort(); continue; }
+    if (await added) { cut.abort(); return back('stopped because the app opened another window. Call find_roots for this app and look at that window first.'); }
     if (!first) {
       cut.abort();
+      if (late) return back('stopped because the model did not answer in time. Check the attached screenshot, then continue from it.');
       trace({ turn: turns, firstMs: thought, empty: true, ended, rest: buffer.slice(0, 120), failure: failure ? String(failure).slice(0, 120) : undefined });
       if (failure && !log.length) throw new Error(`No input sent. Live control could not reach the model: ${(failure as Error).message}. Use actions instead.`);
       if (failure) return back(`stopped because the model could not be reached (${(failure as Error).message}). Continue from the attached screenshot with actions.`);
@@ -155,14 +172,26 @@ export async function runLiveControl(start: Seen, goal: string, ctx: ExtensionCo
 
     waits = 0;
     const steps: LiveStep[] = [];
+    /** A recipient that the task does not name is asked about once before Return: it may be another person with a similar name. */
+    const admit = (s: LiveStep): LiveStep | undefined => {
+      if (isCheck(s)) { shownName = s.shown; return s; }
+      taken++;
+      if (s.action === 'click') shownName = '';
+      else if (submits(s) && shownName && !plain(goal).includes(plain(shownName)) && !accepted.has(plain(shownName))) { accepted.add(plain(shownName)); unnamed = shownName; return undefined; }
+      return s;
+    };
+    let shownName = '';
     const more = async (): Promise<LiveStep | undefined> => {
+      if (taken >= controlLimits.steps) return undefined;
       const command = await next();
-      return command && !['wait', 'done', 'stop'].includes(command.action) ? command as LiveStep : undefined;
+      if (command?.action === 'stop') halted = command;
+      return command && !['wait', 'done', 'stop'].includes(command.action) ? admit(command as LiveStep) : undefined;
     };
     // A check sends nothing, so it waits for the step it covers.
-    let step: LiveStep | undefined = first as LiveStep;
+    let step: LiveStep | undefined = admit(first as LiveStep);
     for (; step; step = await more()) { steps.push(step); if (!isCheck(step)) break; }
-    if (!step) { cut.abort(); note = 'A check sends nothing by itself. Write the command it protects after it.'; if (++refused > 2) return back('stopped because the replies were not usable commands.'); if (!await look()) return back('stopped because this window no longer gives a screenshot.'); continue; }
+    const unnamedNote = () => `Return was not pressed: the task does not name "${unnamed}". If this is not the one the task means, open the right one first. If it is, send the check and Return again.`;
+    if (!step) { cut.abort(); note = unnamed ? unnamedNote() : 'A check sends nothing by itself. Write the command it protects after it.'; if (++refused > 2) return back('stopped because the replies were not usable commands.'); if (!await look()) return back('stopped because this window no longer gives a screenshot.'); continue; }
     let run: Awaited<ReturnType<typeof runLiveSteps>>;
     const sent = (i: number) => {
       const s = steps[i];
@@ -189,13 +218,16 @@ export async function runLiveControl(start: Seen, goal: string, ctx: ExtensionCo
     const key = steps.map(words).join('\n');
     same = key === previous ? same + 1 : 1; previous = key;
     const followed = follow(run.result);
-    if (turn?.aborted) continue;
     if (run.uncertain || run.taken) return back(`stopped. ${run.note}`);
+    if (turn?.aborted) continue;
+    if (run.opened) return back('stopped because the last step opened another window. Call find_roots for this app and look at that window first.');
+    if (halted) return back(`stopped: ${(halted as { text: string }).text || 'no reason given'}.`);
     if (!followed) return back(`stopped because the window was replaced or gives no screenshot. ${run.note}`);
     if (same >= controlLimits.same) return back('stopped because the same step was repeated without progress.');
     if (run.touched) point = undefined;
     const acted = steps.filter((s) => !isCheck(s)).at(-1)!;
-    if (run.reason) note = `Stopped after these steps because ${run.reason}. Look at the new screenshot before going on.`;
+    if (unnamed) note = unnamedNote();
+    else if (run.reason) note = `Stopped after these steps because ${run.reason}. Look at the new screenshot before going on.`;
     else {
       refused = 0;
       if (acted.action === 'click' && (run.result.details as { execution?: { frameChange?: string } }).execution?.frameChange === 'similar') note = `Almost nothing changed after "${words(acted)}". If it was a text field, it has the caret now: type into it. If it was a row of songs or files, one click only selects it: use double. Do not send the same click again.`;

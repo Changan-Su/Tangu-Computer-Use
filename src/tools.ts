@@ -808,7 +808,8 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       return prefix + presentLiveViewOnce(spec.name, tcx, text);
       })(); } catch (error) {
         if (turn?.aborted && !context.signal?.aborted) {
-          throw new Error('The user turn has changed. Observe the current state before requesting another Computer Use action.');
+          // A live control run names what it already sent.
+          throw new Error('The user turn has changed. Observe the current state before requesting another Computer Use action.' + (args.goal !== undefined && error instanceof Error ? ` ${error.message}` : ''));
         }
         throw error;
       } finally { unwatch(); }

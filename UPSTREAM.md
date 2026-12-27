@@ -351,7 +351,10 @@ this loop sets on the extension context. `makeToolExecutor` keeps it in an `Asyn
 `settleMsForExecution` returns 0, the helper request carries `livePace: true` and `clickAfterArrival: false`, and the look after the
 action polls until the picture changed and stands still (`LIVE_SETTLE`: at most 700 ms without a change, 1600 ms in all). In
 `bridge.swift` the flag skips the two comparison captures around a background click and shortens the wait for a new window in
-`attachRootDelta` from 0.40 to 0.05 s. A helper that does not know the flag ignores it and is only slower. Checks: the `live control`
+`attachRootDelta` from 0.40 to 0.05 s. A helper that does not know the flag ignores it and is only slower.
+Because a window can now open after the click has returned, the loop asks for the app's windows in every round: `userInput` with
+`windows: true` answers `windows` (ids, without menus and small panels). A helper without it answers nothing, and then only
+`rootDelta` tells. Checks: the `live control`
 scenes of `check:live-steps`; times with `scripts/click-latency.probe.mjs --live`.
 
 ### PACKAGE_ROOT — no longer patched, but still guarded

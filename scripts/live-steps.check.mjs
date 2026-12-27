@@ -4,7 +4,7 @@
  * something between two steps. Offline: no helper, no permissions. The verdict is always the list of inputs that went
  * out, never whether the result happened to look right.
  *
- * Usage: node scripts/live-steps.check.mjs [--without-guard] [--real-clock]
+ * Usage: node scripts/live-steps.check.mjs [--without-guard] [--real-clock] [--only=<text>] [--skip=<text>]
  * --without-guard must fail: it blinds the comparison. --real-clock keeps the 300 ms limit on the age of a picture, so it
  * passes only on a machine that is not busy.
  */
@@ -71,6 +71,7 @@ m.liveRuntime.userOnWindow = async (_target, since) => {
   await world.onAsk?.();
   return { active: world.busy, used: (world.usedAt ?? -1) >= from, since: from };
 };
+m.liveRuntime.windows = async () => world.windows ?? [windowId];
 m.liveRuntime.observe = async () => { world.onObserve?.(); return result(); };
 m.liveRuntime.act = async (_state, action, ctx, signal) => {
   world.paces.push(ctx?.livePace);
@@ -89,7 +90,10 @@ const names = () => world.sent.map((a) => a.action).join(' ');
 /** Each message adds a small bubble, like a chat does. */
 const bubbles = { onSend: (_a, k) => { world.page = chat([[600, 100 + k * 30, 80, 20, 30]]); } };
 const failures = [];
-const test = async (name, fn) => { try { await fn(); console.log('PASS', name); } catch (e) { failures.push(name); console.log('FAIL', name, '\n ', e.message.split('\n').slice(0, 6).join('\n  ')); } };
+/** --only=<text> or --skip=<text> picks scenes by name, so that two halves can run at the same time. */
+const arg = (key) => process.argv.find((v) => v.startsWith(`--${key}=`))?.slice(key.length + 3);
+const picked = (name) => (!arg('only') || name.includes(arg('only'))) && (!arg('skip') || !name.includes(arg('skip')));
+const test = async (name, fn) => { if (!picked(name)) return; try { await fn(); console.log('PASS', name); } catch (e) { failures.push(name); console.log('FAIL', name, '\n ', e.message.split('\n').slice(0, 6).join('\n  ')); } };
 
 await test('a whole sequence goes out in order, keys at the last click', async () => {
   reset(bubbles);
@@ -568,6 +572,38 @@ await test('live control: a click that changed nothing is answered with a hint, 
   assert.ok(world.paces.length && world.paces.every((p) => p === true));
   reset(); m.setLiveSteps(true); const r = result(); m.rememberShown(r);
   await m.runLiveSteps(m.shownFor(r.details.capture.stateId), [{ action: 'click', x: 100, y: 220 }], {}); assert.deepEqual(world.paces, [undefined]);
+});
+await test('live control: a window that opened after the click ends the loop, a closed one does not', async () => {
+  reset({ onSend: () => { world.windows = [windowId, 9999]; } }); let { note, asked } = await control([['click 100 220\n'], ['click 300 220\n']]);
+  assert.equal(names(), 'click'); assert.match(note, /opened another window/); assert.equal(asked.length, 2);
+  reset(); world.windows = [windowId, 9999]; world.onSend = () => { world.windows = [windowId]; }; await control([['click 100 220\n'], ['click 300 220\n'], ['done']]); assert.equal(names(), 'click click');
+  reset({ execution: { rootDelta: [{ pid: 5, change: 'appeared' }] } }); ({ note } = await control([['click 100 220\n'], ['click 300 220\n']])); assert.equal(names(), 'click'); assert.match(note, /opened another window/);
+});
+await test('live control: a Return without a receipt ends the loop', async () => {
+  reset({ onSend: (a, k) => { bubbles.onSend(a, k); world.execution = a.action === 'keypress' ? { performed: { inputDispatch: 'unknown' } } : {}; } });
+  const { note, asked } = await control([['click 100 220\ntype hi\ncheck 530 40 Han\nkey return\n'], ['key return\n']]);
+  assert.equal(names(), 'click typeText keypress'); assert.equal(asked.length, 1); assert.match(note, /may have been sent/);
+});
+await test('live control: a new message during Return still reports that it may have been sent', async () => {
+  const turn = new AbortController(); reset({ ...bubbles, beforeSend: async (a, signal) => { if (a.action === 'keypress') { turn.abort(); signal.throwIfAborted(); } } });
+  const { note } = await control([['click 100 220\ntype hi\ncheck 530 40 Han\nkey return\n']], { turn: turn.signal }); assert.match(note, /new message/); assert.match(note, /may have been sent/);
+});
+await test('live control: a model that stops answering is given up, before and after a step', async () => {
+  const kept = m.controlLimits.replyMs, wait = () => new Promise((f) => setTimeout(f, 1500));
+  m.controlLimits.replyMs = 0; // the floor is one second
+  try {
+    reset(); const { note } = await control([[wait, 'click 100 220\n']]); assert.equal(names(), ''); assert.match(note, /did not answer in time/);
+    reset(); await control([['click 100 220\n', wait, 'click 300 220\n'], ['done']]); assert.equal(names(), 'click');
+  } finally { m.controlLimits.replyMs = kept; }
+});
+await test('live control: stop after a step counts, one reply has at most ten steps, a cut-off reply loses its last line', async () => {
+  reset(); const { note, asked } = await control([['click 100 220\nstop this would pay\n'], ['click 300 220\n']]); assert.equal(names(), 'click'); assert.equal(asked.length, 1); assert.match(note, /this would pay/);
+  reset(); await control([[Array.from({ length: 14 }, (_, i) => `click ${100 + i * 20} 420\n`).join('')], ['done']]); assert.equal(world.sent.length, 10);
+  reset(bubbles); await control([['click 100 220\ntype ' + 'a'.repeat(1300)], ['done']]); assert.equal(names(), 'click');
+});
+await test('live control: Return to a name the task does not mention is asked about once', async () => {
+  reset(bubbles); const { asked } = await control([['click 100 220\ntype hi\ncheck 530 40 Hans Li\nkey return\n'], ['check 530 40 Hans Li\nkey return\n'], ['done']]);
+  assert.match(asked[1].text, /Return was not pressed.*Hans Li/); assert.equal(names(), 'click typeText keypress');
 });
 await test('live control: stop hands the task back with the reason', async () => {
   reset(); const { note } = await control([['stop two people have this name\n']]); assert.equal(names(), ''); assert.match(note, /two people have this name/);

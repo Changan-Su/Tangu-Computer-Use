@@ -57,6 +57,9 @@ export const liveRuntime = {
     if (since !== undefined && (typeof answer.used !== 'boolean' || typeof answer.since !== 'number')) throw new Error('The helper cannot tell whether this window was used.');
     return answer;
   },
+  /** Ids of the app's windows on screen, without menus and small panels. undefined = the helper cannot tell. */
+  windows: async (target: { pid: number; windowId: number }): Promise<number[] | undefined> =>
+    (await macosHelper.command<{ windows?: number[] }>('userInput', { ...target, runId: currentOverlayRunId(), windows: true }, { timeoutMs: 1000 })).windows,
   now: () => Date.now(),
 };
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -221,8 +224,8 @@ export function parseLiveSteps(actions: unknown): LiveStep[] {
 
 const label = (s: LiveStep, i: number): string => `${i + 1} (${isCheck(s) ? 'check' : s.action}${'x' in s && s.x !== undefined ? ` at ${s.x},${s.y}` : ''})`;
 
-/** `reason`: why the rest was dropped. `uncertain`: a step may have been sent. `taken`: someone is still using the window. */
-export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean }
+/** `reason`: why the rest was dropped. `uncertain`: a step may have been sent. `opened`: a step opened another window. `taken`: someone is still using the window. */
+export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean; opened: boolean }
 /** Live control adds steps while the model is still writing them. `more` gives the next one, `sent` hears of every step that went out. */
 export interface LiveFeed { more: () => Promise<LiveStep | undefined>; sent: (index: number) => void }
 
@@ -276,7 +279,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   };
 
   const sent: string[] = [];
-  let index = 0, reason = '', uncertain = false, check: CheckStep | undefined;
+  let index = 0, reason = '', uncertain = false, newWindow = false, check: CheckStep | undefined;
   // `draft` stays set after a checked click, which may not have been the Send button. The next call starts from a new
   // screenshot, so there the draft counts only until such a click.
   let draft = drafts.has(windowKey);
@@ -382,6 +385,9 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       const failed = execution?.error?.message ?? (execution?.outcome === 'didnt' && !focusing ? `action ${index + 1} had no effect` : '');
       const opened = execution?.rootDelta?.some((d) => d.pid === seen.pid && d.change === 'appeared');
       if (failed || opened) caret = undefined;
+      if (opened) newWindow = true;
+      // Live control plans on after the last step, so a submission without a receipt must not look like one that went out.
+      if (feed && dispatched(execution) === 'unknown' && lacksCheck(step, drafted[0] || drafted[1])) { uncertain = true; reason = 'the helper could not tell whether the last action went out'; break; }
       if (!next) { index++; break; }
       // Typed text must be visible before anything can submit it.
       const unseen = step.action === 'typeText' && execution?.outcome !== 'worked' && (!captured || cellsChanged(picture, captured, REPAINTED) < 1);
@@ -420,7 +426,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     carets.set(final.stateId, { x: caret.x * scale, y: caret.y * scale });
     cap(carets, 24);
   }
-  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others };
+  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow };
 }
 
 /** Keep the error and say what came before it. */

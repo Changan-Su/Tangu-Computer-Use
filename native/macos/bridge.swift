@@ -1079,6 +1079,7 @@ final class Bridge {
 				answer["since"] = since
 				answer["used"] = WindowTouches.shared.touched(window: windowId, since: since, agent: optionalStringArg(request, "runId"))
 			}
+			if boolArg(request, "windows") == true { answer["windows"] = openWindows(pid: Int32(clamping: try intArg(request, "pid"))) }
 			return answer
 		case "beginInputSuppression":
 			return try beginInputSuppression()
@@ -2628,6 +2629,18 @@ final class Bridge {
 
 	// Onscreen CGWindowList id set for one pid: ~1-2ms per call, so it can be
 	// polled tightly where a full AX enumeration cannot.
+	/// The app's windows and dialogs on screen. Menus, tooltips and small panels are left out.
+	private func openWindows(pid: Int32) -> [Int] {
+		guard let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return [] }
+		return entries.compactMap { entry in
+			guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid, (0...8).contains((entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1),
+				((entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0,
+				let bounds = entry[kCGWindowBounds as String] as? [String: Any], let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+				rect.width >= 120, rect.height >= 80 else { return nil }
+			return (entry[kCGWindowNumber as String] as? NSNumber)?.intValue
+		}
+	}
+
 	private func cgRootSignature(pid: Int32) -> Set<UInt32> {
 		guard let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return [] }
 		var ids = Set<UInt32>()
