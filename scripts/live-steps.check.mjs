@@ -1011,6 +1011,22 @@ await test('live session: a final correction drops unsent inputs but keeps the t
     await running;
   }, { first: 'Draft one', scene: { onSend: () => correct('make it two') } });
 });
+await test('live session: goal tools can listen in a call, and only there', () => {
+  const ctx = { say: () => {}, askModel: async () => ({ text: '' }), liveInput: { voice: true, open: () => {} } };
+  assert.equal(m.spokenTask(ctx), true);
+  for (const other of [{ ...ctx, liveInput: { ...ctx.liveInput, voice: false } }, { ...ctx, liveInput: { open: () => {} } }, { ...ctx, say: undefined }, { askModel: ctx.askModel }]) assert.equal(m.spokenTask(other), false);
+  if (process.platform !== 'darwin') return;
+  const caps = (on) => m.buildToolProvider({ getScopeSettings: () => ({ [m.CONTROL_SETTING]: on, browser_use: false }), isPluginEnabledSync: () => true }).tools()
+    .filter((t) => t.name === 'act_ui' || t.name === 'ensure_app').map((t) => [t.capabilities.liveInput, t.capabilities.defaultTimeoutMs]);
+  assert.deepEqual(caps(true), [[true, 86_400_000], [true, 86_400_000]]);
+  assert.ok(caps(false).every(([live, ms]) => live === undefined && ms <= 120_000));
+});
+await test('live control: a contact is named only by its whole name', () => {
+  const yes = [['给 Sakura 发「到了」', 'Sakura'], ['给Sakura发', 'sakura'], ['\u200bSakura', 'Sakura'], ["open Sakura's chat", 'Sakura'], ['给韩梅梅发一条', '韩梅梅'], ['tell Mary Ann', 'Mary  Ann'], ['C++ (group)', 'C++ (group)']];
+  const no = [['给 Sakura 发「到了」', 'Saku'], ['Sakura', 'kura'], ['room 12', 'room 1'], ['Sakura', '']];
+  for (const [task, name] of yes) assert.equal(m.named(task, name), true, task + ' / ' + name);
+  for (const [task, name] of no) assert.equal(m.named(task, name), false, task + ' / ' + name);
+});
 await test('live control: no explanation follows a placeholder that is taken word for word', () => {
   const bad = /^(?:- `)?(?:type|say|note|handoff|app|stop|done) <[^>]+>(?!`: |$)/m;
   assert.match('type <text> in the field with the caret', bad);

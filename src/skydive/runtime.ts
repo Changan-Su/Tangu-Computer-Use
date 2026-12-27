@@ -127,6 +127,7 @@ export class SkyDiveRuntime {
   private resume = false;
   private gap?: ReturnType<typeof setTimeout>;
   private target?: Seen;
+  private root?: string;
   private goal = '';
   private lastWords = '';
   private idle?: ReturnType<typeof setTimeout>;
@@ -219,7 +220,8 @@ export class SkyDiveRuntime {
     }
   }
 
-  async run(first: string, app?: string): Promise<string> {
+  async run(first: string, app?: string, root?: string): Promise<string> {
+    this.root = root;
     const wake = () => this.wake();
     this.stop.addEventListener('abort', wake, { once: true });
     this.lastWords = first;
@@ -281,7 +283,7 @@ export class SkyDiveRuntime {
       const expected = candidate ?? this.target;
       let seen: Seen | undefined;
       try {
-        const root = app ? startRoot(await this.ensure(app, signal)) : expected?.root ?? '';
+        const root = app ? startRoot(await this.ensure(app, signal)) : expected?.root ?? this.root ?? '';
         signal.throwIfAborted();
         if (root === undefined) return t.picture;
         seen = await seeWindow(root, this.ctx, signal);

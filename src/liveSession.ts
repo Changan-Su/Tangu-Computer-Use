@@ -10,11 +10,14 @@ export { sessionTiming } from './skydive/skydiveSession.ts';
 export interface Words { text: string; final: boolean; seq: number }
 export interface Stream { next(signal: AbortSignal): Promise<Words>; close(): void }
 interface SessionContext extends ToolContext {
-  liveInput?: { open(): Stream };
+  liveInput?: { voice?: boolean; open(): Stream };
   say?: (text: string) => void | Promise<void>;
 }
 export type Ensure = (app: string, signal: AbortSignal, runningOnly?: boolean) => Promise<string>;
-type Args = { first: string; app?: string };
+type Args = { first: string; app?: string; root?: string };
+
+/** In a call every multi-step task keeps listening, whichever tool the model picked for it. */
+export const spokenTask = (ctx: SessionContext): boolean => ctx.liveInput?.voice === true && !sessionProblem({ first: '-' }, ctx);
 
 export const SESSION_CAPABILITIES = { hostModel: true, liveInput: true } as const;
 export const SESSION_PROMPT = 'For a spoken conversation with a voice hint and work in an app, start live_session with the first request in the caller’s own words and the app name if known. It listens for follow-ups and speaks its answers. Do not repeat them. In typed chat use ensure_app with goal.';
@@ -131,6 +134,6 @@ export async function runLiveSession(args: Args, ctx: SessionContext, pctx: Exte
   catch { return sessionText(args.first).input; }
   const runtime = new SkyDiveRuntime(input, ctx.askModel!, text => ctx.say!(text), ensure,
     { ...pctx, foregroundAllowed: false }, new SessionSafety(), ctx.signal);
-  try { return await runtime.run(args.first.trim(), args.app?.trim()); }
+  try { return await runtime.run(args.first.trim(), args.app?.trim(), args.root); }
   finally { input.close(); }
 }

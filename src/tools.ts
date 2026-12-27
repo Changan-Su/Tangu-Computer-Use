@@ -36,7 +36,7 @@ import { supportsJev } from './jev.ts';
 import { inspectScreenshot } from './pixelInspection.ts';
 import { checkAction, isLiveCall, LIVE_RULES, liveWording, LIVE_SETTING, parseLiveSteps, refuseCheck, rememberShown, runLiveSteps, setLiveSteps, shownFor, supportsLiveSteps } from './liveSteps.ts';
 import { CONTROL_NOTE, CONTROL_RULES, CONTROL_SETTING, CONTROL_START, goalProperty, runLiveControl, seeWindow, shownRoots, startRoot } from './liveControl.ts';
-import { runLiveSession, SESSION_CAPABILITIES, SESSION_PROMPT, sessionProblem } from './liveSession.ts';
+import { runLiveSession, SESSION_CAPABILITIES, SESSION_PROMPT, sessionProblem, spokenTask, type Ensure } from './liveSession.ts';
 import { sessionText } from './i18n.ts';
 import { reportLaunchForeground, watchRunAbort, withOverlayRun } from './overlayState.ts';
 
@@ -122,6 +122,12 @@ interface ToolSpec {
   timeoutMs: number;
 }
 
+/** Opens or finds the app a call names, by bundle id when that is all the model gave. */
+const sessionApp = (tcx: ToolContext, pctx: ExtensionContext, bundleId?: string): Ensure => (app, signal, preview) =>
+  runEnsureApp({ ...(app === bundleId ? { bundleId } : { app }), mode: 'roots' }, { ...tcx, signal },
+    preview ? { ...pctx, foregroundAllowed: false } : pctx, nativeDiscovery, { runningOnly: !!preview });
+/** A task in a call listens until the user ends it. Only then does the declared limit of a goal tool apply; other calls keep their own. */
+const SESSION_MS = 86_400_000;
 const toolSpecs = (compact: boolean, panels = false, live = false, control = false): ToolSpec[] => [
   {
     name: 'jev_ui', sideEffect: 'system', approval: 'command', jevOnly: true, timeoutMs: 180_000,
@@ -243,15 +249,13 @@ const toolSpecs = (compact: boolean, panels = false, live = false, control = fal
     parameters: obj({ stateId, expression: S('JavaScript expression', 65_536) }, ['stateId', 'expression']),
   },
   ...(control ? [{
-    name: 'live_session', sideEffect: 'system', approval: 'command', timeoutMs: 86_400_000,
+    name: 'live_session', sideEffect: 'system', approval: 'command', timeoutMs: SESSION_MS,
     description: SESSION_PROMPT + ' Returns a handoff reason for research, files or long writing. Never repeat sent or uncertain inputs.',
     parameters: obj({
       app: S('The requested app. Omit for the current window.'),
       first: { ...S('The first spoken request, including exact names and constraints.', 4000), minLength: 1 },
     }, ['first']),
-    run: (args, tcx, pctx) => runLiveSession({ first: args.first, app: args.app }, tcx, pctx,
-      (app, signal, preview) => runEnsureApp({ app, mode: 'roots' }, { ...tcx, signal },
-        preview ? { ...pctx, foregroundAllowed: false } : pctx, nativeDiscovery, { runningOnly: !!preview })),
+    run: (args, tcx, pctx) => runLiveSession({ first: args.first, app: args.app }, tcx, pctx, sessionApp(tcx, pctx)),
   } satisfies ToolSpec] : []),
 ];
 
@@ -713,9 +717,9 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
     name: spec.name,
     mode: 'host',
     isEnabledFor: gate(spec),
-    capabilities: { sideEffect: spec.sideEffect, parallel: false, concurrencyKey: 'computer-use', defaultTimeoutMs: spec.timeoutMs, approval: spec.approval,
+    capabilities: { sideEffect: spec.sideEffect, parallel: false, concurrencyKey: 'computer-use', defaultTimeoutMs: liveControl() && (spec.name === 'act_ui' || spec.name === 'ensure_app') ? SESSION_MS : spec.timeoutMs, approval: spec.approval,
       ...(spec.name === 'live_session' ? SESSION_CAPABILITIES
-        : (spec.name === 'act_ui' || spec.name === 'ensure_app') && liveControl() ? { hostModel: true } : {}) },
+        : (spec.name === 'act_ui' || spec.name === 'ensure_app') && liveControl() ? SESSION_CAPABILITIES : {}) },
     definition: { type: 'function', function: { name: spec.name, description: spec.description, parameters: spec.parameters } },
     // 叠层(helper 协议 20):这次调用里发出的每条 act / actBatch 都带这一轮的 runId(AsyncLocalStorage,见 overlayState.ts);
     // 这一轮被中止时尽力发一次 overlayTurn end(工具自己超时不算;返回时摘掉监听)。工具说明和结果文字不受影响。
@@ -723,7 +727,12 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       const turn = spec.approval === 'command' && (context.userConfirmedCall || context.userTurnSignal?.aborted)
         ? context.userTurnSignal
         : undefined;
-      const unwatch = watchRunAbort(context.runId, context.signal, undefined, undefined, { timeoutMs: spec.timeoutMs });
+      const listens = spec.name === 'live_session' || (liveControl() && typeof args.goal === 'string' && spokenTask(context));
+      if (liveControl() && !listens && (spec.name === 'act_ui' || spec.name === 'ensure_app')) {
+        const limit = AbortSignal.timeout(spec.timeoutMs);
+        context = { ...context, signal: context.signal ? AbortSignal.any([context.signal, limit]) : limit };
+      }
+      const unwatch = watchRunAbort(context.runId, context.signal, undefined, undefined, { timeoutMs: listens ? SESSION_MS : spec.timeoutMs });
       try { return await (async (): Promise<string> => {
       turn?.throwIfAborted();
       const signal = turn && context.signal ? AbortSignal.any([turn, context.signal]) : turn ?? context.signal;
@@ -798,6 +807,10 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       }
       // 装/升级过就在结果里说一句 —— 用户装了什么、agent 替他做了什么,不该是暗箱。
       const prefix = installNote ? `${installNote}\n` : '';
+      if (goal !== undefined && spokenTask(tcx)) {
+        const app = spec.name === 'ensure_app' ? String(args.app ?? args.bundleId ?? '').trim() : undefined;
+        return prefix + presentLiveViewOnce(spec.name, tcx, await runLiveSession({ first: goal, app, root: args.root }, tcx, pctx, sessionApp(tcx, pctx, args.app ? undefined : app)));
+      }
       if (goal !== undefined) {
         let root = args.root as string | undefined, found = '';
         if (spec.name === 'ensure_app') {

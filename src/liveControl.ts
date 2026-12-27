@@ -93,6 +93,16 @@ const trace = (row: Record<string, unknown>): void => { const file = process.env
 export interface ControlRun { note: string; result: AgentToolResult; finished: boolean }
 const changeOf = (result: AgentToolResult): string | undefined => (result.details as { execution?: { frameChange?: string } } | undefined)?.execution?.frameChange;
 const plain = (text: string): string => text.normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+const WORDY = '\\p{Script=Latin}\\p{Script=Greek}\\p{Script=Cyrillic}\\p{N}';
+/** Does the task name this as a whole word? "Sakura" does not name "Saku". Chinese and Japanese have no word breaks, so a part of a longer name still counts there. */
+export function named(task: string, name: string): boolean {
+  const chars = [...plain(name).replace(/[\u200b-\u200f\u2060\ufeff]/g, '')];
+  if (!chars.length) return false;
+  const wordy = new RegExp(`[${WORDY}]`, 'u');
+  const body = chars.map((c) => c.replace(/[\\^$.*+?()[\]{}|/]/, '\\$&')).join('\\s*');
+  return new RegExp((wordy.test(chars[0]) ? `(?<![${WORDY}])` : '') + body + (wordy.test(chars.at(-1)!) ? `(?![${WORDY}])` : ''), 'u')
+    .test(task.normalize('NFKC').toLowerCase().replace(/[\u200b-\u200f\u2060\ufeff]/g, ''));
+}
 const submits = (s: LiveStep): boolean => !isCheck(s) && s.action === 'keypress' && /RETURN$/.test(s.keys?.[0] ?? '');
 /** Longer replies that end without a line break may have been cut off in the middle of a command. */
 const CUT_OFF = 1_200;
@@ -248,7 +258,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       if (question) { terminal = { action: 'say', text: question }; return undefined; }
       taken++;
       if (s.action === 'click' || (voice && s.action === 'scroll')) shownName = '';
-      else if (submits(s) && shownName && !plain(goal).includes(plain(shownName)) && !accepted.has(plain(shownName))) { accepted.add(plain(shownName)); unnamed = shownName; return undefined; }
+      else if (submits(s) && shownName && !named(goal, shownName) && !accepted.has(plain(shownName))) { accepted.add(plain(shownName)); unnamed = shownName; return undefined; }
       return s;
     };
     let shownName = '';
