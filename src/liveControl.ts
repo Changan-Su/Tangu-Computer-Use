@@ -341,5 +341,12 @@ export const CONTROL_START = 'On the first call include goal for a task that nee
 export const CONTROL_PROMPT = 'On macOS make the first call ensure_app({app, goal}) for work in one app, including finding a target or navigating to read an answer. Use the user’s app name. Live control finds the window and does the task. Skip the preliminary look. Omit goal for a single known click or a question about the current view. Never rediscover the app via shell or repeat the observation.';
 export const CONTROL_NOTE = '\nLive control: if two or more steps are left in this window, call act_ui with root and goal instead of sending actions one by one.';
 export const goalProperty = { type: 'string', minLength: 1, maxLength: 4000, description: 'Include the whole multi-step task on the first call, with exact names, text and constraints.' };
+/** The one window to work in: the only one, or the only main window next to panels, reminders and other small windows. */
+export function startRoot(text: string): string | undefined {
+  const roots = shownRoots(text);
+  if (roots.length === 1) return roots[0];
+  const main = text.split('\n').filter((line) => /^- @r\d+ window .*\([^()]*\bmain\b[^()]*\)$/.test(line)).map((line) => /@r\d+/.exec(line)![0]);
+  return main.length === 1 ? main[0] : undefined;
+}
 /** Windows listed in the text of a tool result. */
 export const shownRoots = (text: string): string[] => [...new Set(text.match(/^- @r\d+\b/gm) ?? [])].map((line) => line.slice(2));

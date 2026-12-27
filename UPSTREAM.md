@@ -329,6 +329,14 @@ On the native side `act()` now resolves its target first, starts the cursor flig
 finished (≤ 0.45 s, ≤ 2.0 s per `actBatch`, see `ArrivalWait`), and only then takes its before-evidence; AXPress / AX scroll get the
 same wait. `liveView` (window-capture paths only) carries `cursor` / `lastAction` / `actionCount` / `runId` / `turnActive`.
 
+### Screenshot-only looks do not wait for a slow tree
+
+A screenshot-only look sends `outlineMs` (1.5 s, `PIXELS_OUTLINE_MS` in `bridge.ts`). When describing the window takes longer, `look`
+returns the picture with the window node alone, marked truncated, and skips the tree of that window for the next minute.
+`webContentChanged` treats such a tree as no evidence. A mail list with a few hundred rows took over 33 s and timed out before.
+An older helper ignores the field. Client threads in the helper have a 16 MB stack: the outline is encoded recursively and the default
+512 KB overflowed on the same window. Timing on a real app: `scripts/live-control-app.probe.mjs`.
+
 ### Live steps (not in vendor)
 
 `src/liveSteps.ts` sends the actions of one screenshot-only `act_ui` call as separate single-action `executeAct` calls, so the

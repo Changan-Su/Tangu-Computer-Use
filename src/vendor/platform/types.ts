@@ -155,6 +155,8 @@ export interface PlatformObserveRequest {
 	scopeRef?: string;
 	maxDimension?: number;
 	includeImage?: boolean;
+	/** macOS: the caller works from the picture. A window whose tree takes longer than this comes back as its root alone, marked truncated. */
+	outlineMs?: number;
 	/** macOS: false reads a web window without asking the page first (see WebFlush). Leave unset otherwise. */
 	flushWeb?: false;
 }

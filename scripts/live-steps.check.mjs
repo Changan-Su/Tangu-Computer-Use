@@ -829,6 +829,8 @@ await test('live control: off leaves the tools as they were, on needs a host tha
   const on = JSON.parse(spec({ [m.CONTROL_SETTING]: true })), act = on.find((t) => t[0] === 'act_ui');
   assert.equal(on.pop()[0], 'live_session');
   assert.equal(act[2].hostModel, true); assert.deepEqual(on.filter((t) => t[2].hostModel).map((t) => t[0]), ['act_ui', 'ensure_app']); assert.ok(act[1].function.parameters.properties.root);
+  const small = '- @r2 window App pid 9 — (untitled) (z 9999, windowId 2, frame 1,2 320x548)\n', main = '- @r1 window App pid 9 — Inbox (main) (z 185, windowId 1, frame 51,-1000 1512x949, pairing exact/100, main, onscreen)\n';
+  assert.deepEqual([m.startRoot(small), m.startRoot(main + small), m.startRoot(small + small.replace('@r2', '@r3')), m.startRoot(main + main.replace('@r1', '@r4')), m.startRoot('none')], ['@r2', '@r1', undefined, undefined, undefined]);
   assert.deepEqual(m.shownRoots('Observed X.\n- @r3 window A — see @r9\n- @r4 window B'), ['@r3', '@r4']); assert.ok(act[1].function.parameters.properties.goal);
   assert.equal(on.map((t) => t[0]).join(), JSON.parse(spec({})).map((t) => t[0]).join());
 });

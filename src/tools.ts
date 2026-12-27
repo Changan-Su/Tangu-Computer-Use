@@ -35,7 +35,7 @@ import { runJev, parseJevArgs } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
 import { inspectScreenshot } from './pixelInspection.ts';
 import { checkAction, isLiveCall, LIVE_RULES, liveWording, LIVE_SETTING, parseLiveSteps, refuseCheck, rememberShown, runLiveSteps, setLiveSteps, shownFor, supportsLiveSteps } from './liveSteps.ts';
-import { CONTROL_NOTE, CONTROL_RULES, CONTROL_SETTING, CONTROL_START, goalProperty, runLiveControl, seeWindow, shownRoots } from './liveControl.ts';
+import { CONTROL_NOTE, CONTROL_RULES, CONTROL_SETTING, CONTROL_START, goalProperty, runLiveControl, seeWindow, shownRoots, startRoot } from './liveControl.ts';
 import { runLiveSession, SESSION_CAPABILITIES, SESSION_PROMPT, sessionProblem } from './liveSession.ts';
 import { sessionText } from './i18n.ts';
 import { reportLaunchForeground, watchRunAbort, withOverlayRun } from './overlayState.ts';
@@ -802,9 +802,8 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
         let root = args.root as string | undefined, found = '';
         if (spec.name === 'ensure_app') {
           found = await runEnsureApp({ ...args, goal: undefined, mode: 'roots' }, tcx, pctx);
-          const roots = shownRoots(found);
-          if (roots.length !== 1) return prefix + found + '\nLive control did not start and nothing was sent. ' + (roots.length ? 'Choose one of these windows and call act_ui with root and goal.' : 'No window was found.');
-          root = roots[0];
+          root = startRoot(found);
+          if (!root) return prefix + found + '\nLive control did not start and nothing was sent. ' + (shownRoots(found).length ? 'Choose one of these windows and call act_ui with root and goal.' : 'No window was found.');
         }
         const seen = await seeWindow(root!, pctx, tcx.signal);
         if (!seen) return prefix + `Live control cannot work in ${root}, and nothing was sent. Use observe_ui and act_ui with actions there.`;
