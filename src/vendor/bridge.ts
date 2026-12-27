@@ -1144,6 +1144,7 @@ async function buildToolResult(
 			...(inspection?.crop ? [{type:"image" as const, mimeType:"image/png", data:inspection.crop}] : [])],
 			details:{tool, pixelsOnly:true, root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, bundleId:result.target.bundleId, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
 				capture:{...result.capture, coordinateSpace:"window-relative-screenshot-pixels"}, view:"full", activation:result.activation,
+				lookId:result.look.lookId, // Forsion patch, see UPSTREAM.md (Live steps)
 				execution, config:getComputerUseConfig()} };
 	}
 	const fallbackReason = execution.pressUnconfirmed === "current_screenshot"

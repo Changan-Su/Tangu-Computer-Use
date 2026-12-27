@@ -778,7 +778,7 @@ function describeCall(call, iconOf) {
     case 'act_ui':
     case 'jev_ui': {
       const jev = call.tool === 'jev_ui'
-      const raw = jev ? args.steps : args.actions
+      const raw = jev ? args.steps : Array.isArray(args.actions) ? args.actions.filter((a) => a?.action !== 'check') : args.actions
       if (!Array.isArray(raw) || !raw.length) return null
       const steps = raw.map((s) => (jev ? jevStep(s, args.preview === true) : actStep(s)))
       const stateId = typeof args.stateId === 'string' ? args.stateId : ''
@@ -814,9 +814,13 @@ function describeCall(call, iconOf) {
           // 有执行摘要先看它:执行器报了错就是没成,哪怕后面照样写着「Attempted N …」(评审第 2 条)
           const sum = execSummary(result)
           if (sum && sum.nothingSent) return null
+          // 一轮连做几步(src/liveSteps.ts 的 note):执行摘要只说最后一步,做了几步以这一行为准
+          const live = /^Live steps: sent (.*)$/m.exec(result)
+          const liveSent = live ? (live[1].split(/\. (?:Stopped|Action) /)[0].match(/\d+ \(/g) || []).length : 0
           const stop = /^Stopped UI action sequence(?: at action (\d+))?/m.exec(result)
           const att = /^Attempted (\d+) UI actions? in /m.exec(result)
-          if (stop) failedAt = stop[1] ? Number(stop[1]) - 1 : sum && sum.failedAt !== undefined ? sum.failedAt : 0
+          if (live) { if (liveSent < n) failedAt = liveSent; else did = liveSent }
+          else if (stop) failedAt = stop[1] ? Number(stop[1]) - 1 : sum && sum.failedAt !== undefined ? sum.failedAt : 0
           else if (sum && sum.failed) { if (sum.failedAt !== undefined) failedAt = sum.failedAt; else failedSomewhere = true }
           else if (/^The UI action sequence stopped: /m.test(result)) failedSomewhere = true
           else if (att) did = Number(att[1])

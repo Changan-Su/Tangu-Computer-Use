@@ -1065,6 +1065,21 @@ final class Bridge {
 			return ["active": true]
 		case "getUserContext":
 			return try getUserContext()
+		case "userInput":
+			let windowId = UInt32(clamping: try intArg(request, "windowId"))
+			var answer: [String: Any] = ["active": userInputReaches(pid: Int32(clamping: try intArg(request, "pid")), window: windowId,
+				quiet: ForegroundInputGap.available(delivery: "hid"), sinceKey: ForegroundInputGap.secondsSinceLast(.keyDown),
+				sincePointer: ForegroundInputGap.secondsSincePointer(),
+				frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+				under: { topWindow(at: CGEvent(source: nil)?.location ?? .zero, candidates: onScreenWindows(), helperPid: getpid())?.id })]
+			// Did anyone but this run use the window after an observation? `since` is the time given in an earlier answer: a run
+			// that observes before each step outlives the few records kept here. No `used` in the answer means that nobody can tell.
+			let observed = optionalStringArg(request, "lookId").flatMap(lookRecord).flatMap { $0.windowId == windowId ? $0.observedAt : nil }
+			if let since = (request["since"] as? NSNumber)?.doubleValue ?? observed, WindowTouches.shared.knows(window: windowId, since: since) {
+				answer["since"] = since
+				answer["used"] = WindowTouches.shared.touched(window: windowId, since: since, agent: optionalStringArg(request, "runId"))
+			}
+			return answer
 		case "beginInputSuppression":
 			return try beginInputSuppression()
 		case "endInputSuppression":

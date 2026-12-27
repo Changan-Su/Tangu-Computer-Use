@@ -1,0 +1,475 @@
+#!/usr/bin/env node
+/**
+ * Live steps (src/liveSteps.ts) with a fake window: which inputs reach the helper when the screen or the user changes
+ * something between two steps. Offline: no helper, no permissions. The verdict is always the list of inputs that went
+ * out, never whether the result happened to look right.
+ *
+ * Usage: node scripts/live-steps.check.mjs [--without-guard] [--real-clock]
+ * --without-guard must fail: it blinds the comparison. --real-clock keeps the 300 ms limit on the age of a picture, so it
+ * passes only on a machine that is not busy.
+ */
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+
+const root = path.resolve(import.meta.dirname, '..');
+const { encode, decode } = createRequire(import.meta.url)('jpeg-js');
+const temp = mkdtempSync(path.join(os.tmpdir(), 'cu-live-steps-'));
+process.env.PI_CU_SOCKET_PATH = path.join(temp, 'no-helper.sock');
+process.env.TANGU_HOME = temp;
+let m;
+try {
+  const entry = path.join(temp, 'entry.ts'), outfile = path.join(temp, 'entry.mjs');
+  writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))}; export { executeFind } from ${JSON.stringify(path.join(root, 'src/vendor/bridge.ts'))}; export { currentPlatformBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/index.ts'))}; export { parseLookResponse } from ${JSON.stringify(path.join(root, 'src/vendor/outline.ts'))}; export { withOverlayRun } from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`);
+  await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', target: 'node20', outfile, logLevel: 'silent',
+    banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
+    alias: { '@earendil-works/pi-coding-agent': path.join(root, 'src/pi-compat.ts') } });
+  m = await import(pathToFileURL(outfile).href);
+} finally { rmSync(temp, { recursive: true, force: true }); }
+
+const W = 1000, H = 680, blind = process.argv.includes('--without-guard');
+/** A page is a background shade with boxes on it. */
+const drawn = new Map();
+const picture = (page) => {
+  const key = JSON.stringify(page);
+  if (drawn.has(key)) return drawn.get(key);
+  const data = Buffer.alloc(W * H * 4, blind ? 200 : page.shade);
+  for (const [x, y, w, h, v] of blind ? [] : page.boxes) for (let r = y; r < y + h; r++) data.fill(v, (r * W + x) * 4, (r * W + x + w) * 4);
+  for (let i = 3; i < data.length; i += 4) data[i] = 255;
+  drawn.set(key, encode({ data, width: W, height: H }, 90).data.toString('base64'));
+  return drawn.get(key);
+};
+const NAME = [500, 30, 60, 20, 0], OTHER_NAME = [500, 30, 52, 20, 0];
+/** Two names with equal average brightness in every 20 px cell: the same strokes, mirrored. */
+const glyphs = (x, y, mirrored) => Array.from({ length: 6 }, (_, k) => [x + k * 20 + (mirrored ? 12 : 2), y, 6, 20, 0]);
+const chat = (extra = [], name = NAME) => ({ shade: 240, boxes: [name, [20, 200, 200, 40, 120], ...extra] });
+const other = { shade: 60, boxes: [] };
+let world, n = 0, windowId = 0;
+/** What the helper keeps: when each observation was taken, and when someone else last typed in, clicked or scrolled the window. */
+const observedAt = new Map();
+const tick = () => { let t = performance.now(); while (performance.now() === t); return performance.now(); };
+const useWindow = () => { world.usedAt = tick(); };
+const result = (execution) => {
+  const stateId = `s${++n}`;
+  observedAt.set(`look-${stateId}`, tick());
+  if (observedAt.size > 8) observedAt.delete(observedAt.keys().next().value);
+  return { content: [{ type: 'text', text: '' }, { type: 'image', data: picture(world.page), mimeType: 'image/jpeg' }],
+    details: { pixelsOnly: true, tool: 'act_ui', root: { ref: '@r1' }, target: { app: 'Chatter', pid: 5, windowId }, capture: { stateId, width: W, height: H, timestamp: Date.now() }, lookId: `look-${stateId}`, execution } };
+};
+const realRuntime = { ...m.liveRuntime };
+// A busy machine must not decide the result. How old a picture may be is tested with its own clock below.
+const freshMs = m.liveTiming.freshMs = process.argv.includes('--real-clock') ? 300 : 60_000;
+m.liveTiming.quietMs = 150; m.liveTiming.pollMs = 20; m.liveTiming.quietWaitMs = 600;
+m.liveRuntime.userOnWindow = async (_target, since) => {
+  if (world.noSignal) throw new Error('unknown command');
+  const from = typeof since === 'string' ? observedAt.get(since) : since;
+  if (since !== undefined && from === undefined) throw new Error('The helper no longer has this observation.');
+  await world.onAsk?.();
+  return { active: world.busy, used: (world.usedAt ?? -1) >= from, since: from };
+};
+m.liveRuntime.observe = async () => { world.onObserve?.(); return result(); };
+m.liveRuntime.act = async (_state, action, _ctx, signal) => {
+  await world.beforeSend?.(action, signal);
+  world.sent.push(action);
+  await world.onSend?.(action, world.sent.length);
+  return result({ outcome: 'worked', ...world.execution });
+};
+/** Every scene has its own window, so text typed in one does not count as a draft in the next. */
+const reset = (over = {}) => { windowId++; world = { page: chat(), sent: [], busy: false, ...over }; };
+const see = () => { m.setLiveSteps(true); const r = result(); assert.match(m.rememberShown(r), /several actions/); return m.shownFor(r.details.capture.stateId); };
+const run = (actions, { stop, turn } = {}) => m.runLiveSteps(see(), m.parseLiveSteps(actions), {}, stop, turn);
+const click = { action: 'click', x: 100, y: 220 }, type = { action: 'typeText', text: 'hi' }, enter = { action: 'keypress', keys: ['return'] };
+const check = { action: 'check', shown: 'Han', x: 530, y: 40 };
+const names = () => world.sent.map((a) => a.action).join(' ');
+/** Each message adds a small bubble, like a chat does. */
+const bubbles = { onSend: (_a, k) => { world.page = chat([[600, 100 + k * 30, 80, 20, 30]]); } };
+const failures = [];
+const test = async (name, fn) => { try { await fn(); console.log('PASS', name); } catch (e) { failures.push(name); console.log('FAIL', name, '\n ', e.message.split('\n').slice(0, 6).join('\n  ')); } };
+
+await test('a whole sequence goes out in order, keys at the last click', async () => {
+  reset(bubbles);
+  const { note } = await run([click, type, check, enter, type, enter]);
+  assert.equal(names(), 'click typeText keypress typeText keypress');
+  assert.deepEqual([world.sent[1].x, world.sent[1].y], [100, 220]);
+  assert.doesNotMatch(note, /Stopped/);
+});
+await test('typing alone in the next call goes to the previous click', async () => {
+  reset(bubbles);
+  const first = await run([click]);
+  m.rememberShown(first.result);
+  await m.runLiveSteps(m.shownFor(first.result.details.capture.stateId), m.parseLiveSteps([type]), {});
+  assert.deepEqual([world.sent[1].x, world.sent[1].y], [100, 220]);
+});
+for (let round = 1; round <= 3; round++) {
+  await test(`stop (${round}/3)`, async () => {
+    const stop = new AbortController();
+    reset({ onSend: () => stop.abort() });
+    await assert.rejects(run([click, type, check, enter], { stop: stop.signal }));
+    assert.equal(names(), 'click');
+  });
+  await test(`the user sends another message (${round}/3)`, async () => {
+    const turn = new AbortController();
+    reset({ onSend: () => turn.abort() });
+    const { note } = await run([click, type, check, enter], { turn: turn.signal });
+    assert.equal(names(), 'click');
+    assert.match(note, /new message.*NOT sent: 2 \(typeText\), 4 \(keypress\)/);
+  });
+  await test(`the user takes over (${round}/3)`, async () => {
+    reset({ onSend: async () => { world.busy = true; await new Promise((r) => setTimeout(r, 60)); setTimeout(() => { world.busy = false; }, 100); } });
+    const { note } = await run([click, type, check, enter]);
+    assert.equal(names(), 'click');
+    assert.match(note, /user used this window.*NOT sent.*The user has stopped/);
+  });
+  await test(`page switched before the first step (${round}/3)`, async () => {
+    reset();
+    const seen = see();
+    world.page = other;
+    const { note } = await m.runLiveSteps(seen, m.parseLiveSteps([click, type]), {});
+    assert.equal(names(), '');
+    assert.match(note, /sent nothing.*something else/);
+  });
+  await test(`page switched in the middle (${round}/3)`, async () => {
+    reset({ onSend: () => { world.page = other; } });
+    await run([click, type, check, { ...click, x: 110 }]);
+    assert.equal(names(), 'click', 'nothing planned on the old page may go out');
+  });
+}
+/** Somebody else's input that leaves the picture as it was. Nothing planned before it may go out, also when the repeated question about the user never falls into that time. */
+for (const [when, sent, over] of [
+  ['after the model looked', '', {}],
+  ['while the first new screenshot is taken', '', { onObserve: () => { world.onObserve = undefined; useWindow(); } }],
+  ['while a step is being sent', 'click', { onSend: () => { world.onSend = undefined; useWindow(); } }],
+  ['before the new screenshot between two steps', 'click', { onSend: () => { world.onSend = undefined; m.liveTiming.freshMs = -1; world.onObserve = () => { world.onObserve = undefined; m.liveTiming.freshMs = freshMs; useWindow(); }; } }],
+]) await test(`someone used the window ${when}, and the picture did not change`, async () => {
+  reset(over); const seen = see();
+  if (!Object.keys(over).length) useWindow();
+  const { pollMs, quietMs } = m.liveTiming; m.liveTiming.pollMs = 400; m.liveTiming.quietMs = 1;
+  const { note, result: last } = await m.runLiveSteps(seen, m.parseLiveSteps([click, type, check, enter]), {}).finally(() => { Object.assign(m.liveTiming, { freshMs, pollMs, quietMs }); });
+  assert.equal(names(), sent);
+  assert.match(note, /Stopped because the user or another program used this window.*NOT sent: .*4 \(keypress\)/);
+  assert.ok(observedAt.get(last.details.lookId) > world.usedAt, 'the returned screenshot is newer than that input');
+});
+await test('a page that changes during a slow answer about the user stops the step', async () => {
+  // The clock moves only in the answers, so a busy machine cannot decide the result.
+  const real = m.liveRuntime.now, { pollMs } = m.liveTiming; let clock = 1000, asked = 0;
+  Object.assign(m.liveTiming, { freshMs: 300, pollMs: 400 }); m.liveRuntime.now = () => clock;
+  reset({ onAsk: () => { if (++asked === 2) { clock += 900; world.page = other; } } });
+  const { note } = await run([click, type]).finally(() => { Object.assign(m.liveTiming, { freshMs, pollMs }); m.liveRuntime.now = real; });
+  assert.equal(names(), ''); assert.match(note, /something else now/);
+});
+await test('answers that are always slow send nothing', async () => {
+  const real = m.liveRuntime.now, { pollMs } = m.liveTiming; let clock = 1000;
+  Object.assign(m.liveTiming, { freshMs: 300, pollMs: 400 }); m.liveRuntime.now = () => clock;
+  reset({ onAsk: () => { clock += 900; } });
+  const { note } = await run([click, type]).finally(() => { Object.assign(m.liveTiming, { freshMs, pollMs }); m.liveRuntime.now = real; });
+  assert.equal(names(), ''); assert.match(note, /no fresh screenshot/);
+});
+await test('the helper keeps few observations, and a long call takes more', async () => {
+  reset({ onObserve: () => { for (let i = 0; i < 9; i++) result(); } }); m.liveTiming.freshMs = 0;
+  await run([click, type, check, enter]).finally(() => { m.liveTiming.freshMs = freshMs; });
+  assert.equal(names(), 'click typeText keypress');
+});
+await test('input before the model looked does not stop anything, nor does a call after a new look', async () => {
+  reset(bubbles); useWindow(); await run([click, type, check, enter]); assert.equal(names(), 'click typeText keypress');
+  reset(bubbles); let seen = see(); useWindow(); await m.runLiveSteps(seen, m.parseLiveSteps([click]), {}); await run([click, type]); assert.equal(names(), 'click typeText');
+});
+await test('an observation the helper no longer has sends nothing and does not use up the screenshot', async () => {
+  reset(); const r = result(); m.setLiveSteps(true); m.rememberShown(r); const id = r.details.capture.stateId; observedAt.delete(r.details.lookId);
+  await assert.rejects(m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {}), /No input sent.*Observe the window again/); assert.equal(names(), ''); assert.ok(m.shownFor(id));
+});
+await test('a first step on a blank point is still stopped when the page changed', async () => {
+  reset(); const seen = see(); world.page = { shade: 240, boxes: [[0, 300, 1000, 300, 20]] };
+  await m.runLiveSteps(seen, m.parseLiveSteps([{ action: 'click', x: 900, y: 150 }]), {});
+  assert.equal(names(), '');
+});
+await test('Return needs a check, and a click cancels it', async () => {
+  for (const steps of [[type, enter], [check, click, enter], [{ action: 'typeText', text: 'hi\n' }], [click, type, check, enter, click, enter]]) {
+    reset(bubbles); await assert.rejects(run(steps), /No input sent, because a step that submits needs a check/); assert.equal(names(), '', 'the whole plan is refused');
+  }
+});
+await test('Return is stopped when the recipient on screen is someone else now', async () => {
+  reset({ onSend: (_a, k) => { if (k === 2) world.page = chat([], OTHER_NAME); } });
+  const { note } = await run([click, type, check, enter]);
+  assert.equal(names(), 'click typeText');
+  assert.match(note, /"Han" changed/);
+});
+const send = { action: 'click', x: 900, y: 600 };
+const renamed = { onSend: (_a, k) => { if (k === 2) world.page = chat([], OTHER_NAME); } };
+await test('a click after typing can be a Send button: it needs a check, and the name on screen must still be the same', async () => {
+  const lacking = async (steps) => { await assert.rejects(run(steps), /No input sent, because a click after typing can send the text/); assert.equal(names(), ''); };
+  reset(bubbles); await lacking([click, type, send]);
+  reset(bubbles); await run([click, check, type, send]); assert.equal(names(), 'click typeText click', 'a check before the text counts until the next click');
+  reset(renamed); await lacking([click, type, send]);
+  reset(renamed); assert.match((await run([click, type, check, send])).note, /"Han" changed/); assert.equal(names(), 'click typeText');
+  reset(bubbles); await lacking([click, type, check, click, send]); // the first click may not have been the Send button
+  reset(bubbles); await lacking([click, { action: 'keypress', keys: ['cmd+v'] }, send]); // pasting counts as typing
+  reset(bubbles); await run([click, type, check, send, type, check, send]); assert.equal(names(), 'click typeText click typeText click');
+});
+await test('text typed by an earlier call still needs a check before a click, also after a new observation', async () => {
+  const next = async (steps) => { world.sent = []; world.onSend = undefined; await run(steps).catch((e) => { if (!/needs a check/.test(e.message)) throw e; }); return names(); };
+  reset(bubbles); await run([click, type]);
+  assert.equal(await next([send]), '');
+  assert.equal(await next([check, send]), 'click');
+  assert.equal(await next([send]), 'click', 'a checked click has dealt with it');
+  reset(bubbles); await run([click, type, check, enter]);
+  assert.equal(await next([send]), 'click', 'so has Return');
+  reset(bubbles); await run([click, type]); world.execution = { outcome: 'didnt', error: { message: 'x' }, steps: [{ performed: { inputDispatch: 'none' } }] };
+  assert.match((await run([check, enter])).note, /sent nothing/); world.execution = undefined;
+  assert.equal(await next([send]), '', 'a refused Return has sent nothing');
+  await next([check, enter]);
+});
+await test('a click or scroll stops when an earlier step opened another page, even if its own spot looks the same', async () => {
+  const opened = { shade: 240, boxes: [NAME, [20, 200, 200, 40, 120], [300, 100, 600, 400, 60]] };
+  for (const step of [{ action: 'click', x: 100, y: 600 }, { action: 'scroll', x: 100, y: 600, scrollY: 50 }]) {
+    reset({ onSend: () => { world.page = opened; } });
+    assert.match((await run([click, step])).note, /earlier action changed the window.*NOT sent: 2/); assert.equal(names(), 'click');
+  }
+  reset(bubbles); await run([click, { action: 'click', x: 100, y: 600 }]); assert.equal(names(), 'click click', 'a small change does not stop it');
+});
+await test('a malformed call leaves the screenshot for the corrected one', async () => {
+  reset(); m.setLiveSteps(true); const r = result(); m.rememberShown(r); const id = r.details.capture.stateId;
+  assert.throws(() => m.parseLiveSteps([click, { action: 'drag', path: [] }]), /Send it alone/);
+  await assert.rejects(m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([{ ...click, x: 5000 }]), {}), /outside/);
+  await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {}); assert.equal(names(), 'click');
+  assert.throws(() => m.shownFor(id), /already used/);
+});
+/** One call on a state the model has, and the state its result offers next. */
+const offer = () => { m.setLiveSteps(true); const r = result(); m.rememberShown(r); return r.details.capture.stateId; };
+const on = async (id, steps, turn) => { const r = await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps(steps), {}, undefined, turn); m.rememberShown(r.result); return { note: r.note, next: r.result.details.capture.stateId }; };
+const at = (i) => [world.sent.at(i).x, world.sent.at(i).y];
+const noFocus = () => { throw new Error('typeText ' + m.NO_FOCUS + ' Use one action per screenshot.'); };
+await test('a call refused for a missing check keeps the screenshot and the caret, and goes out once when corrected', async () => {
+  reset(bubbles); const { next } = await on((await on(offer(), [click])).next, [type]);
+  await assert.rejects(on(next, [enter]), /needs a check.*stateId still work/); assert.equal(names(), 'click typeText');
+  await on(next, [check, enter]); assert.equal(names(), 'click typeText keypress'); assert.deepEqual(at(2), [100, 220]);
+  await assert.rejects(on(next, [check, enter]), /already used/); assert.equal(world.sent.length, 3);
+});
+await test('keys refused for want of a point keep the screenshot, and leave no draft', async () => {
+  reset(); const id = offer(); world.beforeSend = noFocus;
+  await assert.rejects(on(id, [type]), /no focus.*stateId still work/); assert.equal(world.sent.length, 0);
+  world.beforeSend = undefined; await on(id, [send]); assert.equal(names(), 'click', 'no text was typed, so no check is needed');
+  await assert.rejects(on(id, [send]), /already used/); assert.equal(names(), 'click');
+});
+await test('a point given with keys is the caret for the next call', async () => {
+  reset(bubbles); const { next } = await on(offer(), [{ ...type, x: 300, y: 500 }]);
+  await on(next, [type]); assert.deepEqual(at(1), [300, 500]);
+});
+await test('no other refusal or stop gives back the screenshot or the caret', async () => {
+  const taken = async (id) => { await assert.rejects(on(id, [click]), /already used/); };
+  const forgotten = async (next) => { world.sent = []; world.beforeSend = world.onSend = world.execution = undefined; world.busy = false; await on(next, [type]); assert.equal(world.sent[0].x, undefined, 'no caret'); };
+  const afterClick = async () => (await on(offer(), [click])).next;
+  // the user was on the window while the plan lacked a check
+  reset(); let id = await afterClick(); world.busy = true; setTimeout(() => { world.busy = false; }, 60);
+  let r = await on(id, [enter]); assert.match(r.note, /user used this window/); await taken(id); await forgotten(r.next);
+  // a new message
+  reset(); id = await afterClick(); r = await on(id, [enter], AbortSignal.abort()); assert.match(r.note, /new message/); await taken(id); await forgotten(r.next);
+  // another page came up
+  reset(); id = await afterClick(); world.page = other; r = await on(id, [type]); assert.match(r.note, /something else/); await taken(id); await forgotten(r.next);
+  // the refusal came after a step had gone out
+  reset(); id = offer(); world.beforeSend = (a) => { if (a.action === 'typeText') noFocus(); };
+  await assert.rejects(on(id, [click, type]), (e) => /sent 1 \(click/.test(e.message) && !/still work/.test(e.message)); await taken(id);
+  // the user took over while the refusal came back
+  reset(); id = offer(); world.beforeSend = () => { world.busy = true; setTimeout(() => { world.busy = false; }, 60); noFocus(); };
+  r = await on(id, [type]); assert.match(r.note, /user used this window/); await taken(id);
+  // any other error may have sent something
+  reset(); id = offer(); world.beforeSend = () => { throw new Error('connection lost'); };
+  await assert.rejects(on(id, [type]), (e) => !/still work/.test(e.message)); await taken(id);
+  // keys with a point that were not sent, or may not have been, and a window that opened
+  for (const execution of [{ outcome: 'didnt', error: { message: 'x' }, steps: [{ performed: { inputDispatch: 'none' } }] }, { performed: { inputDispatch: 'unknown' } }, { rootDelta: [{ change: 'appeared', pid: 5 }] }]) {
+    reset({ execution }); r = await on(offer(), [{ ...type, x: 300, y: 500 }]); await forgotten(r.next);
+  }
+});
+await test('calls at the same time still send one when the first is refused for want of a point', async () => {
+  reset(); const id = offer(); let first = true; world.beforeSend = async () => { if (first) { first = false; await new Promise((done) => setTimeout(done, 30)); noFocus(); } };
+  const done = await Promise.allSettled([1, 2, 3].map(() => on(id, [type]))); assert.equal(world.sent.length, 0); assert.equal(done.filter((d) => /already used/.test(d.reason?.message)).length, 2);
+  await on(id, [type]); await assert.rejects(on(id, [type]), /already used/); assert.equal(world.sent.length, 1);
+});
+await test('two calls on one screenshot at the same time send one', async () => {
+  reset(); m.setLiveSteps(true); const r = result(); m.rememberShown(r); const id = r.details.capture.stateId;
+  const done = await Promise.allSettled([1, 2].map(() => m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {})));
+  assert.equal(done.filter((d) => d.status === 'rejected' && /already used/.test(d.reason.message)).length, 1); assert.equal(names(), 'click');
+});
+await test('a check without an action is refused and leaves the screenshot usable', async () => {
+  reset(); const id = see().stateId;
+  await assert.rejects(async () => m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([check]), {}), /No input sent\. A check sends nothing by itself.*still work/); assert.equal(names(), '');
+  await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([check, enter]), {}); assert.equal(names(), 'keypress');
+});
+await test('a check that the ordinary path would receive is refused with the way out', () => {
+  assert.throws(() => m.refuseCheck({ stateId: 'outline', actions: [check, enter] }), /No input sent\..*mode "pixels"/);
+  assert.throws(() => m.refuseCheck({ stateId: 's', actions: [enter, check], expect: {} }), /Omit expect/);
+  for (const actions of [[enter], undefined, [null]]) m.refuseCheck({ actions });
+  assert.match(readFileSync(path.join(root, 'src/tools.ts'), 'utf8'), /if \(spec\.name === 'act_ui' && liveSteps\(\)\) refuseCheck\(args\);\s+result = await spec\.exec/);
+});
+await test('nothing follows an input the helper refused, or one whose result failed', async () => {
+  reset({ execution: { outcome: 'didnt', error: { code: 'user_active', message: 'No input sent.' }, steps: [{ performed: { inputDispatch: 'none' } }] } });
+  for (const steps of [[click, type], [click]]) assert.match((await run(steps)).note, /sent nothing.*NOT sent: 1/);
+  reset({ execution: { outcome: 'didnt', error: { code: 'x', message: 'failed' } } });
+  await run([click, type]); assert.equal(names(), 'click');
+});
+await test('a click that changes nothing may be followed by typing only', async () => {
+  reset({ execution: { outcome: 'didnt' } }); await run([click, click]); assert.equal(names(), 'click');
+  reset({ execution: { outcome: 'didnt' } }); await run([click, type, check, enter]); assert.equal(names(), 'click typeText', 'invisible text is never submitted');
+  reset({ ...bubbles }); const { onSend } = world; world.onSend = (a, k) => { world.execution = { outcome: a.action === 'click' ? 'didnt' : 'worked' }; if (a.action !== 'click') onSend(a, k); };
+  await run([click, type, check, enter]); assert.equal(names(), 'click typeText keypress');
+});
+await test('an error from the executor keeps its code and is not retried', async () => {
+  reset({ beforeSend: () => { throw Object.assign(new Error('locked'), { code: 'screen_locked' }); } });
+  await assert.rejects(run([click, type]), (e) => e.code === 'screen_locked' && /NOT sent: 2/.test(e.message));
+  assert.equal(world.sent.length, 0);
+});
+await test('an interrupted input is reported as maybe sent', async () => {
+  const turn = new AbortController();
+  reset({ beforeSend: () => { turn.abort(); throw new Error('aborted'); } });
+  const { note } = await run([click, type], { turn: turn.signal });
+  assert.match(note, /sent nothing.*may have been sent.*NOT sent: 2/);
+});
+await test('the user takes over while a step is still waiting to go out', async () => {
+  reset({ beforeSend: async (_a, signal) => { world.busy = true; setTimeout(() => { world.busy = false; }, 80); await new Promise((r) => setTimeout(r, 120)); if (signal.aborted) throw new Error('Operation aborted.'); } });
+  const { note } = await run([click]);
+  assert.equal(world.sent.length, 0); assert.match(note, /may have been sent.*user used this window/);
+});
+await test('a check off the picture is refused, a fractional one still compares', async () => {
+  reset(); await assert.rejects(run([type, { ...check, x: 5000 }, enter]), /outside/); await assert.rejects(run([type, { ...check, x: -5 }, enter]), /outside/);
+  assert.equal(world.sent.length, 0);
+  for (const y of [40.3, 40.5]) { reset({ onSend: () => { world.page = chat([], OTHER_NAME); } }); await run([type, { ...check, y }, enter]); assert.equal(names(), 'typeText'); }
+});
+await test('the end of a long name counts', async () => {
+  const long = (tail) => chat([[400, 60, 330, 20, 0], ...glyphs(740, 60, tail)]);
+  reset({ page: long(false) }); const seen = see();
+  world.onSend = () => { world.page = long(true); };
+  await m.runLiveSteps(seen, m.parseLiveSteps([type, { action: 'check', shown: 'Product planning group - Design', x: 580, y: 70 }, enter]), {});
+  assert.equal(names(), 'typeText');
+});
+await test('two rows that swap places are noticed, a blinking caret is not', async () => {
+  reset({ page: chat(glyphs(60, 400, false)) }); let seen = see(); world.page = chat(glyphs(60, 400, true));
+  await m.runLiveSteps(seen, m.parseLiveSteps([{ action: 'click', x: 100, y: 410 }]), {});
+  assert.equal(names(), '');
+  reset(); seen = see(); world.page = chat([[100, 210, 2, 20, 0]]);
+  await m.runLiveSteps(seen, m.parseLiveSteps([click]), {});
+  assert.equal(names(), 'click');
+});
+await test('text is not typed into a page that came up during the click before it', async () => {
+  for (const steps of [[click, type], [click, type, check, enter]]) { reset({ onSend: () => { world.page = other; } }); await run(steps); assert.equal(names(), 'click'); }
+});
+await test('the same call twice is sent once', async () => {
+  reset(bubbles); m.setLiveSteps(true); const r = result(); m.rememberShown(r); const id = r.details.capture.stateId;
+  await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {});
+  assert.throws(() => m.shownFor(id), /already used/);
+  assert.equal(m.shownFor('unknown'), undefined, 'other states keep the ordinary rules');
+});
+await test('a failed screenshot after sent steps still reports them', async () => {
+  reset({ onSend: () => { m.liveTiming.freshMs = -1; world.onObserve = () => { throw new Error('capture failed'); }; } });
+  m.liveTiming.freshWaitMs = 100;
+  const { note } = await run([click, type]).finally(() => { m.liveTiming.freshMs = freshMs; m.liveTiming.freshWaitMs = 2000; }).catch((e) => ({ note: e.message }));
+  assert.match(note, /sent 1 \(click/); assert.doesNotMatch(note, /screenshot is current/);
+});
+const macPicture = readFileSync(path.join(root, 'scripts/live-steps-picture.jpg')); // written by macOS, like a window screenshot
+const alike = (a, b) => a.width === b.width && a.height === b.height && a.data.every((v, i) => Math.abs(v - b.data[i]) <= 4);
+await test('the fast decoder gives the same picture as jpeg-js, and leaves other kinds of files to it', async () => {
+  assert.ok(alike(m.decodeBaseline(macPicture), decode(macPicture)), 'every channel within 4');
+  const progressive = Buffer.from(macPicture); progressive[progressive.indexOf(Buffer.from([0xff, 0xc0])) + 1] = 0xc2;
+  const fullColor = encode({ data: Buffer.alloc(40 * 40 * 4, 90), width: 40, height: 40 }, 80).data;
+  for (const file of [progressive, fullColor, Buffer.from('not a picture'), Buffer.alloc(0)]) assert.equal(m.decodeBaseline(file), undefined);
+  assert.equal(m.toFrame({ type: 'image', mimeType: 'image/jpeg', data: Buffer.from(fullColor).toString('base64') }).width, 40, 'jpeg-js takes over');
+});
+await test('a damaged picture is never read differently from jpeg-js', async () => {
+  const start = macPicture.indexOf(Buffer.from([0xff, 0xda])) + 14;
+  for (let cut = start; cut < macPicture.length; cut += 97) assert.equal(m.decodeBaseline(macPicture.subarray(0, cut)), undefined, `cut at ${cut}`);
+  let refused = 0, same = 0;
+  for (let at = start; at < macPicture.length - 2; at += 23) {
+    const file = Buffer.from(macPicture); file[at] ^= 1 << (at % 8);
+    const fast = m.decodeBaseline(file);
+    if (!fast) { refused++; continue; }
+    assert.ok(alike(fast, decode(file, { tolerantDecoding: false })), `byte ${at}`); same++;
+  }
+  console.log(`   ${refused} damaged files refused, ${same} read the same as jpeg-js`);
+});
+await test('a picture is decoded again only when the window changed', async () => {
+  let reads = 0; const count = (r) => { const image = r.content[1], data = image.data; Object.defineProperty(image, 'mimeType', { get() { reads++; return 'image/jpeg'; } }); image.data = data; return r; };
+  const { observe } = m.liveRuntime, { freshMs: limit } = m.liveTiming; reset(); m.liveRuntime.observe = async () => count(result()); m.liveTiming.freshMs = 60_000;
+  try { await run([click]); assert.equal(reads, 0); reset({ page: chat() }); const seen = see(); world.page = chat([[700, 400, 60, 20, 0]]); await m.runLiveSteps(seen, m.parseLiveSteps([click]), {}); assert.ok(reads > 0); assert.equal(names(), 'click'); }
+  finally { m.liveRuntime.observe = observe; m.liveTiming.freshMs = limit; }
+});
+await test('a step waits for a picture that is recent enough, and is not sent without one', async () => {
+  const { now } = m.liveRuntime; let clock = 0, slow = 0; m.liveRuntime.now = () => clock; m.liveTiming.freshMs = 300;
+  try {
+    for (const [captures, sent] of [[[200], 'click'], [[900, 200], 'click'], [Array(9).fill(900), '']]) {
+      clock = slow = 0; reset({ onObserve: () => { clock += captures[slow++] ?? 0; } });
+      const { note } = await run([click]); assert.equal(names(), sent, captures.join()); if (!sent) assert.match(note, /no fresh screenshot/);
+    }
+  } finally { m.liveRuntime.now = now; m.liveTiming.freshMs = freshMs; }
+});
+await test('a malformed action stops the call before anything is sent', async () => {
+  reset(); assert.throws(() => m.parseLiveSteps([click, { action: 'keypress', keys: 'return' }]), /needs keys/);
+});
+await test('typing alone does not follow a click that was refused or taken over', async () => {
+  reset({ execution: { outcome: 'didnt', error: { message: 'x' }, steps: [{ performed: { inputDispatch: 'none' } }] } });
+  const first = await run([click]); m.rememberShown(first.result);
+  world.execution = undefined; world.sent = []; await m.runLiveSteps(m.shownFor(first.result.details.capture.stateId), m.parseLiveSteps([type]), {});
+  assert.equal(world.sent[0].x, undefined);
+});
+await test('one lost answer about the user does not end the call', async () => {
+  let n_ = 0; reset(bubbles); const real = m.liveRuntime.userOnWindow; m.liveRuntime.userOnWindow = async () => { if (n_++ === 0) throw new Error('timeout'); return { active: false, used: false, since: 0 }; };
+  await run([click, type]).finally(() => { m.liveRuntime.userOnWindow = real; }); assert.equal(names(), 'click typeText');
+});
+await test('no signal about the user means no input', async () => {
+  reset({ noSignal: true }); await assert.rejects(run([click]), /No input sent/); assert.equal(world.sent.length, 0);
+});
+
+await test('the results of the real executor offer Live steps, and the fake ones above have no field that those lack', async () => {
+  reset(bubbles);
+  const window = { appName: 'Chatter', bundleId: 'test.chatter', pid: 5, windowId, kind: 'window', rootRef: `cgwindow:5:${windowId}`, title: 'Chatter',
+    framePoints: { x: 0, y: 0, w: W, h: H }, isOnscreen: true, scaleFactor: 1 };
+  let looks = 0; const asked = [];
+  Object.assign(m.currentPlatformBackend, { name: 'macos', ensureReady: async (_, ready) => ready, isBrowserApp: () => false, isChromeFamilyApp: () => false,
+    listApps: async () => [{ ...window, isFrontmost: false }], listRoots: async () => [window], getFrontmost: async () => ({ pid: 99, windowId: 98 }), activateWindow: async () => true,
+    observe: async () => m.parseLookResponse({ lookId: `real-${++looks}`, window, outline: { role: 'AXWindow', title: 'Chatter', children: [] },
+      image: { width: W, height: H, mimeType: 'image/jpeg', jpegBase64: picture(world.page) } }),
+    act: async (request) => { world.sent.push(request); world.onSend?.(request, world.sent.length); return { outcome: 'worked', performed: { delivery: 'pid', grounding: 'coordinates' } }; } });
+  const { observe, act, userOnWindow } = m.liveRuntime;
+  Object.assign(m.liveRuntime, { observe: realRuntime.observe, act: realRuntime.act, userOnWindow: async (_target, since) => { asked.push(since); return { active: false, used: false, since: 1 }; } });
+  try {
+    await m.withOverlayRun('real-executor', async () => {
+      const ctx = { cwd: os.tmpdir() };
+      const root = (await m.executeFind('', { bundleId: 'test.chatter' }, undefined, undefined, ctx)).details.windows[0].windowRef;
+      m.setLiveSteps(true);
+      const first = await m.liveRuntime.observe(root, ctx);
+      assert.match(m.rememberShown(first), /several actions/, 'an observation');
+      const { note, result: last } = await m.runLiveSteps(m.shownFor(first.details.capture.stateId), m.parseLiveSteps([click, type, check, enter]), ctx);
+      assert.equal(names(), 'click typeText keypress', note);
+      assert.match(asked[0], /^real-\d+$/, 'the helper is asked about the observation the model saw');
+      assert.match(m.rememberShown(last), /several actions/, 'the result of an action');
+      const lacks = (fake, real, at) => Object.entries(fake).flatMap(([k, v]) => v === undefined ? [] : real?.[k] === undefined ? [at + k] : v && typeof v === 'object' ? lacks(v, real[k], `${at}${k}.`) : []);
+      assert.deepEqual(lacks(result({ outcome: 'worked' }).details, last.details, ''), []);
+    });
+  } finally { Object.assign(m.liveRuntime, { observe, act, userOnWindow }); }
+});
+
+const store = (settings) => ({ getScopeSettings: () => settings, isPluginEnabledSync: () => true });
+const spec = (settings) => JSON.stringify(m.buildToolProvider(store(settings)).tools().map((t) => [t.name, t.definition, t.capabilities]));
+await test('off is the default, and off leaves every tool as it was', async () => {
+  assert.equal(m.SETTINGS.fields.find((f) => f.key === m.LIVE_SETTING).default, false);
+  assert.equal(spec({}), spec({ [m.LIVE_SETTING]: false }));
+  assert.match(spec({}), /send exactly ONE action without ref/);
+  assert.doesNotMatch(spec({}), /Live steps|"check"|"shown"/);
+  m.setLiveSteps(false); reset();
+  assert.equal(m.rememberShown(result()), '');
+  const names_ = (s) => JSON.parse(s).map((t) => t[0]).join();
+  assert.equal(names_(spec({ [m.LIVE_SETTING]: true })), names_(spec({})), 'on adds no tool');
+  if (process.platform === 'darwin') assert.match(spec({ [m.LIVE_SETTING]: true }), /1 to 10 actions/);
+});
+await test('a state that offers several steps does not ask for one action, any other state keeps its words', async () => {
+  const vendor = readFileSync(path.join(root, 'src/vendor/bridge.ts'), 'utf8');
+  assert.ok(readFileSync(path.join(root, 'src/vendor/actions.ts'), 'utf8').includes(m.NO_FOCUS));
+  for (const [one] of m.LIVE_WORDING) assert.ok(vendor.includes(one), `vendor/bridge.ts no longer says "${one}"`);
+  const said = 'Screenshot only for @r1. State x. If submitting, submit only once. ' + m.LIVE_WORDING.map(([one]) => one).join(' ');
+  const text = (on) => { m.setLiveSteps(on); reset(); const r = result(); r.content[0].text = said; return m.render(r, { userId: 'u', appId: 'a', collectImage: () => true }); };
+  assert.ok(text(false).includes(said));
+  assert.doesNotMatch(text(true), /one action|alone/i); assert.match(text(true), /submit only once.*in one act_ui call.*several actions/s);
+});
+console.log(failures.length ? `\n${failures.length} failed` : '\nlive steps: all passed');
+process.exit(failures.length ? 1 : 0);
