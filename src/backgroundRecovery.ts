@@ -429,6 +429,81 @@ function textElsewhere(draft: Draft, box: OutlineRect | undefined, now: PictureG
   });
 }
 
+// A field that loses the focus can change its background by this many brightness levels of 255.
+const fieldShade = 40;
+// A click counts as one on a search result only when the search changed text in at least this many places, one below another.
+const listPlaces = 5;
+
+/**
+ * Whether the text that turned `empty` into `typed` over `cells` is gone from `look`. The background can have changed by
+ * one shade, which is read right beside the text. A placeholder keeps its color, so its cells change by less than that
+ * shade. A caret is left out.
+ */
+function textGone(empty: Buffer, typed: Buffer, look: Buffer, cells: number[], cols: number): boolean {
+  const text = new Set(cells), beside = new Set<number>();
+  for (const i of cells) for (let dx = -glyphGap; dx <= glyphGap; dx++) {
+    const col = i % cols + dx;
+    if (col >= 0 && col < cols && !text.has(i + dx)) beside.add(i + dx);
+  }
+  if (!beside.size) return false;
+  const shade = [...beside].map(i => look[i] - empty[i]).sort((a, b) => a - b)[beside.size >> 1];
+  const looksAs = (known: Buffer) => columnCount(cells.filter(i => look[i] - known[i] < Math.min(0, shade) - cellDelta ||
+    look[i] - known[i] > Math.max(0, shade) + cellDelta), cols) < textColumns;
+  return Math.abs(shade) <= fieldShade && looksAs(empty) && !looksAs(typed);
+}
+
+/**
+ * The point in the text of `next` that is closest to `point`, when the pictures show that Return at `point` sends only
+ * that text. This covers a search result that opens a page with its own field: text without coordinates is recorded at
+ * the result, so its point does not show that it is in the other field. All must hold:
+ * - The text of `earlier` was a search. The click after it was acknowledged and was on another row, on a list whose text
+ *   changed with it. Submit buttons can change with their field too, but hardly so many in one column.
+ * - The searched text appeared on the row it was sent to and is gone from there.
+ * - The text of `next` differs and was recorded at the result. It is the only new text in the window, is near `point`, is
+ *   away from everything that changed with the search, and is still there. Its place, the place right before it and the
+ *   one right above it were empty, so the field did not hold the searched text. A placeholder counts as text.
+ */
+function opensOwnField(earlier: Draft, next: Draft, point: Point, now: PictureGrid | undefined): Point | undefined {
+  const clicked = earlier.attempt?.acknowledged ? earlier.attempt.button : undefined;
+  if (!clicked || sameRow(clicked, earlier.caret) || !nearButton(clicked, next.caret) || next.atCaret || !earlier.tag || earlier.tag === next.tag) return;
+  const read = readGrids([earlier.typed?.before, earlier.typed?.after, next.typed?.before, next.typed?.after, now]);
+  if (!read) return;
+  const {cols, rows, pictures: [empty, typed, before, after, current]} = read;
+  const at = (i: number) => cellPoint(i, cols, rows);
+  const extent = (cells: number[]) => {
+    const columns = cells.map(i => i % cols), lines = cells.map(i => Math.floor(i / cols));
+    return {left: Math.min(...columns), right: Math.max(...columns), top: Math.min(...lines), bottom: Math.max(...lines)};
+  };
+  const old = changedCells(empty, typed), oldText = [...old].filter(i => Math.abs(at(i).y - earlier.caret.y) <= 0.04);
+  if (!looksLikeText(oldText, cols) || ![before, current].every(look => textGone(empty, typed, look, oldText, cols))) return;
+  const atClick = (i: number) => Math.abs(i % cols + 0.5 - clicked.x * cols) <= textColumns && Math.abs(Math.floor(i / cols) + 0.5 - clicked.y * rows) <= textColumns;
+  // An entry that the search removed leaves an even background, so only the clicked one must still be text.
+  const results = changedPlaces(old, cols).filter(cells => looksLikeText(cells, cols) && !(filledBlock(cells, empty, cols) && filledBlock(cells, typed, cols)));
+  const result = results.find(cells => cells.some(atClick) && !filledBlock(cells, typed, cols));
+  if (!result) return;
+  const list = extent(result), below = results.map(extent).filter(e => e.left <= list.right && e.right >= list.left && !sameRow({x: 0, y: (e.top + 0.5) / rows}, earlier.caret));
+  if (below.length < listPlaces) return;
+  const changed = changedCells(before, after);
+  if (changed.size > before.length * typedShare) return;
+  const places = changedPlaces(changed, cols).filter(cells => looksLikeText(cells, cols) && !filledBlock(cells, after, cols));
+  const place = places[0];
+  if (places.length !== 1 || columnCount([...changedCells(after, current)].filter(i => place.includes(i)), cols) >= textColumns) return;
+  const {left, right, top, bottom} = extent(place), row = {x: 0, y: (top + bottom + 1) / 2 / rows};
+  const inText = {x: Math.min(Math.max(point.x, (left + 0.5) / cols), (right + 0.5) / cols), y: point.y};
+  if (!sameRow(row, point) || Math.abs(point.x - inText.x) >= 0.12 || sameRow(row, earlier.caret)) return;
+  if (changedPlaces(new Set([...place, ...old]), cols).some(cells => cells.includes(place[0]) && cells.some(i => old.has(i)))) return;
+  // A border and a caret take fewer columns than text.
+  const inked = (fromRow: number, toRow: number, fromCol: number, toCol: number) => {
+    const cells: number[] = [];
+    for (let line = Math.max(0, fromRow); line <= toRow; line++) for (let col = Math.max(0, fromCol); col <= toCol; col++) cells.push(line * cols + col);
+    const shade = cells.map(i => before[i]).sort((a, b) => a - b)[cells.length >> 1];
+    return columnCount(cells.filter(i => Math.abs(before[i] - shade) > cellDelta), cols) >= textColumns;
+  };
+  const start = left - 2 * textColumns;
+  if (inked(top, bottom, left, right) || inked(top, bottom, start, left - 1) || inked(top - 2, top - 1, start, right)) return;
+  return inText;
+}
+
 /** Bring back the attempts that `latest` was to end when the picture shows that its text did not appear. */
 function settleEnds(records: Draft[], latest: Draft, before: PictureGrid, after: PictureGrid): Draft[] {
   latest.typed = {before, after};
@@ -545,6 +620,8 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
   let typedTag: string | undefined;
   let typedShort = false;
   let clickedAt: Point | undefined;
+  let ownField: Point | undefined;
+  let recordedAt: Point | undefined;
   for (const input of requests) {
     const click = (input.action === 'click' || input.action === 'press') && (!input.params.button || input.params.button === 'left');
     const {point, controlId, bounds, textField, field, painted} = resolveDraftTarget(look,input.target,click && !!latest,latest);
@@ -556,11 +633,16 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
       if (enter) {
         // Coordinates bind keys to a window, not a field. Require a focus receipt or a newer
         // literal edit in the other input area; neither a click nor a repaint proves a focus change.
+        // Only a message typed after opening a search result is decided from the pictures (opensOwnField).
         const focused = draft.attempt.otherField;
         const otherEdit = latest && latest !== draft && !latest.attempt && !draft.textMissing;
         const newEditPoint = otherEdit && (!point || (sameRow(latest.caret, draft.caret)
           ? nearButton(latest.caret, point) : sameRow(latest.caret, point)));
-        if (!(focused && (!point || nearButton(focused, point))) && !newEditPoint) throw duplicateDraftAttempt(draft.attempt);
+        if ((focused && (!point || nearButton(focused, point))) || newEditPoint) continue;
+        // The pictures can show it too, when the earlier text was only a search.
+        if (!otherEdit || !point || requests.length !== 1 || submitSequence(input)) throw duplicateDraftAttempt(draft.attempt);
+        ownField = opensOwnField(draft, latest, point, picture);
+        if (!ownField) throw duplicateDraftAttempt(draft.attempt);
       }
     }
     if (click && requests.length === 1) clickedAt = point;
@@ -576,6 +658,12 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
       candidate = {button: click ? point : undefined, controlId: click ? controlId : undefined, bounds: click ? bounds : undefined, acknowledged: false};
       latest.attempt = candidate; // Keep the attempt if the reply is lost after dispatch, including focused HID Return.
       latest.expires = Date.now() + draftLifetime;
+      if (ownField && point) {
+        // From here on, as if the text had been sent to its place. A Return beside it can be aimed at Send, so a click there is a repeat.
+        recordedAt = latest.caret;
+        latest.caret = ownField;
+        if (!nearButton(ownField, point)) candidate.button = point;
+      }
     }
     // Text without coordinates goes to the last clicked point. When it appeared elsewhere, that point can be the submit button.
     if (latest && click && !textField && !controlId && !bounds && point && (input.params.clickCount ?? 1) === 1 &&
@@ -605,6 +693,7 @@ export async function guardDraftSubmission(window: WindowIdentity, look: LookRes
   const restore = () => {
     if (typedAt) { if (records.length) drafts.set(id, records); else drafts.delete(id); }
     if (candidate && latest) delete latest.attempt;
+    if (recordedAt && latest) latest.caret = recordedAt;
     if (atCaret && latest) delete latest.atCaret;
   };
   let result: HelperActResult;
