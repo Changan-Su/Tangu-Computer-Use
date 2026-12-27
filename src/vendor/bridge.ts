@@ -338,6 +338,8 @@ const CURRENT_TARGET_GONE_ERROR =
 
 const COMMAND_TIMEOUT_MS = 15_000;
 const LOOK_TIMEOUT_MS = 33_000;
+// Screenshot-only work needs the tree only to notice a change the picture does not show yet. A long mail list takes over 30 s.
+const PIXELS_OUTLINE_MS = 1_500;
 
 const ACTION_SETTLE_MS = 280;
 
@@ -1054,6 +1056,7 @@ async function performLook(target: ResolvedTarget, options: { readText: "auto" |
 		scopeRef: options.scopeRef,
 		maxDimension: options.maxDimension,
 		includeImage: options.includeImage,
+		...(operationState().pixelsOnly ? { outlineMs: PIXELS_OUTLINE_MS } : {}),
 		...(webFlushEnabled() ? {} : { flushWeb: false as const }),
 	}, { signal, timeoutMs: LOOK_TIMEOUT_MS });
 	const look = await observe();

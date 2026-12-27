@@ -640,7 +640,10 @@ final class Bridge {
 			if client < 0 { continue }
 			var noSigPipe: Int32 = 1
 			_ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout.size(ofValue: noSigPipe)))
-			Thread.detachNewThread { [weak self] in self?.processClient(client) }
+			// The outline is built and encoded recursively. The default 512 KB stack overflows on deep windows such as a mail list.
+			let worker = Thread { [weak self] in self?.processClient(client) }
+			worker.stackSize = 16 << 20
+			worker.start()
 		}
 	}
 
@@ -1857,6 +1860,9 @@ final class Bridge {
 		return ["roots": roots]
 	}
 
+	/// When a window's outline last ran out of its `outlineMs`.
+	private let slowOutlines = NSCache<NSNumber, NSDate>()
+
 	/// AXWindows can omit windows on inactive Spaces. Keep their window-server identities
 	/// without raising the app or pairing them to an unrelated AX element by geometry.
 	private let observedVisualWindows: NSCache<NSNumber, NSNumber> = {
@@ -2142,14 +2148,25 @@ final class Bridge {
 			imagePayload = nil
 			transform = rectTransform(windowFrame: rootFrame, imageWidth: imageWidth, imageHeight: imageHeight)
 		}
+		// A caller that works from the picture sets `outlineMs`: a window whose tree takes longer (a long mail list) is answered
+		// with the picture and the window node alone, and is not walked again for a minute.
+		let outlineMs = includeImage ? optionalIntArg(request, "outlineMs") : nil
+		let slowKey = windowId.map { NSNumber(value: $0) }
+		let skipOutline = outlineMs != nil && slowKey.flatMap { slowOutlines.object(forKey: $0) }.map { Date().timeIntervalSince($0 as Date) < 60 } == true
 		// 读之前先问页面一次(见 flushPendingWebUpdates)。`flushWeb: false` 只给探针的对照组和负对照用。
-		let webFlush: [String: Any]? = (boolArg(request, "flushWeb") ?? true)
+		let webFlush: [String: Any]? = !skipOutline && (boolArg(request, "flushWeb") ?? true)
 			? flushPendingWebUpdates(pid: pid, window: window, windowId: windowId)
 			: nil
 		let describeStart = Date()
-		let outline = buildLookOutline(root: rootElement, observedAt: observedAt, transform: transform)
+		let outline = buildLookOutline(root: rootElement, observedAt: observedAt, transform: transform, budget: skipOutline ? 0 : outlineMs.map { Double($0) / 1000 } ?? 20)
+		let outlineCut = outlineMs != nil && (skipOutline || Date().timeIntervalSince(describeStart) * 1000 >= Double(outlineMs!))
+		if outlineCut {
+			outline.children = []
+			outline.truncated = true
+			if !skipOutline, let slowKey { slowOutlines.setObject(NSDate(), forKey: slowKey) }
+		}
 		let describeMs = elapsedMs(describeStart)
-		if let windowId, sameElement(rootElement, window) {
+		if !outlineCut, let windowId, sameElement(rootElement, window) {
 			rememberWebAreas(in: outline, pid: pid, windowId: windowId)
 			markUniqueControls(in: outline)
 		}
@@ -2297,13 +2314,13 @@ final class Bridge {
 		return CGRect(x: x1, y: y1, width: max(0, x2 - x1), height: max(0, y2 - y1))
 	}
 
-	private func buildLookOutline(root: AXUIElement, observedAt: TimeInterval, transform: @escaping (CGRect) -> CGRect) -> LookNode {
+	private func buildLookOutline(root: AXUIElement, observedAt: TimeInterval, transform: @escaping (CGRect) -> CGRect, budget: TimeInterval = 20) -> LookNode {
 		let rootNode = lookNode(element: root, observedAt: observedAt, transform: transform, offscreen: false)
 		let nodeLimit = 2000
 		// Apps with slow AX servers (e.g. Outlook) can take >30s to describe; the
 		// client aborts at 33s, so stop walking well before that and return a
 		// truncated outline instead.
-		let deadline = Date().addingTimeInterval(20.0)
+		let deadline = Date().addingTimeInterval(budget)
 		var walked = 1
 		var seen = Set<ObjectIdentifier>([ObjectIdentifier(root)])
 		var queue: [(AXUIElement, LookNode)] = [(root, rootNode)]

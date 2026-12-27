@@ -289,5 +289,12 @@ export const CONTROL_START = 'When the task takes two or more steps in this app,
 export const CONTROL_PROMPT = 'On macOS hand a task of two or more steps in one app to Live control at once: ensure_app({app: the user’s name for the app, goal}). It finds the window, carries out the steps and returns a report with the last screenshot. Do not call ensure_app without goal first to see the window. Leave goal out only for a single click or a question about what is on screen. Do not rediscover the app via shell or repeat the observation.';
 export const CONTROL_NOTE = '\nLive control: if two or more steps are left in this window, call act_ui with root and goal instead of sending actions one by one.';
 export const goalProperty = { type: 'string', minLength: 1, maxLength: 4000, description: 'Live control: the whole task for this window.' };
+/** The one window to work in: the only one, or the only main window next to panels, reminders and other small windows. */
+export function startRoot(text: string): string | undefined {
+  const roots = shownRoots(text);
+  if (roots.length === 1) return roots[0];
+  const main = text.split('\n').filter((line) => /^- @r\d+ window .*\([^()]*\bmain\b[^()]*\)$/.test(line)).map((line) => /@r\d+/.exec(line)![0]);
+  return main.length === 1 ? main[0] : undefined;
+}
 /** Windows listed in the text of a tool result. */
 export const shownRoots = (text: string): string[] => [...new Set(text.match(/^- @r\d+\b/gm) ?? [])].map((line) => line.slice(2));
