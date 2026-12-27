@@ -1,6 +1,6 @@
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from './pi-compat.ts';
-import { isCheck, liveRuntime, type LiveStep, type Seen } from './liveSteps.ts';
+import { isCheck, liveRuntime, type CheckStep, type LiveStep, type Seen } from './liveSteps.ts';
 import { sessionText } from './i18n.ts';
 import { named } from './liveControl.ts';
 import { SkyDiveRuntime } from './skydive/runtime.ts';
@@ -81,6 +81,16 @@ export function asksToSend(goal: string, recipient?: string) {
   return on;
 }
 
+/** Does the request use this name for a person or chat, and not only as the words to send? A search types the name too. */
+export function asRecipient(goal: string, name: string) {
+  const at = normalize(name).replace(/[\u200b-\u200f\u2060\ufeff]/g, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!at) return false;
+  const text = goal.normalize('NFKC').toLowerCase().replace(/[\u200b-\u200f\u2060\ufeff]/g, '');
+  const q = '[\\s"“”‘’\'「」『』*]*', end = '(?![a-z0-9_])';
+  return new RegExp(`(?:给|与|跟|和|发给|告诉|通知|回复|联系人|好友|名称|名字|姓名|名为|叫)(?:[^，,。；;：:“"「]{0,10}(?:匹配|精确为|准确为|为|是))?${q}${at}${end}`
+    + `|(?<![a-z0-9_])${at}${q}(?:的|这个)?(?:联系人|好友|聊天|对话)|\\b(?:to|tell|contact|named|called|with|find|open)${q}${at}${end}`, 'u').test(text);
+}
+
 interface Permission { signature?: string; seen: Seen; question: string }
 
 /** A spoken approval covers one matching action, target and window on the same picture. */
@@ -129,9 +139,10 @@ export class SessionSafety {
   }
 
   /** `note` sends the model back to correct its own step. `ask` is a question for the user. */
-  review(seen: Seen, step: LiveStep, checked: string, goal: string): { note?: string; ask?: string } | undefined {
+  review(seen: Seen, step: LiveStep, checks: CheckStep[], goal: string): { note?: string; ask?: string } | undefined {
     if (isCheck(step)) return;
-    const key = step.keys?.[0] ?? '';
+    const key = step.keys?.[0] ?? '', label = checks.at(-1);
+    let checked = label?.shown ?? '';
     const submit = /RETURN$/.test(key) || (step.action === 'click' && this.drafts.has(windowKey(seen)));
     const field = riskOf(checked);
     if (step.action === 'click') this.protectedField = field === 'secret' ? windowKey(seen) : undefined;
@@ -143,6 +154,9 @@ export class SessionSafety {
       : (step.action === 'click' || submit) && field !== 'secret' && field || (submit && checked ? 'send' : undefined);
     if (!risk) return;
     if (risk === 'secret') this.protectedField = windowKey(seen);
+    const isDraft = (name: string) => !!typed && normalize(name) === normalize(typed) && !asRecipient(goal, name);
+    // The recipient may have been checked before the text or the button was.
+    if (risk === 'send') checked = checks.findLast(c => !risks.send.test(c.shown) && !isDraft(c.shown))?.shown ?? checked;
     const signature = JSON.stringify([windowKey(seen), risk, normalize(checked), step]);
     const match = this.approved?.signature ? this.approved.signature === signature
       : this.approved && riskOf(this.approved.question) === risk && namesTarget(this.approved.question, checked);
@@ -158,7 +172,10 @@ export class SessionSafety {
       return { note };
     };
     const button = risk === 'send' && risks.send.test(checked);
-    const draft = risk === 'send' && !!typed && normalize(checked) === normalize(typed);
+    const draft = risk === 'send' && isDraft(checked);
+    // A click on the very words just typed opens a search result, when nothing is to be sent.
+    if (risk === 'send' && step.action === 'click' && label && typed && normalize(label.shown) === normalize(typed) &&
+      Math.hypot(label.x - step.x!, label.y - step.y!) < 60 && !clauses(goal).some(c => toSend.test(c))) return;
     if (button || draft) {
       const back = once('recipient', `Nothing was sent: the check read "${checked}", which is ${draft ? 'the text just typed' : 'a button'}. Write \`check <x> <y> <name>\` with the name of the person or chat at the top of the conversation, then the step that sends. In a search field click the result instead.`, 2);
       if (back) return back;

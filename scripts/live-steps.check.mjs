@@ -1462,6 +1462,29 @@ await test('live session: a check on the draft or a button goes back to the mode
       }, { first: '在 Chatter 中给名为 Team 的联系人发送消息，内容为“到了”。' });
   }
 });
+await test('live session: a name typed into a search field is a person, the words of the message are not', async () => {
+  for (const [goal, name] of [['再给韩梅梅发一条，周五见。', '韩梅梅'], ['在 Chatter 中找到名称完全匹配“\u200bSakura”的联系人或聊天，发送消息“到了”。', 'Sakura'],
+    ['在 Chatter 中找到姓名精确为“Sakura”的聊天对象，内容严格为：到了。', 'Sakura'], ['Find Sakura and send "here"', 'Sakura'], ['Tell Sakura I am here', 'Sakura']])
+    assert.equal(m.asRecipient(goal, name), true, goal);
+  for (const [goal, name] of [['给 Sakura 发一条消息，内容是到了。', '到了'], ['在 Chatter 中给名为 Sakura 的联系人发送消息，内容为“到了”。', '到了'],
+    ['给 Sakura 依次发三条消息，到了，在楼下', '在楼下'], ['Send "here" to Sakura', 'here'], ['给 Sakura2 发到了', 'Sakura']])
+    assert.equal(m.asRecipient(goal, name), false, goal);
+  // Search, open the result, write, check the header, then check the button too.
+  await session(['click 500 640\ntype Team', 'check 530 40 Team\nclick 530 40', 'click 500 640\ntype 周五见\ncheck 530 40 Team\ncheck 500 640 周五见\nkey return', 'say 好了'],
+    async ({ running, send, spoken }) => {
+      await until(() => spoken.length);
+      assert.deepEqual(spoken, ['好了']);
+      assert.equal(names(), 'click typeText click click typeText keypress');
+      send('end');
+      await running;
+    }, { first: '给 Team 发一条，周五见。' });
+  for (const first of ['打开 Team 的聊天', 'Open Team']) await session(['click 500 640\ntype Team', 'check 530 40 Team\nclick 530 40', 'say 好了'], async ({ running, send, spoken }) => {
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['好了']);
+    send('end');
+    await running;
+  }, { first });
+});
 await test('live session: another person is reopened first and asked about only if the model insists', async () => {
   const other = 'check 530 40 Tea\nkey return';
   await session([other, other], async ({ running, send, spoken, asked }) => {

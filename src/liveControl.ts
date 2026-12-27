@@ -11,7 +11,7 @@ import { appendFileSync } from 'node:fs';
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import { finishLiveDetail } from './vendor/bridge.ts';
-import { cellsChanged, isCheck, liveRuntime, NO_FOCUS, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type Frame, type LiveStep, type Seen } from './liveSteps.ts';
+import { type CheckStep, cellsChanged, isCheck, liveRuntime, NO_FOCUS, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type Frame, type LiveStep, type Seen } from './liveSteps.ts';
 
 export const CONTROL_SETTING = 'live_control';
 export const controlLimits = { turns: 24, ms: 95_000, replyMs: 40_000, steps: 10, same: 3, visits: 3, notes: 20, noteChars: 240, waitMs: 600 };
@@ -21,7 +21,7 @@ export type Command = LiveStep | { action: 'wait' } | { action: 'note'; text: st
 export interface VoiceTurn {
   prompt(seen: Seen, size: { width: number; height: number }, hint: string): Pick<Parameters<Ask>[0], 'instructions' | 'text' | 'images'>;
   record(kind: 'Sent' | 'Note', text: string): void;
-  confirm(step: LiveStep, checked: string): { note?: string; ask?: string } | undefined;
+  confirm(step: LiveStep, checks: CheckStep[]): { note?: string; ask?: string } | undefined;
   finishThinking(): 'done' | 'stop' | undefined;
   afterAction(seen: Seen, signature: string): boolean;
 }
@@ -142,6 +142,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   const notes: string[] = [], windowKey = `${start.pid}:${start.windowId}`, kept = left.get(windowKey);
   left.delete(windowKey);
   let caretKept = false;
+  const places = new Map<string, CheckStep>();
+  /** `check <name>` without a place means the place where this name was checked before. */
+  const recheck = (line: string) => { const name = voice && /^\s*check\s+(?!\d)(.+)$/i.exec(line)?.[1]; return name ? places.get(plain(name)) : undefined; };
   let decoded: { image: Seen['image']; frame: Frame } | undefined;
   const frameOf = (image: Seen['image']): Frame => (decoded?.image.data === image.data ? decoded : decoded = { image, frame: toFrame(image) }).frame;
   /** Pictures since the last typed text. Coming back to one of them means that the loop goes back and forth. */
@@ -199,7 +202,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     let noted = false, ended = false, late = false, taken = 0, held = '', terminal: Exit | undefined, failure: unknown;
     const clock = setTimeout(() => { late = true; cut.abort(); }, Math.max(1_000, Math.min(controlLimits.replyMs, controlLimits.ms - (now() - began))));
     cut.signal.addEventListener('abort', () => { clearTimeout(clock); wake(); }, { once: true });
-    const parser = new LineActionParser(line => parseCommand(line, { width, height }), !!voice, CUT_OFF,
+    const parser = new LineActionParser(line => parseCommand(line, { width, height }) ?? recheck(line), !!voice, CUT_OFF,
       line => trace({ turn: turns, unread: line.slice(0, 120) }));
     let reply = '';
     const prompt = voice ? voice.prompt(seen, { width, height }, note) : {
@@ -265,17 +268,17 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const steps: LiveStep[] = [];
     /** A recipient that the task does not name is asked about once before Return: it may be another person with a similar name. */
     const admit = (s: LiveStep): LiveStep | undefined => {
-      if (isCheck(s)) { shownName = s.shown; return s; }
+      if (isCheck(s)) { shownName = s.shown; checks.push(s); places.set(plain(s.shown), s); return s; }
       if (repeats(s, doubted)) { terminal = { action: 'uncertain', text: '' }; return undefined; }
-      const review = voice?.confirm(s, shownName);
+      const review = voice?.confirm(s, checks);
       if (review?.note) { held = review.note; return undefined; }
       if (review?.ask) { terminal = { action: 'say', text: review.ask }; return undefined; }
       taken++;
-      if (s.action === 'click' || (voice && s.action === 'scroll')) shownName = '';
+      if (s.action === 'click' || (voice && s.action === 'scroll')) { shownName = ''; checks = []; }
       else if (submits(s) && shownName && !named(goal, shownName) && !accepted.has(plain(shownName))) { accepted.add(plain(shownName)); held = `Return was not pressed: the task does not name "${shownName}". If this is not the one the task means, open the right one first. If it is, send the check and Return again.`; return undefined; }
       return s;
     };
-    let shownName = '';
+    let shownName = '', checks: CheckStep[] = [];
     const more = async (tail = taken >= controlLimits.steps): Promise<LiveStep | undefined> => {
       const command = await next();
       if (!command || command.action === 'wait') return undefined;
