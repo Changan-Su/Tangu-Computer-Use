@@ -27,7 +27,7 @@ try {
   writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export * from ${JSON.stringify(path.join(root, 'src/liveControl.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))}; export { executeFind } from ${JSON.stringify(path.join(root, 'src/vendor/bridge.ts'))}; export { currentPlatformBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/index.ts'))}; export { parseLookResponse } from ${JSON.stringify(path.join(root, 'src/vendor/outline.ts'))}; export { withOverlayRun } from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`);
   appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSession.ts'))}; export { default as plugin } from ${JSON.stringify(path.join(root, 'src/index.ts'))};`);
   appendFileSync(entry, `export { runEnsureApp } from ${JSON.stringify(path.join(root, 'src/tools.ts'))};`);
-  for (const file of ['memory', 'reflector', 'runtime', 'parser']) {
+  for (const file of ['memory', 'reflector', 'runtime', 'parser', 'prompts']) {
     appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/skydive', file + '.ts'))};`);
   }
   await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', target: 'node20', outfile, logLevel: 'silent',
@@ -1010,6 +1010,11 @@ await test('live session: a final correction drops unsent inputs but keeps the t
     send('please end');
     await running;
   }, { first: 'Draft one', scene: { onSend: () => correct('make it two') } });
+});
+await test('live control: no explanation follows a placeholder that is taken word for word', () => {
+  const bad = /^(?:- `)?(?:type|say|note|handoff|app|stop|done) <[^>]+>(?!`: |$)/m;
+  assert.match('type <text> in the field with the caret', bad);
+  for (const text of [m.CONTROL_INSTRUCTIONS, m.SYSTEM_PROMPT]) { assert.doesNotMatch(text, bad); assert.match(text, /^- `type <text>`: /m); }
 });
 await test('live session: noise that never becomes words pauses the task and then lets it go on', async () => {
   let hear;
