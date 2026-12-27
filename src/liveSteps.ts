@@ -132,13 +132,17 @@ interface Details {
 }
 interface Execution {
   outcome?: string;
+  frameChange?: string;
   error?: { code?: string; message?: string };
   rootDelta?: Array<{ change?: string; pid?: number }>;
   performed?: { inputDispatch?: string };
   steps?: Execution[];
 }
 /** The ordinary path reports the receipt on the step, a headless batch also on the whole call. */
-const dispatched = (e?: Execution): string | undefined => (e?.steps?.[0]?.performed ?? e?.performed)?.inputDispatch;
+function dispatched(e?: Execution): string | undefined {
+  const batch = e?.performed?.inputDispatch;
+  return batch === 'unknown' ? batch : e?.steps?.[0]?.performed?.inputDispatch ?? batch;
+}
 export interface Seen { root: string; pid: number; windowId: number; stateId: string; lookId: string; image: Shot }
 
 /** Screenshots shown to the model, by state id. The steps of a call are compared with the exact picture they were planned on. */
@@ -225,20 +229,28 @@ export function parseLiveSteps(actions: unknown): LiveStep[] {
 const label = (s: LiveStep, i: number): string => `${i + 1} (${isCheck(s) ? 'check' : s.action}${'x' in s && s.x !== undefined ? ` at ${s.x},${s.y}` : ''})`;
 
 /** `reason`: why the rest was dropped. `uncertain`: a step may have been sent. `opened`: a step opened another window. `taken`: someone is still using the window. */
-export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean; opened: boolean }
-/** Live control adds steps while the model is still writing them. `more` gives the next one, `sent` hears of every step that went out. */
-export interface LiveFeed { more: () => Promise<LiveStep | undefined>; sent: (index: number) => void }
+export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean; opened: boolean; canFinish: boolean }
+export interface LiveFeed {
+  more: () => Promise<LiveStep | undefined>;
+  /** Read notes and a terminal line only. A replacement page invalidates every pending input. */
+  tail: () => Promise<void>;
+  sent: (index: number) => void;
+  cancel: () => void;
+  frameOf: (image: Shot) => Frame;
+}
 
 /** `stop` ends the run. `turn` fires when the user sends another message while this call is running. */
 export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: ExtensionContext, stop?: AbortSignal, turn?: AbortSignal, feed?: LiveFeed): Promise<LiveRun> {
   const { now } = liveRuntime;
-  const before = toFrame(seen.image);
+  const decode = feed?.frameOf ?? toFrame;
+  const before = decode(seen.image);
   for (const [i, s] of steps.entries()) {
     if ('x' in s && s.x !== undefined && !(s.x >= 0 && s.x < before.width && s.y! >= 0 && s.y! < before.height)) throw new Error(`No input sent. The point of action ${i + 1} is outside the ${before.width}x${before.height} screenshot.`);
   }
   const target = { pid: seen.pid, windowId: seen.windowId }, windowKey = `${seen.pid}:${seen.windowId}`;
   // Also ends a step that is still waiting to be sent when the user takes over.
   const halt = new AbortController();
+  if (feed) halt.signal.addEventListener('abort', feed.cancel, { once: true });
   const signal = AbortSignal.any([halt.signal, ...[stop, turn].filter((s): s is AbortSignal => !!s)]);
   let decoded = { data: seen.image.data, frame: before };
   let last = undefined as AgentToolResult | undefined, frame = undefined as Frame | undefined, stateId = '', at = 0;
@@ -261,7 +273,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     if (!next || next.pid !== seen.pid || next.windowId !== seen.windowId) return undefined;
     last = result; stateId = next.stateId; at = when;
     // A window that did not change gives the same file again. Decoding it a second time would only make it older.
-    if (next.image.data !== decoded.data) decoded = next.image.data === seen.image.data ? { data: seen.image.data, frame: before } : { data: next.image.data, frame: toFrame(next.image) };
+    if (next.image.data !== decoded.data) decoded = next.image.data === seen.image.data ? { data: seen.image.data, frame: before } : { data: next.image.data, frame: decode(next.image) };
     return frame = decoded.frame;
   };
   const observe = async (cancel?: AbortSignal) => { const when = now(); return take(await liveRuntime.observe(seen.root, ctx, cancel), when); };
@@ -279,7 +291,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   };
 
   const sent: string[] = [];
-  let index = 0, reason = '', uncertain = false, newWindow = false, check: CheckStep | undefined;
+  let index = 0, reason = '', uncertain = false, newWindow = false, canFinish = false, check: CheckStep | undefined;
   // `draft` stays set after a checked click, which may not have been the Send button. The next call starts from a new
   // screenshot, so there the draft counts only until such a click.
   let draft = drafts.has(windowKey);
@@ -313,7 +325,12 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   // Used up only now that a step can go out: after a malformed call, a corrected one may still use the same screenshot.
   if (shown.get(seen.stateId) !== seen) throw used();
   shown.delete(seen.stateId);
-  const watcher = (async () => { for (;;) { await sleep(liveTiming.pollMs); if (!watching) return; await poll(); } })();
+  // Cancel an idle timer, but keep the answer to any question already in flight.
+  let timer: ReturnType<typeof setTimeout>, inFlight = Promise.resolve();
+  const watch = () => {
+    timer = setTimeout(() => { inFlight = poll().then(() => { if (watching) watch(); }); }, liveTiming.pollMs);
+  };
+  watch();
   try {
     for (; index < steps.length; index++) {
       const step = steps[index];
@@ -366,20 +383,28 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
         uncertain = true; reason = interrupted(); break;
       }
       const details = result.details as Details | undefined, execution = details?.execution;
-      if (dispatched(execution) === 'none') { if (writes(step)) { draft = drafted[0]; if (!drafted[1]) drafts.delete(windowKey); } last = result; reason = execution?.error?.message ?? execution?.steps?.[0]?.error?.message ?? 'the helper did not send it'; break; }
+      const receipt = dispatched(execution);
+      if (receipt === 'none') { if (writes(step)) { draft = drafted[0]; if (!drafted[1]) drafts.delete(windowKey); } last = result; reason = execution?.error?.message ?? execution?.steps?.[0]?.error?.message ?? 'the helper did not send it'; break; }
+      if (feed && receipt === 'unknown') {
+        last = result; uncertain = true; reason = 'the helper could not tell whether the last action went out'; break;
+      }
       sent.push(label(step, index));
       feed?.sent(index);
       if (submits(step) && !writes(step)) draft = false;
       if (!draft || (step.action === 'click' && check)) drafts.delete(windowKey);
       if (pointing(step)) { check = undefined; if (step.action === 'click') caret = { x: x!, y: y! }; }
-      else if (x !== undefined && y !== undefined && dispatched(execution) !== 'unknown') caret = { x, y };
+      else if (x !== undefined && y !== undefined && receipt !== 'unknown') caret = { x, y };
       const captured = take(result, details?.capture?.timestamp ?? now());
       if (!captured) last = result;
       let next = steps.slice(index + 1).find((s) => !isCheck(s));
-      // Steps planned on a page that is gone would be refused, so they are not waited for. A sent message can move a whole
-      // list of chats: while the checked name stays in place, more text may still follow.
-      if (!next && feed && captured && execution?.outcome !== 'didnt' && !execution?.error && !execution?.rootDelta?.length && (cellsChanged(before, captured, NOISE) < PAGE_CHANGED || !!check && !nameChanged(before, captured, check))) {
-        for (let added = await feed.more(); added; added = await feed.more()) { steps.push(added); if (!isCheck(added)) { next = added; break; } }
+      if (!next && feed && !signal.aborted && captured && execution && execution.outcome !== 'didnt' && !execution.error && !execution.steps?.[0]?.error && !execution.rootDelta?.length) {
+        // A sent message can move the list of chats while the checked recipient stays in place.
+        if (cellsChanged(before, captured, NOISE) < PAGE_CHANGED || check && !nameChanged(before, captured, check)) {
+          for (let added = await feed.more(); added; added = await feed.more()) { steps.push(added); if (!isCheck(added)) { next = added; break; } }
+        } else await feed.tail();
+        // A repaint permits a handoff for verification. It cannot confirm delivery to the recipient.
+        canFinish = !next && execution.frameChange !== 'similar' && (execution.outcome === 'worked' || execution.frameChange === 'changed')
+          && cellsChanged(picture, captured, REPAINTED) > 0;
       }
       // Clicking a field that already has the caret changes nothing on screen. The typed text is looked for before any Return.
       const focusing = step.action === 'click' && (step.clickCount ?? 1) === 1 && (step.button ?? 'left') === 'left' && next?.action === 'typeText';
@@ -387,8 +412,6 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       const opened = execution?.rootDelta?.some((d) => d.pid === seen.pid && d.change === 'appeared');
       if (failed || opened) caret = undefined;
       if (opened) newWindow = true;
-      // Live control plans on after the last step, so a submission without a receipt must not look like one that went out.
-      if (feed && dispatched(execution) === 'unknown' && lacksCheck(step, drafted[0] || drafted[1])) { uncertain = true; reason = 'the helper could not tell whether the last action went out'; break; }
       if (!next) { index++; break; }
       // Typed text must be visible before anything can submit it.
       const unseen = step.action === 'typeText' && execution?.outcome !== 'worked' && (!captured || cellsChanged(picture, captured, REPAINTED) < 1);
@@ -396,12 +419,15 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       if (why) { index++; reason = why; break; }
     }
   } catch (error) { throw sent.length ? withReport(error, sent, steps, index) : error; }
-  finally { watching = false; await watcher; expectActSteps(steps.filter((s) => !isCheck(s)).length); }
+  finally { watching = false; clearTimeout(timer!); await inFlight; expectActSteps(steps.filter((s) => !isCheck(s)).length); }
 
+  // Fast steps can finish between two watcher polls.
+  if (feed && !reason && !signal.aborted && !await poll()) await poll();
+  if (feed && !reason) reason = interrupted();
   if (stop?.aborted) throw withReport(new Error(uncertain ? 'The run was stopped. The action below may have been sent.' : 'The run was stopped.'), sent, steps, Math.min(index, steps.length - 1));
   const left = steps.map((s, i) => [s, i] as const).slice(uncertain ? index + 1 : index).filter(([s]) => !isCheck(s)).map(([s, i]) => label(s, i));
   const parts = [`Live steps: sent ${sent.length ? sent.join(', ') : 'nothing'}.`];
-  if (uncertain) parts.push(`Action ${label(steps[index], index)} was interrupted and may have been sent. Do not repeat it blindly.`);
+  if (uncertain) parts.push(`Action ${label(steps[index], index)} may have been sent. Do not repeat it.`);
   // The last step can go out just as the user starts to use the window.
   if (!reason && (touched || others)) reason = interrupted();
   let taken = false;
@@ -427,7 +453,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     carets.set(final.stateId, { x: caret.x * scale, y: caret.y * scale });
     cap(carets, 24);
   }
-  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow };
+  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow, canFinish };
 }
 
 /** Keep the error and say what came before it. */

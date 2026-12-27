@@ -24,7 +24,7 @@ import type { ExtensionContext, AgentToolResult } from './pi-compat.ts';
 import {
   executeFind, executeObserve, executeSearchUi, executeExpandUi, executeInspectUi,
   executeAct, executeReadText, executeWaitFor, executeLaunchBrowser, executeNavigateBrowser,
-  executeEvaluateBrowser, ensureComputerUseSetup, toolSurface, pixelBinding,
+  executeEvaluateBrowser, ensureComputerUseSetup, toolSurface, pixelBinding, PIXEL_ACTION_GUIDANCE, PIXEL_TYPING_GUIDANCE,
 } from './vendor/bridge.ts';
 import { getComputerUseConfig } from './vendor/config.ts';
 import { currentPlatformBackend } from './vendor/platform/index.ts';
@@ -282,7 +282,7 @@ export function explainGone(e: unknown, args?: Record<string, any>): void {
 
 /** AgentToolResult → 返回给模型的 string;image block(截图)经 collectImage 回灌;末尾附几行 vendor 只写进 details 的事实:
  *  截图的坐标空间、expect 有没有满足、是否抢了前台、「这是 Forsion 自己的窗口」、按 App 找却没有 root 时的出路。 */
-export function render(result: AgentToolResult, tcx: ToolContext, args?: Record<string, any>): string {
+export function render(result: AgentToolResult, tcx: ToolContext, args?: Record<string, any>, goalFinished = false): string {
   const parts: string[] = [];
   let attached = false;
   let imageCount = 0;
@@ -309,7 +309,10 @@ export function render(result: AgentToolResult, tcx: ToolContext, args?: Record<
     if (targets.size > 64) targets.delete(targets.keys().next().value!);
   }
   const liveNote = attached ? rememberShown(result) : '';
-  return executionNote(details) + (liveNote ? liveWording(body) : body) + imageNote(details, attached) + staleCoordinatesNote(details, attached) + expectNote(details) + scrollNote(args?.actions, details?.execution) + foregroundNote(details?.execution, details?.target?.pid) + selfWindowNote(details) + noRootsHint(details) + liveNote;
+  // Keep receipts, inspection hints and the state for recovery. A finished goal needs no invitation to act again.
+  const message = goalFinished ? body.replace(PIXEL_ACTION_GUIDANCE, ' If submitting, submit only once.').replace(PIXEL_TYPING_GUIDANCE, '')
+    : liveNote ? liveWording(body) : body;
+  return executionNote(details) + message + imageNote(details, attached) + staleCoordinatesNote(details, attached) + expectNote(details) + scrollNote(args?.actions, details?.execution) + foregroundNote(details?.execution, details?.target?.pid) + selfWindowNote(details) + noRootsHint(details) + (goalFinished ? '' : liveNote);
 }
 
 /** Inspect a running app in place. Cold starts use a background launch when settings allow it. */
@@ -772,7 +775,7 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
         if (!seen) return prefix + `Live control cannot work in ${root}, and nothing was sent. Use observe_ui and act_ui with actions there.`;
         const run = await runLiveControl(seen, goal.trim(), pctx, tcx.askModel!, context.signal, context.userTurnSignal);
         reconcileActResult((run.result.details as { execution?: { verification?: { status?: string } } })?.execution);
-        return prefix + presentLiveViewOnce(spec.name, tcx, run.note + '\n' + render(run.result, tcx, {}));
+        return prefix + presentLiveViewOnce(spec.name, tcx, run.note + '\n' + render(run.result, tcx, {}, run.finished));
       }
       if (spec.run) return prefix + presentLiveViewOnce(spec.name, tcx, await spec.run(args, tcx, pctx, store));
       let result: AgentToolResult;

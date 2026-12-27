@@ -345,13 +345,19 @@ module observes again before every step. Checks: `check:live-steps` (offline; ad
 
 ### Live control (not in vendor)
 
-`src/liveControl.ts` holds the loop: newest screenshot, `ctx.askModel`, one command per line, each through `runLiveSteps`. The setting
-is `live_control` (off by default); off, the tool definitions are the same as before. The vendor changes belong to `livePace`, which only
-this loop sets on the extension context. `makeToolExecutor` keeps it in an `AsyncLocalStorage` for the duration of the call. With it,
+`src/liveControl.ts` sends the newest screenshot to the conversation's model through `ctx.askModel`. Each input goes through
+`runLiveSteps`. An unknown dispatch receipt ends the loop. After navigation invalidates the remaining inputs, the loop can still
+read trailing notes and a `done` or `stop` line up to the first discarded command. Same-reply `done` requires a visible change
+and a check for new windows. The caller verifies the result on the final screenshot.
+
+`live_control` defaults to off and leaves the tool definitions unchanged when off. Only this loop sets `livePace` on the
+extension context. `makeToolExecutor` keeps it in an `AsyncLocalStorage` for the duration of the call. With it,
 `settleMsForExecution` returns 0, the helper request carries `livePace: true` and `clickAfterArrival: false`, and the look after the
 action polls until the picture changed and stands still (`LIVE_SETTLE`: at most 700 ms without a change, 1600 ms in all). In
 `bridge.swift` the flag skips the two comparison captures around a background click and shortens the wait for a new window in
 `attachRootDelta` from 0.40 to 0.05 s. A helper that does not know the flag ignores it and is only slower.
+`finishLiveDetail` builds the optional magnified click detail only for the result returned to the caller. Intermediate
+steps compare the full screenshot at its original resolution.
 Because a window can now open after the click has returned, the loop asks for the app's windows in every round: `userInput` with
 `windows: true` answers `windows` (ids, without menus and small panels). A helper without it answers nothing, and then only
 `rootDelta` tells. `sendNativeAction` keeps waiting up to 2 s for

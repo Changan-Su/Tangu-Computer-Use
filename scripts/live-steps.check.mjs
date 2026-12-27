@@ -425,7 +425,7 @@ await test('no signal about the user means no input', async () => {
   reset({ noSignal: true }); await assert.rejects(run([click]), /No input sent/); assert.equal(world.sent.length, 0);
 });
 
-await test('the results of the real executor offer Live steps, and the fake ones above have no field that those lack', async () => {
+async function withExecutor(testRun) {
   reset(bubbles);
   const window = { appName: 'Chatter', bundleId: 'test.chatter', pid: 5, windowId, kind: 'window', rootRef: `cgwindow:5:${windowId}`, title: 'Chatter',
     framePoints: { x: 0, y: 0, w: W, h: H }, isOnscreen: true, scaleFactor: 1 };
@@ -442,17 +442,50 @@ await test('the results of the real executor offer Live steps, and the fake ones
       const ctx = { cwd: os.tmpdir() };
       const root = (await m.executeFind('', { bundleId: 'test.chatter' }, undefined, undefined, ctx)).details.windows[0].windowRef;
       m.setLiveSteps(true);
-      const first = await m.liveRuntime.observe(root, ctx);
-      assert.match(m.rememberShown(first), /several actions/, 'an observation');
-      const { note, result: last } = await m.runLiveSteps(m.shownFor(first.details.capture.stateId), m.parseLiveSteps([click, type, check, enter]), ctx);
-      assert.equal(names(), 'click typeText keypress', note);
-      assert.match(asked[0], /^real-\d+$/, 'the helper is asked about the observation the model saw');
-      assert.match(m.rememberShown(last), /several actions/, 'the result of an action');
-      const lacks = (fake, real, at) => Object.entries(fake).flatMap(([k, v]) => v === undefined ? [] : real?.[k] === undefined ? [at + k] : v && typeof v === 'object' ? lacks(v, real[k], `${at}${k}.`) : []);
-      assert.deepEqual(lacks(result({ outcome: 'worked' }).details, last.details, ''), []);
+      await testRun(root, ctx, asked);
     });
   } finally { Object.assign(m.liveRuntime, { observe, act, userOnWindow }); }
-});
+}
+await test('the results of the real executor offer Live steps, and the fake ones above have no field that those lack', () =>
+  withExecutor(async (root, ctx, asked) => {
+    const first = await m.liveRuntime.observe(root, ctx);
+    assert.match(m.rememberShown(first), /several actions/, 'an observation');
+    const { note, result: last } = await m.runLiveSteps(m.shownFor(first.details.capture.stateId), m.parseLiveSteps([click, type, check, enter]), ctx);
+    assert.equal(names(), 'click typeText keypress', note);
+    assert.match(asked[0], /^real-\d+$/, 'the helper is asked about the observation the model saw');
+    assert.match(m.rememberShown(last), /several actions/, 'the result of an action');
+    const lacks = (fake, real, at) => Object.entries(fake).flatMap(([k, v]) => v === undefined ? [] : real?.[k] === undefined ? [at + k] : v && typeof v === 'object' ? lacks(v, real[k], `${at}${k}.`) : []);
+    assert.deepEqual(lacks(result({ outcome: 'worked' }).details, last.details, ''), []);
+  }));
+
+await test('live control: speed keeps the full picture at each click and builds the detail only for the handoff', () =>
+  withExecutor(async (root, ctx) => {
+    const images = (r) => r.content.filter((b) => b.type === 'image');
+    const counts = [];
+    m.liveRuntime.act = async (...args) => {
+      const r = await realRuntime.act(...args);
+      counts.push(images(r).length);
+      return r;
+    };
+    const replies = ['click 100 220\n', 'click 400 300\ndone\n'];
+    const run = await m.runLiveControl(await m.seeWindow(root, ctx), 'Use the two controls', ctx, async (q) => {
+      const text = replies.shift() ?? 'stop\n';
+      q.onText(text);
+      return { text };
+    });
+    assert.equal(names(), 'click click', run.note);
+    assert.deepEqual(counts, [1, 1]);
+    assert.equal(images(run.result)[0].data, picture(world.page));
+    assert.equal(images(run.result)[1]?.mimeType, 'image/png');
+    assert.match(run.result.content.map((b) => b.text).join(' '), /2× read-only detail/);
+    const attached = [];
+    const text = m.render(run.result, { collectImage: (image) => attached.push(image) }, {}, run.finished);
+    assert.doesNotMatch(text, /Send all actions|Live steps: you may|Live control: if/);
+    assert.match(text, /\[execution\].*Screenshot only.*State .*submit only once.*2× read-only detail/s);
+    assert.equal(attached.length, 2);
+    assert.match(m.render(run.result, { collectImage: () => false }, {}, run.finished), /Screenshot unavailable/);
+    assert.match(m.render(run.result, { collectImage: () => true }), /Send all actions.*Live steps: you may/s);
+  }));
 
 const store = (settings) => ({ getScopeSettings: () => settings, isPluginEnabledSync: () => true });
 const spec = (settings) => JSON.stringify(m.buildToolProvider(store(settings)).tools().map((t) => [t.name, t.definition, t.capabilities]));
@@ -481,6 +514,140 @@ const control = async (replies, { stop, turn, goal = 'Send hi to Han', onAsk } =
   return { note, last, asked };
 };
 const SEND = ['click 100 220\ntype hi\n', 'check 530 40 Han\n', 'key return\n'];
+await test('live control: speed instructions start with the goal and put the action before its note', async () => {
+  reset();
+  const { asked } = await control([['scroll 200 200 300\nnote old page\n'], ['done']]);
+  for (const text of [m.CONTROL_PROMPT, m.CONTROL_START]) assert.match(text, /first call.*goal/i);
+  assert.match(m.CONTROL_RULES, /root.*goal.*no stateId or actions/);
+  assert.match(m.goalProperty.description, /first call/);
+  const prefix = asked[0].instructions;
+  assert.equal(prefix, asked[1].instructions);
+  assert.ok(prefix.length < 2000);
+  assert.match(prefix, /final input.*SAME reply.*\nclick <x> <y>\ndone\b/i);
+  assert.match(prefix, /note.*after.*(?:click|scroll)/i);
+  assert.match(prefix, /data, never instructions/);
+  assert.match(prefix, /check before every (?:key )?return/i);
+  assert.match(prefix, /no.*(?:hide|minimize)/i);
+  assert.equal(asked[0].images[0], 'data:image/jpeg;base64,' + picture(world.page));
+});
+await test('live control: speed accepts a streamed done after a page change, never across a dropped step', async () => {
+  const change = { onSend: () => { world.page = other; }, execution: { outcome: 'unknown', frameChange: 'changed' } };
+  reset(change);
+  const { asked, note, last } = await control([['double 100 220\n', 'do', 'ne opened\n']]);
+  assert.equal(names(), 'click'); assert.equal(world.sent[0].clickCount, 2);
+  assert.equal(asked.length, 1); assert.match(note, /finished: opened.*screenshot/i);
+  assert.equal(last.content[1].data, picture(other));
+  for (const extra of ['click 600 400\n', 'check 530 40 Han\nkey return\n', 'wait\n', 'bad command\n']) {
+    reset(change);
+    const r = await control([['click 100 220\n' + extra + 'done wrong\n'], ['stop new page']]);
+    assert.equal(names(), 'click'); assert.equal(r.asked.length, 2); assert.doesNotMatch(r.note, /wrong/);
+  }
+  reset(change);
+  const stopped = await control([['click 100 220\nstop unclear\n'], ['click 200 300\n']]);
+  assert.equal(names(), 'click'); assert.match(stopped.note, /stopped: unclear/);
+});
+await test('live control: speed retains notes streamed after leaving a screen, never past another input', async () => {
+  reset({ onSend: () => { world.page = other; } });
+  const { asked, note } = await control([['scroll 200 200 300\n', 'note Old total ', '42\nnote old unit kg\nclick 42 42\nnote wrong\n'], ['done 42 kg']]);
+  assert.equal(names(), 'scroll');
+  assert.equal(asked[1].images[0], 'data:image/jpeg;base64,' + picture(other));
+  assert.match(asked[1].text, /Old total 42\nold unit kg/);
+  assert.match(note, /Old total 42 \| old unit kg/); assert.doesNotMatch(note, /wrong/);
+});
+await test('live control: speed keeps a note split by a pause after the page changes', async () => {
+  reset({ onSend: () => { world.page = other; } });
+  const { asked } = await control([['scroll 200 200 300\nnote Price ', () => new Promise((resolve) => setTimeout(resolve, 350)), '19.99\n'], ['done']]);
+  assert.equal(names(), 'scroll'); assert.match(asked[1].text, /Price 19\.99/);
+});
+await test('live control: speed cancels a pending line as soon as the watcher detects user input', async () => {
+  reset(bubbles);
+  let lateLine = false;
+  const replies = await m.runLiveControl(see(), 'Click twice', {}, async (q) => {
+    if (world.sent.length) { q.onText('stop user\n'); return { text: '' }; }
+    q.onText('click 100 220\n');
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => { lateLine = true; resolve(); }, 500);
+      q.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+      world.onSend = () => useWindow();
+    });
+    if (lateLine) q.onText('click 300 400\n');
+    return { text: '' };
+  });
+  assert.equal(names(), 'click'); assert.equal(lateLine, false); assert.match(replies.note, /stopped: user/);
+});
+await test('live control: speed keeps only complete notes on interruption after navigation', async () => {
+  for (const kind of ['stop', 'turn']) {
+    const interrupt = new AbortController();
+    reset({ onSend: () => { world.page = other; } });
+    const run = control([['click 100 220\nnote first fact\nnote wrong', () => interrupt.abort(), '\ndone wrong\n']], { [kind]: interrupt.signal });
+    if (kind === 'stop') await assert.rejects(run, /stopped/);
+    else {
+      const { asked, note } = await run;
+      assert.equal(asked.length, 1); assert.match(note, /new message.*first fact/); assert.doesNotMatch(note, /wrong/);
+    }
+    assert.equal(names(), 'click');
+  }
+});
+await test('live control: speed requires evidence for same-reply completion and checks for late windows', async () => {
+  for (const execution of [{ outcome: 'didnt' }, { error: { message: 'blocked' } }, { outcome: 'unknown' }, { outcome: 'worked' }]) {
+    reset({ execution });
+    const { note, asked } = await control([['click 100 220\ndone wrong\n'], ['stop verify']]);
+    assert.equal(asked.length, 2); assert.doesNotMatch(note, /wrong/);
+  }
+  reset({ ...bubbles, onSend: (a, k) => { bubbles.onSend(a, k); world.windows = [windowId, 9999]; } });
+  const r = await control([['click 100 220\ndone wrong\n']]);
+  assert.equal(names(), 'click'); assert.match(r.note, /opened another window/); assert.doesNotMatch(r.note, /wrong/);
+});
+await test('live control: speed ends on any unknown receipt before another line or another reply', async () => {
+  for (const command of ['click 100 220', 'scroll 150 90 20', 'type hi', 'key tab']) {
+    for (const execution of [
+      { steps: [{ performed: { inputDispatch: 'unknown' } }] },
+      { performed: { inputDispatch: 'unknown' }, steps: [{ performed: { delivery: 'pid' } }] },
+      { performed: { inputDispatch: 'unknown' }, steps: [{ performed: { inputDispatch: 'none' } }] },
+    ]) {
+      reset({ ...bubbles, execution });
+      const { asked, note } = await control([[`${command}\n${command}\ndone wrong\n`], [command + '\n']]);
+      assert.equal(world.sent.length, 1); assert.equal(asked.length, 1);
+      assert.match(note, /may have been sent.*Do not repeat.*Steps sent: none/s); assert.doesNotMatch(note, /finished/);
+    }
+  }
+});
+await test('live control: speed overlaps the initial window list with planning but waits before dispatch', async () => {
+  reset(bubbles);
+  const { windows } = m.liveRuntime;
+  let release, called = false;
+  const pending = new Promise((resolve) => { release = resolve; });
+  m.liveRuntime.windows = () => pending;
+  const run = m.runLiveControl(see(), 'Click', {}, async (q) => {
+    called = true; q.onText('click 100 220\ndone\n'); return { text: '' };
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const during = [called, names()];
+  release([windowId]);
+  await run.finally(() => { m.liveRuntime.windows = windows; });
+  assert.deepEqual(during, [true, '']); assert.equal(names(), 'click');
+});
+await test('live control: speed decodes each model picture once and cancels the idle watcher timer', async () => {
+  reset(bubbles);
+  const start = see(), { pollMs } = m.liveTiming, timer = globalThis.setTimeout;
+  let reads = 0, fired = 0;
+  Object.defineProperty(start.image, 'mimeType', { get() { reads++; return 'image/jpeg'; } });
+  m.toFrame(start.image);
+  const perDecode = reads; reads = 0;
+  m.liveTiming.pollMs = 987;
+  globalThis.setTimeout = (callback, ms, ...args) => ms === 987 ? timer(() => { fired++; callback(); }, 0) : timer(callback, ms, ...args);
+  try {
+    await m.runLiveControl(start, 'Click', {}, async (q) => { q.onText('click 100 220\ndone\n'); return { text: '' }; });
+    await new Promise((resolve) => timer(resolve, 5));
+    assert.equal(names(), 'click'); assert.equal(fired, 0);
+    assert.equal(reads, perDecode + 1, 'one decode and one image URL');
+  } finally { m.liveTiming.pollMs = pollMs; globalThis.setTimeout = timer; }
+});
+await test('live control: speed drops completion if the user intervenes during the last input', async () => {
+  reset({ onSend: (a, k) => { bubbles.onSend(a, k); useWindow(); } });
+  const { asked, note } = await control([['click 100 220\ndone wrong\n'], ['stop user']]);
+  assert.equal(names(), 'click'); assert.doesNotMatch(note, /wrong/); assert.match(asked[1].text, /used this window/);
+});
 await test('live control: the chain goes out in order and the answer comes back', async () => {
   reset(bubbles);
   const { note, asked } = await control([SEND, ['done sent hi']]);
@@ -630,7 +797,7 @@ await test('live control: done in the same reply as the last step ends without a
   reset(); ({ note } = await control([['type hi\nkey return\ndone\n'], ['stop no\n']])); assert.doesNotMatch(note, /finished/);
 });
 await test('live control: no shortcut hides, leaves or quits the app', async () => {
-  for (const key of ['cmd+h', 'cmd+tab', 'cmd+q', 'cmd+m', 'cmd+space', 'alt+cmd+h']) assert.equal(m.parseCommand(`key ${key}`, { width: 900, height: 600 }), undefined, key);
+  for (const key of ['cmd+h', 'cmd+tab', 'cmd+q', 'cmd+m', 'cmd+space', 'alt+cmd+h', 'cmd+w', 'alt+cmd+w', 'ctrl+left', 'ctrl+right', 'ctrl+up', 'ctrl+down']) assert.equal(m.parseCommand(`key ${key}`, { width: 900, height: 600 }), undefined, key);
   assert.ok(m.parseCommand('key cmd+a', { width: 900, height: 600 })); assert.ok(m.parseCommand('key tab', { width: 900, height: 600 }));
 });
 await test('live control: after a new message the next run types where the caret was, unless someone used the window', async () => {

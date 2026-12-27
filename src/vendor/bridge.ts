@@ -1124,6 +1124,9 @@ function screenshotClickInspection(result: CaptureResult): { text: string; crop?
 	catch { return; } // Optional inspection must not turn a dispatched action into a tool error.
 }
 
+export const PIXEL_ACTION_GUIDANCE = " Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.";
+export const PIXEL_TYPING_GUIDANCE = " If the intended caret is visible, send typeText alone with this stateId. The helper will type into this window in the background.";
+
 async function buildToolResult(
 	tool: string,
 	summary: string,
@@ -1139,9 +1142,9 @@ async function buildToolResult(
 		if (!image?.jpegBase64) throw new Error("The target window did not supply a screenshot. Observe it again before acting.");
 		const opened = (execution.rootDelta ?? []).filter(delta => delta.change === "appeared" && delta.pid === result.target.pid && delta.ref);
 		const nextWindows = opened.map(delta => `New root: ${delta.kind} (${delta.ref}). Use observe_ui with this root and mode "pixels" to inspect its screenshot before another click.`);
-		const typing = state.backgroundTextPoint ? " If the intended caret is visible, send typeText alone with this stateId. The helper will type into this window in the background." : "";
+		const typing = state.backgroundTextPoint ? PIXEL_TYPING_GUIDANCE : "";
 		const inspection = screenshotClickInspection(result);
-		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.` + typing + (inspection?.text ?? "") + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
+		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}.` + PIXEL_ACTION_GUIDANCE + typing + (inspection?.text ?? "") + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
 		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64},
 			...(inspection?.crop ? [{type:"image" as const, mimeType:"image/png", data:inspection.crop}] : [])],
 			details:{tool, pixelsOnly:true, root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, bundleId:result.target.bundleId, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
@@ -2037,6 +2040,14 @@ function appendChangeDetail(content: AgentToolResult["content"], before?: Return
 	content.push({ type: "text", text: `2× read-only detail of the changed area at (${detail.x}, ${detail.y}), size ${detail.w} × ${detail.h} on the original screen. Check each character of a requested number or reference against the pixels before reporting it.` });
 	content.push({ type: "image", mimeType: "image/png", data: detail.data });
 	return true;
+}
+
+// The loop reads only the full screenshot. The caller also sees the last click's magnified detail.
+const liveDetails = new WeakMap<AgentToolResult, () => void>();
+export function finishLiveDetail(result: AgentToolResult): void {
+	const add = liveDetails.get(result);
+	liveDetails.delete(result);
+	add?.();
 }
 
 function appendWaitDetail(content: AgentToolResult["content"], before?: ReturnType<typeof decodeScreenshot>, after?: ReturnType<typeof decodeScreenshot>) {
@@ -3034,11 +3045,15 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 				!hasLiveDraft(target) && sameRootIdentity(target, capture.target) && exactObservedWindow(look, target) && exactObservedWindow(capture.look, capture.target) &&
 				before?.jpegBase64 && after?.jpegBase64 && before.width === after.width && before.height === after.height &&
 				before.jpegBase64 !== after.jpegBase64 && result.content.filter(block => block.type === "image").length === 1) {
-				try {
-					appendChangeDetail(result.content,
-						decodeScreenshot({ mimeType: before.mimeType ?? "image/jpeg", data: before.jpegBase64 }),
-						decodeScreenshot({ mimeType: after.mimeType ?? "image/jpeg", data: after.jpegBase64 }));
-				} catch { /* Keep the full screenshot available if its optional detail cannot be decoded. */ }
+				const addDetail = () => {
+					try {
+						appendChangeDetail(result.content,
+							decodeScreenshot({ mimeType: before.mimeType ?? "image/jpeg", data: before.jpegBase64 }),
+							decodeScreenshot({ mimeType: after.mimeType ?? "image/jpeg", data: after.jpegBase64 }));
+					} catch { /* The full screenshot remains available. */ }
+				};
+				if (livePace.getStore()) liveDetails.set(result, addDetail);
+				else addDetail();
 			}
 			return result;
 		} catch (error) {
