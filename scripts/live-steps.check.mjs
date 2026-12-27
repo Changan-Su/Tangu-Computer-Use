@@ -881,6 +881,7 @@ async function session(replies, exercise, { first = 'Read this window', app, rev
   };
   m.sessionTiming.stableMs = 15;
   m.sessionTiming.idleMs = 3000;
+  m.sessionTiming.gapMs = 400;
   const stop = new AbortController(), spoken = [], asked = [], reviews = [], switches = [], observations = [], queued = [];
   let opened = 0, closed = 0, seq = 0, receive;
   const input = {
@@ -1009,6 +1010,19 @@ await test('live session: a final correction drops unsent inputs but keeps the t
     send('please end');
     await running;
   }, { first: 'Draft one', scene: { onSend: () => correct('make it two') } });
+});
+await test('live session: noise that never becomes words pauses the task and then lets it go on', async () => {
+  let hear;
+  await session(['click 100 220\ntype old\nsay wrong', 'say Planned for words that never came.', 'say Finished.', 'bye'], async ({ running, send, spoken, asked }) => {
+    hear = () => send('well then', false);
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['Finished.']);
+    assert.equal(names(), 'click');
+    assert.match(asked.at(-1).text, /Draft one[\s\S]*Sent: "click 100 220"/);
+    assert.doesNotMatch(asked.at(-1).text, /Correction|well then/);
+    send('please end');
+    await running;
+  }, { first: 'Draft one', scene: { onSend: () => hear() } });
 });
 await test('live session: unknown input receipt wins over a correction and missing execution evidence stops the loop', async () => {
   for (const execution of [{ performed: { inputDispatch: 'unknown' } }, { steps: [{ performed: { inputDispatch: 'unknown' } }] }, { outcome: undefined }]) {

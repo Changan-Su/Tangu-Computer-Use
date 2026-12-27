@@ -1,7 +1,7 @@
 // Ported from MiniSkydive (Apache-2.0), src/skydive_agent/agent/runtime.py@ea82529, changed for Forsion.
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from '../pi-compat.ts';
-import { controlLimits, runLiveControl, seeWindow, shownRoots, type VoiceTurn } from '../liveControl.ts';
+import { controlLimits, runLiveControl, seeWindow, startRoot, type VoiceTurn } from '../liveControl.ts';
 import type { Ensure, SessionSafety, Stream } from '../liveSession.ts';
 import { cellsChanged, liveRuntime, toFrame, type Seen } from '../liveSteps.ts';
 import { currentPlatformBackend } from '../vendor/platform/index.ts';
@@ -39,9 +39,9 @@ class Preview {
     const signal = this.signal;
     const timer = setTimeout(() => this.cancel(), controlLimits.replyMs);
     try {
-      const roots = this.app ? shownRoots(await ensure(this.app, signal, true)) : [target.root];
-      if (roots.length !== 1 || signal.aborted) return;
-      const seen = await seeWindow(roots[0], ctx, signal);
+      const root = this.app ? startRoot(await ensure(this.app, signal, true)) : target.root;
+      if (!root || signal.aborted) return;
+      const seen = await seeWindow(root, ctx, signal);
       if (!seen || (!this.app && !sameWindow(seen, target)) || signal.aborted) return;
       this.seen = seen;
       this.response = ask({
@@ -124,6 +124,8 @@ export class SkyDiveRuntime {
   private preview?: Preview;
   private partial?: { text: string; app?: string };
   private speaking = false;
+  private resume = false;
+  private gap?: ReturnType<typeof setTimeout>;
   private target?: Seen;
   private goal = '';
   private lastWords = '';
@@ -147,6 +149,8 @@ export class SkyDiveRuntime {
   }
 
   private submitText(text: string) {
+    clearTimeout(this.gap);
+    this.resume = false;
     this.speech.reset();
     this.speaking = false;
     this.partial = undefined;
@@ -164,7 +168,20 @@ export class SkyDiveRuntime {
     this.wake();
   }
 
+  /** Speech that never became words does not end the task it paused. */
+  private resumeAfterNoise() {
+    if (!this.speaking) return;
+    this.speech.reset();
+    this.speaking = false;
+    this.preview?.cancel();
+    this.preview = this.partial = undefined;
+    this.resume = !!this.goal;
+    this.wake();
+  }
+
   private submitPartialSpeech(text: string) {
+    clearTimeout(this.gap);
+    this.gap = setTimeout(() => this.resumeAfterNoise(), sessionTiming.gapMs);
     this.speech.submit(text, () => {
       this.speaking = true;
       this.resetIdle();
@@ -215,17 +232,18 @@ export class SkyDiveRuntime {
           this.partial = undefined;
           void this.preview.start(this.target, this.ctx, this.ensure, this.memory, this.ask);
         }
-        if (this.speaking || !this.pending.length) {
+        if (this.speaking || !(this.pending.length || this.resume)) {
           await new Promise<void>(resolve => { this.wake = resolve; });
           continue;
         }
+        this.resume = false;
         const words = this.pending.splice(0);
         for (const text of words) {
           this.memory.append(this.goal ? 'Correction' : 'User', text);
           this.goal = this.goal ? this.goal + '\nCorrection: ' + text : text;
           this.lastWords = text;
         }
-        this.safety.begin(words.length === 1 ? this.lastWords : '');
+        if (words.length) this.safety.begin(words.length === 1 ? this.lastWords : '');
         const turn = this.active = new AbortController();
         const prepared = this.preview;
         this.preview = undefined;
@@ -247,6 +265,7 @@ export class SkyDiveRuntime {
       this.stop.removeEventListener('abort', wake);
       this.lifetime.abort();
       clearTimeout(this.idle);
+      clearTimeout(this.gap);
       this.speech.reset();
       this.preview?.cancel();
     }
@@ -262,10 +281,10 @@ export class SkyDiveRuntime {
       const expected = candidate ?? this.target;
       let seen: Seen | undefined;
       try {
-        const roots = app ? shownRoots(await this.ensure(app, signal)) : [expected?.root ?? ''];
+        const root = app ? startRoot(await this.ensure(app, signal)) : expected?.root ?? '';
         signal.throwIfAborted();
-        if (roots.length !== 1) return t.picture;
-        seen = await seeWindow(roots[0], this.ctx, signal);
+        if (root === undefined) return t.picture;
+        seen = await seeWindow(root, this.ctx, signal);
       } catch {
         signal.throwIfAborted();
         return t.picture;

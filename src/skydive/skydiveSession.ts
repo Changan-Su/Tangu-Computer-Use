@@ -1,7 +1,8 @@
 // Ported from MiniSkydive (Apache-2.0), src/skydive_agent/api/skydive_session.py@ea82529, changed for Forsion.
 import { matchInstantPartialPrep } from './parser.ts';
 
-export const sessionTiming = { stableMs: 300, idleMs: 600_000, thinkFrameMs: 180 };
+/** `gapMs`: partial words that stop without a final one were noise or a cough. */
+export const sessionTiming = { stableMs: 300, gapMs: 5_000, idleMs: 600_000, thinkFrameMs: 180 };
 
 const voiceFillers = new Set('嗯 啊 呃 哦 唉 喂 うん ん あ あー ああ えー ええ えっと えーと うーん あの はい 음 어 아 응 흠 그 네 예 uh um hm hmm ah oh okay ok yeah yep yes no can too p a i'.split(' '));
 const incompletePrefixes = new Set('你好 你好帮 你好帮我 你好帮我把 你好请 你好请帮我 帮我 帮我把 帮我看 帮我看看 请帮我 请帮我把 请问 我说的是 我说 我想 那个 就是'.split(' '));
