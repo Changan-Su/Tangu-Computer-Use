@@ -10,7 +10,9 @@
  * the user types a letter and deletes it after the model looked, so the picture is the same again and nobody is using the
  * window when the call starts. Nothing may go out.
  *
- * Usage: node scripts/live-steps-native.check.mjs [--rounds 3] [--cases speed,stop,message,user,elsewhere,typed,page-first,page-middle] [--out dir]
+ * Usage: node scripts/live-steps-native.check.mjs [--rounds 3] [--cases speed,stop,message,user,elsewhere,typed,page-first,page-middle] [--live] [--out dir]
+ * --live hands the same steps to live control, one goal and a scripted model that writes them. In `page-first` the page then
+ * switches while that model is thinking. `typed` needs a plan that is older than the input, so it is left out.
  * PI_COMPUTER_USE_HELPER_APP_PATH selects the helper. Needs Accessibility and Screen Recording. An unlocked screen is
  * required, because macOS refuses background typing on a locked one.
  */
@@ -47,9 +49,25 @@ const helper = process.env.PI_COMPUTER_USE_HELPER_APP_PATH;
 await exec('xcrun', ['swiftc', '-O', path.join(root, 'scripts/live-steps-pointer.swift'), '-o', pointerTool]);
 for (const socket of [process.env.PI_CU_SOCKET_PATH, handSocket]) await exec('open', ['-n', '-g', helper, '--args', 'serve', '--socket', socket]);
 
-const settings = { live_steps: true, browser_use: false };
+const LIVE = process.argv.includes('--live');
+const settings = { live_steps: true, live_control: LIVE, browser_use: false };
 const tools = m.buildToolProvider({ getScopeSettings: () => settings, isPluginEnabledSync: () => true }).tools();
 const call = (name, args, ctx = {}) => tools.find((t) => t.name === name).execute(args, { userId: 'u', appId: 'a', sessionId: 's', runId: ctx.runId, execMode: 'host', cwd: root, collectImage: () => true, ...ctx });
+const line = (a) => a.action === 'click' ? `click ${a.x} ${a.y}` : a.action === 'check' ? `check ${a.x} ${a.y} ${a.shown}` : a.action === 'typeText' ? `type ${a.text}` : `key ${a.keys[0]}`;
+/** Send the plan: as one call with actions, or as a goal whose model writes them. The answer then also has what that model was told. */
+const send = async (p, ctx, thinking) => {
+  if (!LIVE) return call('act_ui', { stateId: p.state, actions: p.actions }, ctx);
+  const told = [];
+  const askModel = async ({ text, onText }) => {
+    told.push(text);
+    if (told.length > 1) { const end = S().sent.length === 3 ? 'done\n' : 'stop interrupted\n'; onText(end); return { text: end }; }
+    await thinking?.();
+    for (const a of p.actions) { onText(`${line(a)}\n`); await sleep(20); }
+    return { text: '' };
+  };
+  const note = await call('act_ui', { root: p.root, goal: 'Send one, two and three to Sam.' }, { ...ctx, askModel }).catch((e) => e.message);
+  return `${note} ${told.slice(1).join(' ')}`.replace(/\n/g, ' ');
+};
 const stateId = (text) => /State ([\w-]+)\./.exec(text)?.[1];
 
 const hand = (cmd, args = {}) => new Promise((resolve, reject) => {
@@ -139,39 +157,39 @@ async function plan(runId) {
   if (!/Live steps/.test(opened)) throw new Error('This state does not offer Live steps: ' + opened.slice(0, 400));
   if (!await until(() => S().contact === 'Sam' && rect('text', 'Sam') && rect('field', '输入'), 3000)) throw new Error('Sam did not open: ' + opened.slice(0, 400));
   const field = mid(rect('field', '输入'), k), title = mid(rect('text', 'Sam'), k);
-  return { k, state: stateId(opened), field, title, actions: [{ action: 'click', ...field }, { action: 'check', shown: 'Sam', ...title },
+  return { k, root: /@r\d+/.exec(first)?.[0], state: stateId(opened), field, title, actions: [{ action: 'click', ...field }, { action: 'check', shown: 'Sam', ...title },
     ...['one', 'two', 'three'].flatMap((text) => [{ action: 'typeText', text }, { action: 'keypress', keys: ['return'] }])] };
 }
 const events = (t) => S().events.filter((e) => e.t > t && ['key', 'text', 'click', 'send'].includes(e.kind));
 const CASES = {
   async speed({ p, runId }) {
-    const t = Date.now(), text = await call('act_ui', { stateId: p.state, actions: p.actions }, { runId });
+    const t = Date.now(), text = await send(p, { runId });
     return { ok: JSON.stringify(S().sent.map((x) => `${x.to}:${x.text}`)) === '["Sam:one","Sam:two","Sam:three"]', ms: Date.now() - t, text };
   },
   async stop({ p, runId }) {
-    const stop = new AbortController(), run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId, signal: stop.signal }).catch((e) => e.message);
+    const stop = new AbortController(), run = send(p, { runId, signal: stop.signal }).catch((e) => e.message);
     await until(() => S().sent.length >= 1); stop.abort(); const t = Date.now(), text = await run; await sleep(1200);
     return { ok: S().sent.length === 1 && events(t + 150).length === 0, late: events(t + 150).length, sent: S().sent.length, text };
   },
   async message({ p, runId }) {
-    const turn = new AbortController(), run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId, userTurnSignal: turn.signal }).catch((e) => e.message);
+    const turn = new AbortController(), run = send(p, { runId, userTurnSignal: turn.signal }).catch((e) => e.message);
     await until(() => S().sent.length >= 1); turn.abort(); const t = Date.now(), text = await run; await sleep(1200);
-    return { ok: S().sent.length === 1 && events(t + 150).length === 0 && /new message.*NOT sent/.test(text), late: events(t + 150).length, sent: S().sent.length, text };
+    return { ok: S().sent.length === 1 && events(t + 150).length === 0 && (LIVE ? /new message/ : /new message.*NOT sent/).test(text), late: events(t + 150).length, sent: S().sent.length, text };
   },
   async user({ p, runId }) {
     let returned;
-    const run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId }).catch((e) => e.message).finally(() => { returned = Date.now(); });
+    const run = send(p, { runId }).catch((e) => e.message).finally(() => { returned = Date.now(); });
     await until(() => S().sent.length >= 1);
     const { first, times, moves, ...seen } = await wave(chat, 1500), text = await run;
     // The pointer may pause longer than the quiet time between two moves. What counts is the pause before the call returned.
     const quietMs = returned - times.findLast((t) => t <= returned);
     await sleep(800);
     // One step may already be on its way when the pointer first moves.
-    return { ok: S().sent.length < 3 && moves > 0 && events(first + 500).length === 0 && /user used this window.*NOT sent.*The user has stopped/.test(text) && quietMs >= 800,
+    return { ok: S().sent.length < 3 && moves > 0 && events(first + 500).length === 0 && (LIVE ? /used this window/ : /user used this window.*NOT sent.*The user has stopped/).test(text) && quietMs >= 800,
       late: events(first + 500).length, sent: S().sent.length, moves: times.map((t) => t - first).join(), returned: returned - first, quietMs, ...seen, text };
   },
   async elsewhere({ p, runId }) {
-    const run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId }).catch((e) => e.message);
+    const run = send(p, { runId }).catch((e) => e.message);
     await until(() => S().sent.length >= 1);
     const { first, moves, times, ...seen } = await wave(beside, 1200), during = S().sent.length, text = await run;
     return { ok: S().sent.length === 3 && !/Stopped/.test(text) && S().sent.at(-1).t > first, moves, during, sent: S().sent.length, ...seen, text };
@@ -183,26 +201,27 @@ const CASES = {
     await type('typeText', { text: 'a' }); const typed = await until(() => S().events.some((e) => e.kind === 'text' && e.detail === 'input=a'), 2000);
     await type('keypress', { keys: ['backspace'] }); const deleted = await until(() => S().events.at(-1).detail === 'input=', 2000);
     await sleep(600); // `active` covers 0.35 s
-    const t = Date.now(), text = await call('act_ui', { stateId: p.state, actions: p.actions }, { runId }); await sleep(500);
+    const t = Date.now(), text = await send(p, { runId }); await sleep(500);
     return { ok: typed && deleted && S().sent.length === 0 && events(t).length === 0 && /sent nothing.*used this window after your screenshot.*NOT sent/.test(text), typed, deleted, late: events(t).length, sent: S().sent.length, text };
   },
   async 'page-first'({ p, runId }) {
-    await switchTo('Saku'); await until(() => S().contact === 'Saku'); await sleep(150); const t = Date.now();
-    const text = await call('act_ui', { stateId: p.state, actions: p.actions }, { runId }); await sleep(500);
+    let t; const change = async () => { await switchTo('Saku'); await until(() => S().contact === 'Saku'); await sleep(150); t = Date.now(); };
+    if (!LIVE) await change();
+    const text = await send(p, { runId }, change); await sleep(500);
     return { ok: S().sent.length === 0 && events(t).length === 0, late: events(t).length, sent: S().sent.length, text };
   },
   async 'page-middle'({ p, runId }) {
-    const run = call('act_ui', { stateId: p.state, actions: p.actions }, { runId }).catch((e) => e.message);
+    const run = send(p, { runId }).catch((e) => e.message);
     await until(() => S().sent.length >= 1); await switchTo('Saku'); const text = await run; await sleep(500);
     const at = S().events.findLast((e) => e.kind === 'contact' && e.detail === 'Saku')?.t, stray = events(at).filter((e) => e.kind !== 'click');
-    return { ok: S().contact === 'Saku' && stray.length === 0 && S().sent.every((x) => x.to === 'Sam') && /NOT sent/.test(text), late: stray.length, stray: stray.map((e) => `${e.kind}:${e.detail}+${e.t - at}ms`).join(), text };
+    return { ok: S().contact === 'Saku' && stray.length === 0 && S().sent.every((x) => x.to === 'Sam') && (LIVE || /NOT sent/.test(text)), late: stray.length, stray: stray.map((e) => `${e.kind}:${e.detail}+${e.t - at}ms`).join(), text };
   },
 };
 let failed = 0;
 try {
   for (let i = 0; i < 75; i++) { if (await m.macosHelper.command('diagnostics').then((d) => d.screenRecording && d.accessibility, () => false)) break; await sleep(200); }
   const app = await buildFixture('chatter');
-  scenes: for (const name of opt('cases', Object.keys(CASES).join()).split(',')) for (let round = 1; round <= rounds; round++) {
+  scenes: for (const name of opt('cases', Object.keys(CASES).filter((c) => !LIVE || c !== 'typed').join()).split(',')) for (let round = 1; round <= rounds; round++) {
     if (await macScreenLocked()) { console.log('SKIP the screen was locked'); failed ||= 3; break scenes; }
     chat = await launchFixture(app, statePath, { frame: { x: 200, y: 120, w: 900, h: 640 }, behind: !['user', 'typed'].includes(name), foreground: ['user', 'typed'].includes(name) });
     if (name === 'elsewhere') beside = await launchFixture(await buildFixture('cover'), path.join(temp, 'cover.json'), { frame: { x: 1120, y: 120, w: 600, h: 400 } });
