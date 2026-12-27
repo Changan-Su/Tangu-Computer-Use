@@ -91,6 +91,16 @@ export function asRecipient(goal: string, name: string) {
     + `|(?<![a-z0-9_])${at}${q}(?:的|这个)?(?:联系人|好友|聊天|对话)|\\b(?:to|tell|contact|named|called|with|find|open)${q}${at}${end}`, 'u').test(text);
 }
 
+/** "Tell her too" and "再发一条" mean the person who got the last message, as long as nobody else is named. */
+export function sameRecipient(goal: string) {
+  if (!asksToSend(goal)) return false;
+  const text = normalize(goal);
+  if (/\b(?:to|tell|message|text|send)\s+(?:him|her|them)\b|(?:[给跟和对]|发给|告诉|通知|回复)\s*(?:[他她它]|ta(?![a-z]))/iu.test(text)) {
+    return !/\b(?:to|tell|message|text)\s+(?!him\b|her\b|them\b)\p{Lu}/u.test(goal) && !newRecipient.test(text);
+  }
+  return /^(?:再|继续|接着)/.test(text) && !/[给跟和对]|告诉|通知|回复/.test(text);
+}
+
 interface Permission { signature?: string; seen: Seen; question: string }
 
 /** A spoken approval covers one matching action, target and window on the same picture. */
@@ -100,6 +110,7 @@ export class SessionSafety {
   private approved?: Permission;
   private pending?: Permission;
   private protectedField?: string;
+  private recipient = '';
   /** What was typed since the last click or Return, by window. */
   private typed = new Map<string, string>();
   private noted = new Map<string, number>();
@@ -179,9 +190,14 @@ export class SessionSafety {
     if (button || draft) {
       const back = once('recipient', `Nothing was sent: the check read "${checked}", which is ${draft ? 'the text just typed' : 'a button'}. Write \`check <x> <y> <name>\` with the name of the person or chat at the top of the conversation, then the step that sends. In a search field click the result instead.`, 2);
       if (back) return back;
-    } else if (risk === 'send' ? asksToSend(goal, checked) : requestsAction(latest, risk) && (!checked || namesTarget(latest, checked))) return;
+    } else if (risk === 'send' ? asksToSend(goal, checked) || (!!this.recipient && normalize(checked) === this.recipient && sameRecipient(goal))
+      : requestsAction(latest, risk) && (!checked || namesTarget(latest, checked))) {
+      if (risk === 'send') this.recipient = normalize(checked);
+      return;
+    }
     if (risk === 'send' && !named(goal, checked) && asksToSend(goal)) {
-      const back = once('recipient', `Nothing was sent: the request does not name "${checked}". Open the exact person or chat it names first. If that name is not in the window, ask with say.`);
+      const who = this.recipient && sameRecipient(goal) ? ` The last message went to "${this.recipient}".` : '';
+      const back = once('recipient', `Nothing was sent: the request does not name "${checked}".${who} Open the exact person or chat it names first. If that name is not in the window, ask with say.`);
       if (back) return back;
     }
     if (/BACKSPACE$/.test(key) && this.drafts.has(windowKey(seen))) {

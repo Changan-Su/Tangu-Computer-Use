@@ -1485,6 +1485,22 @@ await test('live session: a name typed into a search field is a person, the word
     await running;
   }, { first });
 });
+await test('live session: "her" is the person who got the last message, a new name is not', async () => {
+  for (const goal of ['再跟她说一句，记得带伞。', '告诉他我到了', '再发一条，我到了', 'Tell her I am late']) assert.equal(m.sameRecipient(goal), true, goal);
+  for (const goal of ['再发一条给韩梅梅', '再给韩梅梅发一条', '看看她说了什么', '先别给她发', 'Tell Alex I am late', '你好', '发一条到了']) assert.equal(m.sameRecipient(goal), false, goal);
+  for (const [next, allowed] of [['再跟她说一句，记得带伞', true], ['再跟 Alex 说一句，记得带伞', false]]) {
+    await session(['click 500 640\ntype 到了\ncheck 530 40 Team\nkey return', 'say 好了',
+      'type 记得带伞\ncheck 530 40 Team\nkey return', ...(allowed ? ['say 也好了'] : ['check 530 40 Team\nkey return'])], async ({ running, send, spoken }) => {
+      await until(() => spoken.length);
+      send(next);
+      await until(() => spoken.length === 2);
+      assert.equal(names(), 'click typeText keypress typeText' + (allowed ? ' keypress' : ''));
+      if (!allowed) assert.match(spoken[1], /Team/);
+      send('end');
+      await running;
+    }, { first: '给 Team 发到了', scene: bubbles });
+  }
+});
 await test('live session: another person is reopened first and asked about only if the model insists', async () => {
   const other = 'check 530 40 Tea\nkey return';
   await session([other, other], async ({ running, send, spoken, asked }) => {

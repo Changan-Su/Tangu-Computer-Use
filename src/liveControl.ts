@@ -275,7 +275,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       if (review?.ask) { terminal = { action: 'say', text: review.ask }; return undefined; }
       taken++;
       if (s.action === 'click' || (voice && s.action === 'scroll')) { shownName = ''; checks = []; }
-      else if (submits(s) && shownName && !named(goal, shownName) && !accepted.has(plain(shownName))) { accepted.add(plain(shownName)); held = `Return was not pressed: the task does not name "${shownName}". If this is not the one the task means, open the right one first. If it is, send the check and Return again.`; return undefined; }
+      else if (!voice && submits(s) && shownName && !named(goal, shownName) && !accepted.has(plain(shownName))) { accepted.add(plain(shownName)); held = `Return was not pressed: the task does not name "${shownName}". If this is not the one the task means, open the right one first. If it is, send the check and Return again.`; return undefined; }
       return s;
     };
     let shownName = '', checks: CheckStep[] = [];
