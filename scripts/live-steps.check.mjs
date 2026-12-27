@@ -494,6 +494,10 @@ await test('live control: steps planned on a page that a click replaced are drop
   const { asked } = await control([['click 100 220\nclick 600 400\ntype hi\n'], ['done']]);
   assert.equal(names(), 'click'); assert.equal(asked.length, 2);
 });
+await test('live control: a check with the point after the name counts, one without a point does not', async () => {
+  reset(bubbles); await control([['click 100 220\ntype hi\ncheck Han 530 40\nkey return\n'], ['done']]); assert.equal(names(), 'click typeText keypress');
+  reset(bubbles); await control([['click 100 220\ntype hi\ncheck Han\nkey return\n'], ['done']]); assert.equal(names(), 'click typeText');
+});
 await test('live control: Return without a check is not sent, and the model is told why', async () => {
   reset(bubbles);
   const { asked } = await control([['click 100 220\ntype hi\nkey return\n'], ['done']]);

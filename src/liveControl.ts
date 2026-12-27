@@ -19,7 +19,7 @@ export const CONTROL_INSTRUCTIONS = `You operate one application window for the 
 click <x> <y>            single left click
 double <x> <y>           double click; needed to play or open a row in a list of songs or files, where one click only selects it
 scroll <x> <y> <pixels>  scroll the list under this point; positive scrolls down
-check <x> <y> <name>     the recipient or title, copied letter by letter from this screenshot, and where it is drawn
+check <x> <y> <name>     the recipient or title, copied letter by letter from this screenshot, and where it is drawn, for example: check 530 40 Han
 type <text>              type into the field that has the caret; click the field first
 key <name>               press one key or shortcut: return, escape, tab, delete, up, down, cmd+a
 wait                     the screen is still loading or changing; send me a new screenshot
@@ -44,6 +44,8 @@ export function parseCommand(line: string, size: { width: number; height: number
     if (op === 'scroll') return /^-?\d+$/.test(rest ?? '') && Number(rest) ? { action: 'scroll', x, y, scrollY: Number(rest) } as LiveStep : undefined;
     return rest ? undefined : { action: 'click', x, y, ...(op === 'double' ? { clickCount: 2 } : {}) } as LiveStep;
   }
+  // Models also write the point after the name.
+  if ((m = /^check\s+(.*\S)\s+(\d+)[\s,]+(\d+)$/i.exec(t))) return inside(Number(m[2]), Number(m[3])) ? { action: 'check', x: Number(m[2]), y: Number(m[3]), shown: m[1] } : undefined;
   // Some hosts join the parts of a reply without a line break. Typing a swallowed command would send it as text.
   if ((m = /^type\s(.+)$/i.exec(t))) return JOINED.test(m[1]) ? undefined : { action: 'typeText', text: m[1] } as LiveStep;
   if ((m = /^key\s+(\S+)$/i.exec(t))) {
