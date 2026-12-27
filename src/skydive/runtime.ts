@@ -13,6 +13,10 @@ import { normalize, PartialSpeech, sessionTiming, stopWords } from './skydiveSes
 type Ask = NonNullable<ToolContext['askModel']>;
 const sameWindow = (a: Seen, b: Seen) => a.pid === b.pid && a.windowId === b.windowId;
 
+/** History in the words of the instructions, because the model copies the form it reads there. */
+export const asCommand = (sent: string) => sent.replace(/^typeText (?:\d+ \d+ )?/, 'type ')
+  .replace(/^keypress (?:\d+ \d+ )?(.*)$/, (_, key: string) => 'key ' + key.toLowerCase().replace(/\s+/g, '+'));
+
 const pause = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => {
   const timer = setTimeout(resolve, ms);
   signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
@@ -350,7 +354,7 @@ export class SkyDiveRuntime {
           if (review?.next_action_plan) this.memory.append('Review', review.next_action_plan);
           if (review && !review.should_continue) return review.task_completed ? 'done' : 'stop';
         },
-        record: (kind, text) => this.memory.append(kind, kind === 'Sent' ? this.safety.sent(this.target!, text) : text),
+        record: (kind, text) => this.memory.append(kind, kind === 'Sent' ? asCommand(this.safety.sent(this.target!, text)) : text),
         confirm: (step, checked) => this.safety.review(this.target!, step, checked, this.goal),
         afterAction: (frame, signature) => {
           this.target = frame;

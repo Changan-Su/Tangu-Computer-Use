@@ -82,7 +82,7 @@ export function parseCommand(line: string, size: { width: number; height: number
   return undefined;
 }
 
-const words = (s: LiveStep): string => isCheck(s) ? `check ${s.shown}`
+const words = (s: LiveStep): string => isCheck(s) ? `check ${s.x} ${s.y} ${s.shown}`
   : [s.action === 'click' && s.clickCount === 2 ? 'double' : s.action, s.x !== undefined ? `${s.x} ${s.y}` : '', s.text ?? s.keys?.join(' ') ?? s.scrollY ?? ''].filter((v) => v !== '').join(' ');
 
 const GOAL_HELP = 'Live control sees only the window and goal. State the requested result briefly, preserving exact names, text and constraints. Omit procedure. It works in the background and checks recipients. Verify the report against the last screenshot, answer directly and never repeat sent or uncertain inputs. ';

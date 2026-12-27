@@ -42,7 +42,7 @@ const CARET_WIDTH = 6;
 const NAME = { halfHeight: 18, halfWidth: 110 };
 
 /** Injected by the offline check. */
-export const liveTiming = { freshMs: 300, freshWaitMs: 2000, pollMs: 100, quietMs: 800, quietWaitMs: 8000 };
+export const liveTiming = { freshMs: 300, freshWaitMs: 2000, slowLookMs: 1200, pollMs: 100, quietMs: 800, quietWaitMs: 8000 };
 export const liveRuntime = {
   observe: (root: string, ctx: ExtensionContext, signal?: AbortSignal) => executeObserve('', { root, mode: 'pixels' }, signal, undefined, ctx),
   act: (stateId: string, action: UiAction, ctx: ExtensionContext, signal?: AbortSignal) => executeAct('', { stateId, actions: [action] }, signal, undefined, ctx),
@@ -278,10 +278,17 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     return frame = decoded.frame;
   };
   const observe = async (cancel?: AbortSignal) => { const when = now(); return take(await liveRuntime.observe(seen.root, ctx, cancel), when); };
+  let lookMs = 0;
   const fresh = async (until: number) => {
     while (!frame || now() - at > liveTiming.freshMs) {
       if (now() > until || signal.aborted) return signal.aborted;
-      try { if (!await observe(signal)) return false; }
+      try {
+        const earlier = frame, began = now(), next = await observe(signal);
+        if (!next) return false;
+        lookMs = now() - began;
+        // A busy Mac can need longer than `freshMs` for each picture. Two equal ones in a row show a window at rest.
+        if (earlier && lookMs > liveTiming.freshMs && lookMs <= liveTiming.slowLookMs && !cellsChanged(earlier, next, NOISE)) return true;
+      }
       catch (error) {
         if (signal.aborted) return true;
         if ((error as { code?: string })?.code === 'computer_use_recovery_exhausted') throw error;
@@ -344,7 +351,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       // A slow answer can make `frame` too old, so then both are done again.
       const until = now() + liveTiming.freshWaitMs;
       do {
-        if (!await fresh(until)) { reason = 'no fresh screenshot of this window was available to compare with'; break; }
+        if (!await fresh(until)) { reason = `no fresh screenshot of this window was available to compare with (the last look took ${Math.round(lookMs)} ms)`; break; }
         if (!signal.aborted && !await poll() && !await poll()) { reason = 'the helper could not tell whether someone else used this window'; break; }
       } while (!signal.aborted && now() - at > liveTiming.freshMs);
       if (reason) break;

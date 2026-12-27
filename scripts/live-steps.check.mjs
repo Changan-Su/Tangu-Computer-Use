@@ -991,7 +991,7 @@ await test('live session: stream complete lines before the model finishes, keep 
     await until(() => spoken.length === 2);
     const q = asked[1];
     assert.equal(q.instructions, asked[0].instructions);
-    assert.match(q.instructions, /FAST_ACTION[\s\S]*say[\s\S]*handoff[\s\S]*bye/);
+    assert.match(q.instructions, /plain command lines[\s\S]*say[\s\S]*handoff[\s\S]*bye/);
     assert.match(q.text, /Read this window[\s\S]*Sent: "click 100 220"[\s\S]*Note: "saved value"[\s\S]*Said: "Ready."[\s\S]*What changed/);
     assert.equal(q.images.at(-1), imageOf(other));
     assert.ok(q.images.length <= 4 && q.images.length >= 2);
