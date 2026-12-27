@@ -1,4 +1,5 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { clickReceipt, frameFingerprint, guardDraftSubmission, guardNativeRecovery, noteMissingFocus, hasLiveDraft, hasUnconfirmedSubmitAt, noteTextShown, isPausedForUser, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { windowsAppName, windowsSearchNames } from "../windowsApp.ts";
@@ -451,6 +452,7 @@ function executionTrace(
 }
 
 function settleMsForExecution(execution: ExecutionTrace): number {
+	if (livePace.getStore()) return 0;
 	// Any deltaSource means the helper already awaited UI quiescence; the
 	// bridge must not double-pay with its own settle sleep.
 	if (execution.performed?.deltaSource || execution.steps?.at(-1)?.performed?.deltaSource) return 0;
@@ -1583,6 +1585,7 @@ function helperActRequest(target: ResolvedTarget, action: NativePreparedAction, 
 	const base = { lookId: look.lookId, pid: target.pid, target: action.target, policy,
 		...(currentPlatformBackend.name === "macos" && look.window.windowId > 0 ? { expectedWindowId: look.window.windowId } : {}),
 		...(windowsAddress ? { windowsAddress: true, runId: currentOverlayRunId() } : {}),
+		...(livePace.getStore() ? { livePace: true, clickAfterArrival: false } : {}),
 	};
 	return (() => {
 		switch (action.action) {
@@ -2942,16 +2945,20 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			timings.describeMs = capture.look.timings?.describeMs;
 			// A native zoom or slide can still be animating when input returns. Only observe again; never repeat the input.
 			if (state.pixelsOnly) {
-				const deadline = Date.now() + 650;
+				const live = livePace.getStore() === true, watching = Date.now();
+				const whole = look.image && { x: 0, y: 0, w: look.image.width, h: look.image.height };
+				const moved = (image: typeof look.image) => !whole || pictureChangedNear(look.image?.grid, image?.grid, whole, 0) !== false;
+				const deadline = watching + (live ? LIVE_SETTLE.capMs : 650);
 				const rechecking = performance.now();
 				timings.rechecks = 0;
 				do {
-					await sleep(90, signal);
+					await sleep(live ? LIVE_SETTLE.stepMs : 90, signal);
 					timings.rechecks++;
 					const next = await captureCurrentTarget(signal, "never", EXPLICIT_IMAGE_MAX_DIMENSION, target);
 					const settled = next.look.image?.jpegBase64 === capture.look.image?.jpegBase64;
 					capture = next;
-					if (settled) break;
+					// Without the helper's own wait, a still picture can also mean that the window has not reacted yet.
+					if (settled && (!live || moved(next.look.image) || Date.now() - watching > LIVE_SETTLE.changeMs)) break;
 				} while (Date.now() < deadline);
 				timings.recheckMs = elapsedSince(rechecking);
 				recordScreenshotFeedback(state, look, capture, executedActions[0], execution);
@@ -3335,6 +3342,10 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 	});
 }
 
+/** Forsion: see `livePace` in pi-compat.ts and UPSTREAM.md. */
+const livePace = new AsyncLocalStorage<boolean>();
+const LIVE_SETTLE = { stepMs: 40, changeMs: 700, capMs: 1_600 };
+
 function makeToolExecutor<P, D>(tool: string, perform: (params: P, signal?: AbortSignal) => Promise<AgentToolResult<D>>) {
 	return async (
 		_toolCallId: string,
@@ -3345,14 +3356,14 @@ function makeToolExecutor<P, D>(tool: string, perform: (params: P, signal?: Abor
 	): Promise<AgentToolResult<D>> => {
 		const loaded = loadComputerUseConfig(ctx.cwd);
 		const policy = ctx.foregroundAllowed === false ? { ...loaded, config: { ...loaded.config, headless: true } } : loaded;
-		return operationConfig.run(policy, () => browserConversation.run(ctx.browserOwner ?? "standalone", async () => {
+		return livePace.run(ctx.livePace === true, () => operationConfig.run(policy, () => browserConversation.run(ctx.browserOwner ?? "standalone", async () => {
 			const browser = toolSurface(tool, params as Record<string, unknown>) === "browser";
 			try {
 				return applyOutputEnvelope(tool, await executeTool(tool, ctx, params, signal, () => perform(params, signal)), browser);
 			} catch (error) {
 				throw boundToolError(tool, error, browser);
 			}
-		}));
+		})));
 	};
 }
 

@@ -222,7 +222,7 @@ export function parseLiveSteps(actions: unknown): LiveStep[] {
 const label = (s: LiveStep, i: number): string => `${i + 1} (${isCheck(s) ? 'check' : s.action}${'x' in s && s.x !== undefined ? ` at ${s.x},${s.y}` : ''})`;
 
 /** `reason`: why the rest was dropped. `uncertain`: a step may have been sent. `taken`: someone is still using the window. */
-export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean }
+export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean }
 /** Live control adds steps while the model is still writing them. `more` gives the next one, `sent` hears of every step that went out. */
 export interface LiveFeed { more: () => Promise<LiveStep | undefined>; sent: (index: number) => void }
 
@@ -420,7 +420,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     carets.set(final.stateId, { x: caret.x * scale, y: caret.y * scale });
     cap(carets, 24);
   }
-  return { note: parts.join(' '), result: last, reason, uncertain, taken };
+  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others };
 }
 
 /** Keep the error and say what came before it. */

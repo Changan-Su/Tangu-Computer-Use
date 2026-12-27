@@ -185,6 +185,8 @@ export interface PlatformActRequestBase {
 	runId?: string;
 	/** Tangu (protocol 20): default true. false = deliver immediately without waiting for the cursor to arrive. */
 	clickAfterArrival?: boolean;
+	/** Forsion, macOS: return right after the input. The caller compares pictures itself. An older helper ignores it. */
+	livePace?: boolean;
 }
 
 /** Tangu (protocol 20): `#rrggbb` colours for the macOS overlay (cursor, click rings, edge glow). */

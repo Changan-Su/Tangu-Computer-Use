@@ -2986,6 +2986,8 @@ final class Bridge {
 				}
 			}
 		}
+		// Live control watches the picture itself: no baseline pictures, no wait for a change, a short look for new windows.
+		let livePace = boolArg(request, "livePace") ?? false
 		let eventsLive = !deferRootDelta && ensureRootObserver(pid: pid)
 		if let approach { awaitApproach(approach, budget: arrivalBudget) }
 		let eventCursor = eventsLive ? rootEventCursor(pid: pid) : 0
@@ -3001,7 +3003,7 @@ final class Bridge {
 		try requireCurrentView()
 		func finish(_ response: [String: Any]) -> [String: Any] {
 			if deferRootDelta { return response }
-			return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature)
+			return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature, wait: livePace ? 0.05 : 0.40)
 		}
 
 		func coordinatePoint() throws -> CGPoint {
@@ -3141,7 +3143,7 @@ final class Bridge {
 				throw BridgeFailure(message: "Cannot address this off-Space window. No input sent.", code: "window_not_found")
 			}
 			var pixelsBefore: PixelsBefore?
-			if window != nil && (action == "press" || action == "click" || (action == "scroll" && scrolls)) {
+			if !livePace && window != nil && (action == "press" || action == "click" || (action == "scroll" && scrolls)) {
 				let started = Date()
 				if let quiet = try? captureWindow(windowId: record.windowId).image, Date().timeIntervalSince(started) < 1.0 {
 					usleep(150_000)
@@ -3632,7 +3634,7 @@ final class Bridge {
 	// events can only accelerate the decision, never make it. A cheap
 	// CGWindowList id-set poll detects real-window appearance/closure early;
 	// the AX diff runs once at the first signal or at timeout.
-	private func attachRootDelta(to response: [String: Any], before: [String: [String: Any]], beforeFrontmostPid: pid_t?, pid: Int32, eventsLive: Bool, eventCursor: UInt64, beforeCgSignature: Set<UInt32>) -> [String: Any] {
+	private func attachRootDelta(to response: [String: Any], before: [String: [String: Any]], beforeFrontmostPid: pid_t?, pid: Int32, eventsLive: Bool, eventCursor: UInt64, beforeCgSignature: Set<UInt32>, wait: Double = 0.40) -> [String: Any] {
 		var output = response
 		var performed = output["performed"] as? [String: Any] ?? [:]
 
@@ -3640,7 +3642,7 @@ final class Bridge {
 		// rebuilt list row; a genuinely closed root also leaves the CG set.
 		let signalNotifications: Set<String> = ["AXWindowCreated", "AXSheetCreated", "AXMenuOpened", "AXMenuClosed", "AXFocusedWindowChanged"]
 		var source = "snapshot"
-		let deadline = Date().addingTimeInterval(0.40)
+		let deadline = Date().addingTimeInterval(wait)
 		while Date() < deadline {
 			if cgRootSignature(pid: pid) != beforeCgSignature { source = "cg-poll"; break }
 			if let beforeFrontmostPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != beforeFrontmostPid { source = "cg-poll"; break }
