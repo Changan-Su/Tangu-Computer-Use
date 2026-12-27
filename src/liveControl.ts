@@ -5,6 +5,7 @@
  * lock and the user's own input apply to each of them. The loop ends when the model says so, and gives the task back when
  * the user steps in, the window is replaced, an input may or may not have been sent, or it makes no progress.
  */
+import { appendFileSync } from 'node:fs';
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import { isCheck, liveRuntime, NO_FOCUS, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type LiveStep, type Seen } from './liveSteps.ts';
@@ -30,6 +31,7 @@ Write a check before every key return, and before every click after typing. Simi
 Never repeat a step that already worked. A message that is visible in the conversation has been sent.`;
 
 const KEYS: Record<string, string> = { return: 'RETURN', enter: 'RETURN', escape: 'ESCAPE', esc: 'ESCAPE', tab: 'TAB', delete: 'BACKSPACE', backspace: 'BACKSPACE', up: 'UP', down: 'DOWN', left: 'LEFT', right: 'RIGHT', space: 'SPACE' };
+const JOINED = /\S(?:check\s+\d+\s+\d+\s|(?:click|double)\s+\d+\s+\d+|scroll\s+\d+\s+\d+\s+-?\d+|key\s+(?:return|enter|tab|escape)\b)/i;
 /** undefined = not a command. Such a line ends the reply, because what follows was planned with it. */
 export function parseCommand(line: string, size: { width: number; height: number }): Command | undefined {
   const t = line.trim();
@@ -42,7 +44,8 @@ export function parseCommand(line: string, size: { width: number; height: number
     if (op === 'scroll') return /^-?\d+$/.test(rest ?? '') && Number(rest) ? { action: 'scroll', x, y, scrollY: Number(rest) } as LiveStep : undefined;
     return rest ? undefined : { action: 'click', x, y, ...(op === 'double' ? { clickCount: 2 } : {}) } as LiveStep;
   }
-  if ((m = /^type\s(.+)$/i.exec(t))) return { action: 'typeText', text: m[1] } as LiveStep;
+  // Some hosts join the parts of a reply without a line break. Typing a swallowed command would send it as text.
+  if ((m = /^type\s(.+)$/i.exec(t))) return JOINED.test(m[1]) ? undefined : { action: 'typeText', text: m[1] } as LiveStep;
   if ((m = /^key\s+(\S+)$/i.exec(t))) {
     const parts = m[1].toLowerCase().split('+'), key = parts.pop()!;
     const name = KEYS[key] ?? (/^[a-z0-9]$/.test(key) && parts.length ? key : undefined);
@@ -56,8 +59,23 @@ export function parseCommand(line: string, size: { width: number; height: number
 const words = (s: LiveStep): string => isCheck(s) ? `check ${s.shown}`
   : [s.action === 'click' && s.clickCount === 2 ? 'double' : s.action, s.x !== undefined ? `${s.x} ${s.y}` : '', s.text ?? s.keys?.join(' ') ?? s.scrollY ?? ''].filter((v) => v !== '').join(' ');
 
+const GOAL_HELP = 'A fast loop watches the window, carries out the steps and returns a report with the last screenshot. State in goal exactly what to do, every name and text letter by letter as the user gave them, what counts as finished, and what must not be done. '
+  + 'The loop sees only that window and the goal, not this conversation. Check its report against the screenshot, and never repeat steps that it reports as sent. ';
+
+/** PI_CU_LIVE_TRACE=<file>: one line per turn with times, kinds of steps and a reply that could not be read. For the timing harness. */
+const trace = (row: Record<string, unknown>): void => { const file = process.env.PI_CU_LIVE_TRACE; if (file) try { appendFileSync(file, JSON.stringify(row) + '\n'); } catch { /* the trace never stops a run */ } };
+
 export interface ControlRun { note: string; result: AgentToolResult }
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Look at the window first. undefined = it gives no picture that steps can be compared with. */
+export async function seeWindow(root: string, ctx: ExtensionContext, signal?: AbortSignal): Promise<Seen | undefined> {
+  const result = await liveRuntime.observe(root, ctx, signal);
+  const seen = seenOf(result);
+  if (!seen) return undefined;
+  rememberShown(result);
+  return shownFor(seen.stateId);
+}
 
 /** `stop` ends the run. `turn` fires when the user sends another message. */
 export async function runLiveControl(start: Seen, goal: string, ctx: ExtensionContext, ask: Ask, stop?: AbortSignal, turn?: AbortSignal): Promise<ControlRun> {
@@ -94,7 +112,7 @@ export async function runLiveControl(start: Seen, goal: string, ctx: ExtensionCo
       for (const line of lines) {
         if (broken || !line.trim()) continue;
         const command = parseCommand(line, { width, height });
-        if (command) queue.push(command); else broken = true;
+        if (command) queue.push(command); else { broken = true; trace({ turn: turns, unread: line.slice(0, 120) }); }
       }
       wake();
     };
@@ -109,11 +127,12 @@ export async function runLiveControl(start: Seen, goal: string, ctx: ExtensionCo
       while (!queue.length && !ended && !broken && !ending.some((s) => s.aborted)) await new Promise<void>((resolve) => { wake = resolve; });
       return queue.shift();
     };
-    const first = await next();
+    const asked = now(), first = await next(), thought = now() - asked;
     stop?.throwIfAborted();
     if (turn?.aborted) { cut.abort(); continue; }
     if (!first) {
       cut.abort();
+      trace({ turn: turns, firstMs: thought, empty: true, ended, rest: buffer.slice(0, 120), failure: failure ? String(failure).slice(0, 120) : undefined });
       if (failure && !log.length) throw new Error(`No input sent. Live control could not reach the model: ${(failure as Error).message}. Use actions instead.`);
       if (failure) return back(`stopped because the model could not be reached (${(failure as Error).message}). Continue from the attached screenshot with actions.`);
       if (++refused > 2) return back('stopped because the replies were not usable commands. Continue from the attached screenshot with actions.');
@@ -121,7 +140,7 @@ export async function runLiveControl(start: Seen, goal: string, ctx: ExtensionCo
       if (!await look()) return back('stopped because this window no longer gives a screenshot.');
       continue;
     }
-    if (first.action === 'done') { cut.abort(); return back(`finished: ${(first as { text: string }).text || 'done'}. Confirm it on the attached screenshot and do not repeat these steps.`); }
+    if (first.action === 'done') { cut.abort(); trace({ turn: turns, firstMs: thought, done: true, totalMs: now() - began }); return back(`finished: ${(first as { text: string }).text || 'done'}. Confirm it on the attached screenshot and do not repeat these steps.`); }
     if (first.action === 'stop') { cut.abort(); return back(`stopped: ${(first as { text: string }).text || 'no reason given'}.`); }
     if (first.action === 'wait') {
       cut.abort(); await sleep(controlLimits.waitMs);
@@ -155,6 +174,7 @@ export async function runLiveControl(start: Seen, goal: string, ctx: ExtensionCo
       throw error;
     }
     cut.abort();
+    trace({ turn: turns, firstMs: thought, stepsMs: now() - asked - thought, steps: steps.map((s) => s.action), reason: run.reason });
     const key = steps.map(words).join('\n');
     same = key === previous ? same + 1 : 1; previous = key;
     const followed = follow(run.result);
@@ -167,8 +187,9 @@ export async function runLiveControl(start: Seen, goal: string, ctx: ExtensionCo
   }
 }
 
-export const CONTROL_RULES = 'When the state offers Live control and the task needs two or more steps in that one window, pass stateId with goal and no actions. '
-  + 'A fast loop watches the window and carries out the steps, then returns a report and the last screenshot. State in goal exactly what to do, every name and text letter by letter as the user gave them, what counts as finished, and what must not be done. '
-  + 'It sees only that window and the goal, not this conversation. Check its report against the screenshot, and never repeat steps that it reports as sent. ';
-export const CONTROL_NOTE = '\nLive control: for two or more steps in this window, pass goal instead of actions.';
-export const goalProperty = { type: 'string', minLength: 1, maxLength: 4000, description: 'Live control only: the whole task for this window. Do not combine it with actions or expect.' };
+export const CONTROL_RULES = 'For a task that takes two or more steps in one native window, pass root (@rN) with goal, and no stateId or actions. ' + GOAL_HELP;
+export const CONTROL_START = 'When the task takes two or more steps in this app, pass goal here: the window is found and the steps are carried out in this one call. ' + GOAL_HELP;
+export const CONTROL_NOTE = '\nLive control: if two or more steps are left in this window, call act_ui with root and goal instead of sending actions one by one.';
+export const goalProperty = { type: 'string', minLength: 1, maxLength: 4000, description: 'Live control: the whole task for this window.' };
+/** Windows listed in the text of a tool result. */
+export const shownRoots = (text: string): string[] => [...new Set(text.match(/^- @r\d+\b/gm) ?? [])].map((line) => line.slice(2));

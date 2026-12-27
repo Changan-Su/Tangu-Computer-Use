@@ -35,7 +35,7 @@ import { runJev, parseJevArgs } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
 import { inspectScreenshot } from './pixelInspection.ts';
 import { checkAction, isLiveCall, LIVE_RULES, liveWording, LIVE_SETTING, parseLiveSteps, refuseCheck, rememberShown, runLiveSteps, setLiveSteps, shownFor, supportsLiveSteps } from './liveSteps.ts';
-import { CONTROL_NOTE, CONTROL_RULES, CONTROL_SETTING, goalProperty, runLiveControl } from './liveControl.ts';
+import { CONTROL_NOTE, CONTROL_RULES, CONTROL_SETTING, CONTROL_START, goalProperty, runLiveControl, seeWindow, shownRoots } from './liveControl.ts';
 import { reportLaunchForeground, watchRunAbort, withOverlayRun } from './overlayState.ts';
 
 const execFileP = promisify(execFile);
@@ -200,18 +200,19 @@ const toolSpecs = (compact: boolean, panels = false, live = false, control = fal
       stateId, expect: obj(conditionProps),
       observedFacts: S('Optional short note on the current screen’s visible, task-relevant facts for a later step. Preserve visible order and times. Record facts only. This note is not executed.', 768),
       actions: { type: 'array', items: live ? { anyOf: [...uiAction.anyOf, checkAction] } : uiAction, minItems: 1, maxItems: 20 },
-      ...(control ? { goal: goalProperty } : {}),
-    }, compact ? [] : control ? ['stateId'] : ['stateId', 'actions']),
+      ...(control ? { goal: goalProperty, root: S('Live control: the window from find_roots or an earlier result, such as @r1. Only with goal.') } : {}),
+    }, compact || control ? [] : ['stateId', 'actions']),
   },
   {
-    name: 'ensure_app', run: (args, tcx, pctx) => runEnsureApp(args, tcx, pctx), sideEffect: 'system', approval: 'command', nativeAppOnly: true, timeoutMs: process.platform === 'win32' ? 60_000 : 35_000,
-    description: 'Start here for a named Windows or Mac app. Resolve its localized name, find the running window without activation and return its first screenshot and actionable state. Use pixels for screenshot-only work. Cold launches follow the normal host tool permission tier. Windows launches may take focus and require foreground access. If several windows match, choose a returned root. Use this again to recover a stale window.',
+    name: 'ensure_app', run: (args, tcx, pctx) => runEnsureApp(args, tcx, pctx), sideEffect: 'system', approval: 'command', nativeAppOnly: true, timeoutMs: process.platform === 'win32' ? 60_000 : control ? 120_000 : 35_000,
+    description: (control ? CONTROL_START : '') + 'Start here for a named Windows or Mac app. Resolve its localized name, find the running window without activation and return its first screenshot and actionable state. Use pixels for screenshot-only work. Cold launches follow the normal host tool permission tier. Windows launches may take focus and require foreground access. If several windows match, choose a returned root. Use this again to recover a stale window.',
     parameters: obj({
       app: S('Installed app name in the user’s language, or the exact installed executable or app bundle path'),
       bundleId: S('Exact macOS bundle identifier or Windows registered app identifier, if already known'),
       launch: { type: 'boolean', description: 'Windows only: set false to look for a running window without launching the app.' },
       foregroundRoot: S('Raises the exact window and may switch desktops. Use when the user requests foreground access, or permits it to recover a reversible navigation click. To check a submission or keep an app in the background, use observe_ui on its root.'),
       mode: { type: 'string', enum: ['visual', 'pixels', 'roots'], description: 'Default visual. Use roots to list windows without capturing an image.' },
+      ...(control ? { goal: goalProperty } : {}),
     }),
   },
   {
@@ -681,7 +682,7 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
     name: spec.name,
     mode: 'host',
     isEnabledFor: gate(spec),
-    capabilities: { sideEffect: spec.sideEffect, parallel: false, concurrencyKey: 'computer-use', defaultTimeoutMs: spec.timeoutMs, approval: spec.approval, ...(spec.name === 'act_ui' && liveControl() ? { hostModel: true } : {}) },
+    capabilities: { sideEffect: spec.sideEffect, parallel: false, concurrencyKey: 'computer-use', defaultTimeoutMs: spec.timeoutMs, approval: spec.approval, ...((spec.name === 'act_ui' || spec.name === 'ensure_app') && liveControl() ? { hostModel: true } : {}) },
     definition: { type: 'function', function: { name: spec.name, description: spec.description, parameters: spec.parameters } },
     // 叠层(helper 协议 20):这次调用里发出的每条 act / actBatch 都带这一轮的 runId(AsyncLocalStorage,见 overlayState.ts);
     // 这一轮被中止时尽力发一次 overlayTurn end(工具自己超时不算;返回时摘掉监听)。工具说明和结果文字不受影响。
@@ -711,7 +712,13 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       if ((spec.name === 'launch_browser' || spec.name === 'navigate_browser') && typeof args.url === 'string' && args.url.trim()) {
         args = { ...args, url: await validateUrl(args.url.trim()) };
       }
-      if (spec.name === 'act_ui' || spec.name === 'observe_ui') {
+      const goal = liveControl() && (spec.name === 'act_ui' || spec.name === 'ensure_app') ? args.goal : undefined;
+      if (goal !== undefined) {
+        if (typeof goal !== 'string' || !goal.trim() || goal.length > 4000) throw new Error('No input sent. goal must be 1 to 4000 characters.');
+        if (!tcx.askModel) throw new Error('No input sent. This Forsion version cannot run Live control. Leave goal out.');
+        if (['stateId', 'actions', 'expect', 'click', 'hover', 'view'].some((key) => args[key] !== undefined)) throw new Error('No input sent. Pass goal with root only, without stateId, actions or expect.');
+        if (spec.name === 'act_ui' && !/^@r\d+$/.test(String(args.root))) throw new Error('No input sent. goal needs root, an exact window such as @r1 from find_roots or an earlier result.');
+      } else if (spec.name === 'act_ui' || spec.name === 'observe_ui') {
         args = bindScreenshotArgs(spec.name, args, pctx.browserOwner!, pctx.compactBrowserControls);
       }
       const inspectPixels = spec.name === 'observe_ui' && (args.samplePixels !== undefined || args.magnify !== undefined);
@@ -751,21 +758,26 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       }
       // 装/升级过就在结果里说一句 —— 用户装了什么、agent 替他做了什么,不该是暗箱。
       const prefix = installNote ? `${installNote}\n` : '';
+      if (goal !== undefined) {
+        let root = args.root as string | undefined, found = '';
+        if (spec.name === 'ensure_app') {
+          found = await runEnsureApp({ ...args, goal: undefined, mode: 'roots' }, tcx, pctx);
+          const roots = shownRoots(found);
+          if (roots.length !== 1) return prefix + found + '\nLive control did not start and nothing was sent. ' + (roots.length ? 'Choose one of these windows and call act_ui with root and goal.' : 'No window was found.');
+          root = roots[0];
+        }
+        const seen = await seeWindow(root!, pctx, tcx.signal);
+        if (!seen) return prefix + `Live control cannot work in ${root}, and nothing was sent. Use observe_ui and act_ui with actions there.`;
+        const run = await runLiveControl(seen, goal.trim(), pctx, tcx.askModel!, context.signal, context.userTurnSignal);
+        reconcileActResult((run.result.details as { execution?: { verification?: { status?: string } } })?.execution);
+        return prefix + presentLiveViewOnce(spec.name, tcx, run.note + '\n' + render(run.result, tcx, {}));
+      }
       if (spec.run) return prefix + presentLiveViewOnce(spec.name, tcx, await spec.run(args, tcx, pctx, store));
       let result: AgentToolResult;
       let liveNote = '';
       try {
-        const goal = spec.name === 'act_ui' && liveControl() && args.goal !== undefined;
-        const seen = goal || (spec.name === 'act_ui' && liveSteps() && isLiveCall(args)) ? shownFor(args.stateId) : undefined;
-        if (goal) {
-          if (typeof args.goal !== 'string' || !args.goal.trim() || args.goal.length > 4000) throw new Error('No input sent. goal must be 1 to 4000 characters.');
-          if (args.actions !== undefined || args.expect !== undefined || args.click !== undefined || args.hover !== undefined) throw new Error('No input sent. Pass goal alone with stateId, without actions or expect.');
-          if (!seen) throw new Error('No input sent. goal works only on a stateId whose result offered Live control. Observe the window with mode "pixels". If that result does not offer it either, use actions.');
-          if (!tcx.askModel) throw new Error('No input sent. This Forsion version cannot run Live control. Use actions.');
-          const run = await runLiveControl(seen, args.goal.trim(), pctx, tcx.askModel, context.signal, context.userTurnSignal);
-          result = run.result;
-          liveNote = run.note + '\n';
-        } else if (seen) {
+        const seen = spec.name === 'act_ui' && liveSteps() && isLiveCall(args) ? shownFor(args.stateId) : undefined;
+        if (seen) {
           // Keep the two signals apart: a new message returns what was sent, a stop ends the call.
           const run = await runLiveSteps(seen, parseLiveSteps(args.actions), pctx, context.signal, context.userTurnSignal);
           result = run.result;

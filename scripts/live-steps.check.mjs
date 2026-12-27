@@ -543,6 +543,10 @@ await test('live control: prose, points outside the picture and half a command s
   reset(); const { note } = await control([['I will click it.\nclick 100 220\n'], ['click 5000 10\n'], ['scroll 10 10\n']]);
   assert.equal(names(), ''); assert.match(note, /not usable commands/);
 });
+await test('live control: text that swallowed the next command is not typed', async () => {
+  reset(); await control([['type hi' + 'check 530 40 Han\n'], ['type hi' + 'key return\n'], ['stop\n']]); assert.equal(names(), '');
+  reset(); await control([['type press the key and check in at 5\n'], ['done']]); assert.equal(world.sent[0].text, 'press the key and check in at 5');
+});
 await test('live control: without the model nothing is sent, and later the sent steps are named', async () => {
   reset(); await assert.rejects(control([new Error('token_quota_exceeded')]), /No input sent.*token_quota_exceeded/);
   reset(); const { note } = await control([['click 100 220\n'], new Error('offline')]); assert.equal(names(), 'click'); assert.match(note, /offline.*1\. click/);
@@ -555,7 +559,8 @@ await test('live control: off leaves the tools as they were, on needs a host tha
   assert.equal(spec({ [m.CONTROL_SETTING]: false }), spec({})); assert.doesNotMatch(spec({}) + spec({ [m.LIVE_SETTING]: true }), /Live control|"goal"|hostModel/);
   if (process.platform !== 'darwin') return;
   const on = JSON.parse(spec({ [m.CONTROL_SETTING]: true })), act = on.find((t) => t[0] === 'act_ui');
-  assert.equal(act[2].hostModel, true); assert.equal(on.filter((t) => t[2].hostModel).length, 1); assert.deepEqual(act[1].function.parameters.required, ['stateId']); assert.ok(act[1].function.parameters.properties.goal);
+  assert.equal(act[2].hostModel, true); assert.deepEqual(on.filter((t) => t[2].hostModel).map((t) => t[0]), ['act_ui', 'ensure_app']); assert.ok(act[1].function.parameters.properties.root);
+  assert.deepEqual(m.shownRoots('Observed X.\n- @r3 window A — see @r9\n- @r4 window B'), ['@r3', '@r4']); assert.ok(act[1].function.parameters.properties.goal);
   assert.equal(on.map((t) => t[0]).join(), JSON.parse(spec({})).map((t) => t[0]).join());
 });
 await test('a state that offers several steps does not ask for one action, any other state keeps its words', async () => {
