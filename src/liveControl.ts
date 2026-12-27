@@ -341,9 +341,10 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (voice && run.uncertain) {
       // Never sent twice. The next picture shows whether it went out.
       const maybe = steps.filter((s) => !isCheck(s))[log.length - sentFrom];
-      if (maybe) { doubted = maybe; voice.record('Note', `May have been sent, never repeat: ${maybe.action === 'typeText' ? 'typed text' : words(maybe)}`); }
+      if (maybe) { doubted = maybe; voice.record('Note', maybe.action === 'typeText' ? 'The text may already be in the field. Never type it again.' : `May have been sent, never repeat: ${words(maybe)}`); }
       if (turn?.aborted) continue;
-      note = 'The last input may have been sent. If the newest picture shows its effect, go on from there. If not, ask with say. Never write it again.';
+      note = maybe && !isCheck(maybe) && maybe.action === 'typeText' ? 'If the newest picture shows the text in the field, it is not sent yet: go on with the check and the step that sends. If the field is empty, ask with say. Never type it again.'
+        : 'The last input may have been sent. If the newest picture shows its effect, go on from there. If not, ask with say. Never write it again.';
       if (run.touched || !await look()) return back('stopped because the last input is unconfirmed.');
       continue;
     }

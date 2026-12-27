@@ -1582,7 +1582,7 @@ await test('live session: unresolved and partial deliveries never repeat', async
     await session(['type hello\ntype again', 'type hello'], async ({ running, spoken, asked, send }) => {
       await until(() => spoken.length);
       assert.match(spoken[0], /may have been sent.*not repeat/);
-      assert.match(asked[1].text, /May have been sent, never repeat: typed text/);
+      assert.match(asked[1].text, /may already be in the field/);
       assert.equal(names(), 'typeText');
       send('end');
       await running;
