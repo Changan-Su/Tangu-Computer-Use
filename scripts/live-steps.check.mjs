@@ -502,6 +502,12 @@ await test('live control: a check with the point after the name counts, one with
   reset(bubbles); await control([['click 100 220\ntype hi\ncheck Han 530 40\nkey return\n'], ['done']]); assert.equal(names(), 'click typeText keypress');
   reset(bubbles); await control([['click 100 220\ntype hi\ncheck Han\nkey return\n'], ['done']]); assert.equal(names(), 'click typeText');
 });
+await test('live control: messages go on in one reply when a sent one moved the list, but not to another chat', async () => {
+  const more = 'type yo\ncheck 530 40 Han\nkey return\n', moved = (name) => () => { if (world.sent.at(-1).action === 'keypress') world.page = { shade: 240, boxes: [name, [20, 200, 640, 340, 60]] }; else world.page = chat([[600, 100 + world.sent.length * 30, 80, 20, 30]]); };
+  reset({ onSend: moved(NAME) }); let { asked } = await control([[...SEND, more], ['done']]);
+  assert.equal(names(), 'click typeText keypress typeText keypress'); assert.equal(asked.length, 2);
+  reset({ onSend: moved(OTHER_NAME) }); await control([[...SEND, more], ['done']]); assert.equal(names(), 'click typeText keypress');
+});
 await test('live control: Return without a check is not sent, and the model is told why', async () => {
   reset(bubbles);
   const { asked } = await control([['click 100 220\ntype hi\nkey return\n'], ['done']]);
@@ -617,6 +623,22 @@ await test('live control: going back and forth between two screens gets a hint, 
   assert.equal(world.sent.length, 4); assert.match(note, /kept returning to the same screen/); assert.match(asked[2].text, /You have been on this same screen before/); assert.doesNotMatch(asked[1].text, /same screen before/);
   let k = 0; reset({ onSend: (a) => { if (a.action === 'click') flip(); else world.page = chat([[600, 100 + ++k * 30, 80, 20, 30]]); } });
   const wrote = await control([['click 100 220\n'], ['click 300 220\n'], ['type a\n'], ['click 100 220\n'], ['click 300 220\n'], ['done\n']]); assert.match(wrote.note, /finished/);
+});
+await test('live control: done in the same reply as the last step ends without another look, unless that step changed nothing', async () => {
+  reset(bubbles); let { note, asked } = await control([[...SEND, 'done sent\n']]); assert.equal(names(), 'click typeText keypress'); assert.equal(asked.length, 1); assert.match(note, /finished: sent\. The last step has just been sent/);
+  reset({ execution: { frameChange: 'similar' } }); ({ asked } = await control([['click 100 220\ndone\n'], ['stop\n']])); assert.equal(asked.length, 2);
+  reset(); ({ note } = await control([['type hi\nkey return\ndone\n'], ['stop no\n']])); assert.doesNotMatch(note, /finished/);
+});
+await test('live control: no shortcut hides, leaves or quits the app', async () => {
+  for (const key of ['cmd+h', 'cmd+tab', 'cmd+q', 'cmd+m', 'cmd+space', 'alt+cmd+h']) assert.equal(m.parseCommand(`key ${key}`, { width: 900, height: 600 }), undefined, key);
+  assert.ok(m.parseCommand('key cmd+a', { width: 900, height: 600 })); assert.ok(m.parseCommand('key tab', { width: 900, height: 600 }));
+});
+await test('live control: after a new message the next run types where the caret was, unless someone used the window', async () => {
+  const first = async (over = {}) => { const turn = new AbortController(); reset({ onSend: (a, k) => { bubbles.onSend(a, k); if (a.action === 'keypress') turn.abort(); }, ...over }); await control([[...SEND, 'type two\n']], { turn: turn.signal }); world.onSend = bubbles.onSend; world.sent.length = 0; };
+  await first(); const { asked } = await control([['type late\ncheck 530 40 Han\nkey return\n'], ['done']]);
+  assert.match(asked[0].text, /still has the caret/); assert.deepEqual(world.sent.map((a) => [a.action, a.x, a.y]), [['typeText', 100, 220], ['keypress', 100, 220]]);
+  await first(); useWindow(); const used = await control([['done']]); assert.doesNotMatch(used.asked[0].text, /still has the caret/);
+  const again = await control([['done']]); assert.doesNotMatch(again.asked[0].text, /still has the caret/);
 });
 await test('live control: stop hands the task back with the reason', async () => {
   reset(); const { note } = await control([['stop two people have this name\n']]); assert.equal(names(), ''); assert.match(note, /two people have this name/);

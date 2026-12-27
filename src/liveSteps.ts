@@ -376,8 +376,9 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       const captured = take(result, details?.capture?.timestamp ?? now());
       if (!captured) last = result;
       let next = steps.slice(index + 1).find((s) => !isCheck(s));
-      // Steps planned on a page that is gone would be refused, so they are not waited for.
-      if (!next && feed && captured && execution?.outcome !== 'didnt' && !execution?.error && !execution?.rootDelta?.length && cellsChanged(before, captured, NOISE) < PAGE_CHANGED) {
+      // Steps planned on a page that is gone would be refused, so they are not waited for. A sent message can move a whole
+      // list of chats: while the checked name stays in place, more text may still follow.
+      if (!next && feed && captured && execution?.outcome !== 'didnt' && !execution?.error && !execution?.rootDelta?.length && (cellsChanged(before, captured, NOISE) < PAGE_CHANGED || !!check && !nameChanged(before, captured, check))) {
         for (let added = await feed.more(); added; added = await feed.more()) { steps.push(added); if (!isCheck(added)) { next = added; break; } }
       }
       // Clicking a field that already has the caret changes nothing on screen. The typed text is looked for before any Return.
