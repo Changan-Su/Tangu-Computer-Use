@@ -505,7 +505,7 @@ await test('live control: a check with the point after the name counts, one with
 await test('live control: Return without a check is not sent, and the model is told why', async () => {
   reset(bubbles);
   const { asked } = await control([['click 100 220\ntype hi\nkey return\n'], ['done']]);
-  assert.equal(names(), 'click typeText'); assert.match(asked[1].text, /Note: .*needs a check/);
+  assert.equal(names(), 'click typeText'); assert.match(asked[1].text, /Hint: .*needs a check/);
 });
 await test('live control: another name in the place of the recipient stops Return', async () => {
   reset({ onSend: (a) => { if (a.action === 'typeText') world.page = chat([[600, 130, 80, 20, 30]], OTHER_NAME); } });
@@ -604,6 +604,19 @@ await test('live control: stop after a step counts, one reply has at most ten st
 await test('live control: Return to a name the task does not mention is asked about once', async () => {
   reset(bubbles); const { asked } = await control([['click 100 220\ntype hi\ncheck 530 40 Hans Li\nkey return\n'], ['check 530 40 Hans Li\nkey return\n'], ['done']]);
   assert.match(asked[1].text, /Return was not pressed.*Hans Li/); assert.equal(names(), 'click typeText keypress');
+});
+await test('live control: notes stay with the model after the screen changed, send nothing and reach the report', async () => {
+  reset(); const { note, asked } = await control([['note Mia has 812 likes\nscroll 200 200 300\n'], ['note Leo has 90 likes\n'], ['done Mia\n']]);
+  assert.equal(names(), 'scroll'); assert.doesNotMatch(asked[0].text, /Your notes/); assert.match(asked[1].text, /Your notes from earlier screens:\nMia has 812 likes/);
+  assert.match(asked[2].text, /812 likes\nLeo has 90 likes.*notes are kept/s); assert.match(note, /finished: Mia.*Read on the way: Mia has 812 likes \| Leo has 90 likes/s);
+});
+await test('live control: going back and forth between two screens gets a hint, then ends; typing in between does not', async () => {
+  const flip = () => { world.page = world.page === other ? chat() : other; };
+  const back = [['click 100 220\n'], ['click 300 220\n'], ['click 100 220\n'], ['click 300 220\n'], ['click 100 220\n'], ['click 300 220\n']];
+  reset({ onSend: flip }); const { note, asked } = await control(back);
+  assert.equal(world.sent.length, 4); assert.match(note, /kept returning to the same screen/); assert.match(asked[2].text, /You have been on this same screen before/); assert.doesNotMatch(asked[1].text, /same screen before/);
+  let k = 0; reset({ onSend: (a) => { if (a.action === 'click') flip(); else world.page = chat([[600, 100 + ++k * 30, 80, 20, 30]]); } });
+  const wrote = await control([['click 100 220\n'], ['click 300 220\n'], ['type a\n'], ['click 100 220\n'], ['click 300 220\n'], ['done\n']]); assert.match(wrote.note, /finished/);
 });
 await test('live control: stop hands the task back with the reason', async () => {
   reset(); const { note } = await control([['stop two people have this name\n']]); assert.equal(names(), ''); assert.match(note, /two people have this name/);

@@ -354,7 +354,8 @@ action polls until the picture changed and stands still (`LIVE_SETTLE`: at most 
 `attachRootDelta` from 0.40 to 0.05 s. A helper that does not know the flag ignores it and is only slower.
 Because a window can now open after the click has returned, the loop asks for the app's windows in every round: `userInput` with
 `windows: true` answers `windows` (ids, without menus and small panels). A helper without it answers nothing, and then only
-`rootDelta` tells. Checks: the `live control`
+`rootDelta` tells. `sendNativeAction` keeps waiting up to 2 s for
+the receipt of a key that is already out when the call is aborted, so the draft guard knows whether an interrupted Return was delivered. Checks: the `live control`
 scenes of `check:live-steps`; times with `scripts/click-latency.probe.mjs --live`.
 
 ### PACKAGE_ROOT — no longer patched, but still guarded

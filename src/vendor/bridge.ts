@@ -1313,7 +1313,20 @@ function guardNativeDraft(requests: PlatformActRequest[], send: () => Promise<He
 	return guardNativeRecovery(target, requests, draft ? () => guardDraftSubmission(target, look, requests, send) : send, look);
 }
 
+/**
+ * Live control: when the run is interrupted after a key went out, wait briefly for its receipt. Without it nobody can
+ * tell whether a message was sent, and the next message to the same person would be refused as a possible repeat.
+ */
+function untilReceipt(signal: AbortSignal | undefined): AbortSignal | undefined {
+	if (!signal) return undefined;
+	signal.throwIfAborted();
+	const late = new AbortController();
+	signal.addEventListener("abort", () => { setTimeout(() => late.abort(signal.reason), RECEIPT_MS).unref(); }, { once: true });
+	return late.signal;
+}
+
 function sendNativeAction(request: PlatformActRequest, options: { signal?: AbortSignal; timeoutMs?: number }): Promise<HelperActResult> {
+	if (livePace.getStore() && request.action === "keypress") options = { ...options, signal: untilReceipt(options.signal) };
 	return guardNativeDraft([request], () => {
 		beginActDispatch(nativeDispatchKind(request));
 		return currentPlatformBackend.act(request, options);
@@ -3344,6 +3357,7 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 
 /** Forsion: see `livePace` in pi-compat.ts and UPSTREAM.md. */
 const livePace = new AsyncLocalStorage<boolean>();
+const RECEIPT_MS = 2_000;
 const LIVE_SETTLE = { stepMs: 40, changeMs: 700, capMs: 1_600 };
 
 function makeToolExecutor<P, D>(tool: string, perform: (params: P, signal?: AbortSignal) => Promise<AgentToolResult<D>>) {

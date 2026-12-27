@@ -76,9 +76,10 @@ try {
                 fixture.requests.push(...requests);
                 return fixture.batchReply;
               },
-              act: async (request) => {
+              act: async (request, options) => {
                 fixture.requests.push(request);
                 fixture.receive?.(request);
+                await fixture.answer?.(request, options);
                 if (fixture.replies?.length) {
                   const reply = fixture.replies.shift();
                   if (reply instanceof Error) throw reply;
@@ -756,7 +757,7 @@ try {
           assert.equal(fixture.requests.length, before, 'nothing reached the helper');
         }
       };
-      await session({ app: chat.app, clickAt, typeHere, look, refused, step });
+      await session({ app: chat.app, clickAt, typeHere, look, refused, step, state: () => state });
     } finally {
       Object.assign(size, { w: 100, h: 100 });
       for (const key of ['outline', 'waitImage', 'trackObservation', 'receive']) delete fixture[key];
@@ -1036,6 +1037,25 @@ try {
       await chat.step(enter);
       await chat.refused(enter);
       assert.deepEqual(chat.app.delivered, ['周五见']);
+    }));
+    // The user writes while Return is on its way. Live control waits for the receipt, so the next message is not taken for a repeat.
+    for (const live of [true, false]) await checkChat(`a new message from the user during Return ${live ? 'leaves the next text open in live control' : 'keeps Return closed without live control'}`, () => inChat({}, async (chat) => {
+      const own = { ...enter, ...chatPoints.contact }, next = { ...enter, x: chatPoints.composer.x + 60, y: chatPoints.composer.y };
+      await chat.clickAt(chatPoints.contact);
+      await chat.typeHere('到了');
+      const user = new AbortController();
+      fixture.answer = (_request, options) => new Promise((resolve, reject) => {
+        const failed = () => reject(new Error('Operation aborted.'));
+        options.signal.addEventListener('abort', failed, { once: true });
+        setTimeout(() => user.abort(), 10); setTimeout(resolve, 120);
+      });
+      try { await assert.rejects(executeAct('', { stateId: chat.state(), actions: [own] }, user.signal, undefined, { ...pctx, livePace: live })); }
+      finally { delete fixture.answer; }
+      await chat.look();
+      await chat.step({ action: 'typeText', text: '我晚点到', ...chatPoints.composer });
+      if (live) await chat.step(next); else await chat.refused(next);
+      if (live) await chat.refused(next);
+      assert.deepEqual(chat.app.delivered, live ? ['到了', '我晚点到'] : ['到了']);
     }));
     const long = '我已经到你家楼下了哦快来接我一下吧外面有点冷我在门口等你';
     await checkChat('a long message after opening a search result does not stop the next one', () => inChat({ search: true }, async (chat) => {

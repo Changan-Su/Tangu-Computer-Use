@@ -716,7 +716,9 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       if (goal !== undefined) {
         if (typeof goal !== 'string' || !goal.trim() || goal.length > 4000) throw new Error('No input sent. goal must be 1 to 4000 characters.');
         if (!tcx.askModel) throw new Error('No input sent. This Forsion version cannot run Live control. Leave goal out.');
-        if (['stateId', 'actions', 'expect', 'click', 'hover', 'view'].some((key) => args[key] !== undefined)) throw new Error('No input sent. Pass goal with root only, without stateId, actions or expect.');
+        if (['click', 'hover', 'view'].some((key) => args[key] !== undefined)) throw new Error('No input sent. Pass goal with root only.');
+        // The goal covers the whole task, so a first action planned next to it is left to the loop.
+        if (spec.name === 'act_ui' && args.root === undefined) args = { ...args, root: shownFor(args.stateId)?.root };
         if (spec.name === 'act_ui' && !/^@r\d+$/.test(String(args.root))) throw new Error('No input sent. goal needs root, an exact window such as @r1 from find_roots or an earlier result.');
       } else if (spec.name === 'act_ui' || spec.name === 'observe_ui') {
         args = bindScreenshotArgs(spec.name, args, pctx.browserOwner!, pctx.compactBrowserControls);
