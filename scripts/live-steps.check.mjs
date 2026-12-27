@@ -24,7 +24,7 @@ process.env.TANGU_HOME = temp;
 let m;
 try {
   const entry = path.join(temp, 'entry.ts'), outfile = path.join(temp, 'entry.mjs');
-  writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))}; export { executeFind } from ${JSON.stringify(path.join(root, 'src/vendor/bridge.ts'))}; export { currentPlatformBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/index.ts'))}; export { parseLookResponse } from ${JSON.stringify(path.join(root, 'src/vendor/outline.ts'))}; export { withOverlayRun } from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`);
+  writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export * from ${JSON.stringify(path.join(root, 'src/liveControl.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))}; export { executeFind } from ${JSON.stringify(path.join(root, 'src/vendor/bridge.ts'))}; export { currentPlatformBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/index.ts'))}; export { parseLookResponse } from ${JSON.stringify(path.join(root, 'src/vendor/outline.ts'))}; export { withOverlayRun } from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`);
   await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', target: 'node20', outfile, logLevel: 'silent',
     banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
     alias: { '@earendil-works/pi-coding-agent': path.join(root, 'src/pi-compat.ts') } });
@@ -461,6 +461,102 @@ await test('off is the default, and off leaves every tool as it was', async () =
   const names_ = (s) => JSON.parse(s).map((t) => t[0]).join();
   assert.equal(names_(spec({ [m.LIVE_SETTING]: true })), names_(spec({})), 'on adds no tool');
   if (process.platform === 'darwin') assert.match(spec({ [m.LIVE_SETTING]: true }), /1 to 10 actions/);
+});
+/** Live control: `replies` is what the model writes in each turn, one array item per piece of the stream. */
+const control = async (replies, { stop, turn, goal = 'Send hi to Han', onAsk } = {}) => {
+  m.setLiveSteps(true); const r = result(); m.rememberShown(r); const asked = [];
+  const ask = async (q) => {
+    const reply = replies[asked.length]; asked.push(q); onAsk?.(asked.length);
+    if (reply instanceof Error) throw reply;
+    let text = '';
+    for (const part of reply ?? ['stop no more replies\n']) { await new Promise((f) => setTimeout(f, 5)); q.signal.throwIfAborted(); if (typeof part === 'function') { await part(); continue; } text += part; q.onText(part); }
+    return { text };
+  };
+  const { note, result: last } = await m.runLiveControl(m.shownFor(r.details.capture.stateId), goal, {}, ask, stop, turn);
+  return { note, last, asked };
+};
+const SEND = ['click 100 220\ntype hi\n', 'check 530 40 Han\n', 'key return\n'];
+await test('live control: the chain goes out in order and the answer comes back', async () => {
+  reset(bubbles);
+  const { note, asked } = await control([SEND, ['done sent hi']]);
+  assert.equal(names(), 'click typeText keypress'); assert.match(note, /finished: sent hi.*1\. click 100 220; 2\. typeText hi; 3\. keypress RETURN/);
+  assert.equal(asked.length, 2); assert.match(asked[1].text, /Sent so far:\n1\. click/); assert.match(asked[0].images[0], /^data:image\/jpeg;base64,/);
+  assert.equal(asked[0].thinking, 'low');
+});
+await test('live control: the first step goes out while the model is still writing', async () => {
+  reset(bubbles); let before = -1;
+  await control([['click 100 220\n', async () => { await new Promise((f) => setTimeout(f, 150)); before = world.sent.length; }, 'type hi\n'], ['done']]);
+  assert.equal(before, 1); assert.equal(names(), 'click typeText');
+});
+await test('live control: steps planned on a page that a click replaced are dropped', async () => {
+  reset({ onSend: () => { world.page = other; } });
+  const { asked } = await control([['click 100 220\nclick 600 400\ntype hi\n'], ['done']]);
+  assert.equal(names(), 'click'); assert.equal(asked.length, 2);
+});
+await test('live control: Return without a check is not sent, and the model is told why', async () => {
+  reset(bubbles);
+  const { asked } = await control([['click 100 220\ntype hi\nkey return\n'], ['done']]);
+  assert.equal(names(), 'click typeText'); assert.match(asked[1].text, /Note: .*needs a check/);
+});
+await test('live control: another name in the place of the recipient stops Return', async () => {
+  reset({ onSend: (a) => { if (a.action === 'typeText') world.page = chat([[600, 130, 80, 20, 30]], OTHER_NAME); } });
+  await control([SEND, ['done']]);
+  assert.equal(names(), 'click typeText');
+});
+for (let round = 1; round <= 3; round++) {
+  await test(`live control: stop drops what was not sent (${round}/3)`, async () => {
+    const stop = new AbortController(); reset({ onSend: () => stop.abort() });
+    await assert.rejects(control([SEND], { stop: stop.signal })); await new Promise((f) => setTimeout(f, 60)); assert.equal(names(), 'click');
+  });
+  await test(`live control: a new message drops what was not sent (${round}/3)`, async () => {
+    const turn = new AbortController(); reset({ onSend: () => turn.abort() });
+    const { note, asked } = await control([SEND], { turn: turn.signal }); await new Promise((f) => setTimeout(f, 60));
+    assert.equal(names(), 'click'); assert.equal(asked.length, 1); assert.match(note, /new message.*1\. click/);
+  });
+  await test(`live control: a new message while the model thinks sends nothing (${round}/3)`, async () => {
+    const turn = new AbortController(); reset();
+    const { note } = await control([[() => turn.abort(), 'click 100 220\n']], { turn: turn.signal });
+    assert.equal(names(), ''); assert.match(note, /new message.*none/);
+  });
+  await test(`live control: input by someone else drops the rest (${round}/3)`, async () => {
+    reset({ onSend: (_a, k) => { if (k === 1) useWindow(); } });
+    const { asked } = await control([SEND, ['done']]);
+    assert.equal(names(), 'click'); assert.match(asked[1].text, /used this window/);
+  });
+}
+await test('live control: a user who keeps using the window gets the task back', async () => {
+  reset({ onSend: () => { world.busy = true; } });
+  const { note, asked } = await control([SEND]); assert.equal(names(), 'click'); assert.equal(asked.length, 1); assert.match(note, /still using/);
+});
+await test('live control: an input that may have been sent ends the loop', async () => {
+  const turn = new AbortController(); reset({ beforeSend: async (a, signal) => { if (a.action === 'keypress') { useWindow(); await new Promise((f) => setTimeout(f, 80)); signal.throwIfAborted(); } } });
+  const { note, asked } = await control([SEND], { turn: turn.signal }); assert.equal(names(), 'click typeText'); assert.equal(asked.length, 1); assert.match(note, /may have been sent/);
+});
+await test('live control: a refusal by the executor ends the loop and names what was sent', async () => {
+  reset({ beforeSend: (a) => { if (a.action === 'keypress') throw new Error('An earlier send is unconfirmed.'); } });
+  await assert.rejects(control([SEND, ['done']]), /unconfirmed.*1\. click 100 220; 2\. typeText hi.*Do not repeat/s);
+});
+await test('live control: the same step three times without progress ends the loop', async () => {
+  reset(); const { note } = await control(Array(9).fill(['click 100 220\n'])); assert.equal(world.sent.length, 3); assert.match(note, /without progress/);
+});
+await test('live control: prose, points outside the picture and half a command send nothing', async () => {
+  reset(); const { note } = await control([['I will click it.\nclick 100 220\n'], ['click 5000 10\n'], ['scroll 10 10\n']]);
+  assert.equal(names(), ''); assert.match(note, /not usable commands/);
+});
+await test('live control: without the model nothing is sent, and later the sent steps are named', async () => {
+  reset(); await assert.rejects(control([new Error('token_quota_exceeded')]), /No input sent.*token_quota_exceeded/);
+  reset(); const { note } = await control([['click 100 220\n'], new Error('offline')]); assert.equal(names(), 'click'); assert.match(note, /offline.*1\. click/);
+});
+await test('live control: stop hands the task back with the reason', async () => {
+  reset(); const { note } = await control([['stop two people have this name\n']]); assert.equal(names(), ''); assert.match(note, /two people have this name/);
+});
+await test('live control: off leaves the tools as they were, on needs a host that lends the model', async () => {
+  assert.equal(m.SETTINGS.fields.find((f) => f.key === m.CONTROL_SETTING).default, false);
+  assert.equal(spec({ [m.CONTROL_SETTING]: false }), spec({})); assert.doesNotMatch(spec({}) + spec({ [m.LIVE_SETTING]: true }), /Live control|"goal"|hostModel/);
+  if (process.platform !== 'darwin') return;
+  const on = JSON.parse(spec({ [m.CONTROL_SETTING]: true })), act = on.find((t) => t[0] === 'act_ui');
+  assert.equal(act[2].hostModel, true); assert.equal(on.filter((t) => t[2].hostModel).length, 1); assert.deepEqual(act[1].function.parameters.required, ['stateId']); assert.ok(act[1].function.parameters.properties.goal);
+  assert.equal(on.map((t) => t[0]).join(), JSON.parse(spec({})).map((t) => t[0]).join());
 });
 await test('a state that offers several steps does not ask for one action, any other state keeps its words', async () => {
   const vendor = readFileSync(path.join(root, 'src/vendor/bridge.ts'), 'utf8');

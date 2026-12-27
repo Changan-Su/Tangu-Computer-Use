@@ -27,8 +27,8 @@ export const LIVE_SETTING = 'live_steps';
 export const supportsLiveSteps = (platform: NodeJS.Platform = process.platform): boolean => platform === 'darwin';
 
 export interface CheckStep { action: 'check'; x: number; y: number; shown: string }
-type LiveStep = UiAction | CheckStep;
-const isCheck = (s: LiveStep): s is CheckStep => (s as { action: string }).action === 'check';
+export type LiveStep = UiAction | CheckStep;
+export const isCheck = (s: LiveStep): s is CheckStep => (s as { action: string }).action === 'check';
 
 const MAX_STEPS = 10;
 /** Average brightness of 50 × 34 cells. In the Melody and Chatter stand-ins the same page differs by 0–9 cells, a changed one by 267 or more. */
@@ -136,14 +136,14 @@ interface Execution {
 }
 /** The ordinary path reports the receipt on the step, a headless batch also on the whole call. */
 const dispatched = (e?: Execution): string | undefined => (e?.steps?.[0]?.performed ?? e?.performed)?.inputDispatch;
-interface Seen { root: string; pid: number; windowId: number; stateId: string; lookId: string; image: Shot }
+export interface Seen { root: string; pid: number; windowId: number; stateId: string; lookId: string; image: Shot }
 
 /** Screenshots shown to the model, by state id. The steps of a call are compared with the exact picture they were planned on. */
 const shown = new Map<string, Seen>();
 /** Ids handed out with a Live steps offer, kept after the picture is used or dropped. */
 const offered = new Set<string>();
 const cap = (box: { size: number; keys(): IterableIterator<string>; delete(key: string): boolean }, max: number) => { if (box.size > max) box.delete(box.keys().next().value!); };
-const seenOf = (result: AgentToolResult): Seen | undefined => {
+export const seenOf = (result: AgentToolResult): Seen | undefined => {
   const d = result.details as Details | undefined;
   const image = result.content.find((c) => c.type === 'image');
   if (!d?.pixelsOnly || image?.type !== 'image' || !d.root?.ref || !d.target?.pid || !d.target.windowId || !d.capture?.stateId || !d.lookId) return undefined;
@@ -151,8 +151,9 @@ const seenOf = (result: AgentToolResult): Seen | undefined => {
   if (d.target.bundleId === 'com.google.Chrome') return undefined;
   return { root: d.root.ref, pid: d.target.pid, windowId: d.target.windowId, stateId: d.capture.stateId, lookId: d.lookId, image };
 };
-let enabled = false;
-export const setLiveSteps = (on: boolean): void => { enabled = on; if (!on) { shown.clear(); carets.clear(); offered.clear(); drafts.clear(); } };
+let enabled = false, offer = '';
+/** `extra` is what a result offers besides Live steps. */
+export const setLiveSteps = (on: boolean, extra = ''): void => { enabled = on; offer = extra; if (!on) { shown.clear(); carets.clear(); offered.clear(); drafts.clear(); } };
 /** Returns the line to add to the result the model reads. */
 export function rememberShown(result: AgentToolResult): string {
   const seen = enabled ? seenOf(result) : undefined;
@@ -160,7 +161,7 @@ export function rememberShown(result: AgentToolResult): string {
   shown.set(seen.stateId, seen);
   offered.add(seen.stateId);
   cap(shown, 24); cap(offered, 2000);
-  return LIVE_STATE_NOTE;
+  return LIVE_STATE_NOTE + offer;
 }
 const used = (): Error => { actReason('stale_state'); return new Error('No input sent. This screenshot was already used by another call or is too old. Observe the window again and plan on the new screenshot.'); };
 /** The picture a call was planned on. undefined = not a Live steps state, so the ordinary rules apply. `runLiveSteps` uses it up. */
@@ -220,10 +221,13 @@ export function parseLiveSteps(actions: unknown): LiveStep[] {
 
 const label = (s: LiveStep, i: number): string => `${i + 1} (${isCheck(s) ? 'check' : s.action}${'x' in s && s.x !== undefined ? ` at ${s.x},${s.y}` : ''})`;
 
-export interface LiveRun { note: string; result: AgentToolResult }
+/** `reason`: why the rest was dropped. `uncertain`: a step may have been sent. `taken`: someone is still using the window. */
+export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean }
+/** Live control adds steps while the model is still writing them. `more` gives the next one, `sent` hears of every step that went out. */
+export interface LiveFeed { more: () => Promise<LiveStep | undefined>; sent: (index: number) => void }
 
 /** `stop` ends the run. `turn` fires when the user sends another message while this call is running. */
-export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: ExtensionContext, stop?: AbortSignal, turn?: AbortSignal): Promise<LiveRun> {
+export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: ExtensionContext, stop?: AbortSignal, turn?: AbortSignal, feed?: LiveFeed): Promise<LiveRun> {
   const { now } = liveRuntime;
   const before = toFrame(seen.image);
   for (const [i, s] of steps.entries()) {
@@ -361,13 +365,18 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       const details = result.details as Details | undefined, execution = details?.execution;
       if (dispatched(execution) === 'none') { if (writes(step)) { draft = drafted[0]; if (!drafted[1]) drafts.delete(windowKey); } last = result; reason = execution?.error?.message ?? execution?.steps?.[0]?.error?.message ?? 'the helper did not send it'; break; }
       sent.push(label(step, index));
+      feed?.sent(index);
       if (submits(step) && !writes(step)) draft = false;
       if (!draft || (step.action === 'click' && check)) drafts.delete(windowKey);
       if (pointing(step)) { check = undefined; if (step.action === 'click') caret = { x: x!, y: y! }; }
       else if (x !== undefined && y !== undefined && dispatched(execution) !== 'unknown') caret = { x, y };
       const captured = take(result, details?.capture?.timestamp ?? now());
       if (!captured) last = result;
-      const next = steps.slice(index + 1).find((s) => !isCheck(s));
+      let next = steps.slice(index + 1).find((s) => !isCheck(s));
+      // Steps planned on a page that is gone would be refused, so they are not waited for.
+      if (!next && feed && captured && execution?.outcome !== 'didnt' && !execution?.error && !execution?.rootDelta?.length && cellsChanged(before, captured, NOISE) < PAGE_CHANGED) {
+        for (let added = await feed.more(); added; added = await feed.more()) { steps.push(added); if (!isCheck(added)) { next = added; break; } }
+      }
       // Clicking a field that already has the caret changes nothing on screen. The typed text is looked for before any Return.
       const focusing = step.action === 'click' && (step.clickCount ?? 1) === 1 && (step.button ?? 'left') === 'left' && next?.action === 'typeText';
       const failed = execution?.error?.message ?? (execution?.outcome === 'didnt' && !focusing ? `action ${index + 1} had no effect` : '');
@@ -388,6 +397,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   if (uncertain) parts.push(`Action ${label(steps[index], index)} was interrupted and may have been sent. Do not repeat it blindly.`);
   // The last step can go out just as the user starts to use the window.
   if (!reason && (touched || others)) reason = interrupted();
+  let taken = false;
   if (reason) {
     caret = undefined;
     parts.push(`Stopped because ${reason.replace(/\.\s*$/, '')}.`);
@@ -395,6 +405,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     if (turn?.aborted) actReason('cancelled');
     if ((touched || others) && !turn?.aborted) {
       const free = await quiet(target, [stop, turn]);
+      taken = !free;
       parts.push(free ? touched ? 'The user has stopped.' : 'Nobody is using it now.' : 'The user is still using this window. Ask them to say when it is free.');
     }
     // The model plans its next steps on this picture, so take it after everything has settled.
@@ -409,7 +420,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     carets.set(final.stateId, { x: caret.x * scale, y: caret.y * scale });
     cap(carets, 24);
   }
-  return { note: parts.join(' '), result: last };
+  return { note: parts.join(' '), result: last, reason, uncertain, taken };
 }
 
 /** Keep the error and say what came before it. */
