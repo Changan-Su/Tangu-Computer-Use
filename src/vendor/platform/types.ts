@@ -155,6 +155,8 @@ export interface PlatformObserveRequest {
 	scopeRef?: string;
 	maxDimension?: number;
 	includeImage?: boolean;
+	/** macOS: the caller works from the picture. A window whose tree takes longer than this comes back as its root alone, marked truncated. */
+	outlineMs?: number;
 	/** macOS: false reads a web window without asking the page first (see WebFlush). Leave unset otherwise. */
 	flushWeb?: false;
 }
@@ -185,6 +187,8 @@ export interface PlatformActRequestBase {
 	runId?: string;
 	/** Tangu (protocol 20): default true. false = deliver immediately without waiting for the cursor to arrive. */
 	clickAfterArrival?: boolean;
+	/** Forsion, macOS: return right after the input. The caller compares pictures itself. An older helper ignores it. */
+	livePace?: boolean;
 }
 
 /** Tangu (protocol 20): `#rrggbb` colours for the macOS overlay (cursor, click rings, edge glow). */

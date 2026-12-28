@@ -44,6 +44,20 @@ import Foundation
 		check(!t.touched(window: 1, since: 101, agent: "a"), "input before the observation is part of it")
 
 		t = touches()
+		t.input(isKey: true, pid: 7, window: 0, point: .zero, at: 102)
+		_ = { clock = 103 }()
+		t.observed(window: 1, pid: 7, at: t.beginObservation(window: 1))
+		check(!t.touched(window: 1, since: 103, agent: "a") && t.touched(window: 1, since: 101, agent: "a"), "a later observation does not hide input from an earlier one")
+		t.acted(window: 1, agent: "b")
+		check(!t.touched(window: 1, since: 102.5, agent: "b") && t.touched(window: 1, since: 102.5, agent: "a"), "a run's own input is not someone else's")
+		check(t.knows(window: 1, since: 101) && !t.knows(window: 1, since: 99) && !t.knows(window: 3, since: 101), "nobody can tell before the monitor started or for a window that is not observed")
+		for id in UInt32(100)..<165 { t.observed(window: id, pid: 9, at: 200) }
+		t.observed(window: 1, pid: 7, at: 201)
+		check(!t.touched(window: 1, since: 101, agent: "a") && !t.knows(window: 1, since: 101) && t.knows(window: 1, since: 201), "a window that was dropped and observed again does not vouch for the time before")
+		t.observed(window: 1, pid: 8, at: 202)
+		check(!t.knows(window: 1, since: 201) && t.knows(window: 1, since: 202), "nor does a window id that another process has now")
+
+		t = touches()
 		clock = 105
 		check(t.beginObservation(window: 1) == 105, "an observation starts when it is requested")
 		t.input(isKey: false, pid: 0, window: 1, point: inside, at: 105.5)

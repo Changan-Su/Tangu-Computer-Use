@@ -4,7 +4,7 @@
  * 结果分布(outcomes)和耗时一起看:提速若让「没变化」提前下结论,didnt 会变多。
  * 分两种:点左侧栏目(画面会变)、点空白处(画面不变),各取中位数。耗时取自 details.execution.timings。
  *
- * 跑法:node scripts/click-latency.probe.mjs [--rounds=6] [--json=<路径>] [--helper=<助手 .app>]
+ * 跑法:node scripts/click-latency.probe.mjs [--rounds=6] [--json=<路径>] [--helper=<助手 .app>] [--live](实时操控的快节奏)
  * 自起一份助手挂在私有 socket 上,不碰正在用的那一份;助手要已授权辅助功能和录屏。
  * 替身窗口在后台打开,点击也走后台,不动真鼠标。
  */
@@ -39,7 +39,7 @@ await build({
 let cu
 try { cu = await import(pathToFileURL(outfile).href) } finally { fs.rmSync(outfile, { force: true }) }
 
-const pctx = { cwd: root, hasUI: false, ui: { notify: () => {}, select: async () => undefined }, sessionManager: { getBranch: () => [] } }
+const pctx = { livePace: process.argv.includes('--live'), cwd: root, hasUI: false, ui: { notify: () => {}, select: async () => undefined }, sessionManager: { getBranch: () => [] } }
 const text = (result) => result.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n')
 const median = (values) => { const sorted = values.filter(Number.isFinite).sort((a, b) => a - b); return sorted.length ? sorted[Math.floor(sorted.length / 2)] : undefined }
 // 单个动作的助手计时在 steps 里,成批的在 performed 里;助手没报(0.7.11 及更早)时几列留空

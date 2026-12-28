@@ -126,6 +126,7 @@ export const macosBackend: Pick<ComputerUsePlatformBackend, "listApps" | "listRo
 			scopeRef: request.scopeRef,
 			includeImage: request.includeImage,
 			flushWeb: request.flushWeb,
+			outlineMs: request.outlineMs,
 			...(request.preserveLiveTarget ? { preserveLiveTarget: true, expectedPid: request.target.pid } : {}),
 		}, options));
 	},

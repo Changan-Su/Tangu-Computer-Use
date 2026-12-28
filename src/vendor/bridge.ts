@@ -1,4 +1,5 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { clickReceipt, frameFingerprint, guardDraftSubmission, guardNativeRecovery, noteMissingFocus, hasLiveDraft, hasUnconfirmedSubmitAt, noteTextShown, isPausedForUser, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { windowsAppName, windowsSearchNames } from "../windowsApp.ts";
@@ -27,7 +28,7 @@ import type { PermissionStatus } from "./permissions.ts";
 import { ResourceScheduler } from "./runtime.ts";
 import { scoreWindow, shouldPreferForegroundModalWindow } from "./root-selection.ts";
 import { SavedStates, type CurrentCapture, type CurrentTarget, type OperationState } from "./state.ts";
-import { changesBetween, pictureChangedNear, renderChanges, stabilizeRefs, webContentChanged } from "./view.ts";
+import { changesBetween, pictureChangedNear, renderChanges, stabilizeRefs, webContentChanged as compareWebContent } from "./view.ts";
 export type { ActParams, EvaluateBrowserParams, ExpandUiParams, ImageMode, InspectUiParams, LaunchBrowserParams, FindParams, MouseButtonName, NavigateBrowserParams, ObserveParams, ObserveTargetParams, ReadTextParams, RootSelector, SearchUiParams, StateTargetParams, UiAction, WaitForParams } from "./contract.ts";
 
 interface ActivationFlags {
@@ -337,6 +338,14 @@ const CURRENT_TARGET_GONE_ERROR =
 
 const COMMAND_TIMEOUT_MS = 15_000;
 const LOOK_TIMEOUT_MS = 33_000;
+// Screenshot-only work needs the tree only to notice a change the picture does not show yet. A long mail list takes over 30 s.
+const PIXELS_OUTLINE_MS = 1_500;
+
+function webContentChanged(...args: Parameters<typeof compareWebContent>): boolean {
+	// A live look can omit the entire tree when its time runs out.
+	if (livePace.getStore() && [args[0], args[1]].some(o => o.root.truncated && !o.root.children.length)) return false;
+	return compareWebContent(...args);
+}
 
 const ACTION_SETTLE_MS = 280;
 
@@ -451,6 +460,7 @@ function executionTrace(
 }
 
 function settleMsForExecution(execution: ExecutionTrace): number {
+	if (livePace.getStore()) return 0;
 	// Any deltaSource means the helper already awaited UI quiescence; the
 	// bridge must not double-pay with its own settle sleep.
 	if (execution.performed?.deltaSource || execution.steps?.at(-1)?.performed?.deltaSource) return 0;
@@ -686,7 +696,7 @@ export function formatWindowLine(window: ListWindowsDetails["windows"][number]):
 	const frame = `${Math.round(window.framePoints.x)},${Math.round(window.framePoints.y)} ${Math.round(window.framePoints.w)}x${Math.round(window.framePoints.h)}`;
 	const id = window.windowId ? `windowId ${window.windowId}` : window.nativeWindowRef ? `nativeRootRef ${window.nativeWindowRef}` : "unstable root id";
 	const pairing = window.pairing ? `, pairing ${window.pairing.confidence}/${Math.round(window.pairing.score)}` : "";
-	return `- ${window.windowRef} ${window.kind} ${window.app} pid ${window.pid} — ${window.windowTitle || "(untitled)"} (z ${window.zOrder}, ${id}, frame ${frame}${pairing}${flags ? `, ${flags}` : ""})`;
+	return `- ${window.windowRef} ${window.kind} ${window.app} pid ${window.pid} — ${window.windowTitle?.replace(/[\r\n\u2028\u2029]+/g, " ") || "(untitled)"} (z ${window.zOrder}, ${id}, frame ${frame}${pairing}${flags ? `, ${flags}` : ""})`;
 }
 
 async function getFrontmost(signal?: AbortSignal): Promise<FrontmostResult> {
@@ -1052,6 +1062,7 @@ async function performLook(target: ResolvedTarget, options: { readText: "auto" |
 		scopeRef: options.scopeRef,
 		maxDimension: options.maxDimension,
 		includeImage: options.includeImage,
+		...(livePace.getStore() && operationState().pixelsOnly ? { outlineMs: PIXELS_OUTLINE_MS } : {}),
 		...(webFlushEnabled() ? {} : { flushWeb: false as const }),
 	}, { signal, timeoutMs: LOOK_TIMEOUT_MS });
 	const look = await observe();
@@ -1122,6 +1133,9 @@ function screenshotClickInspection(result: CaptureResult): { text: string; crop?
 	catch { return; } // Optional inspection must not turn a dispatched action into a tool error.
 }
 
+export const PIXEL_ACTION_GUIDANCE = " Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.";
+export const PIXEL_TYPING_GUIDANCE = " If the intended caret is visible, send typeText alone with this stateId. The helper will type into this window in the background.";
+
 async function buildToolResult(
 	tool: string,
 	summary: string,
@@ -1137,13 +1151,14 @@ async function buildToolResult(
 		if (!image?.jpegBase64) throw new Error("The target window did not supply a screenshot. Observe it again before acting.");
 		const opened = (execution.rootDelta ?? []).filter(delta => delta.change === "appeared" && delta.pid === result.target.pid && delta.ref);
 		const nextWindows = opened.map(delta => `New root: ${delta.kind} (${delta.ref}). Use observe_ui with this root and mode "pixels" to inspect its screenshot before another click.`);
-		const typing = state.backgroundTextPoint ? " If the intended caret is visible, send typeText alone with this stateId. The helper will type into this window in the background." : "";
+		const typing = state.backgroundTextPoint ? PIXEL_TYPING_GUIDANCE : "";
 		const inspection = screenshotClickInspection(result);
-		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}. Before leaving this screen, put visible facts you need later in observedFacts on the next act_ui call. Carry them to the target. If submitting, submit only once. Use one action with the image coordinates. Check the next image for the outcome.` + typing + (inspection?.text ?? "") + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
+		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}.` + PIXEL_ACTION_GUIDANCE + typing + (inspection?.text ?? "") + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
 		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64},
 			...(inspection?.crop ? [{type:"image" as const, mimeType:"image/png", data:inspection.crop}] : [])],
 			details:{tool, pixelsOnly:true, root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, bundleId:result.target.bundleId, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
 				capture:{...result.capture, coordinateSpace:"window-relative-screenshot-pixels"}, view:"full", activation:result.activation,
+				lookId:result.look.lookId, // Forsion patch, see UPSTREAM.md (Live steps)
 				execution, config:getComputerUseConfig()} };
 	}
 	const fallbackReason = execution.pressUnconfirmed === "current_screenshot"
@@ -1582,6 +1597,7 @@ function helperActRequest(target: ResolvedTarget, action: NativePreparedAction, 
 	const base = { lookId: look.lookId, pid: target.pid, target: action.target, policy,
 		...(currentPlatformBackend.name === "macos" && look.window.windowId > 0 ? { expectedWindowId: look.window.windowId } : {}),
 		...(windowsAddress ? { windowsAddress: true, runId: currentOverlayRunId() } : {}),
+		...(livePace.getStore() ? { livePace: true, clickAfterArrival: false } : {}),
 	};
 	return (() => {
 		switch (action.action) {
@@ -2020,6 +2036,14 @@ function appendChangeDetail(content: AgentToolResult["content"], before?: Return
 	content.push({ type: "text", text: `2× read-only detail of the changed area at (${detail.x}, ${detail.y}), size ${detail.w} × ${detail.h} on the original screen. Check each character of a requested number or reference against the pixels before reporting it.` });
 	content.push({ type: "image", mimeType: "image/png", data: detail.data });
 	return true;
+}
+
+// The loop reads only the full screenshot. The caller also sees the last click's magnified detail.
+const liveDetails = new WeakMap<AgentToolResult, () => void>();
+export function finishLiveDetail(result: AgentToolResult): void {
+	const add = liveDetails.get(result);
+	liveDetails.delete(result);
+	add?.();
 }
 
 function appendWaitDetail(content: AgentToolResult["content"], before?: ReturnType<typeof decodeScreenshot>, after?: ReturnType<typeof decodeScreenshot>) {
@@ -2941,16 +2965,20 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			timings.describeMs = capture.look.timings?.describeMs;
 			// A native zoom or slide can still be animating when input returns. Only observe again; never repeat the input.
 			if (state.pixelsOnly) {
-				const deadline = Date.now() + 650;
+				const live = livePace.getStore() === true, watching = Date.now();
+				const whole = look.image && { x: 0, y: 0, w: look.image.width, h: look.image.height };
+				const moved = (image: typeof look.image) => !whole || pictureChangedNear(look.image?.grid, image?.grid, whole, 0) !== false;
+				const deadline = watching + (live ? LIVE_SETTLE.capMs : 650);
 				const rechecking = performance.now();
 				timings.rechecks = 0;
 				do {
-					await sleep(90, signal);
+					await sleep(live ? LIVE_SETTLE.stepMs : 90, signal);
 					timings.rechecks++;
 					const next = await captureCurrentTarget(signal, "never", EXPLICIT_IMAGE_MAX_DIMENSION, target);
 					const settled = next.look.image?.jpegBase64 === capture.look.image?.jpegBase64;
 					capture = next;
-					if (settled) break;
+					// Without the helper's own wait, a still picture can also mean that the window has not reacted yet.
+					if (settled && (!live || moved(next.look.image) || Date.now() - watching > LIVE_SETTLE.changeMs)) break;
 				} while (Date.now() < deadline);
 				timings.recheckMs = elapsedSince(rechecking);
 				recordScreenshotFeedback(state, look, capture, executedActions[0], execution);
@@ -3013,11 +3041,15 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 				!hasLiveDraft(target) && sameRootIdentity(target, capture.target) && exactObservedWindow(look, target) && exactObservedWindow(capture.look, capture.target) &&
 				before?.jpegBase64 && after?.jpegBase64 && before.width === after.width && before.height === after.height &&
 				before.jpegBase64 !== after.jpegBase64 && result.content.filter(block => block.type === "image").length === 1) {
-				try {
-					appendChangeDetail(result.content,
-						decodeScreenshot({ mimeType: before.mimeType ?? "image/jpeg", data: before.jpegBase64 }),
-						decodeScreenshot({ mimeType: after.mimeType ?? "image/jpeg", data: after.jpegBase64 }));
-				} catch { /* Keep the full screenshot available if its optional detail cannot be decoded. */ }
+				const addDetail = () => {
+					try {
+						appendChangeDetail(result.content,
+							decodeScreenshot({ mimeType: before.mimeType ?? "image/jpeg", data: before.jpegBase64 }),
+							decodeScreenshot({ mimeType: after.mimeType ?? "image/jpeg", data: after.jpegBase64 }));
+					} catch { /* The full screenshot remains available. */ }
+				};
+				if (livePace.getStore()) liveDetails.set(result, addDetail);
+				else addDetail();
 			}
 			return result;
 		} catch (error) {
@@ -3334,6 +3366,10 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 	});
 }
 
+/** Forsion: see `livePace` in pi-compat.ts and UPSTREAM.md. */
+const livePace = new AsyncLocalStorage<boolean>();
+const LIVE_SETTLE = { stepMs: 40, changeMs: 700, capMs: 1_600 };
+
 function makeToolExecutor<P, D>(tool: string, perform: (params: P, signal?: AbortSignal) => Promise<AgentToolResult<D>>) {
 	return async (
 		_toolCallId: string,
@@ -3344,14 +3380,14 @@ function makeToolExecutor<P, D>(tool: string, perform: (params: P, signal?: Abor
 	): Promise<AgentToolResult<D>> => {
 		const loaded = loadComputerUseConfig(ctx.cwd);
 		const policy = ctx.foregroundAllowed === false ? { ...loaded, config: { ...loaded.config, headless: true } } : loaded;
-		return operationConfig.run(policy, () => browserConversation.run(ctx.browserOwner ?? "standalone", async () => {
+		return livePace.run(ctx.livePace === true, () => operationConfig.run(policy, () => browserConversation.run(ctx.browserOwner ?? "standalone", async () => {
 			const browser = toolSurface(tool, params as Record<string, unknown>) === "browser";
 			try {
 				return applyOutputEnvelope(tool, await executeTool(tool, ctx, params, signal, () => perform(params, signal)), browser);
 			} catch (error) {
 				throw boundToolError(tool, error, browser);
 			}
-		}));
+		})));
 	};
 }
 

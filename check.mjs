@@ -894,6 +894,14 @@ for (const legacy of [false, true]) {
       if (locale === 'en') A.ok(!/[㐀-鿿]/.test(got.text.replace(/[“”][^“”]*[“”]|微信/g, '')), `英文句子的骨架里不许有汉字:${got.text}`)
     }
   }
+  // 一次通话做很多件事，结束时没有「做成了什么」的证据，所以只有进行中和失败有句子
+  const inCall = (phase, locale, args = { app: 'Chatter', first: 'x' }) => T.describeCall({ tool: 'live_session', args, result: 'x', phase, locale, earlier: [] }, () => undefined)
+  A.equal(inCall('running', 'en').text, 'Working in Chatter')
+  A.equal(inCall('error', 'en').text, "Couldn't finish the actions in Chatter")
+  A.equal(inCall('done', 'zh'), null)
+  A.equal(inCall('running', 'zh').text, '正在 Chatter 中操作')
+  A.equal(inCall('running', 'zh', { first: 'x' }), null, '没有 App → 空')
+  covered.add('live_session')
   A.deepEqual([...covered].sort(), [...T.CU_TOOLS].sort(), '表驱动断言必须覆盖每一种工具')
   // 认不出结果(没有做成的证据)→ 空,不替它报「已…」
   A.equal(run('unknownDone', D, 'zh'), null, '结果里认不出做成没做成 → 空(宿主照旧显示)')
@@ -932,6 +940,7 @@ for (const legacy of [false, true]) {
       if (got) full.get(calls[byId[id]].tool).add(`${phase}.${locale}`)
     }
   }
+  full.delete('live_session') // 上面单独核对过，结束时没有句子
   for (const [tool, seen] of full) A.equal(seen.size, 6, `${tool}:running / done / error × zh / en 都要有句子(只有 ${[...seen]})`)
   // 图标:只在学到过「App 名 → bundleId」时给;ensure_app 直接用参数里的 bundleId
   A.deepEqual(run('pressSend', D, 'zh').icon, { appBundleId: 'com.example.chatter' })
@@ -954,6 +963,9 @@ for (const legacy of [false, true]) {
   A.equal(one('act_ui', press14, otherState).text, '正在点击', '控件名只认拥有这个 stateId 的结果')
   A.equal(one('act_ui', { stateId: 'x9', actions: [{ action: 'press', ref: '@e14' }] }, otherState).text, '正在 Chatter 中点击「Delete」')
   A.equal(one('act_ui', { stateId: 'x9', actions: [{ action: 'press', ref: '@e1' }] }, otherState).text, '正在 Chatter 中点击「Main」', '@e1 不能匹配到 @e14 那行')
+  const liveActs = { stateId: 'x1', actions: [{ action: 'click', x: 1, y: 2 }, { action: 'check', shown: 'Sam', x: 3, y: 4 }, { action: 'typeText', text: 'hi' }, { action: 'keypress', keys: ['return'] }] }
+  A.equal(one('act_ui', liveActs, [], D, 'en', 'Live steps: sent 1 (click at 1,2), 3 (typeText), 4 (keypress).\n[execution] {"outcome":"worked"}\nScreenshot only').text, 'Pressed Return (3 steps)')
+  A.match(one('act_ui', liveActs, [], D, 'en', 'Live steps: sent 1 (click at 1,2). Stopped because the user used this window. NOT sent: 3 (typeText), 4 (keypress).').text, /step 2 of 3/i)
   A.equal(one('act_ui', { stateId: 'x1', actions: [{ action: 'teleport' }] }), null, '认不出的动作 → 空,让宿主照旧显示')
   // 评审第 5 条:stateId 归属只认结构化的行首模板 —— 控件标签 / read_text 的原文里恰好有「stateId x1」不算
   const spoofLabel = [{ tool: 'observe_ui', args: {}, result: 'Observed fused Evil — Main. Returned the latest outline state.\n\nOutline (2 nodes, stateId x9):\n@e1 AXWindow "Main"\n  @e14 AXButton "stateId x1" {press}' }]

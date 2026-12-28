@@ -10,6 +10,7 @@ import type { PlatformDiagnostics } from "../types.ts";
 import { resolveMacosHelperAppPath } from "./helper-path.mjs";
 
 const COMMAND_TIMEOUT_MS = 15_000;
+const RECEIPT_MS = 2_000;
 const HELPER_PROTOCOL_VERSION = 26;
 const HELPER_SETUP_TIMEOUT_MS = 60_000;
 
@@ -186,11 +187,24 @@ export class MacosHelperClient {
 			const socket = net.createConnection(HELPER_SOCKET_PATH);
 			let buffer = "";
 			const timer = setTimeout(() => { socket.destroy(); reject(new HelperTransportError(`Daemon command '${cmd}' timed out after ${timeoutMs}ms.`)); }, timeoutMs);
-			const cleanup = () => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); };
-			const onAbort = () => { socket.destroy(); cleanup(); reject(new Error("Operation aborted.")); };
+			let receiptTimer: ReturnType<typeof setTimeout> | undefined;
+			let written = false;
+			const action = cmd === "actBatch" && Array.isArray(args.actions) && args.actions.length === 1 ? args.actions[0] : cmd === "act" ? args : undefined;
+			const cleanup = () => { clearTimeout(timer); clearTimeout(receiptTimer); signal?.removeEventListener("abort", onAbort); };
+			const cancel = () => { socket.destroy(); cleanup(); reject(new Error("Operation aborted.")); };
+			const onAbort = () => {
+				// A key already written to the socket may have gone out. Allow time for its receipt.
+				if (written && action?.livePace && action.action === "keypress") receiptTimer = setTimeout(cancel, RECEIPT_MS);
+				else cancel();
+			};
 			signal?.addEventListener("abort", onAbort, { once: true });
 			socket.setEncoding("utf8");
-			socket.on("connect", () => socket.write(`${JSON.stringify({ id, cmd, ...args, protocolVersion: HELPER_PROTOCOL_VERSION })}\n`));
+			socket.on("connect", () => {
+				const line = `${JSON.stringify({ id, cmd, ...args, protocolVersion: HELPER_PROTOCOL_VERSION })}\n`;
+				if (signal?.aborted || socket.destroyed) return cancel();
+				socket.write(line);
+				written = true;
+			});
 			socket.on("data", (chunk) => {
 				buffer += chunk;
 				const newline = buffer.indexOf("\n");

@@ -22,6 +22,8 @@ export interface ExtensionContext {
   cwd: string;
   browserOwner?: string;
   foregroundAllowed?: boolean;
+  /** Live control: do not wait in the helper after an input, watch the picture instead. */
+  livePace?: boolean;
   jevEnabled?: boolean;
   compactBrowserControls?: boolean;
   browserPanelZoom?: boolean;

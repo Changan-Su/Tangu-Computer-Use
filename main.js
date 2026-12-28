@@ -481,7 +481,7 @@ function overlayPx(frac, natW, natH, scale, offX, offY) {
 // 解析不出动作 → 返回空,宿主照旧显示。⚠️依赖的是 vendor 的结果文字格式:check.mjs 钉着这些模板片段,vendor 升级改了格式会红。
 // 本插件引擎半身的全部工具(src/tools.ts 的 SPECS;check.mjs 断言两边一致)。
 const CU_TOOLS = ['jev_ui', 'find_roots', 'observe_ui', 'search_ui', 'expand_ui', 'inspect_ui', 'act_ui',
-  'ensure_app', 'read_text', 'wait_for', 'launch_browser', 'navigate_browser', 'evaluate_browser']
+  'ensure_app', 'read_text', 'wait_for', 'launch_browser', 'navigate_browser', 'evaluate_browser', 'live_session']
 const TL_TEXT_MAX = 24
 const TL_APP_MAX = 32
 const TL_CHAIN_MAX = 12
@@ -778,7 +778,7 @@ function describeCall(call, iconOf) {
     case 'act_ui':
     case 'jev_ui': {
       const jev = call.tool === 'jev_ui'
-      const raw = jev ? args.steps : args.actions
+      const raw = jev ? args.steps : Array.isArray(args.actions) ? args.actions.filter((a) => a?.action !== 'check') : args.actions
       if (!Array.isArray(raw) || !raw.length) return null
       const steps = raw.map((s) => (jev ? jevStep(s, args.preview === true) : actStep(s)))
       const stateId = typeof args.stateId === 'string' ? args.stateId : ''
@@ -814,9 +814,13 @@ function describeCall(call, iconOf) {
           // 有执行摘要先看它:执行器报了错就是没成,哪怕后面照样写着「Attempted N …」(评审第 2 条)
           const sum = execSummary(result)
           if (sum && sum.nothingSent) return null
+          // 一轮连做几步(src/liveSteps.ts 的 note):执行摘要只说最后一步,做了几步以这一行为准
+          const live = /^Live steps: sent (.*)$/m.exec(result)
+          const liveSent = live ? (live[1].split(/\. (?:Stopped|Action) /)[0].match(/\d+ \(/g) || []).length : 0
           const stop = /^Stopped UI action sequence(?: at action (\d+))?/m.exec(result)
           const att = /^Attempted (\d+) UI actions? in /m.exec(result)
-          if (stop) failedAt = stop[1] ? Number(stop[1]) - 1 : sum && sum.failedAt !== undefined ? sum.failedAt : 0
+          if (live) { if (liveSent < n) failedAt = liveSent; else did = liveSent }
+          else if (stop) failedAt = stop[1] ? Number(stop[1]) - 1 : sum && sum.failedAt !== undefined ? sum.failedAt : 0
           else if (sum && sum.failed) { if (sum.failedAt !== undefined) failedAt = sum.failedAt; else failedSomewhere = true }
           else if (/^The UI action sequence stopped: /m.test(result)) failedSomewhere = true
           else if (att) did = Number(att[1])
@@ -861,6 +865,11 @@ function describeCall(call, iconOf) {
       // 证据:回来的根列表里有窗口行(「- @rN <kind> <App> pid N …」)。「Opened X, but no window is observable yet.」不算打开好了 → 空
       if (!failed && done && !/^- @r\d+ \S+ .+? pid \d+ /m.test(result)) return null
       return out(tlSentence(L, failed ? 'error' : phase, 'open', '', app), app, bundleId)
+    }
+    case 'live_session': {
+      // The end of a call does not say what was done, so only the running and failed states have a sentence.
+      const app = tlClip(typeof args.app === 'string' ? args.app : '', TL_APP_MAX)
+      return done || !app ? null : out(tlSentence(L, phase, 'act', app, ''), app)
     }
     case 'search_ui': {
       // 证据:「Found N outline match(es); returned K.」(前面可能有一段 note),或命中行「@eN <role> "<label>" [<reason>…]」

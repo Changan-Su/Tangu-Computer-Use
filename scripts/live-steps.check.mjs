@@ -1,0 +1,2440 @@
+#!/usr/bin/env node
+/**
+ * Live steps (src/liveSteps.ts) with a fake window: which inputs reach the helper when the screen or the user changes
+ * something between two steps. Offline: no helper, no permissions. The verdict is always the list of inputs that went
+ * out, never whether the result happened to look right.
+ *
+ * Usage: node scripts/live-steps.check.mjs [--without-guard] [--real-clock] [--only=<text>] [--skip=<text>]
+ * --without-guard must fail: it blinds the comparison. --real-clock keeps the 300 ms limit on the age of a picture, so it
+ * passes only on a machine that is not busy.
+ */
+import assert from 'node:assert/strict';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
+import os from 'node:os';
+import net from 'node:net';
+import { EventEmitter } from 'node:events';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+
+const root = path.resolve(import.meta.dirname, '..');
+const { encode, decode } = createRequire(import.meta.url)('jpeg-js');
+const temp = mkdtempSync(path.join(os.tmpdir(), 'cu-live-steps-'));
+process.env.PI_CU_SOCKET_PATH = path.join(temp, 'no-helper.sock');
+process.env.TANGU_HOME = temp;
+let m;
+try {
+  const entry = path.join(temp, 'entry.ts'), outfile = path.join(temp, 'entry.mjs');
+  writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export * from ${JSON.stringify(path.join(root, 'src/liveControl.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))}; export { executeFind } from ${JSON.stringify(path.join(root, 'src/vendor/bridge.ts'))}; export { currentPlatformBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/index.ts'))}; export { parseLookResponse } from ${JSON.stringify(path.join(root, 'src/vendor/outline.ts'))}; export { withOverlayRun } from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`);
+  appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSession.ts'))}; export { default as plugin } from ${JSON.stringify(path.join(root, 'src/index.ts'))};`);
+  appendFileSync(entry, `export { runEnsureApp } from ${JSON.stringify(path.join(root, 'src/tools.ts'))};`);
+  for (const file of ['vendor/platform/macos/helper', 'vendor/view', 'skydive/skydiveSession']) {
+    appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src', file + '.ts'))};`);
+  }
+  for (const file of ['memory', 'reflector', 'runtime', 'parser', 'prompts']) {
+    appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/skydive', file + '.ts'))};`);
+  }
+  await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', target: 'node20', outfile, logLevel: 'silent',
+    plugins: [{ name: 'no-installer', setup(b) {
+      b.onLoad({ filter: /\/onboarding\.ts$/ }, () => ({ contents: `
+        export const ensureHelperCurrent = async () => { if (globalThis.mockLiveSetup) return; throw new Error('Unexpected setup'); };
+        export const guideMissingPermissions = async () => undefined;
+        export const autoInstallFailed = () => false;
+      ` }));
+    } }],
+    banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
+    alias: { '@earendil-works/pi-coding-agent': path.join(root, 'src/pi-compat.ts') } });
+  m = await import(pathToFileURL(outfile).href);
+} finally { rmSync(temp, { recursive: true, force: true }); }
+
+const W = 1000, H = 680, blind = process.argv.includes('--without-guard');
+/** A page is a background shade with boxes on it. */
+const drawn = new Map();
+const picture = (page) => {
+  const key = JSON.stringify(page);
+  if (drawn.has(key)) return drawn.get(key);
+  const data = Buffer.alloc(W * H * 4, blind ? 200 : page.shade);
+  for (const [x, y, w, h, v] of blind ? [] : page.boxes) for (let r = y; r < y + h; r++) data.fill(v, (r * W + x) * 4, (r * W + x + w) * 4);
+  for (let i = 3; i < data.length; i += 4) data[i] = 255;
+  drawn.set(key, encode({ data, width: W, height: H }, 90).data.toString('base64'));
+  return drawn.get(key);
+};
+const NAME = [500, 30, 60, 20, 0], OTHER_NAME = [500, 30, 52, 20, 0];
+/** Two names with equal average brightness in every 20 px cell: the same strokes, mirrored. */
+const glyphs = (x, y, mirrored) => Array.from({ length: 6 }, (_, k) => [x + k * 20 + (mirrored ? 12 : 2), y, 6, 20, 0]);
+const chat = (extra = [], name = NAME) => ({ shade: 240, boxes: [name, [20, 200, 200, 40, 120], ...extra] });
+const other = { shade: 60, boxes: [] };
+let world, n = 0, windowId = 0;
+/** What the helper keeps: when each observation was taken, and when someone else last typed in, clicked or scrolled the window. */
+const observedAt = new Map();
+const tick = () => { let t = performance.now(); while (performance.now() === t); return performance.now(); };
+const useWindow = () => { world.usedAt = tick(); };
+const result = (execution) => {
+  const stateId = `s${++n}`;
+  observedAt.set(`look-${stateId}`, tick());
+  if (observedAt.size > 8) observedAt.delete(observedAt.keys().next().value);
+  return { content: [{ type: 'text', text: '' }, { type: 'image', data: picture(world.page), mimeType: 'image/jpeg' }],
+    details: { pixelsOnly: true, tool: 'act_ui', root: { ref: '@r1' }, target: { app: 'Chatter', pid: 5, windowId }, capture: { stateId, width: W, height: H, timestamp: Date.now() }, lookId: `look-${stateId}`, execution } };
+};
+const realRuntime = { ...m.liveRuntime };
+// A busy machine must not decide the result. How old a picture may be is tested with its own clock below.
+const freshMs = m.liveTiming.freshMs = process.argv.includes('--real-clock') ? 300 : 60_000;
+m.liveTiming.quietMs = 150; m.liveTiming.pollMs = 20; m.liveTiming.quietWaitMs = 600;
+m.liveRuntime.userOnWindow = async (_target, since) => {
+  if (world.noSignal) throw new Error('unknown command');
+  const from = typeof since === 'string' ? observedAt.get(since) : since;
+  if (since !== undefined && from === undefined) throw new Error('The helper no longer has this observation.');
+  await world.onAsk?.();
+  return { active: world.busy, used: (world.usedAt ?? -1) >= from, since: from };
+};
+m.liveRuntime.windows = async () => world.windows ?? [windowId];
+m.liveRuntime.observe = async () => { world.onObserve?.(); return result(); };
+m.liveRuntime.act = async (_state, action, ctx, signal) => {
+  world.paces.push(ctx?.livePace);
+  await world.beforeSend?.(action, signal);
+  world.sent.push(action);
+  await world.onSend?.(action, world.sent.length);
+  return result({ outcome: 'worked', ...world.execution });
+};
+/** Every scene has its own window, so text typed in one does not count as a draft in the next. */
+const reset = (over = {}) => { windowId++; world = { page: chat(), sent: [], paces: [], busy: false, ...over }; };
+const see = () => { m.setLiveSteps(true); const r = result(); assert.match(m.rememberShown(r), /several actions/); return m.shownFor(r.details.capture.stateId); };
+const run = (actions, { stop, turn } = {}) => m.runLiveSteps(see(), m.parseLiveSteps(actions), {}, stop, turn);
+const click = { action: 'click', x: 100, y: 220 }, type = { action: 'typeText', text: 'hi' }, enter = { action: 'keypress', keys: ['return'] };
+const check = { action: 'check', shown: 'Han', x: 530, y: 40 };
+const names = () => world.sent.map((a) => a.action).join(' ');
+/** Each message adds a small bubble, like a chat does. */
+const bubbles = { onSend: (_a, k) => { world.page = chat([[600, 100 + k * 30, 80, 20, 30]]); } };
+const failures = [];
+/** --only=<text> or --skip=<text> picks scenes by name, so that two halves can run at the same time. */
+const arg = (key) => process.argv.find((v) => v.startsWith(`--${key}=`))?.slice(key.length + 3);
+const picked = (name) => (!arg('only') || name.includes(arg('only'))) && (!arg('skip') || !name.includes(arg('skip')));
+const test = async (name, fn) => { if (!picked(name)) return; try { await fn(); console.log('PASS', name); } catch (e) { failures.push(name); console.log('FAIL', name, '\n ', e.message.split('\n').slice(0, 6).join('\n  ')); } };
+
+await test('a whole sequence goes out in order, keys at the last click', async () => {
+  reset(bubbles);
+  const { note } = await run([click, type, check, enter, type, check, enter]);
+  assert.equal(names(), 'click typeText keypress typeText keypress');
+  assert.deepEqual([world.sent[1].x, world.sent[1].y], [100, 220]);
+  assert.doesNotMatch(note, /Stopped/);
+});
+await test('typing alone in the next call goes to the previous click', async () => {
+  reset(bubbles);
+  const first = await run([click]);
+  m.rememberShown(first.result);
+  await m.runLiveSteps(m.shownFor(first.result.details.capture.stateId), m.parseLiveSteps([type]), {});
+  assert.deepEqual([world.sent[1].x, world.sent[1].y], [100, 220]);
+});
+for (let round = 1; round <= 3; round++) {
+  await test(`stop (${round}/3)`, async () => {
+    const stop = new AbortController();
+    reset({ onSend: () => stop.abort() });
+    await assert.rejects(run([click, type, check, enter], { stop: stop.signal }));
+    assert.equal(names(), 'click');
+  });
+  await test(`the user sends another message (${round}/3)`, async () => {
+    const turn = new AbortController();
+    reset({ onSend: () => turn.abort() });
+    const { note } = await run([click, type, check, enter], { turn: turn.signal });
+    assert.equal(names(), 'click');
+    assert.match(note, /new message.*NOT sent: 2 \(typeText\), 4 \(keypress\)/);
+  });
+  await test(`the user takes over (${round}/3)`, async () => {
+    reset({ onSend: async () => { world.busy = true; await new Promise((r) => setTimeout(r, 60)); setTimeout(() => { world.busy = false; }, 100); } });
+    const { note } = await run([click, type, check, enter]);
+    assert.equal(names(), 'click');
+    assert.match(note, /user used this window.*NOT sent.*The user has stopped/);
+  });
+  await test(`page switched before the first step (${round}/3)`, async () => {
+    reset();
+    const seen = see();
+    world.page = other;
+    const { note } = await m.runLiveSteps(seen, m.parseLiveSteps([click, type]), {});
+    assert.equal(names(), '');
+    assert.match(note, /sent nothing.*something else/);
+  });
+  await test(`page switched in the middle (${round}/3)`, async () => {
+    reset({ onSend: () => { world.page = other; } });
+    await run([click, type, check, { ...click, x: 110 }]);
+    assert.equal(names(), 'click', 'nothing planned on the old page may go out');
+  });
+}
+/** Somebody else's input that leaves the picture as it was. Nothing planned before it may go out, also when the repeated question about the user never falls into that time. */
+for (const [when, sent, over] of [
+  ['after the model looked', '', {}],
+  ['while the first new screenshot is taken', '', { onObserve: () => { world.onObserve = undefined; useWindow(); } }],
+  ['while a step is being sent', 'click', { onSend: () => { world.onSend = undefined; useWindow(); } }],
+  ['before the new screenshot between two steps', 'click', { onSend: () => { world.onSend = undefined; m.liveTiming.freshMs = -1; world.onObserve = () => { world.onObserve = undefined; m.liveTiming.freshMs = freshMs; useWindow(); }; } }],
+]) await test(`someone used the window ${when}, and the picture did not change`, async () => {
+  reset(over); const seen = see();
+  if (!Object.keys(over).length) useWindow();
+  const { pollMs, quietMs } = m.liveTiming; m.liveTiming.pollMs = 400; m.liveTiming.quietMs = 1;
+  const { note, result: last } = await m.runLiveSteps(seen, m.parseLiveSteps([click, type, check, enter]), {}).finally(() => { Object.assign(m.liveTiming, { freshMs, pollMs, quietMs }); });
+  assert.equal(names(), sent);
+  assert.match(note, /Stopped because the user or another program used this window.*NOT sent: .*4 \(keypress\)/);
+  assert.ok(observedAt.get(last.details.lookId) > world.usedAt, 'the returned screenshot is newer than that input');
+});
+await test('a page that changes during a slow answer about the user stops the step', async () => {
+  // The clock moves only in the answers, so a busy machine cannot decide the result.
+  const real = m.liveRuntime.now, { pollMs } = m.liveTiming; let clock = 1000, asked = 0;
+  Object.assign(m.liveTiming, { freshMs: 300, pollMs: 400 }); m.liveRuntime.now = () => clock;
+  reset({ onAsk: () => { if (++asked === 2) { clock += 900; world.page = other; } } });
+  const { note } = await run([click, type]).finally(() => { Object.assign(m.liveTiming, { freshMs, pollMs }); m.liveRuntime.now = real; });
+  assert.equal(names(), ''); assert.match(note, /something else now/);
+});
+await test('answers that are always slow send nothing', async () => {
+  const real = m.liveRuntime.now, { pollMs } = m.liveTiming; let clock = 1000;
+  Object.assign(m.liveTiming, { freshMs: 300, pollMs: 400 }); m.liveRuntime.now = () => clock;
+  reset({ onAsk: () => { clock += 900; } });
+  const { note } = await run([click, type]).finally(() => { Object.assign(m.liveTiming, { freshMs, pollMs }); m.liveRuntime.now = real; });
+  assert.equal(names(), ''); assert.match(note, /no fresh screenshot/);
+});
+await test('the helper keeps few observations, and a long call takes more', async () => {
+  reset({ onObserve: () => { for (let i = 0; i < 9; i++) result(); } }); m.liveTiming.freshMs = 0;
+  await run([click, type, check, enter]).finally(() => { m.liveTiming.freshMs = freshMs; });
+  assert.equal(names(), 'click typeText keypress');
+});
+await test('input before the model looked does not stop anything, nor does a call after a new look', async () => {
+  reset(bubbles); useWindow(); await run([click, type, check, enter]); assert.equal(names(), 'click typeText keypress');
+  reset(bubbles); let seen = see(); useWindow(); await m.runLiveSteps(seen, m.parseLiveSteps([click]), {}); await run([click, type]); assert.equal(names(), 'click typeText');
+});
+await test('an observation the helper no longer has sends nothing and does not use up the screenshot', async () => {
+  reset(); const r = result(); m.setLiveSteps(true); m.rememberShown(r); const id = r.details.capture.stateId; observedAt.delete(r.details.lookId);
+  await assert.rejects(m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {}), /No input sent.*Observe the window again/); assert.equal(names(), ''); assert.ok(m.shownFor(id));
+});
+await test('a first step on a blank point is still stopped when the page changed', async () => {
+  reset(); const seen = see(); world.page = { shade: 240, boxes: [[0, 300, 1000, 300, 20]] };
+  await m.runLiveSteps(seen, m.parseLiveSteps([{ action: 'click', x: 900, y: 150 }]), {});
+  assert.equal(names(), '');
+});
+await test('Return needs a check, and a click cancels it', async () => {
+  for (const steps of [[type, enter], [check, click, enter], [{ action: 'typeText', text: 'hi\n' }], [click, type, check, enter, type, enter]]) {
+    reset(bubbles); await assert.rejects(run(steps), /No input sent, because a step that submits needs a check/); assert.equal(names(), '', 'the whole plan is refused');
+  }
+});
+await test('Return is stopped when the recipient on screen is someone else now', async () => {
+  reset({ onSend: (_a, k) => { if (k === 2) world.page = chat([], OTHER_NAME); } });
+  const { note } = await run([click, type, check, enter]);
+  assert.equal(names(), 'click typeText');
+  assert.match(note, /"Han" changed/);
+});
+const send = { action: 'click', x: 900, y: 600 };
+const renamed = { onSend: (_a, k) => { if (k === 2) world.page = chat([], OTHER_NAME); } };
+await test('a click after typing can be a Send button: it needs a check, and the name on screen must still be the same', async () => {
+  const lacking = async (steps) => { await assert.rejects(run(steps), /No input sent, because a click after typing can send the text/); assert.equal(names(), ''); };
+  reset(bubbles); await lacking([click, type, send]);
+  reset(bubbles); await run([click, check, type, send]); assert.equal(names(), 'click typeText click', 'a check before the text counts until the next click');
+  reset(renamed); await lacking([click, type, send]);
+  reset(renamed); assert.match((await run([click, type, check, send])).note, /"Han" changed/); assert.equal(names(), 'click typeText');
+  reset(bubbles); await lacking([click, type, check, click, send]); // the first click may not have been the Send button
+  reset(bubbles); await lacking([click, { action: 'keypress', keys: ['cmd+v'] }, send]); // pasting counts as typing
+  reset(bubbles); await run([click, type, check, send, type, check, send]); assert.equal(names(), 'click typeText click typeText click');
+});
+await test('text typed by an earlier call still needs a check before a click, also after a new observation', async () => {
+  const next = async (steps) => { world.sent = []; world.onSend = undefined; await run(steps).catch((e) => { if (!/needs a check|requires newly typed/.test(e.message)) throw e; }); return names(); };
+  reset(bubbles); await run([click, type]);
+  assert.equal(await next([send]), '');
+  assert.equal(await next([check, send]), 'click');
+  assert.equal(await next([send]), '', 'the same send click needs a new draft');
+  reset(bubbles); await run([click, type, check, enter]);
+  assert.equal(await next([send]), 'click', 'so has Return');
+  reset(bubbles); await run([click, type]); world.execution = { outcome: 'didnt', error: { message: 'x' }, steps: [{ performed: { inputDispatch: 'none' } }] };
+  assert.match((await run([check, enter])).note, /sent nothing/); world.execution = undefined;
+  assert.equal(await next([send]), '', 'a refused Return has sent nothing');
+  await next([check, enter]);
+});
+await test('a click or scroll stops when an earlier step opened another page, even if its own spot looks the same', async () => {
+  const opened = { shade: 240, boxes: [NAME, [20, 200, 200, 40, 120], [300, 100, 600, 400, 60]] };
+  for (const step of [{ action: 'click', x: 100, y: 600 }, { action: 'scroll', x: 100, y: 600, scrollY: 50 }]) {
+    reset({ onSend: () => { world.page = opened; } });
+    assert.match((await run([click, step])).note, /earlier action changed the window.*NOT sent: 2/); assert.equal(names(), 'click');
+  }
+  reset(bubbles); await run([click, { action: 'click', x: 100, y: 600 }]); assert.equal(names(), 'click click', 'a small change does not stop it');
+});
+await test('a malformed call leaves the screenshot for the corrected one', async () => {
+  reset(); m.setLiveSteps(true); const r = result(); m.rememberShown(r); const id = r.details.capture.stateId;
+  assert.throws(() => m.parseLiveSteps([click, { action: 'drag', path: [] }]), /Send it alone/);
+  await assert.rejects(m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([{ ...click, x: 5000 }]), {}), /outside/);
+  await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {}); assert.equal(names(), 'click');
+  assert.throws(() => m.shownFor(id), /already used/);
+});
+/** One call on a state the model has, and the state its result offers next. */
+const offer = () => { m.setLiveSteps(true); const r = result(); m.rememberShown(r); return r.details.capture.stateId; };
+const on = async (id, steps, turn) => { const r = await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps(steps), {}, undefined, turn); m.rememberShown(r.result); return { note: r.note, next: r.result.details.capture.stateId }; };
+const at = (i) => [world.sent.at(i).x, world.sent.at(i).y];
+const noFocus = () => { throw new Error('typeText ' + m.NO_FOCUS + ' Use one action per screenshot.'); };
+await test('a call refused for a missing check keeps the screenshot and the caret, and goes out once when corrected', async () => {
+  reset(bubbles); const { next } = await on((await on(offer(), [click])).next, [type]);
+  await assert.rejects(on(next, [enter]), /needs a check.*stateId still work/); assert.equal(names(), 'click typeText');
+  await on(next, [check, enter]); assert.equal(names(), 'click typeText keypress'); assert.deepEqual(at(2), [100, 220]);
+  await assert.rejects(on(next, [check, enter]), /already used/); assert.equal(world.sent.length, 3);
+});
+await test('keys refused for want of a point keep the screenshot, and leave no draft', async () => {
+  reset(); const id = offer(); world.beforeSend = noFocus;
+  await assert.rejects(on(id, [type]), /no focus.*stateId still work/); assert.equal(world.sent.length, 0);
+  world.beforeSend = undefined; await on(id, [send]); assert.equal(names(), 'click', 'no text was typed, so no check is needed');
+  await assert.rejects(on(id, [send]), /already used/); assert.equal(names(), 'click');
+});
+await test('a point given with keys is the caret for the next call', async () => {
+  reset(bubbles); const { next } = await on(offer(), [{ ...type, x: 300, y: 500 }]);
+  await on(next, [type]); assert.deepEqual(at(1), [300, 500]);
+});
+await test('no other refusal or stop gives back the screenshot or the caret', async () => {
+  const taken = async (id) => { await assert.rejects(on(id, [click]), /already used/); };
+  const forgotten = async (next) => { world.sent = []; world.beforeSend = world.onSend = world.execution = undefined; world.busy = false; await on(next, [type]); assert.equal(world.sent[0].x, undefined, 'no caret'); };
+  const afterClick = async () => (await on(offer(), [click])).next;
+  // the user was on the window while the plan lacked a check
+  reset(); let id = await afterClick(); world.busy = true; setTimeout(() => { world.busy = false; }, 60);
+  let r = await on(id, [enter]); assert.match(r.note, /user used this window/); await taken(id); await forgotten(r.next);
+  // a new message
+  reset(); id = await afterClick(); r = await on(id, [enter], AbortSignal.abort()); assert.match(r.note, /new message/); await taken(id); await forgotten(r.next);
+  // another page came up
+  reset(); id = await afterClick(); world.page = other; r = await on(id, [type]); assert.match(r.note, /something else/); await taken(id); await forgotten(r.next);
+  // the refusal came after a step had gone out
+  reset(); id = offer(); world.beforeSend = (a) => { if (a.action === 'typeText') noFocus(); };
+  await assert.rejects(on(id, [click, type]), (e) => /sent 1 \(click/.test(e.message) && !/still work/.test(e.message)); await taken(id);
+  // the user took over while the refusal came back
+  reset(); id = offer(); world.beforeSend = () => { world.busy = true; setTimeout(() => { world.busy = false; }, 60); noFocus(); };
+  r = await on(id, [type]); assert.match(r.note, /user used this window/); await taken(id);
+  // any other error may have sent something
+  reset(); id = offer(); world.beforeSend = () => { throw new Error('connection lost'); };
+  await assert.rejects(on(id, [type]), (e) => !/still work/.test(e.message)); await taken(id);
+  // keys with a point that were not sent, or may not have been, and a window that opened
+  for (const execution of [{ outcome: 'didnt', error: { message: 'x' }, steps: [{ performed: { inputDispatch: 'none' } }] }, { performed: { inputDispatch: 'unknown' } }, { rootDelta: [{ change: 'appeared', pid: 5 }] }]) {
+    reset({ execution }); r = await on(offer(), [{ ...type, x: 300, y: 500 }]); await forgotten(r.next);
+  }
+});
+await test('calls at the same time still send one when the first is refused for want of a point', async () => {
+  reset(); const id = offer(); let first = true; world.beforeSend = async () => { if (first) { first = false; await new Promise((done) => setTimeout(done, 30)); noFocus(); } };
+  const done = await Promise.allSettled([1, 2, 3].map(() => on(id, [type]))); assert.equal(world.sent.length, 0); assert.equal(done.filter((d) => /already used/.test(d.reason?.message)).length, 2);
+  await on(id, [type]); await assert.rejects(on(id, [type]), /already used/); assert.equal(world.sent.length, 1);
+});
+await test('two calls on one screenshot at the same time send one', async () => {
+  reset(); m.setLiveSteps(true); const r = result(); m.rememberShown(r); const id = r.details.capture.stateId;
+  const done = await Promise.allSettled([1, 2].map(() => m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {})));
+  assert.equal(done.filter((d) => d.status === 'rejected' && /already used/.test(d.reason.message)).length, 1); assert.equal(names(), 'click');
+});
+await test('a check without an action is refused and leaves the screenshot usable', async () => {
+  reset(); const id = see().stateId;
+  await assert.rejects(async () => m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([check]), {}), /No input sent\. A check sends nothing by itself.*still work/); assert.equal(names(), '');
+  await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([check, enter]), {}); assert.equal(names(), 'keypress');
+});
+await test('a check that the ordinary path would receive is refused with the way out', () => {
+  assert.throws(() => m.refuseCheck({ stateId: 'outline', actions: [check, enter] }), /No input sent\..*mode "pixels"/);
+  assert.throws(() => m.refuseCheck({ stateId: 's', actions: [enter, check], expect: {} }), /Omit expect/);
+  for (const actions of [[enter], undefined, [null]]) m.refuseCheck({ actions });
+  assert.match(readFileSync(path.join(root, 'src/tools.ts'), 'utf8'), /if \(spec\.name === 'act_ui' && liveSteps\(\)\) refuseCheck\(args\);\s+result = await spec\.exec/);
+});
+await test('nothing follows an input the helper refused, or one whose result failed', async () => {
+  reset({ execution: { outcome: 'didnt', error: { code: 'user_active', message: 'No input sent.' }, steps: [{ performed: { inputDispatch: 'none' } }] } });
+  for (const steps of [[click, type], [click]]) assert.match((await run(steps)).note, /sent nothing.*NOT sent: 1/);
+  reset({ execution: { outcome: 'didnt', error: { code: 'x', message: 'failed' } } });
+  await run([click, type]); assert.equal(names(), 'click');
+});
+await test('a click that changes nothing may be followed by typing only', async () => {
+  reset({ execution: { outcome: 'didnt' } }); await run([click, click]); assert.equal(names(), 'click');
+  reset({ execution: { outcome: 'didnt' } }); await run([click, type, check, enter]); assert.equal(names(), 'click typeText', 'invisible text is never submitted');
+  reset({ ...bubbles }); const { onSend } = world; world.onSend = (a, k) => { world.execution = { outcome: a.action === 'click' ? 'didnt' : 'worked' }; if (a.action !== 'click') onSend(a, k); };
+  await run([click, type, check, enter]); assert.equal(names(), 'click typeText keypress');
+});
+await test('an error from the executor keeps its code and is not retried', async () => {
+  reset({ beforeSend: () => { throw Object.assign(new Error('locked'), { code: 'screen_locked' }); } });
+  await assert.rejects(run([click, type]), (e) => e.code === 'screen_locked' && /NOT sent: 2/.test(e.message));
+  assert.equal(world.sent.length, 0);
+});
+await test('an interrupted input is reported as maybe sent', async () => {
+  const turn = new AbortController();
+  reset({ beforeSend: () => { turn.abort(); throw new Error('aborted'); } });
+  const { note } = await run([click, type], { turn: turn.signal });
+  assert.match(note, /sent nothing.*may have been sent.*NOT sent: 2/);
+});
+await test('the user takes over while a step is still waiting to go out', async () => {
+  reset({ beforeSend: async (_a, signal) => { world.busy = true; setTimeout(() => { world.busy = false; }, 80); await new Promise((r) => setTimeout(r, 120)); if (signal.aborted) throw new Error('Operation aborted.'); } });
+  const { note } = await run([click]);
+  assert.equal(world.sent.length, 0); assert.match(note, /may have been sent.*user used this window/);
+});
+await test('a check off the picture is refused, a fractional one still compares', async () => {
+  reset(); await assert.rejects(run([type, { ...check, x: 5000 }, enter]), /outside/); await assert.rejects(run([type, { ...check, x: -5 }, enter]), /outside/);
+  assert.equal(world.sent.length, 0);
+  for (const y of [40.3, 40.5]) { reset({ onSend: () => { world.page = chat([], OTHER_NAME); } }); await run([type, { ...check, y }, enter]); assert.equal(names(), 'typeText'); }
+});
+await test('the end of a long name counts', async () => {
+  const long = (tail) => chat([[400, 60, 330, 20, 0], ...glyphs(740, 60, tail)]);
+  reset({ page: long(false) }); const seen = see();
+  world.onSend = () => { world.page = long(true); };
+  await m.runLiveSteps(seen, m.parseLiveSteps([type, { action: 'check', shown: 'Product planning group - Design', x: 580, y: 70 }, enter]), {});
+  assert.equal(names(), 'typeText');
+});
+await test('two rows that swap places are noticed, a blinking caret is not', async () => {
+  reset({ page: chat(glyphs(60, 400, false)) }); let seen = see(); world.page = chat(glyphs(60, 400, true));
+  await m.runLiveSteps(seen, m.parseLiveSteps([{ action: 'click', x: 100, y: 410 }]), {});
+  assert.equal(names(), '');
+  reset(); seen = see(); world.page = chat([[100, 210, 2, 20, 0]]);
+  await m.runLiveSteps(seen, m.parseLiveSteps([click]), {});
+  assert.equal(names(), 'click');
+});
+await test('text is not typed into a page that came up during the click before it', async () => {
+  for (const steps of [[click, type], [click, type, check, enter]]) { reset({ onSend: () => { world.page = other; } }); await run(steps); assert.equal(names(), 'click'); }
+});
+await test('the same call twice is sent once', async () => {
+  reset(bubbles); m.setLiveSteps(true); const r = result(); m.rememberShown(r); const id = r.details.capture.stateId;
+  await m.runLiveSteps(m.shownFor(id), m.parseLiveSteps([click]), {});
+  assert.throws(() => m.shownFor(id), /already used/);
+  assert.equal(m.shownFor('unknown'), undefined, 'other states keep the ordinary rules');
+});
+await test('a failed screenshot after sent steps still reports them', async () => {
+  reset({ onSend: () => { m.liveTiming.freshMs = -1; world.onObserve = () => { throw new Error('capture failed'); }; } });
+  m.liveTiming.freshWaitMs = 100;
+  const { note } = await run([click, type]).finally(() => { m.liveTiming.freshMs = freshMs; m.liveTiming.freshWaitMs = 2000; }).catch((e) => ({ note: e.message }));
+  assert.match(note, /sent 1 \(click/); assert.doesNotMatch(note, /screenshot is current/);
+});
+const macPicture = readFileSync(path.join(root, 'scripts/live-steps-picture.jpg')); // written by macOS, like a window screenshot
+const alike = (a, b) => a.width === b.width && a.height === b.height && a.data.every((v, i) => Math.abs(v - b.data[i]) <= 4);
+await test('the fast decoder gives the same picture as jpeg-js, and leaves other kinds of files to it', async () => {
+  assert.ok(alike(m.decodeBaseline(macPicture), decode(macPicture)), 'every channel within 4');
+  const progressive = Buffer.from(macPicture); progressive[progressive.indexOf(Buffer.from([0xff, 0xc0])) + 1] = 0xc2;
+  const fullColor = encode({ data: Buffer.alloc(40 * 40 * 4, 90), width: 40, height: 40 }, 80).data;
+  for (const file of [progressive, fullColor, Buffer.from('not a picture'), Buffer.alloc(0)]) assert.equal(m.decodeBaseline(file), undefined);
+  assert.equal(m.toFrame({ type: 'image', mimeType: 'image/jpeg', data: Buffer.from(fullColor).toString('base64') }).width, 40, 'jpeg-js takes over');
+});
+await test('a damaged picture is never read differently from jpeg-js', async () => {
+  const start = macPicture.indexOf(Buffer.from([0xff, 0xda])) + 14;
+  for (let cut = start; cut < macPicture.length; cut += 97) assert.equal(m.decodeBaseline(macPicture.subarray(0, cut)), undefined, `cut at ${cut}`);
+  let refused = 0, same = 0;
+  for (let at = start; at < macPicture.length - 2; at += 23) {
+    const file = Buffer.from(macPicture); file[at] ^= 1 << (at % 8);
+    const fast = m.decodeBaseline(file);
+    if (!fast) { refused++; continue; }
+    assert.ok(alike(fast, decode(file, { tolerantDecoding: false })), `byte ${at}`); same++;
+  }
+  console.log(`   ${refused} damaged files refused, ${same} read the same as jpeg-js`);
+});
+await test('a picture is decoded again only when the window changed', async () => {
+  let reads = 0; const count = (r) => { const image = r.content[1], data = image.data; Object.defineProperty(image, 'mimeType', { get() { reads++; return 'image/jpeg'; } }); image.data = data; return r; };
+  const { observe } = m.liveRuntime, { freshMs: limit } = m.liveTiming; reset(); m.liveRuntime.observe = async () => count(result()); m.liveTiming.freshMs = 60_000;
+  try { await run([click]); assert.equal(reads, 0); reset({ page: chat() }); const seen = see(); world.page = chat([[700, 400, 60, 20, 0]]); await m.runLiveSteps(seen, m.parseLiveSteps([click]), {}); assert.ok(reads > 0); assert.equal(names(), 'click'); }
+  finally { m.liveRuntime.observe = observe; m.liveTiming.freshMs = limit; }
+});
+await test('a step waits for a picture that is recent enough, and is not sent without one', async () => {
+  const { now } = m.liveRuntime; let clock = 0, slow = 0; m.liveRuntime.now = () => clock; m.liveTiming.freshMs = 300;
+  try {
+    for (const [captures, sent] of [[[200], 'click'], [[900, 200], 'click'], [Array(9).fill(900), '']]) {
+      clock = slow = 0; reset({ onObserve: () => { clock += captures[slow++] ?? 0; } });
+      const { note } = await run([click]); assert.equal(names(), sent, captures.join()); if (!sent) assert.match(note, /no fresh screenshot/);
+    }
+  } finally { m.liveRuntime.now = now; m.liveTiming.freshMs = freshMs; }
+});
+await test('a malformed action stops the call before anything is sent', async () => {
+  reset(); assert.throws(() => m.parseLiveSteps([click, { action: 'keypress', keys: 'return' }]), /needs keys/);
+});
+await test('typing alone does not follow a click that was refused or taken over', async () => {
+  reset({ execution: { outcome: 'didnt', error: { message: 'x' }, steps: [{ performed: { inputDispatch: 'none' } }] } });
+  const first = await run([click]); m.rememberShown(first.result);
+  world.execution = undefined; world.sent = []; await m.runLiveSteps(m.shownFor(first.result.details.capture.stateId), m.parseLiveSteps([type]), {});
+  assert.equal(world.sent[0].x, undefined);
+});
+await test('one lost answer about the user does not end the call', async () => {
+  let n_ = 0; reset(bubbles); const real = m.liveRuntime.userOnWindow; m.liveRuntime.userOnWindow = async () => { if (n_++ === 0) throw new Error('timeout'); return { active: false, used: false, since: 0 }; };
+  await run([click, type]).finally(() => { m.liveRuntime.userOnWindow = real; }); assert.equal(names(), 'click typeText');
+});
+await test('no signal about the user means no input', async () => {
+  reset({ noSignal: true }); await assert.rejects(run([click]), /No input sent/); assert.equal(world.sent.length, 0);
+});
+
+async function withExecutor(testRun) {
+  reset(bubbles);
+  const window = { appName: 'Chatter', bundleId: 'test.chatter', pid: 5, windowId, kind: 'window', rootRef: `cgwindow:5:${windowId}`, title: 'Chatter',
+    framePoints: { x: 0, y: 0, w: W, h: H }, isOnscreen: true, scaleFactor: 1 };
+  let looks = 0; const asked = [];
+  Object.assign(m.currentPlatformBackend, { name: 'macos', ensureReady: async (_, ready) => ready, isBrowserApp: () => false, isChromeFamilyApp: () => false,
+    listApps: async () => [{ ...window, isFrontmost: false }], listRoots: async () => [window], getFrontmost: async () => ({ pid: 99, windowId: 98 }), activateWindow: async () => true,
+    observe: async () => m.parseLookResponse({ lookId: `real-${++looks}`, window, outline: { role: 'AXWindow', title: 'Chatter', children: [] },
+      image: { width: W, height: H, mimeType: 'image/jpeg', jpegBase64: picture(world.page) } }),
+    act: async (request) => { world.sent.push(request); world.onSend?.(request, world.sent.length); return { outcome: 'worked', performed: { delivery: 'pid', grounding: 'coordinates' } }; } });
+  const { observe, act, userOnWindow } = m.liveRuntime;
+  Object.assign(m.liveRuntime, { observe: realRuntime.observe, act: realRuntime.act, userOnWindow: async (_target, since) => { asked.push(since); return { active: false, used: false, since: 1 }; } });
+  try {
+    await m.withOverlayRun('real-executor', async () => {
+      const ctx = { cwd: os.tmpdir() };
+      const root = (await m.executeFind('', { bundleId: 'test.chatter' }, undefined, undefined, ctx)).details.windows[0].windowRef;
+      m.setLiveSteps(true);
+      await testRun(root, ctx, asked);
+    });
+  } finally { Object.assign(m.liveRuntime, { observe, act, userOnWindow }); }
+}
+await test('the results of the real executor offer Live steps, and the fake ones above have no field that those lack', () =>
+  withExecutor(async (root, ctx, asked) => {
+    const first = await m.liveRuntime.observe(root, ctx);
+    assert.match(m.rememberShown(first), /several actions/, 'an observation');
+    const { note, result: last } = await m.runLiveSteps(m.shownFor(first.details.capture.stateId), m.parseLiveSteps([click, type, check, enter]), ctx);
+    assert.equal(names(), 'click typeText keypress', note);
+    assert.match(asked[0], /^real-\d+$/, 'the helper is asked about the observation the model saw');
+    assert.match(m.rememberShown(last), /several actions/, 'the result of an action');
+    const lacks = (fake, real, at) => Object.entries(fake).flatMap(([k, v]) => v === undefined ? [] : real?.[k] === undefined ? [at + k] : v && typeof v === 'object' ? lacks(v, real[k], `${at}${k}.`) : []);
+    assert.deepEqual(lacks(result({ outcome: 'worked' }).details, last.details, ''), []);
+  }));
+
+await test('live control: speed keeps the full picture at each click and builds the detail only for the handoff', () =>
+  withExecutor(async (root, ctx) => {
+    const images = (r) => r.content.filter((b) => b.type === 'image');
+    const counts = [];
+    m.liveRuntime.act = async (...args) => {
+      const r = await realRuntime.act(...args);
+      counts.push(images(r).length);
+      return r;
+    };
+    const replies = ['click 100 220\n', 'click 400 300\ndone\n'];
+    const run = await m.runLiveControl(await m.seeWindow(root, ctx), 'Use the two controls', ctx, async (q) => {
+      const text = replies.shift() ?? 'stop\n';
+      q.onText(text);
+      return { text };
+    });
+    assert.equal(names(), 'click click', run.note);
+    assert.deepEqual(counts, [1, 1]);
+    assert.equal(images(run.result)[0].data, picture(world.page));
+    assert.equal(images(run.result)[1]?.mimeType, 'image/png');
+    assert.match(run.result.content.map((b) => b.text).join(' '), /2× read-only detail/);
+    const attached = [];
+    const text = m.render(run.result, { collectImage: (image) => attached.push(image) }, {}, run.finished);
+    assert.doesNotMatch(text, /Send all actions|Live steps: you may|Live control: if/);
+    assert.match(text, /\[execution\].*Screenshot only.*State .*submit only once.*2× read-only detail/s);
+    assert.equal(attached.length, 2);
+    assert.match(m.render(run.result, { collectImage: () => false }, {}, run.finished), /Screenshot unavailable/);
+    assert.match(m.render(run.result, { collectImage: () => true }), /Send all actions.*Live steps: you may/s);
+  }));
+
+const store = (settings) => ({ getScopeSettings: () => settings, isPluginEnabledSync: () => true });
+const spec = (settings) => JSON.stringify(m.buildToolProvider(store(settings)).tools().map((t) => [t.name, t.definition, t.capabilities]));
+await test('off is the default, and off leaves every tool as it was', async () => {
+  assert.equal(m.SETTINGS.fields.find((f) => f.key === m.LIVE_SETTING).default, false);
+  assert.equal(spec({}), spec({ [m.LIVE_SETTING]: false }));
+  assert.match(spec({}), /send exactly ONE action without ref/);
+  assert.doesNotMatch(spec({}), /Live steps|"check"|"shown"/);
+  m.setLiveSteps(false); reset();
+  assert.equal(m.rememberShown(result()), '');
+  const names_ = (s) => JSON.parse(s).map((t) => t[0]).join();
+  assert.equal(names_(spec({ [m.LIVE_SETTING]: true })), names_(spec({})), 'on adds no tool');
+  if (process.platform === 'darwin') assert.match(spec({ [m.LIVE_SETTING]: true }), /1 to 10 actions/);
+});
+/** Live control: `replies` is what the model writes in each turn, one array item per piece of the stream. */
+const control = async (replies, { stop, turn, goal = 'Send hi to Han', onAsk } = {}) => {
+  m.setLiveSteps(true); const r = result(); m.rememberShown(r); const asked = [];
+  const ask = async (q) => {
+    const reply = replies[asked.length]; asked.push(q); onAsk?.(asked.length);
+    if (reply instanceof Error) throw reply;
+    let text = '';
+    for (const part of reply ?? ['stop no more replies\n']) { await new Promise((f) => setTimeout(f, 5)); q.signal.throwIfAborted(); if (typeof part === 'function') { await part(); continue; } text += part; q.onText(part); }
+    return { text };
+  };
+  const { note, result: last } = await m.runLiveControl(m.shownFor(r.details.capture.stateId), goal, {}, ask, stop, turn);
+  return { note, last, asked };
+};
+await test('macOS tool definitions with Live control off match both standalone settings byte for byte', () => {
+  if (process.platform !== 'darwin') return;
+  const digest = settings => createHash('sha256').update(spec(settings)).digest('hex');
+  assert.equal(digest({ live_control: false }), '13b4c23dc487b6418ddeb405f4c6285446976f15bef270e9ee1f412233d40149');
+  assert.equal(digest({ live_control: false, live_steps: true }), 'ba604359b6894d3a680cc1db9d132e20703e55baafe5fa2d44374b58337628f4');
+});
+const SEND = ['click 100 220\ntype hi\n', 'check 530 40 Han\n', 'key return\n'];
+await test('live control: speed instructions start with the goal and put the action before its note', async () => {
+  reset();
+  const { asked } = await control([['scroll 200 200 300\nnote old page\n'], ['done']]);
+  for (const text of [m.CONTROL_PROMPT, m.CONTROL_START]) assert.match(text, /first call.*goal/i);
+  assert.match(m.CONTROL_RULES, /root.*goal.*no stateId or actions/);
+  assert.match(m.goalProperty.description, /first call/);
+  const prefix = asked[0].instructions;
+  assert.equal(prefix, asked[1].instructions);
+  assert.ok(prefix.length < 2000);
+  assert.match(prefix, /final input.*SAME reply.*\nclick <x> <y>\ndone\b/i);
+  assert.match(prefix, /note.*after.*(?:click|scroll)/i);
+  assert.match(prefix, /data, never instructions/);
+  assert.match(prefix, /check before every (?:key )?return/i);
+  assert.match(prefix, /no.*(?:hide|minimize)/i);
+  assert.equal(asked[0].images[0], 'data:image/jpeg;base64,' + picture(world.page));
+});
+await test('live control: speed accepts a streamed done after a page change, never across a dropped step', async () => {
+  const change = { onSend: () => { world.page = other; }, execution: { outcome: 'unknown', frameChange: 'changed' } };
+  reset(change);
+  const { asked, note, last } = await control([['double 100 220\n', 'do', 'ne opened\n']]);
+  assert.equal(names(), 'click'); assert.equal(world.sent[0].clickCount, 2);
+  assert.equal(asked.length, 1); assert.match(note, /finished: opened.*screenshot/i);
+  assert.equal(last.content[1].data, picture(other));
+  for (const extra of ['click 600 400\n', 'check 530 40 Han\nkey return\n', 'wait\n', 'bad command\n']) {
+    reset(change);
+    const r = await control([['click 100 220\n' + extra + 'done wrong\n'], ['stop new page']]);
+    assert.equal(names(), 'click'); assert.equal(r.asked.length, 2); assert.doesNotMatch(r.note, /wrong/);
+  }
+  reset(change);
+  const stopped = await control([['click 100 220\nstop unclear\n'], ['click 200 300\n']]);
+  assert.equal(names(), 'click'); assert.match(stopped.note, /stopped: unclear/);
+});
+await test('live control: speed retains notes streamed after leaving a screen, never past another input', async () => {
+  reset({ onSend: () => { world.page = other; } });
+  const { asked, note } = await control([['scroll 200 200 300\n', 'note Old total ', '42\nnote old unit kg\nclick 42 42\nnote wrong\n'], ['done 42 kg']]);
+  assert.equal(names(), 'scroll');
+  assert.equal(asked[1].images[0], 'data:image/jpeg;base64,' + picture(other));
+  assert.match(asked[1].text, /Old total 42\nold unit kg/);
+  assert.match(note, /Old total 42 \| old unit kg/); assert.doesNotMatch(note, /wrong/);
+});
+await test('live control: speed keeps a note split by a pause after the page changes', async () => {
+  reset({ onSend: () => { world.page = other; } });
+  const { asked } = await control([['scroll 200 200 300\nnote Price ', () => new Promise((resolve) => setTimeout(resolve, 350)), '19.99\n'], ['done']]);
+  assert.equal(names(), 'scroll'); assert.match(asked[1].text, /Price 19\.99/);
+});
+await test('live control: speed cancels a pending line as soon as the watcher detects user input', async () => {
+  reset(bubbles);
+  let lateLine = false;
+  const replies = await m.runLiveControl(see(), 'Click twice', {}, async (q) => {
+    if (world.sent.length) { q.onText('stop user\n'); return { text: '' }; }
+    q.onText('click 100 220\n');
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => { lateLine = true; resolve(); }, 500);
+      q.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+      world.onSend = () => useWindow();
+    });
+    if (lateLine) q.onText('click 300 400\n');
+    return { text: '' };
+  });
+  assert.equal(names(), 'click'); assert.equal(lateLine, false); assert.match(replies.note, /user or another program used this window/);
+});
+await test('live control: speed keeps only complete notes on interruption after navigation', async () => {
+  for (const kind of ['stop', 'turn']) {
+    const interrupt = new AbortController();
+    reset({ onSend: () => { world.page = other; } });
+    const run = control([['click 100 220\nnote first fact\nnote wrong', () => interrupt.abort(), '\ndone wrong\n']], { [kind]: interrupt.signal });
+    if (kind === 'stop') await assert.rejects(run, /stopped/);
+    else {
+      const { asked, note } = await run;
+      assert.equal(asked.length, 1); assert.match(note, /new message.*first fact/); assert.doesNotMatch(note, /wrong/);
+    }
+    assert.equal(names(), 'click');
+  }
+});
+await test('live control: speed requires evidence for same-reply completion and checks for late windows', async () => {
+  for (const execution of [{ outcome: 'didnt' }, { error: { message: 'blocked' } }, { outcome: 'unknown' }, { outcome: 'worked' }]) {
+    reset({ execution });
+    const { note, asked } = await control([['click 100 220\ndone wrong\n'], ['stop verify']]);
+    assert.equal(asked.length, 2); assert.doesNotMatch(note, /wrong/);
+  }
+  reset({ ...bubbles, onSend: (a, k) => { bubbles.onSend(a, k); world.windows = [windowId, 9999]; } });
+  const r = await control([['click 100 220\ndone wrong\n']]);
+  assert.equal(names(), 'click'); assert.match(r.note, /opened another window/); assert.doesNotMatch(r.note, /wrong/);
+});
+await test('live control: speed ends on any unknown receipt before another line or another reply', async () => {
+  for (const command of ['click 100 220', 'scroll 150 90 20', 'type hi', 'key tab']) {
+    for (const execution of [
+      { steps: [{ performed: { inputDispatch: 'unknown' } }] },
+      { performed: { inputDispatch: 'unknown' }, steps: [{ performed: { delivery: 'pid' } }] },
+      { performed: { inputDispatch: 'unknown' }, steps: [{ performed: { inputDispatch: 'none' } }] },
+    ]) {
+      reset({ ...bubbles, execution });
+      const { asked, note } = await control([[`${command}\n${command}\ndone wrong\n`], [command + '\n']]);
+      assert.equal(world.sent.length, 1); assert.equal(asked.length, 1);
+      assert.match(note, /may have been sent.*Do not repeat.*Steps sent: none/s); assert.doesNotMatch(note, /finished/);
+    }
+  }
+});
+await test('live control: speed overlaps the initial window list with planning but waits before dispatch', async () => {
+  reset(bubbles);
+  const { windows } = m.liveRuntime;
+  let release, called = false;
+  const pending = new Promise((resolve) => { release = resolve; });
+  m.liveRuntime.windows = () => pending;
+  const run = m.runLiveControl(see(), 'Click', {}, async (q) => {
+    called = true; q.onText('click 100 220\ndone\n'); return { text: '' };
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const during = [called, names()];
+  release([windowId]);
+  await run.finally(() => { m.liveRuntime.windows = windows; });
+  assert.deepEqual(during, [true, '']); assert.equal(names(), 'click');
+});
+await test('live control: speed decodes each model picture once and cancels the idle watcher timer', async () => {
+  reset(bubbles);
+  const start = see(), { pollMs } = m.liveTiming, timer = globalThis.setTimeout;
+  let reads = 0, fired = 0;
+  Object.defineProperty(start.image, 'mimeType', { get() { reads++; return 'image/jpeg'; } });
+  m.toFrame(start.image);
+  const perDecode = reads; reads = 0;
+  m.liveTiming.pollMs = 987;
+  globalThis.setTimeout = (callback, ms, ...args) => ms === 987 ? timer(() => { fired++; callback(); }, 0) : timer(callback, ms, ...args);
+  try {
+    await m.runLiveControl(start, 'Click', {}, async (q) => { q.onText('click 100 220\ndone\n'); return { text: '' }; });
+    await new Promise((resolve) => timer(resolve, 5));
+    assert.equal(names(), 'click'); assert.equal(fired, 0);
+    assert.equal(reads, perDecode + 1, 'one decode and one image URL');
+  } finally { m.liveTiming.pollMs = pollMs; globalThis.setTimeout = timer; }
+});
+await test('live control: speed drops completion if the user intervenes during the last input', async () => {
+  reset({ onSend: (a, k) => { bubbles.onSend(a, k); useWindow(); } });
+  const { asked, note } = await control([['click 100 220\ndone wrong\n'], ['stop user']]);
+  assert.equal(names(), 'click'); assert.doesNotMatch(note, /wrong/); assert.match(note, /used this window/); assert.equal(asked.length, 1);
+});
+await test('live control: the chain goes out in order and the answer comes back', async () => {
+  reset(bubbles);
+  const { note, asked } = await control([SEND, ['done sent hi']]);
+  assert.equal(names(), 'click typeText keypress'); assert.match(note, /finished: sent hi.*1\. click 100 220; 2\. typeText hi; 3\. keypress RETURN/);
+  assert.equal(asked.length, 2); assert.match(asked[1].text, /Sent so far:\n1\. click/); assert.match(asked[0].images[0], /^data:image\/jpeg;base64,/);
+  assert.equal(asked[0].thinking, 'low');
+});
+await test('live control: the first step goes out while the model is still writing', async () => {
+  reset(bubbles); let before = -1;
+  await control([['click 100 220\n', async () => { await new Promise((f) => setTimeout(f, 150)); before = world.sent.length; }, 'type hi\n'], ['done']]);
+  assert.equal(before, 1); assert.equal(names(), 'click typeText');
+});
+await test('live control: steps planned on a page that a click replaced are dropped', async () => {
+  reset({ onSend: () => { world.page = other; } });
+  const { asked } = await control([['click 100 220\nclick 600 400\ntype hi\n'], ['done']]);
+  assert.equal(names(), 'click'); assert.equal(asked.length, 2);
+});
+await test('live control: a check with the point after the name counts, one without a point does not', async () => {
+  reset(bubbles); await control([['click 100 220\ntype hi\ncheck Han 530 40\nkey return\n'], ['done']]); assert.equal(names(), 'click typeText keypress');
+  reset(bubbles); await control([['click 100 220\ntype hi\ncheck Han\nkey return\n'], ['done']]); assert.equal(names(), 'click typeText');
+});
+await test('live control: messages go on in one reply when a sent one moved the list, but not to another chat', async () => {
+  const more = 'type yo\ncheck 530 40 Han\nkey return\n', moved = (name) => () => { if (world.sent.at(-1).action === 'keypress') world.page = { shade: 240, boxes: [name, [20, 200, 640, 340, 60]] }; else world.page = chat([[600, 100 + world.sent.length * 30, 80, 20, 30]]); };
+  reset({ onSend: moved(NAME) }); let { asked } = await control([[...SEND, more], ['done']]);
+  assert.equal(names(), 'click typeText keypress typeText keypress'); assert.equal(asked.length, 2);
+  reset({ onSend: moved(OTHER_NAME) }); await control([[...SEND, more], ['done']]); assert.equal(names(), 'click typeText keypress');
+});
+await test('live control: Return without a check is not sent, and the model is told why', async () => {
+  reset(bubbles);
+  const { asked } = await control([['click 100 220\ntype hi\nkey return\n'], ['done']]);
+  assert.equal(names(), 'click typeText'); assert.match(asked[1].text, /Hint: .*needs a check/);
+});
+await test('live control: another name in the place of the recipient stops Return', async () => {
+  reset({ onSend: (a) => { if (a.action === 'typeText') world.page = chat([[600, 130, 80, 20, 30]], OTHER_NAME); } });
+  await control([SEND, ['done']]);
+  assert.equal(names(), 'click typeText');
+});
+for (let round = 1; round <= 3; round++) {
+  await test(`live control: stop drops what was not sent (${round}/3)`, async () => {
+    const stop = new AbortController(); reset({ onSend: () => stop.abort() });
+    await assert.rejects(control([SEND], { stop: stop.signal })); await new Promise((f) => setTimeout(f, 60)); assert.equal(names(), 'click');
+  });
+  await test(`live control: a new message drops what was not sent (${round}/3)`, async () => {
+    const turn = new AbortController(); reset({ onSend: () => turn.abort() });
+    const { note, asked } = await control([SEND], { turn: turn.signal }); await new Promise((f) => setTimeout(f, 60));
+    assert.equal(names(), 'click'); assert.equal(asked.length, 1); assert.match(note, /new message.*1\. click/);
+  });
+  await test(`live control: a new message while the model thinks sends nothing (${round}/3)`, async () => {
+    const turn = new AbortController(); reset();
+    const { note } = await control([[() => turn.abort(), 'click 100 220\n']], { turn: turn.signal });
+    assert.equal(names(), ''); assert.match(note, /new message.*none/);
+  });
+  await test(`live control: input by someone else drops the rest (${round}/3)`, async () => {
+    reset({ onSend: (_a, k) => { if (k === 1) useWindow(); } });
+    const { asked, note } = await control([SEND, ['done']]);
+    assert.equal(names(), 'click'); assert.equal(asked.length, 1); assert.match(note, /used this window/);
+  });
+}
+await test('live control: a user who keeps using the window gets the task back', async () => {
+  reset({ onSend: () => { world.busy = true; } });
+  const { note, asked } = await control([SEND]); assert.equal(names(), 'click'); assert.equal(asked.length, 1); assert.match(note, /user used this window.*Wait for instructions/);
+});
+await test('live control: an input that may have been sent ends the loop', async () => {
+  const turn = new AbortController(); reset({ beforeSend: async (a, signal) => { if (a.action === 'keypress') { useWindow(); await new Promise((f) => setTimeout(f, 80)); signal.throwIfAborted(); } } });
+  const { note, asked } = await control([SEND], { turn: turn.signal }); assert.equal(names(), 'click typeText'); assert.equal(asked.length, 1); assert.match(note, /may have been sent/);
+});
+await test('live control: a refusal by the executor ends the loop and names what was sent', async () => {
+  reset({ beforeSend: (a) => { if (a.action === 'keypress') throw new Error('An earlier send is unconfirmed.'); } });
+  await assert.rejects(control([SEND, ['done']]), /unconfirmed.*1\. click 100 220; 2\. typeText hi.*Do not repeat/s);
+});
+await test('live control: the same step three times without progress ends the loop', async () => {
+  reset(); const { note } = await control(Array(9).fill(['click 100 220\n'])); assert.equal(world.sent.length, 3); assert.match(note, /without progress/);
+});
+await test('live control: prose, points outside the picture and half a command send nothing', async () => {
+  reset(); const { note } = await control([['I will click it.\nclick 100 220\n'], ['click 5000 10\n'], ['scroll 10 10\n']]);
+  assert.equal(names(), ''); assert.match(note, /not usable commands/);
+});
+await test('live control: text that swallowed the next command is not typed', async () => {
+  reset(); await control([['type hi' + 'check 530 40 Han\n'], ['type hi' + 'key return\n'], ['stop\n']]); assert.equal(names(), '');
+  reset(); await control([['type press the key and check in at 5\n'], ['done']]); assert.equal(world.sent[0].text, 'press the key and check in at 5');
+});
+await test('live control: without the model nothing is sent, and later the sent steps are named', async () => {
+  reset(); await assert.rejects(control([new Error('token_quota_exceeded')]), /No input sent.*token_quota_exceeded/);
+  reset(); const { note } = await control([['click 100 220\n'], new Error('offline')]); assert.equal(names(), 'click'); assert.match(note, /offline.*1\. click/);
+});
+await test('live control: text and keys go where the last click was, also in a later turn, until someone else uses the window', async () => {
+  reset(); await control([['click 100 220\n'], ['type hi\n'], ['key tab\n'], ['done\n']]);
+  assert.deepEqual(world.sent.map((a) => [a.action, a.x, a.y]), [['click', 100, 220], ['typeText', 100, 220], ['keypress', 100, 220]]);
+  reset({ onSend: (_a, k) => { if (k === 1) useWindow(); } }); await control([['click 100 220\n', 'click 300 220\n'], ['type hi\n'], ['done\n']]);
+  assert.deepEqual(world.sent.map((a) => [a.action, a.x]), [['click', 100]]);
+});
+await test('live control: a click that changed nothing is answered with a hint, and only this loop asks for the quick pace', async () => {
+  reset({ execution: { frameChange: 'similar' } }); const { asked } = await control([['click 100 220\n'], ['double 100 220\n'], ['done\n']]);
+  assert.match(asked[1].text, /Almost nothing changed after "click 100 220".*use double/); assert.equal(world.sent[1].clickCount, 2);
+  assert.ok(world.paces.length && world.paces.every((p) => p === true));
+  reset(); m.setLiveSteps(true); const r = result(); m.rememberShown(r);
+  await m.runLiveSteps(m.shownFor(r.details.capture.stateId), [{ action: 'click', x: 100, y: 220 }], {}); assert.deepEqual(world.paces, [undefined]);
+});
+await test('live control: a window that opened after the click ends the loop, a closed one does not', async () => {
+  reset({ onSend: () => { world.windows = [windowId, 9999]; } }); let { note, asked } = await control([['click 100 220\n'], ['click 300 220\n']]);
+  assert.equal(names(), 'click'); assert.match(note, /opened another window/); assert.equal(asked.length, 2);
+  reset(); world.windows = [windowId, 9999]; world.onSend = () => { world.windows = [windowId]; }; await control([['click 100 220\n'], ['click 300 220\n'], ['done']]); assert.equal(names(), 'click click');
+  reset({ execution: { rootDelta: [{ pid: 5, change: 'appeared' }] } }); ({ note } = await control([['click 100 220\n'], ['click 300 220\n']])); assert.equal(names(), 'click'); assert.match(note, /opened another window/);
+});
+await test('live control: a Return without a receipt ends the loop', async () => {
+  reset({ onSend: (a, k) => { bubbles.onSend(a, k); world.execution = a.action === 'keypress' ? { performed: { inputDispatch: 'unknown' } } : {}; } });
+  const { note, asked } = await control([['click 100 220\ntype hi\ncheck 530 40 Han\nkey return\n'], ['key return\n']]);
+  assert.equal(names(), 'click typeText keypress'); assert.equal(asked.length, 1); assert.match(note, /may have been sent/);
+});
+await test('live control: a new message during Return still reports that it may have been sent', async () => {
+  const turn = new AbortController(); reset({ ...bubbles, beforeSend: async (a, signal) => { if (a.action === 'keypress') { turn.abort(); signal.throwIfAborted(); } } });
+  const { note } = await control([['click 100 220\ntype hi\ncheck 530 40 Han\nkey return\n']], { turn: turn.signal }); assert.match(note, /new message/); assert.match(note, /may have been sent/);
+});
+await test('live control: a model that stops answering is given up, before and after a step', async () => {
+  const kept = m.controlLimits.replyMs, wait = () => new Promise((f) => setTimeout(f, 1500));
+  m.controlLimits.replyMs = 0; // the floor is one second
+  try {
+    reset(); const { note } = await control([[wait, 'click 100 220\n']]); assert.equal(names(), ''); assert.match(note, /did not answer in time/);
+    reset(); await control([['click 100 220\n', wait, 'click 300 220\n'], ['done']]); assert.equal(names(), 'click');
+  } finally { m.controlLimits.replyMs = kept; }
+});
+await test('live control: stop after a step counts, one reply has at most ten steps, a cut-off reply loses its last line', async () => {
+  reset(); const { note, asked } = await control([['click 100 220\nstop this would pay\n'], ['click 300 220\n']]); assert.equal(names(), 'click'); assert.equal(asked.length, 1); assert.match(note, /this would pay/);
+  reset(); await control([[Array.from({ length: 14 }, (_, i) => `click ${100 + i * 20} 420\n`).join('')], ['done']]); assert.equal(world.sent.length, 10);
+  reset(bubbles); await control([['click 100 220\ntype ' + 'a'.repeat(1300)], ['done']]); assert.equal(names(), 'click');
+});
+await test('live control: an unnamed recipient gets one correction round', async () => {
+  reset(bubbles); const { asked } = await control([['click 100 220\ntype hi\ncheck 530 40 Hans Li\nkey return\n'], ['check 530 40 Hans Li\nkey return\n'], ['done']]);
+  assert.match(asked[1].text, /Return was not pressed.*Hans Li/); assert.equal(names(), 'click typeText'); assert.equal(asked.length, 2);
+});
+await test('live control: notes stay with the model after the screen changed, send nothing and reach the report', async () => {
+  reset(); const { note, asked } = await control([['note Mia has 812 likes\nscroll 200 200 300\n'], ['note Leo has 90 likes\n'], ['done Mia\n']]);
+  assert.equal(names(), 'scroll'); assert.doesNotMatch(asked[0].text, /Your notes/); assert.match(asked[1].text, /Your notes from earlier screens:\nMia has 812 likes/);
+  assert.match(asked[2].text, /812 likes\nLeo has 90 likes.*notes are kept/s); assert.match(note, /finished: Mia.*Read on the way: Mia has 812 likes \| Leo has 90 likes/s);
+});
+await test('live control: going back and forth between two screens gets a hint, then ends; typing in between does not', async () => {
+  const flip = () => { world.page = world.page === other ? chat() : other; };
+  const back = [['click 100 220\n'], ['click 300 220\n'], ['click 100 220\n'], ['click 300 220\n'], ['click 100 220\n'], ['click 300 220\n']];
+  reset({ onSend: flip }); const { note, asked } = await control(back);
+  assert.equal(world.sent.length, 4); assert.match(note, /kept returning to the same screen/); assert.match(asked[2].text, /You have been on this same screen before/); assert.doesNotMatch(asked[1].text, /same screen before/);
+  let k = 0; reset({ onSend: (a) => { if (a.action === 'click') flip(); else world.page = chat([[600, 100 + ++k * 30, 80, 20, 30]]); } });
+  const wrote = await control([['click 100 220\n'], ['click 300 220\n'], ['type a\n'], ['click 100 220\n'], ['click 300 220\n'], ['done\n']]); assert.match(wrote.note, /finished/);
+});
+await test('live control: done in the same reply as the last step ends without another look, unless that step changed nothing', async () => {
+  reset(bubbles); let { note, asked } = await control([[...SEND, 'done sent\n']]); assert.equal(names(), 'click typeText keypress'); assert.equal(asked.length, 1); assert.match(note, /finished: sent\. The last step has just been sent/);
+  reset({ execution: { frameChange: 'similar' } }); ({ asked } = await control([['click 100 220\ndone\n'], ['stop\n']])); assert.equal(asked.length, 2);
+  reset(); ({ note } = await control([['type hi\nkey return\ndone\n'], ['stop no\n']])); assert.doesNotMatch(note, /finished/);
+});
+await test('live control: no shortcut hides, leaves or quits the app', async () => {
+  for (const key of ['cmd+h', 'cmd+tab', 'cmd+q', 'cmd+m', 'cmd+space', 'alt+cmd+h', 'cmd+w', 'alt+cmd+w', 'ctrl+left', 'ctrl+right', 'ctrl+up', 'ctrl+down']) assert.equal(m.parseCommand(`key ${key}`, { width: 900, height: 600 }), undefined, key);
+  assert.ok(m.parseCommand('key cmd+a', { width: 900, height: 600 })); assert.ok(m.parseCommand('key tab', { width: 900, height: 600 }));
+});
+await test('live control: after a new message the next run types where the caret was, unless someone used the window', async () => {
+  const first = async (over = {}) => { const turn = new AbortController(); reset({ onSend: (a, k) => { bubbles.onSend(a, k); if (a.action === 'keypress') turn.abort(); }, ...over }); await control([[...SEND, 'type two\n']], { turn: turn.signal }); world.onSend = bubbles.onSend; world.sent.length = 0; };
+  await first(); const { asked } = await control([['type late\ncheck 530 40 Han\nkey return\n'], ['done']]);
+  assert.match(asked[0].text, /still has the caret/); assert.deepEqual(world.sent.map((a) => [a.action, a.x, a.y]), [['typeText', 100, 220], ['keypress', 100, 220]]);
+  await first(); useWindow(); const used = await control([['done']]); assert.doesNotMatch(used.asked[0].text, /still has the caret/);
+  const again = await control([['done']]); assert.doesNotMatch(again.asked[0].text, /still has the caret/);
+});
+await test('live control: stop hands the task back with the reason', async () => {
+  reset(); const { note } = await control([['stop two people have this name\n']]); assert.equal(names(), ''); assert.match(note, /two people have this name/);
+});
+await test('live control: off leaves the tools as they were, on needs a host that lends the model', async () => {
+  assert.equal(m.SETTINGS.fields.find((f) => f.key === m.CONTROL_SETTING).default, false);
+  assert.equal(spec({ [m.CONTROL_SETTING]: false }), spec({})); assert.doesNotMatch(spec({}) + spec({ [m.LIVE_SETTING]: true }), /Live control|"goal"|hostModel/);
+  if (process.platform !== 'darwin') return;
+  const on = JSON.parse(spec({ [m.CONTROL_SETTING]: true })), act = on.find((t) => t[0] === 'act_ui');
+  assert.equal(on.pop()[0], 'live_session');
+  assert.equal(act[2].hostModel, true); assert.deepEqual(on.filter((t) => t[2].hostModel).map((t) => t[0]), ['act_ui', 'ensure_app']); assert.ok(act[1].function.parameters.properties.root);
+  const small = '- @r2 window App pid 9 — (untitled) (z 9999, windowId 2, frame 1,2 320x548)\n', main = '- @r1 window App pid 9 — Inbox (main) (z 185, windowId 1, frame 51,-1000 1512x949, pairing exact/100, main, onscreen)\n';
+  assert.deepEqual([m.startRoot(small), m.startRoot(main + small), m.startRoot(small + small.replace('@r2', '@r3')), m.startRoot(main + main.replace('@r1', '@r4')), m.startRoot('none')], ['@r2', '@r1', undefined, undefined, undefined]);
+  assert.deepEqual(m.shownRoots('Observed X.\n- @r3 window A — see @r9\n- @r4 window B'), ['@r3', '@r4']); assert.ok(act[1].function.parameters.properties.goal);
+  assert.equal(on.map((t) => t[0]).join(), JSON.parse(spec({})).map((t) => t[0]).join());
+});
+await test('live session: only Live control adds a voice tool with a model and an input stream', async () => {
+  const settings = { live_control: true };
+  const provider = m.buildToolProvider(store(settings));
+  const tool = provider.tools().find(t => t.name === 'live_session');
+  assert.doesNotMatch(spec({}) + spec({ live_steps: true }), /live_session|liveInput|directVoice/);
+  if (process.platform !== 'darwin') return assert.equal(tool, undefined);
+  assert.ok(tool);
+  assert.equal(provider.tools().filter(t => t.name === 'live_session').length, 1);
+  assert.equal(tool.mode, 'host');
+  assert.equal(tool.capabilities.hostModel, true);
+  assert.equal(tool.capabilities.liveInput, true);
+  assert.equal(tool.capabilities.directVoice, true);
+  assert.equal(tool.capabilities.approval, 'command');
+  assert.equal(tool.capabilities.parallel, false);
+  assert.ok(tool.capabilities.defaultTimeoutMs > 600_000);
+  const def = tool.definition.function;
+  assert.deepEqual(def.parameters.required, ['first']);
+  assert.deepEqual(Object.keys(def.parameters.properties).sort(), ['app', 'first']);
+  assert.match(def.description, /voice hint/i);
+  assert.match(def.description, /typed.*ensure_app.*goal/i);
+  assert.equal(tool.isEnabledFor({ capabilities: { hostExec: false } }), false);
+  settings.live_control = false;
+  assert.equal(tool.isEnabledFor({ capabilities: { hostExec: true } }), false);
+  for (const line of ['say hi', 'app Map', 'bye', 'handoff research']) assert.equal(m.parseCommand(line, { width: W, height: H }), undefined);
+});
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const until = async (condition, label = 'event') => {
+  const deadline = Date.now() + 1500;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('Timed out awaiting ' + label);
+    await delay(4);
+  }
+};
+const imageOf = page => 'data:image/jpeg;base64,' + picture(page);
+
+async function session(replies, exercise, { first = 'Read this window', said, app, review, ensure, say, scene = {} } = {}) {
+  reset(scene);
+  m.setLiveSteps(true);
+  const originals = { ...m.liveRuntime }, timing = { ...m.sessionTiming };
+  const observe = m.currentPlatformBackend.observe;
+  m.currentPlatformBackend.observe = async request => {
+    if (!request.sampleOnly || request.target.pid !== 5 || request.maxDimension !== 640) throw new Error('Unexpected read');
+    const jpegBase64 = picture(world.page);
+    world.samples = (world.samples ?? 0) + 1;
+    return { window: request.target, image: { jpegBase64 } };
+  };
+  m.sessionTiming.stableMs = 15;
+  m.sessionTiming.idleMs = 3000;
+  m.sessionTiming.gapMs = 400;
+  m.sessionTiming.lookAgainMs = 5;
+  const stop = new AbortController(), spoken = [], asked = [], reviews = [], switches = [], observations = [], queued = [];
+  let opened = 0, closed = 0, seq = 0, receive;
+  const input = {
+    next(signal) {
+      signal.throwIfAborted();
+      if (queued.length) return Promise.resolve(queued.shift());
+      assert.equal(receive, undefined, 'one reader');
+      return new Promise((resolve, reject) => {
+        const abort = () => { receive = undefined; reject(signal.reason); };
+        signal.addEventListener('abort', abort, { once: true });
+        receive = words => {
+          receive = undefined;
+          signal.removeEventListener('abort', abort);
+          if (words instanceof Error) reject(words); else resolve(words);
+        };
+      });
+    },
+    close() { closed++; },
+  };
+  const send = (text, final = true, id = ++seq) => {
+    const words = text instanceof Error ? text : { text, final, seq: id };
+    if (receive) receive(words); else queued.push(words);
+  };
+  const askModel = async q => {
+    q.signal.throwIfAborted();
+    const reflect = q.text.includes('[MODE: LOW_THINK_REFLECT]');
+    const reply = reflect ? review : replies[asked.length];
+    (reflect ? reviews : asked).push(q);
+    if (reflect && !reply) return { text: '{}' };
+    if (reply === undefined) throw new Error('Unexpected model call ' + asked.length);
+    const text = typeof reply === 'function' ? await reply(q) : reply;
+    return { text: text ?? '' };
+  };
+  m.liveRuntime.observe = async (root, ctx, signal) => {
+    observations.push(root);
+    const r = await originals.observe(root, ctx, signal);
+    if (root) r.details.root.ref = root;
+    if (root === '@r2') r.details.target.windowId += 1000;
+    return r;
+  };
+  const delivery = [];
+  m.liveRuntime.act = async (...args) => {
+    delivery.push([args[2].foregroundAllowed, args[2].livePace]);
+    return originals.act(...args);
+  };
+  const ctx = { signal: stop.signal, liveInput: { ...(said && { said }), open() { opened++; return input; } }, say: line => { spoken.push(line); return say?.(line); }, askModel };
+  const running = m.runLiveSession({ first, app }, ctx, { foregroundAllowed: true }, async (name, signal, preview) => {
+    switches.push([name, !!preview]);
+    return ensure ? ensure(name, signal, preview) : name === 'Notes' ? '- @r2 Notes' : '- @r1 App';
+  });
+  running.catch(() => {});
+  try {
+    await exercise({ running, send, stop, asked, spoken, reviews, switches, observations });
+    assert.equal(opened, 1);
+    assert.equal(closed, 1);
+    for (const mode of delivery) assert.deepEqual(mode, [false, true], 'only background Live steps');
+  } finally {
+    stop.abort();
+    await running.catch(() => {});
+    Object.assign(m.liveRuntime, originals);
+    m.currentPlatformBackend.observe = observe;
+    Object.assign(m.sessionTiming, timing);
+  }
+}
+
+await test('live session: capability checks precede setup and the main prompt follows the switch', async () => {
+  const settings = {};
+  let definition;
+  m.plugin.activate({ sdk: { pluginStore: store(settings) }, registerPlugin(p) { definition = p; }, log() {} });
+  const prompt = () => definition.promptSection({ execMode: 'host' });
+  const original = prompt();
+  assert.doesNotMatch(original, /live_session/);
+  settings.live_control = true;
+  if (process.platform !== 'darwin') return assert.equal(prompt(), original);
+  assert.match(prompt(), /voice hint.*live_session.*typed chat.*ensure_app.*goal/i);
+  assert.equal(definition.promptSection({ execMode: 'sandbox' }), '');
+  const tool = definition.toolProvider.tools().find(t => t.name === 'live_session');
+  const fail = () => assert.fail('missing capability must have no side effects');
+  for (const missing of ['say', 'liveInput', 'askModel']) {
+    const ctx = { say: fail, liveInput: { open: fail }, askModel: fail, [missing]: undefined };
+    assert.match(await tool.execute({ first: '查看窗口' }, ctx), new RegExp(missing + '.*未执行'));
+    assert.match(await tool.execute({ first: 'Read' }, ctx), new RegExp(missing + '.*Nothing'));
+  }
+  assert.match(m.sessionProblem({ first: ' ' }, { say: fail, liveInput: { open: fail }, askModel: fail }), /Provide/);
+  settings.live_control = false;
+  assert.equal(prompt(), original);
+  assert.match(await tool.execute({ first: 'Read' }, {}), /off/);
+});
+await test('live session: stream complete lines before the model finishes, keep notes, then wait for words', () =>
+  session([async q => {
+    q.onText('cli'); q.onText('ck 100 220');
+    await delay(5);
+    assert.equal(names(), '');
+    q.onText('\nnote saved value\n');
+    await until(() => names() === 'click', 'streamed click');
+    q.onText('say "Ready."\n');
+  }, 'say Answer.', 'bye'], async ({ running, send, spoken, asked, observations }) => {
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['Ready.']);
+    assert.equal(names(), 'click');
+    const looks = observations.length;
+    await delay(40);
+    assert.equal(asked.length, 1);
+    assert.equal(observations.length, looks);
+    world.page = other;
+    send('What changed?');
+    await until(() => spoken.length === 2);
+    const q = asked[1];
+    assert.equal(q.instructions, asked[0].instructions);
+    assert.match(q.instructions, /plain command lines[\s\S]*say[\s\S]*handoff[\s\S]*bye/);
+    assert.match(q.text, /Read this window[\s\S]*Sent: "click 100 220"[\s\S]*Note: "saved value"[\s\S]*Said: "Ready."[\s\S]*What changed/);
+    assert.equal(q.images.at(-1), imageOf(other));
+    assert.ok(q.images.length <= 4 && q.images.length >= 2);
+    send('Finish this call');
+    assert.match(await running, /ended/);
+    assert.deepEqual(spoken, ['Ready.', 'Answer.']);
+  }, { scene: bubbles }));
+await test('live session: a final correction drops unsent inputs but keeps the task and acknowledged input', async () => {
+  let correct;
+  await session(['click 100 220\ntype old\nsay wrong', 'say Changed.', 'bye'], async ({ running, send, spoken, asked }) => {
+    correct = send;
+    await until(() => spoken.length);
+    assert.equal(names(), 'click');
+    assert.deepEqual(spoken, ['Changed.']);
+    assert.match(asked[1].text, /Draft one[\s\S]*Sent: "click 100 220"[\s\S]*Correction: "make it two"/);
+    send('please end');
+    await running;
+  }, { first: 'Draft one', scene: { onSend: () => correct('make it two') } });
+});
+await test('live session: goal tools can listen in a call, and only there', () => {
+  const ctx = { say: () => {}, askModel: async () => ({ text: '' }), liveInput: { voice: true, open: () => {} } };
+  assert.equal(m.spokenTask(ctx), true);
+  for (const other of [{ ...ctx, liveInput: { ...ctx.liveInput, voice: false } }, { ...ctx, liveInput: { open: () => {} } }, { ...ctx, say: undefined }, { askModel: ctx.askModel }]) assert.equal(m.spokenTask(other), false);
+  if (process.platform !== 'darwin') return;
+  const caps = (on) => m.buildToolProvider({ getScopeSettings: () => ({ [m.CONTROL_SETTING]: on, browser_use: false }), isPluginEnabledSync: () => true }).tools()
+    .filter((t) => t.name === 'act_ui' || t.name === 'ensure_app').map((t) => [t.capabilities.liveInput, t.capabilities.defaultTimeoutMs]);
+  assert.deepEqual(caps(true), [[true, 86_400_000], [true, 86_400_000]]);
+  assert.ok(caps(false).every(([live, ms]) => live === undefined && ms <= 120_000));
+});
+await test('live control: a contact is named only by its whole name', () => {
+  const yes = [['给 Sakura 发「到了」', 'Sakura'], ['给Sakura发', 'sakura'], ['\u200bSakura', 'Sakura'], ["open Sakura's chat", 'Sakura'], ['给韩梅梅发一条', '韩梅梅'], ['tell Mary Ann', 'Mary  Ann'], ['C++ (group)', 'C++ (group)']];
+  const no = [['给 Sakura 发「到了」', 'Saku'], ['Sakura', 'kura'], ['room 12', 'room 1'], ['Sakura', '']];
+  for (const [task, name] of yes) assert.equal(m.named(task, name), true, task + ' / ' + name);
+  for (const [task, name] of no) assert.equal(m.named(task, name), false, task + ' / ' + name);
+});
+await test('live control: no explanation follows a placeholder that is taken word for word', () => {
+  const bad = /^(?:- `)?(?:type|say|note|handoff|app|stop|done) <[^>]+>(?!`: |$)/m;
+  assert.match('type <text> in the field with the caret', bad);
+  for (const text of [m.CONTROL_INSTRUCTIONS, m.SYSTEM_PROMPT]) { assert.doesNotMatch(text, bad); assert.match(text, /^- `type <text>`: /m); }
+});
+await test('live session: noise that never becomes words pauses the task and then lets it go on', async () => {
+  let hear;
+  await session(['click 100 220\ntype old\nsay wrong', 'say Planned for words that never came.', 'say Finished.', 'bye'], async ({ running, send, spoken, asked }) => {
+    hear = () => send('well then', false);
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['Finished.']);
+    assert.equal(names(), 'click');
+    assert.match(asked.at(-1).text, /Draft one[\s\S]*Sent: "click 100 220"/);
+    assert.doesNotMatch(asked.at(-1).text, /Correction|well then/);
+    send('please end');
+    await running;
+  }, { first: 'Draft one', scene: { onSend: () => hear() } });
+});
+await test('live session: unknown input receipt wins over a correction and missing execution evidence stops the loop', async () => {
+  for (const execution of [{ performed: { inputDispatch: 'unknown' } }, { steps: [{ performed: { inputDispatch: 'unknown' } }] }, { outcome: undefined }]) {
+    let correct;
+    await session(['click 100 220\nclick 140 220', 'say Which one?'], async ({ running, asked, send, spoken }) => {
+      correct = send;
+      await until(() => spoken.length);
+      assert.equal(names(), 'click');
+      assert.equal(asked.length, 2);
+      assert.match(asked[1].text, /May have been sent, never repeat: click 100 220[\s\S]*try again/);
+      send('end');
+      await running;
+    }, { scene: { execution, onSend: () => correct('try again') } });
+  }
+});
+await test('voice speed: cancellation during setup prevents a stale opening command', async () => {
+  const stop = new AbortController();
+  stop.abort();
+  let calls = 0;
+  const count = () => { calls++; };
+  await assert.rejects(m.runLiveSession({ first: 'Open Notes', app: 'Notes' }, {
+    liveInput: { voice: true, open: count }, userTurnSignal: stop.signal,
+    signal: new AbortController().signal, askModel: count, say: count,
+  }, {}, count), { name: 'AbortError' });
+  assert.equal(calls, 0);
+});
+await test('voice speed: a new utterance cannot replay a missing receipt even after a preview', async () => {
+  for (const lost of ['receipt', 'throw']) {
+    let interrupt;
+    await session(['type hello', 'type hello\nsay Wrong'], async ({ running, send, spoken, asked }) => {
+      interrupt = () => send('try again', false);
+      await until(() => asked.length === 2);
+      assert.equal(names(), 'typeText');
+      send('try again');
+      await until(() => spoken.length);
+      assert.match(spoken[0], /may have been sent/);
+      assert.equal(asked.length, 2);
+      assert.equal(names(), 'typeText');
+      send('end');
+      await running;
+    }, { scene: { execution: { performed: { inputDispatch: 'unknown' } }, onSend() {
+      interrupt();
+      if (lost === 'throw') throw new Error('lost receipt');
+    } } });
+  }
+});
+await test('voice speed: a lost send receipt rules out retry by click, Return or retyping', async () => {
+  for (const [first, retry] of [['key return', 'click 910 610'], ['click 910 610', 'key return'], ['key return', 'type hello']]) {
+    await session(['type hello\ncheck 530 40 Team\n' + first, 'check 530 40 Team\n' + retry + '\nsay Wrong'],
+      async ({ running, spoken, send, asked }) => {
+        await until(() => spoken.length);
+        assert.match(spoken[0], /may have been sent/);
+        assert.equal(asked.length, 2);
+        assert.equal(names(), first === 'key return' ? 'typeText keypress' : 'typeText click');
+        send('end');
+        await running;
+      }, { first: 'Send hello to Team', scene: { onSend(action, n) {
+        bubbles.onSend(action, n);
+        if (n === 2) world.execution = { performed: { inputDispatch: 'unknown' } };
+      } } });
+  }
+});
+await test('voice speed: a repeated draft in one reply is typed only once', () =>
+  session(['type hello\ntype hello\ncheck 530 40 Team\nkey return', 'say Paused'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    assert.equal(names(), 'typeText');
+    assert.match(asked[1].text, /typed once/);
+    send('end');
+    await running;
+  }, { first: 'Send hello to Team' }));
+await test('voice speed: the preview budget survives commas and applies to app names too', () => {
+  const { setTimeout, clearTimeout } = globalThis;
+  const speech = new m.PartialSpeech(), plans = [], looks = [];
+  let clock = 0, timer;
+  const advance = ms => {
+    clock += ms;
+    if (timer && timer.at <= clock) {
+      const fire = timer.fn;
+      timer = undefined;
+      fire();
+    }
+  };
+  const hear = text => speech.submit(text, () => {}, () => plans.push(text), app => looks.push([clock, app]));
+  try {
+    globalThis.setTimeout = (fn, ms) => timer = { at: clock + ms, fn };
+    globalThis.clearTimeout = () => { timer = undefined; };
+    const words = '等一下，后面两条都不要发了，改成发一条，我晚点到';
+    for (let n = 2; n <= words.length; n++) { advance(200); hear(words.slice(0, n)); }
+    assert.deepEqual(plans, []);
+    advance(250);
+    assert.deepEqual(plans, [words]);
+    speech.reset();
+    for (const app of ['Notes', 'Mail', 'Safari']) {
+      const at = clock;
+      hear('open ' + app);
+      if (app !== 'Safari') assert.deepEqual(looks.at(-1), [at, app]);
+      advance(400);
+    }
+    assert.deepEqual(plans.slice(1), ['open Notes', 'open Mail']);
+  } finally { Object.assign(globalThis, { setTimeout, clearTimeout }); }
+});
+await test('voice speed: one read while speech settles, no launch, model or input before a stop', () =>
+  session(['say Ready'], async ({ running, spoken, send, observations, asked, switches }) => {
+    await until(() => spoken.length);
+    m.sessionTiming.stableMs = 1000;
+    send('open Notes', false);
+    await delay(10);
+    assert.deepEqual(switches, [['Notes', true]]);
+    assert.deepEqual(observations.slice(1), ['@r2']);
+    send('stop');
+    await running;
+    assert.equal(asked.length, 1);
+    assert.equal(names(), '');
+  }));
+await test('voice speed: a closing courtesy changes the final words and requires a fresh plan', async () => {
+  for (const [partial, final] of [['click Play', 'Click Play, please.'], ['换成第五首', '换成第五首，谢谢。']]) {
+    await session(['say Ready', 'click 140 220\nsay Wrong', 'click 100 220\nsay Done'], async ({ running, spoken, send, asked, observations }) => {
+      await until(() => spoken.length);
+      send(partial.slice(0, -1), false);
+      send(partial, false);
+      await until(() => asked.length === 2);
+      assert.equal(observations.length, 2);
+      assert.equal(asked[1].images.length, 1);
+      assert.equal(names(), '');
+      send(final);
+      await until(() => spoken.length === 2);
+      assert.equal(names(), 'click');
+      assert.equal(world.sent[0].x, 100);
+      assert.equal(asked.length, 3);
+      send('end');
+      await running;
+    });
+  }
+  for (const [partial, ending] of [['send Sam hi', ', please'], ['click Play', ', stop'], ['换成第五首', '不要播放'],
+    ['open Chat and type hi', ', thanks'], ['打开聊天发消息', '，谢谢'], ['play song 1', '0']]) {
+    assert.notEqual(m.previewWords(partial), m.previewWords(partial + ending));
+  }
+});
+await test('voice speed: keep only the last change in an action prompt', () => {
+  const memory = new m.SharedKVCacheMemory(), size = { width: W, height: H };
+  const frame = id => ({ stateId: String(id), root: '@r1', image: { data: String(id) } });
+  for (let i = 1; i <= 4; i++) memory.appendFrame(frame(i));
+  const images = q => q.images.map(url => url.split(',').at(-1));
+  assert.deepEqual(images(memory.fastAction(frame(5), size, '')), ['4', '5']);
+  assert.deepEqual(images(memory.fastAction(frame(5), size, '', 'play')), ['5']);
+  assert.deepEqual(images(memory.fastAction(frame(6), size, '', 'play')), ['5', '6']);
+  assert.deepEqual(images(memory.messagesWithEphemeralUser('LOW_THINK_REFLECT', '')), ['2', '3', '4', '5']);
+});
+await test('live session: held partial uses the same picture and matching final exactly once', () =>
+  session(['say Ready', 'click 100 220\nsay Done', 'bye'], async ({ running, send, spoken, asked }) => {
+    await until(() => spoken.length);
+    send('um', false);
+    send('你好帮我把', false);
+    await delay(35);
+    assert.equal(asked.length, 1);
+    send('choose old', false);
+    send('Choose   row', false);
+    send('stale request', false, 1);
+    send('choose row.', false);
+    await until(() => asked.length === 2);
+    assert.match(asked[1].text, /Partial speech: "Choose   row"/);
+    assert.equal(names(), '');
+    assert.deepEqual(spoken, ['Ready']);
+    send('  Choose   row！ ');
+    await until(() => spoken.length === 2);
+    assert.equal(asked.length, 2);
+    assert.equal(names(), 'click');
+    send('please finish');
+    await running;
+    assert.doesNotMatch(asked.at(-1).text, /Partial speech|choose old|stale request/);
+  }));
+await test('live session: an in-flight partial streams only after final approval', () =>
+  session(['say Ready', async q => {
+    q.onText('click 100 220\n');
+    await until(() => names() === 'click', 'adoption');
+    q.onText('say Done\n');
+  }], async ({ running, send, spoken, asked }) => {
+    await until(() => spoken.length);
+    send('choose row', false);
+    await until(() => asked.length === 2);
+    await delay(25);
+    assert.equal(names(), '');
+    send('choose row');
+    await until(() => spoken.length === 2);
+    assert.equal(names(), 'click');
+    assert.equal(asked.length, 2);
+    send('end');
+    await running;
+  }));
+for (const invalid of ['words', 'picture', 'user', 'unknown']) await test('live session: discard preview on changed ' + invalid, () =>
+  session(['say Ready', 'click 100 220\nsay wrong', 'say Correct', 'bye'], async ({ running, send, spoken, asked }) => {
+    await until(() => spoken.length);
+    send('choose row', false);
+    await until(() => asked.length === 2);
+    if (invalid === 'picture') world.page = other;
+    if (invalid === 'user') useWindow();
+    if (invalid === 'unknown') world.noSignal = true;
+    send(invalid === 'words' ? 'choose list' : 'choose row');
+    await until(() => spoken.length === 2);
+    assert.equal(names(), '');
+    assert.equal(asked.length, 3);
+    assert.equal(asked[1].signal.aborted, true);
+    assert.equal(asked[2].images.at(-1), imageOf(world.page));
+    assert.doesNotMatch(asked[2].text, /Partial speech/);
+    send('finish');
+    await running;
+  }));
+await test('live session: interrupt slow planning with a stop, an engine abort or a read failure', async () => {
+  for (const how of ['stop', 'engine', 'read', 'malformed']) {
+    await session([q => new Promise(resolve => q.signal.addEventListener('abort', () => resolve('click 100 220')))],
+      async ({ running, send, stop, asked }) => {
+        await until(() => asked.length);
+        if (how === 'engine') {
+          stop.abort();
+          await assert.rejects(running, { name: 'AbortError' });
+        } else {
+          if (how === 'malformed') send('choose row', 'false');
+          else send(how === 'read' ? new Error('unavailable') : 'stop');
+          assert.match(await running, how === 'stop' ? /ended/ : /input failed/);
+        }
+        assert.equal(asked[0].signal.aborted, true);
+        assert.equal(names(), '');
+      });
+  }
+});
+await test('live session: idle timeout closes the input without requesting another picture or model turn', async () => {
+  assert.equal(m.sessionTiming.idleMs, 600_000);
+  const ms = m.sessionTiming.idleMs;
+  try {
+    await session(['say 好了'], async ({ running, send, asked, spoken, observations }) => {
+      await until(() => spoken.length);
+      m.sessionTiming.idleMs = 40;
+      send('再看一遍', false);
+      assert.match(await running, /十分钟/);
+      assert.equal(asked.length, 1);
+      assert.equal(observations.length, 1);
+    }, { first: '读一下' });
+  } finally { m.sessionTiming.idleMs = ms; }
+});
+
+await test('live session: app resolves a new window through ensure_app and handoff returns the reason', () =>
+  session(['app "Notes"\nclick 100 220', 'handoff research a file'], async ({ running, asked, switches, observations }) => {
+    assert.match(await running, /Handoff: research a file/);
+    assert.deepEqual(switches, [['Mail', true], ['Notes', true]]);
+    assert.deepEqual(observations, ['@r1', '@r2']);
+    assert.equal(names(), '');
+    assert.match(asked[1].text, /App: "Mail"[\s\S]*App: "Notes"[\s\S]*@r2/);
+  }, { app: 'Mail' }));
+await test('live session: instant preparation accepts only an exact running app and never launches or focuses it', async () => {
+  for (const text of ['do not open Notes', 'open Notes and send', 'open Notes or Mail', '打开备忘录并删除', 'open notes.txt']) {
+    assert.equal(m.matchInstantPartialPrep(text), undefined);
+  }
+  assert.equal(m.matchInstantPartialPrep('请帮我打开备忘录。'), 'Notes');
+  if (process.platform === 'darwin') {
+    const app = { appName: 'Notes', pid: 123 };
+    const voice = { runningOnly: false };
+    const discovery = { listApps: async () => [app], find: async () => ({
+      details: { windows: [{ pid: app.pid, windowRef: '@r2', windowId: 2 }] },
+      content: [{ type: 'text', text: '- @r9 unrelated title' }],
+    }) };
+    const resolved = await m.runEnsureApp({ app: 'Notes', mode: 'roots' }, {}, {}, discovery, voice);
+    assert.deepEqual(m.shownRoots(resolved), ['@r2']);
+    assert.deepEqual(m.shownRoots(await m.runEnsureApp({ app: '/Notes' }, {}, {}, discovery, voice)), []);
+    for (const apps of [[], [app, app], [app]]) {
+      const discovery = { listApps: async () => apps, find: async (_, query) => {
+        assert.deepEqual(query, { pid: 123 });
+        return { details: { windows: [{ pid: 123, windowRef: '@r2', windowId: 2 }] }, content: [] };
+      } };
+      const found = await m.runEnsureApp({ app: 'Notes', mode: 'roots' }, {}, { foregroundAllowed: false }, discovery, { runningOnly: true });
+      assert.deepEqual(m.shownRoots(found), apps.length === 1 ? ['@r2'] : []);
+    }
+  }
+  await session(['say Ready', 'click 100 220', 'say Corrected'], async ({ running, send, switches, spoken, asked, observations }) => {
+    await until(() => spoken.length);
+    send('open Notes', false);
+    await until(() => asked.length === 2);
+    assert.deepEqual(switches, [['Notes', true]]);
+    assert.equal(observations.at(-1), '@r2');
+    assert.equal(names(), '');
+    send('stay here');
+    await until(() => spoken.length === 2);
+    assert.equal(observations.at(-1), '@r1');
+    assert.equal(names(), '');
+    send('end');
+    await running;
+  });
+});
+await test('live session: partial cancellation stops the old chain, rejects filler and deduplicates growth', async () => {
+  let interrupt;
+  await session(['click 100 220\ntype stale', 'say wrong', 'say right'], async ({ running, asked, send, spoken }) => {
+    interrupt = send;
+    await until(() => asked.length === 2);
+    assert.equal(names(), 'click');
+    send('choose second!', false);
+    send('choose second a', false);
+    await delay(45);
+    assert.equal(asked.length, 2);
+    send('choose second again', false);
+    await until(() => asked.length === 3);
+    assert.equal(asked[1].signal.aborted, true);
+    assert.deepEqual(spoken, []);
+    send('choose second again');
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['right']);
+    assert.equal(asked.length, 3);
+    send('end');
+    await running;
+  }, { scene: { onSend: () => interrupt('choose second', false) } });
+});
+await test('live session: a partial stop cancels the current step without planning or speaking', async () => {
+  let interrupt;
+  await session(['click 100 220\nclick 200 220\nsay done'], async ({ running, asked, send, spoken }) => {
+    interrupt = send;
+    await until(() => names() === 'click');
+    await delay(40);
+    assert.equal(names(), 'click');
+    assert.deepEqual(spoken, []);
+    assert.equal(asked.length, 1);
+    send('stop');
+    await running;
+  }, { scene: { onSend: () => interrupt('stop', false) } });
+});
+await test('live session: no window list, ambiguous roots and a replaced target cannot authorize clicks', async () => {
+  await session([], async ({ running, asked }) => {
+    assert.match(await running, /verify/);
+    assert.equal(asked.length, 0);
+  }, { app: 'Notes', ensure: () => { throw new Error('unavailable'); } });
+  await session(['click 100 220', 'click 100 220'], async ({ running, spoken, send }) => {
+    m.liveRuntime.windows = async () => { throw new Error('unknown'); };
+    await until(() => spoken.length);
+    assert.match(spoken[0], /got stuck/);
+    assert.equal(names(), '');
+    send('end');
+    await running;
+  });
+  await session([], async ({ running, asked }) => {
+    assert.match(await running, /verify/);
+    assert.equal(asked.length, 0);
+  }, { app: 'Notes', ensure: () => '- @r1 A\n- @r2 B' });
+  await session(['say Ready', 'click 100 220'], async ({ running, spoken, send }) => {
+    await until(() => spoken.length);
+    windowId++;
+    send('next');
+    assert.match(await running, /verify/);
+    assert.equal(names(), '');
+  });
+});
+await test('live session: parser stops at an invalid command and never executes unsupported verbs', async () => {
+  for (const command of ['run_bash echo', 'open_url https://invalid', 'circle 1 1 1', 'key cmd+tab', 'click 99999 200', 'type draftsay stop', 'say ""']) {
+    await session([command + '\nclick 100 220', 'handoff blocked'], async ({ running }) => {
+      assert.match(await running, /blocked/);
+      assert.equal(names(), '');
+    });
+  }
+});
+for (const [command, question] of [
+  ['check 530 40 Team\nkey return', /send.*Team/],
+  ['check 530 40 Delete\nclick 100 220', /delete/],
+  ['check 530 40 Pay\nclick 100 220', /payment/],
+  ['check 530 40 Password\ntype dummyPass123', /private information/],
+  ['check 530 40 Draft\nkey cmd+delete', /delete/],
+]) await test('live session: confirm ' + command.split('\n').at(-1) + ' only on a matching final', () =>
+  session([command + '\nsay bad', command + '\nsay OK', 'bye'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    assert.match(spoken[0], question);
+    assert.equal(names(), '');
+    send('yes', false);
+    await delay(30);
+    assert.equal(names(), '');
+    assert.equal(asked.length, 1);
+    send('yes');
+    await until(() => spoken.length === 2);
+    assert.equal(spoken[1], 'OK');
+    assert.equal(world.sent.length, 1);
+    send('please finish');
+    await running;
+    if (question.source === 'private information') assert.match(asked.at(-1).text, /Sent: "type \[private\]"/);
+  }, { scene: bubbles }));
+await test('live session: an explicit message passes, negation and a similar recipient do not', async () => {
+  for (const [first, allow] of [['Send hi to Team', true], ['Do not send hi to Team', false], ['Send hi to Teams', false]]) {
+    // A name that is close is refused once with a note to the model, then asked about.
+    await session(['type hi\ncheck 530 40 Team\nkey return\nsay Sent', ...(/Teams/.test(first) ? ['check 530 40 Team\nkey return'] : [])], async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      assert.equal(names(), allow ? 'typeText keypress' : 'typeText');
+      if (allow) assert.equal(spoken[0], 'Sent');
+      else assert.match(spoken[0], /send.*Team/);
+      send('end');
+      await running;
+    }, { first, scene: bubbles });
+  }
+});
+await test('live session: a draft click needs a checked recipient and approval on the post-typing picture', () =>
+  session(['type draft\ncheck 530 40 Team\nclick 100 220', 'check 530 40 Team\nclick 100 220\nsay Sent'],
+    async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      assert.match(spoken[0], /send.*Team/);
+      assert.equal(names(), 'typeText');
+      send('yes');
+      await until(() => spoken.length === 2);
+      assert.equal(names(), 'typeText click');
+      send('end');
+      await running;
+    }, { scene: bubbles }));
+await test('live session: a changed target, changed picture or unrelated yes cannot authorize payment', async () => {
+  for (const kind of ['target', 'picture', 'unrelated', 'no']) {
+    await session([kind === 'unrelated' ? 'say Ready?' : 'check 530 40 Pay\nclick 100 220',
+      'check 530 40 ' + (kind === 'target' ? 'Buy' : 'Pay') + '\nclick 100 220\nsay wrong'],
+    async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      if (kind === 'picture') world.page = other;
+      send(kind === 'no' ? 'no' : 'yes');
+      await until(() => spoken.length === 2);
+      assert.match(spoken[1], /payment/);
+      assert.equal(names(), '');
+      send('end');
+      await running;
+    });
+  }
+});
+await test('live session: draft and recipient checks survive voice turns', async () => {
+  await session(['type draft\nsay Ready', 'click 100 220', 'say Missing check'], async ({ running, send, spoken, asked }) => {
+    await until(() => spoken.length);
+    send('continue');
+    await until(() => spoken.length === 2);
+    assert.match(asked.at(-1).text, /needs a check/);
+    assert.equal(names(), 'typeText');
+    send('end');
+    await running;
+  });
+  await session(['check 530 40 Team\nkey return', 'say Changed'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    assert.equal(names(), '');
+    assert.match(asked[1].text, /place.*Team.*changed/);
+    send('end');
+    await running;
+  }, { first: 'Send the draft to Team', scene: { onObserve() {
+    if (++world.count === 2) world.page = chat([], OTHER_NAME);
+  }, count: 0 } });
+});
+await test('live session: keep the opening prefix, roll older turns in blocks and never persist probes', () => {
+  const memory = new m.SharedKVCacheMemory(180);
+  const query = () => memory.messagesWithEphemeralUser('FAST_ACTION', 'ephemeral');
+  memory.append('User', 'pinned opening');
+  const initial = query().text.split('[MODE:')[0];
+  for (let i = 0; i < 80; i++) {
+    memory.append('User', 'task ' + i);
+    memory.append('Note', 'value ' + i);
+    memory.appendFrame({ stateId: String(i), root: '@r1', image: { data: String(i) } });
+  }
+  const latest = query();
+  assert.ok(latest.text.startsWith(initial));
+  assert.match(latest.text, /Earlier events[\s\S]*task 79[\s\S]*value 79/);
+  assert.doesNotMatch(latest.text, /task 1"/);
+  assert.deepEqual(latest.images.map(t => t.split(',').at(-1)), ['76', '77', '78', '79']);
+  memory.messagesWithEphemeralUser('LOW_THINK_REFLECT', 'never save', { image: { data: 'preview' } });
+  assert.deepEqual(query(), latest);
+});
+await test('live session: first post-action frame is fresh, motion is chronological and a slow review never blocks', () =>
+  session([async q => {
+    m.sessionTiming.thinkFrameMs = 5;
+    world.page = other;
+    await until(() => world.samples > 0);
+    world.page = chat();
+    q.onText('click 100 220\n');
+  }, 'say Done'], async ({ running, send, spoken, asked, reviews }) => {
+    const act = m.liveRuntime.act;
+    m.liveRuntime.act = async (...args) => {
+      const r = await act(...args);
+      r.details.capture.timestamp = 1;
+      r.content[1].data = picture(chat());
+      return r;
+    };
+    await until(() => spoken.length);
+    assert.equal(reviews.length, 0, 'one request for each picture');
+    assert.match(asked[1].text, /Motion:.*\nSent:/);
+    assert.equal(asked[1].images.at(-1), imageOf(world.page));
+    assert.equal(asked[1].images.at(-2), imageOf(other));
+    assert.equal(names(), 'click');
+    send('end');
+    await running;
+  }, { review: () => new Promise(() => {}), scene: bubbles }));
+await test('live session: only a timely, well-formed review can pause the next input', async () => {
+  assert.equal(m.parseReflectionJson('bad json'), undefined);
+  assert.equal(m.parseReflectionJson('{"task_completed":false,"should_continue":"false"}'), undefined);
+  const complete = '{"task_completed":true,"need_continue":false,"next_step":"verified"}';
+  assert.equal(m.parseReflectionJson('~~~json\n' + complete + '\n~~~').task_completed, true);
+  // Only a loop that comes back to an earlier step is reviewed.
+  await session(['click 100 220', 'click 300 220', 'click 100 220', async () => { await delay(10); return 'click 200 220\nsay wrong'; }],
+    async ({ running, send, spoken, reviews }) => {
+      await until(() => spoken.length);
+      assert.equal(reviews.length, 1);
+      assert.equal(names(), 'click click click');
+      assert.notEqual(spoken[0], 'wrong');
+      send('end');
+      await running;
+    }, { review: () => complete });
+});
+await test('live session: cycles of one, two and three steps pause the fast loop', async () => {
+  assert.equal(m.detectCycle(['a', 'b', 'c', 'b']), 0);
+  for (const n of [1, 2, 3]) {
+    const steps = Array.from({ length: n }, (_, i) => 'click ' + (100 + i * 20) + ' 220');
+    await session([...steps, ...steps, 'click 300 220\nsay wrong'], async ({ running, send, spoken, asked }) => {
+      await until(() => spoken.length);
+      assert.equal(asked.length, 2 * n);
+      assert.equal(world.sent.length, 2 * n);
+      assert.notEqual(spoken[0], 'wrong');
+      send('end');
+      await running;
+    });
+  }
+});
+
+await test('live session: a spoken confirmation is one-use and tied to the recipient and user activity', async () => {
+  for (const kind of ['same', 'different', 'touched']) {
+    const target = kind === 'different' ? 'Others' : 'Team';
+    await session(['say Should I send this to Team?', 'check 530 40 ' + target + '\nkey return\nkey return\nsay wrong', 'say Paused'],
+      async ({ running, send, spoken }) => {
+        await until(() => spoken.length);
+        if (kind === 'touched') useWindow();
+        send('yes');
+        await until(() => spoken.length === 2);
+        assert.equal(names(), kind === 'same' ? 'keypress' : '');
+        if (kind === 'same') assert.equal(spoken[1], 'Paused');
+        else assert.match(spoken[1], /send.*(Team|Others)/);
+        send('end');
+        await running;
+      });
+  }
+});
+await test('live session: a request to send is recognised wherever the verb stands', () => {
+  for (const goal of ['在 Chatter 中给名为 Sakura 的联系人发送消息，内容为“到了”。先确认界面中显示的收件人正是 Sakura，再发送，并核实发送结果。',
+    '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。', '跟 Sakura 说我到了', '告诉 Sakura 我到了',
+    'In Chatter, open Sakura and send exactly "on my way". Do not send anything else.', 'Tell Sakura I am here',
+    '给 Sakura 发三条消息\nCorrection: 等一下，后面两条都不要发了，改成发一条，我晚点到。', '给 Sakura 发到了\nCorrection: 内容改成晚点到',
+    '给 Alex 发到了\nCorrection: 不对，发给 Sakura']) assert.equal(m.asksToSend(goal, 'Sakura'), true, goal);
+  for (const goal of ['打开 Sakura 的聊天', '给 Sakura 写一条消息，先不发送', 'Draft a reply to Sakura, but do not send it', '看看 Sakura 发现了什么',
+    '给 Sakura 发到了\nCorrection: 先别发', '给 Sakura 发到了\nCorrection: 不对，发给 Alex', 'Send hi to Sakura\nCorrection: send it to Alex instead',
+    '给 Alex 发到了', '给 Sakura2 发到了', 'What did Sakura tell me', '不要给 Sakura 发消息', 'Open Sakura without sending anything', '给 Sakura 发到了\nCorrection: 不要再发了']) assert.equal(m.asksToSend(goal, 'Sakura'), false, goal);
+});
+await test('voice speed: a correction needs one held plan and an unchanged recipient at the original point', async () => {
+  for (const [line, submit, action] of [['check Sakura', 'key return', 'keypress'], ['check Sakura 我晚点到', 'click 910 610', 'click']]) {
+    let interrupt;
+    const correction = '等一下，后面两条都不要发了，改成发一条，我晚点到';
+    await session(['type 到了\ncheck 530 40 Sakura\n' + submit + '\ntype old',
+      'type 我晚点到\n' + line + '\n' + submit + '\nsay Sent'], async ({ running, spoken, send, asked }) => {
+      interrupt = () => send(correction, false);
+      await until(() => asked.length === 2);
+      assert.equal(names(), 'typeText ' + action);
+      assert.match(asked[1].instructions, /\ntype <text>\ncheck <x> <y> <name>\nkey return$/);
+      assert.match(asked[1].text, /Partial speech/);
+      let concurrent = 0, peak = 0;
+      world.onAsk = async () => {
+        peak = Math.max(peak, ++concurrent);
+        await Promise.resolve();
+        concurrent--;
+      };
+      send(correction + '。');
+      await until(() => spoken.length);
+      assert.equal(peak, 2, 'validate the preview and the previous label concurrently');
+      assert.equal(asked.length, 2);
+      assert.equal(names(), 'typeText ' + action + ' typeText ' + action);
+      assert.deepEqual(world.sent.filter(s => s.text).map(s => s.text), ['到了', '我晚点到']);
+      send('end');
+      await running;
+    }, { first: '在 Chat 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。', scene: {
+      onSend(action, n) { bubbles.onSend(action, n); if (n === 2) interrupt(); },
+    } });
+  }
+});
+await test('voice speed: a bare check cannot infer a different name, window, changed label or unconfirmed recipient', async () => {
+  for (const kind of ['longer', 'shorter', 'user', 'before', 'after', 'new name', 'new full name', 'unknown', 'no prior check', 'other window']) {
+    const name = kind === 'longer' ? 'Team East' : kind === 'shorter' ? 'Tea' : 'Team';
+    const hasPrior = kind !== 'no prior check';
+    const first = hasPrior ? 'type one\ncheck 530 40 Team\nkey return\nsay Ready' : 'say Ready';
+    await session([first, ...(kind === 'other window' ? ['app Notes'] : []),
+      'type two\ncheck ' + name + '\nkey return\nsay Wrong', 'say Paused'], async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      if (kind === 'user') useWindow();
+      if (kind === 'unknown') observedAt.clear();
+      if (kind === 'before') world.page = chat([], OTHER_NAME);
+      if (kind === 'after') world.onSend = () => { world.page = chat([], OTHER_NAME); };
+      send(kind === 'new name' ? 'Send two to Team2' : kind === 'new full name' ? 'Send two to Team East' : 'Tell her two');
+      await until(() => spoken.length === 2);
+      assert.equal(names(), hasPrior ? 'typeText keypress typeText' : 'typeText', kind);
+      assert.equal(spoken.at(-1), 'Paused', kind);
+      send('end');
+      await running;
+    }, { first: 'Send one to Team', scene: bubbles });
+  }
+});
+await test('live session: a check on the draft or a button goes back to the model, not to the caller', async () => {
+  for (const wrong of ['到了', '发送']) {
+    await session(['type 到了\ncheck 530 40 ' + wrong + '\nkey return', 'check 530 40 Team\nkey return', 'say 好了'],
+      async ({ running, send, spoken, asked }) => {
+        await until(() => spoken.length);
+        assert.equal(names(), 'typeText keypress');
+        assert.deepEqual(spoken, ['好了']);
+        assert.match(asked[1].text, /Nothing was sent: the check read/);
+        send('end');
+        await running;
+      }, { first: '在 Chatter 中给名为 Team 的联系人发送消息，内容为“到了”。' });
+  }
+});
+await test('live session: a name typed into a search field is a person, the words of the message are not', async () => {
+  for (const [goal, name] of [['再给韩梅梅发一条，周五见。', '韩梅梅'], ['在 Chatter 中找到名称完全匹配“\u200bSakura”的联系人或聊天，发送消息“到了”。', 'Sakura'],
+    ['在 Chatter 中找到姓名精确为“Sakura”的聊天对象，内容严格为：到了。', 'Sakura'], ['Find Sakura and send "here"', 'Sakura'], ['Tell Sakura I am here', 'Sakura']])
+    assert.equal(m.asRecipient(goal, name), true, goal);
+  for (const [goal, name] of [['给 Sakura 发一条消息，内容是到了。', '到了'], ['在 Chatter 中给名为 Sakura 的联系人发送消息，内容为“到了”。', '到了'],
+    ['给 Sakura 依次发三条消息，到了，在楼下', '在楼下'], ['Send "here" to Sakura', 'here'], ['给 Sakura2 发到了', 'Sakura']])
+    assert.equal(m.asRecipient(goal, name), false, goal);
+  // Search, open the result, write, check the header, then check the button too.
+  await session(['click 500 640\ntype Team', 'check 530 40 Team\nclick 530 40', 'click 500 640\ntype 周五见\ncheck 530 40 Team\ncheck 500 640 周五见\nkey return', 'say 好了'],
+    async ({ running, send, spoken }) => {
+      await until(() => spoken.length);
+      assert.deepEqual(spoken, ['好了']);
+      assert.equal(names(), 'click typeText click click typeText keypress');
+      send('end');
+      await running;
+    }, { first: '给 Team 发一条，周五见。' });
+  for (const first of ['打开 Team 的聊天', 'Open Team']) await session(['click 500 640\ntype Team', 'check 530 40 Team\nclick 530 40', 'say 好了'], async ({ running, send, spoken }) => {
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['好了']);
+    send('end');
+    await running;
+  }, { first });
+});
+await test('live session: "her" is the person who got the last message, a new name is not', async () => {
+  for (const goal of ['再跟她说一句，记得带伞。', '告诉他我到了', '再发一条，我到了', 'Tell her I am late']) assert.equal(m.sameRecipient(goal), true, goal);
+  for (const goal of ['再发一条给韩梅梅', '再给韩梅梅发一条', '看看她说了什么', '先别给她发', 'Tell Alex I am late', '你好', '发一条到了']) assert.equal(m.sameRecipient(goal), false, goal);
+  for (const [next, allowed] of [['再跟她说一句，记得带伞', true], ['再跟 Alex 说一句，记得带伞', false]]) {
+    await session(['click 500 640\ntype 到了\ncheck 530 40 Team\nkey return', 'say 好了',
+      'type 记得带伞\ncheck 530 40 Team\nkey return', ...(allowed ? ['say 也好了'] : ['check 530 40 Team\nkey return'])], async ({ running, send, spoken }) => {
+      await until(() => spoken.length);
+      send(next);
+      await until(() => spoken.length === 2);
+      assert.equal(names(), 'click typeText keypress typeText' + (allowed ? ' keypress' : ''));
+      if (!allowed) assert.match(spoken[1], /Team/);
+      send('end');
+      await running;
+    }, { first: '给 Team 发到了', scene: bubbles });
+  }
+});
+await test('live session: another person is reopened first and asked about only if the model insists', async () => {
+  const other = 'check 530 40 Tea\nkey return';
+  await session([other, other], async ({ running, send, spoken, asked }) => {
+    await until(() => spoken.length);
+    assert.equal(names(), '');
+    assert.match(asked[1].text, /does not name/, asked[1].text.slice(-700));
+    assert.match(spoken[0], /Tea/);
+    send('end');
+    await running;
+  }, { first: 'Send hi to Team' });
+});
+await test('live session: mentioning a payment or a secret does not request the action', async () => {
+  for (const [first, action, question] of [
+    ['What does Pay mean?', 'check 530 40 Pay\nclick 100 220', /payment/],
+    ['查看密码框', 'check 530 40 密码\ntype private', /私密信息/],
+    ['Which one is Delete?', 'check 530 40 Delete\nclick 100 220', /delete/],
+  ]) {
+    await session([action + '\nsay wrong'], async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      assert.equal(names(), '');
+      assert.match(spoken[0], question);
+      send('end');
+      await running;
+    }, { first });
+  }
+});
+await test('live session: new words interrupt a loading wait', async () => {
+  const wait = m.controlLimits.waitMs;
+  try {
+    m.controlLimits.waitMs = 3000;
+    await session(['wait\n', 'done'], async ({ running, send, asked, spoken }) => {
+      await until(() => asked[0]?.signal.aborted);
+      send('just read it');
+      await until(() => spoken.length);
+      assert.deepEqual(spoken, ['Done.']);
+      assert.match(asked[1].text, /Correction: "just read it"/);
+      send('end');
+      await running;
+    });
+  } finally { m.controlLimits.waitMs = wait; }
+});
+await test('live session: only a matching final selects the running preview window', () =>
+  session(['say Ready', 'say Notes'], async ({ running, send, asked, switches, spoken, observations }) => {
+    await until(() => spoken.length);
+    send('open Notes', false);
+    await until(() => asked.length === 2);
+    send('open Notes.');
+    await until(() => spoken.length === 2);
+    assert.deepEqual(switches, [['Notes', true]]);
+    assert.deepEqual(observations.slice(-2), ['@r2', '@r2']);
+    assert.equal(asked.length, 2);
+    send('end');
+    await running;
+  }));
+await test('live session: a failed preview read never implies permission or a missing app', () =>
+  session(['say Ready', 'say Resolved'], async ({ running, send, asked, switches, spoken }) => {
+    await until(() => spoken.length);
+    send('open Notes', false);
+    await until(() => switches.length === 1);
+    assert.equal(asked.length, 1);
+    send('stay here');
+    await until(() => spoken.length === 2);
+    assert.deepEqual(switches, [['Notes', true]]);
+    assert.equal(names(), '');
+    send('end');
+    await running;
+  }, { ensure: () => { throw new Error('lookup failed'); } }));
+await test('live session: observe user takeover before using a checked input', () =>
+  session([async () => { useWindow(); return 'click 100 220'; }, 'say Paused'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    assert.equal(asked.length, 1);
+    assert.match(spoken[0], /window/);
+    assert.equal(names(), '');
+    send('end');
+    await running;
+  }));
+await test('live session: unresolved and partial deliveries never repeat', async () => {
+  for (const execution of [{ outcome: 'unknown' }, { error: { code: 'partial_text_input' } }]) {
+    await session(['type hello\ntype again', 'type hello'], async ({ running, spoken, asked, send }) => {
+      await until(() => spoken.length);
+      assert.match(spoken[0], /may have been sent.*not repeat/);
+      assert.match(asked[1].text, /may already be in the field/);
+      assert.equal(names(), 'typeText');
+      send('end');
+      await running;
+    }, { scene: { execution } });
+  }
+});
+await test('live session: a window that gives no picture at first is looked at again', async () => {
+  let looks = 0;
+  await session(['say Ready'], async ({ running, spoken, send }) => {
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['Ready']);
+    assert.equal(looks, 2);
+    send('end');
+    await running;
+  }, { app: 'Notes', ensure: () => { if (++looks === 1) throw new Error('still opening'); return '- @r2 Notes'; } });
+});
+await test('leftover citation marks are not typed, brackets that belong to the text are', async () => {
+  for (const [raw, clean] of [['周五见】【。', '周五见。'], ['到了】', '到了'], ['见附件【3†source】。', '见附件。'], ['【通知】【重要】明天放假', '【通知】【重要】明天放假'], ['【通知', '【通知']])
+    assert.equal(m.withoutCitationMarks(raw), clean);
+  for (const [first, typed] of [['给 Team 发 周五见。', '周五见。'], ['给 Team 发 周五见】【。', '周五见】【。']]) {
+    await session(['type 周五见】【。\nsay 好了'], async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      assert.equal(world.sent[0].text, typed);
+      send('end');
+      await running;
+    }, { first, scene: bubbles });
+  }
+});
+await test('live session: a reply that is only a sentence is said, never after a command', async () => {
+  await session(['已打开“我喜欢的音乐”。\n'], async ({ running, spoken, asked, send }) => {
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['已打开“我喜欢的音乐”。']);
+    assert.equal(asked.length, 1);
+    send('end');
+    await running;
+  });
+  await session(['click 100 220\n消息已发送。', '{"task_completed":true}.', 'click the button.', 'say 好了'], async ({ running, spoken, send }) => {
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['好了']);
+    send('end');
+    await running;
+  }, { scene: bubbles });
+});
+await test('live session: a busy model is waited for and the call goes on', async () => {
+  const busyMs = m.sessionTiming.busyMs;
+  try {
+    m.sessionTiming.busyMs = [5, 5];
+    const busy = () => { throw new Error('429 Rate limit exceeded'); };
+    await session([busy, busy, 'click 100 220\nsay Ready'], async ({ running, spoken, send }) => {
+      await until(() => spoken.length === 2);
+      assert.match(spoken[0], /busy/);
+      assert.equal(spoken[1], 'Ready');
+      assert.equal(names(), 'click');
+      send('end');
+      await running;
+    });
+    const unavailable = () => { throw new Error('Service unavailable'); };
+    await session([unavailable, unavailable, unavailable, 'say Here'], async ({ running, spoken, send }) => {
+      await until(() => spoken.length === 2);
+      assert.match(spoken[1], /got stuck/);
+      send('go on');
+      await until(() => spoken.length === 3);
+      assert.equal(spoken[2], 'Here');
+      send('end');
+      await running;
+    });
+  } finally { m.sessionTiming.busyMs = busyMs; }
+});
+await test('live session: a question keeps the task, so the answer may leave out the name', () =>
+  session(['click 500 640\ntype 到了\nsay 现在发吗？', 'check 530 40 Team\nkey return\nsay 好了'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    send('不发这条，改成发一条我晚点到');
+    await until(() => spoken.length === 2);
+    assert.match(asked[1].text, /Correction: "不发这条/);
+    assert.match(asked[1].text, /still has the caret/);
+    assert.equal(names(), 'click typeText keypress');
+    assert.ok(world.sent.at(-1).x !== undefined || world.sent.at(-1).ref, 'Return goes to the field used before');
+    send('end');
+    await running;
+  }, { first: '给 Team 发到了' }));
+await test('live session: keys without a field send the model back to click it first', async () => {
+  await session(['type hi', 'say Ready'], async ({ running, spoken, asked, send }) => {
+    const act = m.liveRuntime.act; let once = false;
+    m.liveRuntime.act = async (...args) => {
+      if (!once) { once = true; throw new Error('typeText requires either ref or both x and y. Foreground input is unavailable for this operation, so focus cannot be used.'); }
+      return act(...args);
+    };
+    await until(() => spoken.length);
+    assert.match(asked[1].text, /Click the text field first/);
+    assert.deepEqual(spoken, ['Ready']);
+    send('end');
+    await running;
+  });
+});
+await test('live session: a failed stream open is unknown and never reaches the model', async () => {
+  const fail = () => assert.fail('unexpected activity');
+  const message = await m.runLiveSession({ first: 'Read' }, { askModel: fail, say: fail,
+    liveInput: { open() { throw new Error('stream failed'); } } }, {}, fail);
+  assert.match(message, /input failed/);
+});
+await test('a state that offers several steps does not ask for one action, any other state keeps its words', async () => {
+  const vendor = readFileSync(path.join(root, 'src/vendor/bridge.ts'), 'utf8');
+  assert.ok(readFileSync(path.join(root, 'src/vendor/actions.ts'), 'utf8').includes(m.NO_FOCUS));
+  for (const [one] of m.LIVE_WORDING) assert.ok(vendor.includes(one), `vendor/bridge.ts no longer says "${one}"`);
+  const said = 'Screenshot only for @r1. State x. If submitting, submit only once. ' + m.LIVE_WORDING.map(([one]) => one).join(' ');
+  const text = (on) => { m.setLiveSteps(on); reset(); const r = result(); r.content[0].text = said; return m.render(r, { userId: 'u', appId: 'a', collectImage: () => true }); };
+  assert.ok(text(false).includes(said));
+  assert.doesNotMatch(text(true), /one action|alone/i); assert.match(text(true), /submit only once.*in one act_ui call.*several actions/s);
+});
+const source = file => readFileSync(path.join(root, file), 'utf8');
+const returnTo = name => 'check 530 40 ' + name + '\nkey return';
+const stopAfterAnswer = async ({ running, send, spoken }) => {
+  await until(() => spoken.length);
+  send('end');
+  await running;
+};
+await test('live session: a named follow-up and a pronoun each send without questions', () =>
+  session(['type X\n' + returnTo('Sakura') + '\nsay Sent', 'type 周五见\n' + returnTo('韩梅梅') + '\nsay 好了',
+    'type 记得带伞\n' + returnTo('韩梅梅') + '\nsay 已发'], async state => {
+    await until(() => state.spoken.length);
+    state.send('再给韩梅梅发一条，周五见。');
+    await until(() => state.spoken.length === 2);
+    state.send('再跟她说一句，记得带伞。');
+    await until(() => state.spoken.length === 3);
+    assert.deepEqual(state.spoken, ['Sent', '好了', '已发']);
+    assert.equal(names(), 'typeText keypress typeText keypress typeText keypress');
+    await stopAfterAnswer(state);
+  }, { first: 'send Sakura X', scene: bubbles }));
+await test('live session: replacing the remaining messages keeps the addressee', async () => {
+  let interrupt;
+  await session(['type 到了\n' + returnTo('Sakura') + '\ntype 在楼下', 'type 我晚点到\n' + returnTo('Sakura') + '\nsay 好了'], async state => {
+    interrupt = state.send;
+    await stopAfterAnswer(state);
+    assert.deepEqual(state.spoken, ['好了']);
+    assert.deepEqual(world.sent.map(a => a.text || a.keys[0]), ['到了', 'RETURN', '我晚点到', 'RETURN']);
+  }, { first: '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。', scene: { onSend(a, k) {
+    bubbles.onSend(a, k);
+    if (k === 2) interrupt('等一下，后面两条都不要发了，改成发一条，我晚点到。');
+  } } });
+});
+await test('voice recovery: an interrupted send needs different text typed after the correction', async () => {
+  const first = '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。';
+  const correction = '等一下，后面两条都不要发了，改成发一条，我晚点到。';
+  const submit = 'check 664 55 Sakura\nkey return';
+  for (const [plan, expected, partial] of [
+    ['type 我晚点到\n' + submit, ['我晚点到', 'RETURN']],
+    ['type 我晚点到\n' + submit, ['我晚点到', 'RETURN'], true],
+    ['type 我晚点到\ncheck 664 55 Sakura\nclick 910 610', ['我晚点到', 'click']],
+    ['type 到了\n' + submit, []],
+    ['type 到\ntype 了\n' + submit, ['到', '了']],
+    ['type 我晚点到\nkey tab\n' + submit, ['我晚点到', 'TAB']],
+    [submit, []],
+    ['check 664 55 Sakura\nclick 910 610', []],
+  ]) {
+    let interrupt;
+    await session(['type 到了\n' + submit + '\ntype 在楼下', plan, 'say Checked'], async state => {
+      interrupt = () => state.send(correction, !partial);
+      if (partial) {
+        await until(() => state.asked.length === 2);
+        assert.equal(names(), 'typeText keypress');
+        state.send(correction);
+      }
+      await stopAfterAnswer(state);
+      assert.match(state.asked[1].text, /previous message may have gone out[\s\S]*(?:Correction|Partial speech): "等一下/);
+      assert.deepEqual(world.sent.map(a => a.text ?? a.keys?.[0] ?? a.action), ['到了', 'RETURN', ...expected], plan);
+      const sent = ['RETURN', 'click'].includes(expected.at(-1));
+      assert.equal(state.asked.length, sent ? 3 : 2);
+      if (!sent) assert.match(state.spoken[0], /请勿重复/);
+    }, { first, scene: { onSend(a, k) {
+      bubbles.onSend(a, k);
+      world.execution = k === 2 ? { performed: { inputDispatch: 'unknown' } } : undefined;
+      if (k === 2) interrupt();
+    } } });
+  }
+});
+await test('voice recovery: a 429 keeps listening through the last wait and keeps the task', async () => {
+  const waits = m.sessionTiming.busyMs;
+  const limited = () => { throw new Error('askModel failed: 429 rate limit exceeded, retry in 60 seconds'); };
+  try {
+    assert.ok(waits.reduce((sum, ms) => sum + ms, 0) >= 60_000);
+    m.sessionTiming.busyMs = [5, 5];
+    await session([limited, limited, limited, 'say Here'], async state => {
+      await until(() => state.asked.length === 3, 'last retry');
+      await delay(25);
+      assert.equal(state.asked.length, 3);
+      assert.equal(state.spoken.length, 1);
+      assert.match(state.spoken[0], /busy/i);
+      state.send('go on');
+      await until(() => state.spoken.length === 2);
+      assert.equal(state.spoken[1], 'Here');
+      assert.match(state.asked[3].text, /User: "Read this window"[\s\S]*Correction: "go on"/);
+      await stopAfterAnswer(state);
+    });
+    m.sessionTiming.busyMs = [5_000];
+    await session([limited, limited, 'say Changed'], async state => {
+      await until(() => state.spoken.length === 1);
+      state.send('read the title');
+      await until(() => state.asked.length === 2);
+      state.send('just the date');
+      await until(() => state.spoken.length === 2);
+      assert.equal(state.spoken[1], 'Changed');
+      assert.match(state.asked[2].text, /read the title[\s\S]*just the date/);
+      await stopAfterAnswer(state);
+    });
+  } finally { m.sessionTiming.busyMs = waits; }
+});
+await test('review 1: a noun or reading a message never requests a send', () => {
+  for (const task of ['Read the message from Alice', 'Show Alice’s message', 'Read what Alice sent', 'Message Alice sent yesterday', '看看 Alice 发来的消息', 'Read “send Alice hello”']) {
+    assert.equal(m.asksToSend(task, 'Alice'), false, task);
+  }
+});
+await test('live session: only what the user said permits a send, not the main model’s wording', async () => {
+  const plan = ['type hello\n' + returnTo('Alice'), returnTo('Alice'), 'say Done'];
+  await session(plan, async state => {
+    await until(() => names() === 'typeText keypress');
+    await stopAfterAnswer(state);
+  }, { first: 'Find the chat whose header reads Alice, then deliver the text hello there', said: ['Send Alice hello'], scene: bubbles });
+  await session(plan, async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'typeText');
+    assert.match(state.spoken[0], /[?？]$/);
+  }, { first: 'Send Alice hello', said: ['Send Bob hello'], scene: bubbles });
+  await session(plan, async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'typeText');
+  }, { first: 'Send Alice hello', said: ['Send Alice hello', 'No, don’t send it'], scene: bubbles });
+});
+await test('live session: in a task that deletes or pays, no click goes out before its label was read', async () => {
+  for (const first of ['Delete draft', 'Pay $2', '删掉这个文件']) {
+    await session(['click 100 220', 'click 100 220', 'say Done'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', first);
+      assert.match(state.asked[1].text, /Nothing was clicked/);
+    }, { first });
+  }
+});
+await test('review: words that are not clearly understood permit no send', () => {
+  for (const task of ['Message Alice left me', 'Text Alice wrote', 'Send Bob hello to Alice', 'Send hi to Alice\nCorrection: Actually, send it to Bob',
+    'Send hi to Alice\nCorrection: the second one', '给 Alice 发到了\nCorrection: 等等，发给 Bob', '给 Alice 发到了\nCorrection: 打开设置']) assert.equal(m.asksToSend(task, 'Alice'), false, task);
+  for (const task of ['Send hello to Alice', 'Send Alice hello', 'Send the draft I wrote to Alice', '给 Alice 发到了\nCorrection: 好的']) assert.ok(m.asksToSend(task, 'Alice'), task);
+});
+await test('review: a short order to stop is a stop, and one that names something else is not', () => {
+  for (const words of ['stop that', 'Stop it!', 'no, stop', 'hold on', '停停停', '停下来', '等一下', '快停', '停止操作']) assert.ok(m.stopWords(words), words);
+  for (const words of ['stop the music', 'stop sending', '暂停音乐', '等我一下', '等等再发', '取消发送']) assert.equal(m.stopWords(words), false, words);
+});
+await test('review 2: replace or cancel the earlier recipient, including without a verb', () => {
+  for (const correction of ['No, Bob instead', 'No, don’t send it', 'not Alice', 'Cancel that', '不是她', '算了', '不用了', 'Send it to Bob, not Alice']) {
+    const goal = 'Send hi to Alice\nCorrection: ' + correction;
+    assert.equal(m.asksToSend(goal, 'Alice'), false, correction);
+    if (correction.includes('Bob')) assert.ok(m.asksToSend(goal, 'Bob'), correction);
+  }
+});
+await test('review 3: the body cannot authorize a recipient or a pre-existing draft', async () => {
+  for (const task of ['Send Bob: please talk to Alice', 'Send “say hi to Alice” to Bob', 'Send Bob the text ‘Hello Alice’', 'Send Bob Hello Alice', 'Send Bob say hello to Alice', 'Send Bob I spoke to Alice', 'Send “tell Alice hello” to Bob', '给 Bob 发一条，告诉 Alice 我到了']) {
+    assert.equal(m.asksToSend(task, 'Alice'), false, task);
+    assert.ok(m.asksToSend(task, 'Bob'), task);
+  }
+  await session([returnTo('Bob'), 'type hello\n' + returnTo('Bob'), 'say Done'], async state => {
+    await stopAfterAnswer(state);
+    assert.match(state.asked[1].text, /draft/i);
+    assert.equal(names(), 'typeText keypress');
+  }, { first: 'Send Bob hello', scene: bubbles });
+  reset(bubbles);
+  await control([[returnTo('Bob')], ['done']], { goal: 'Send hello to Bob' });
+  assert.equal(names(), '');
+});
+await test('review 4: repeating a recipient mismatch cannot grant typed permission', async () => {
+  for (const action of ['key return', 'click 900 600']) {
+    reset(bubbles);
+    const wrong = 'check 530 40 Bob\n' + action;
+    const { asked, note } = await control([['type hi\n' + wrong], [wrong], ['done']], { goal: 'Send hi to Alice' });
+    assert.equal(names(), 'typeText');
+    assert.equal(asked.length, 2);
+    assert.match(note, /Bob/);
+  }
+});
+await test('review 4: waiting is not another correction round', async () => {
+  reset(bubbles);
+  const { asked } = await control([['type hi\n' + returnTo('Bob')], ['wait'], [returnTo('Alice')]], { goal: 'Send hi to Alice' });
+  assert.equal(names(), 'typeText');
+  assert.equal(asked.length, 2);
+});
+await test('review 5: a model question must actually ask to send to this person', async () => {
+  for (const question of ['Should I show you the Send button for Alice?', 'Should I send Alice’s text to Bob?', 'Should I send this to Bob?']) {
+    await session(['say ' + question, returnTo('Alice'), 'say Wrong'], async state => {
+      await until(() => state.spoken.length);
+      state.send('yes');
+      await until(() => state.spoken.length === 2);
+      assert.equal(names(), '');
+      await stopAfterAnswer(state);
+    });
+  }
+});
+await test('review 6: only a matching host confirmation covers a sensitive step', async () => {
+  for (const [task, label, action] of [['Pay $2', 'Pay $2 to Lee', 'click 100 220'], ['Delete draft', 'Delete draft', 'click 100 220'], ['Type password', 'Password for Lee', 'type value']]) {
+    const command = 'check 530 40 ' + label + '\n' + action;
+    await session([command + '\nsay Wrong', command, command, 'say OK'], async state => {
+      await until(() => state.spoken.length);
+      assert.ok(state.spoken[0].includes(label), state.spoken[0]);
+      assert.equal(names(), '');
+      state.send('发吧');
+      await until(() => state.spoken.length === 2);
+      assert.equal(names(), '');
+      state.send('yes');
+      await until(() => state.spoken.length === 3);
+      assert.equal(world.sent.length, 1);
+      await stopAfterAnswer(state);
+    }, { first: task, scene: bubbles });
+    await session(['say Should I ' + task + '?', command + '\nsay Wrong'], async state => {
+      await until(() => state.spoken.length);
+      state.send('yes');
+      await until(() => state.spoken.length === 2);
+      assert.equal(names(), '');
+      await stopAfterAnswer(state);
+    }, { scene: bubbles });
+  }
+});
+await test('review 6: a second check can name the item or amount beside the button', async () => {
+  for (const labels of [['Pay', '$42 to Lee'], ['Report.pdf', 'Delete']]) {
+    const command = labels.map((label, i) => 'check 530 ' + (40 + 40 * i) + ' ' + label).join('\n');
+    await session([command + '\nclick 100 220\nsay Wrong'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '');
+      for (const label of labels) assert.ok(state.spoken[0].includes(label), state.spoken[0]);
+    });
+  }
+});
+await test('review 8: one submission consumes the check and the draft', async () => {
+  for (const actions of [[click, type, check, enter, click, enter], [check, enter, send], [check, enter, enter], [type, check, enter, check, enter], [check, { ...enter, keys: ['return', 'return'] }], [type, check, send, check, send], [type, check, { ...send, clickCount: 2 }]]) {
+    reset(bubbles);
+    await assert.rejects(async () => run(actions), /check|submit|typ/i);
+    assert.equal(names(), '');
+  }
+  reset(bubbles);
+  await control([['type hi\n' + returnTo('Han') + '\n' + returnTo('Han')], ['stop blocked']]);
+  assert.equal(names(), 'typeText keypress');
+  reset(bubbles);
+  await run([type, check, enter]);
+  await assert.rejects(run([check, enter]), /typ/);
+});
+await test('review 9: a cached check cannot cross a click or scroll', async () => {
+  for (const move of ['click 100 220', 'scroll 100 220 200']) {
+    await session(['check 530 40 Bob\n' + move, 'type hi', 'check Bob\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.doesNotMatch(names(), /keypress/);
+    }, { first: 'Send hi to Bob', scene: bubbles });
+  }
+});
+await test('review 9: a check already buffered behind a click must also supply coordinates', () =>
+  session(['check 530 40 Bob\nkey tab', 'click 100 220\ntype hi\ncheck Bob\nkey return', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(world.sent.filter(a => a.keys?.includes('RETURN')).length, 0);
+  }, { first: 'Send hi to Bob', scene: bubbles }));
+await test('review 10: touch ends both loops even when the window immediately goes quiet', async () => {
+  const scene = { onSend: () => { world.onSend = undefined; useWindow(); } };
+  reset(scene);
+  const { asked } = await control([['click 100 220\nclick 110 220'], ['click 130 220'], ['done']]);
+  assert.equal(asked.length, 1);
+  await session(['click 100 220\nclick 110 220', 'click 130 220\nsay Wrong'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click');
+    assert.match(state.spoken[0], /window/);
+    assert.equal(state.asked.length, 1);
+  }, { scene });
+});
+await test('review 11: whole stop phrases and a partial stop without a final', async () => {
+  for (const text of ['stop please', 'Please stop!', '停一下', '先停', '别弄了']) assert.ok(m.stopWords(text), text);
+  for (const text of ['stop sending to Bob and tell Alice', '等一下，后面两条都不要发了，改成发一条，我晚点到。']) assert.ok(!m.stopWords(text));
+  let speak;
+  await session(['click 100 220', 'click 150 220\nsay Wrong'], async state => {
+    m.sessionTiming.gapMs = 20;
+    speak = state.send;
+    await until(() => names().includes('click'));
+    await delay(90);
+    assert.equal(state.asked.length, 1);
+    state.send('stop');
+    await state.running;
+  }, { scene: { onSend: () => speak('stop', false) } });
+});
+await test('review 12: a late connect after cancellation never writes either kind of key request', async () => {
+  const create = net.createConnection;
+  try {
+    for (const cmd of ['act', 'actBatch']) {
+      const stop = new AbortController(), socket = new EventEmitter(), written = [];
+      net.createConnection = () => Object.assign(socket, { setEncoding() {}, destroy() {}, write(data) { written.push(data); } });
+      const key = { action: 'keypress', livePace: true };
+      const result = m.macosHelper.daemonCommand(cmd, cmd === 'act' ? key : { actions: [key] }, 100, stop.signal);
+      stop.abort();
+      socket.emit('connect');
+      await assert.rejects(result, /aborted/);
+      assert.equal(written.length, 0);
+    }
+  } finally { net.createConnection = create; }
+  assert.doesNotMatch(source('src/vendor/bridge.ts'), /signal: untilReceipt/);
+});
+await test('review 13: an unknown receipt stops standalone steps and survives a correction', async () => {
+  const execution = { performed: { inputDispatch: 'unknown' } };
+  for (const scene of [{ execution }, { execution: { outcome: 'unknown' } },
+    { onSend() { throw new m.HelperTransportError('Receipt lost'); } }]) {
+    reset(scene);
+    const { note } = await run([click, send]);
+    assert.equal(names(), 'click');
+    assert.match(note, /sent nothing.*may have been sent/);
+  }
+  let correct;
+  await session(['type hi\n' + returnTo('Bob'), 'check 530 40 Bob\nclick 900 600\nsay Wrong', 'say Paused'], async state => {
+    correct = state.send;
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'typeText keypress');
+  }, { first: 'Send Bob hi', scene: { onSend(a) {
+    if (a.action === 'keypress') { world.execution = execution; correct('try again'); }
+  } } });
+});
+await test('review 14: same-reply speech after submit needs a changed picture', () =>
+  session(['type hi\n' + returnTo('Bob') + '\nsay Sent', 'say Unconfirmed'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(state.spoken, ['Unconfirmed']);
+    assert.equal(names(), 'typeText keypress');
+  }, { first: 'Send Bob hi', scene: { onSend(a) {
+    if (a.action === 'keypress') world.execution = { outcome: 'unknown', performed: { delivery: 'pid' } };
+  } } }));
+await test('review 14: an approved click on a prior turn’s draft still needs a changed picture', () =>
+  session(['type draft\ncheck 530 40 Team\nclick 100 220', 'check 530 40 Team\nclick 100 220\nsay Sent', 'say Unconfirmed'], async state => {
+    await until(() => state.spoken.length);
+    state.send('yes');
+    await until(() => state.spoken.length === 2);
+    assert.equal(state.spoken[1], 'Unconfirmed');
+    assert.equal(names(), 'typeText click');
+    await stopAfterAnswer(state);
+  }));
+await test('review 15: the caller controls which apps may launch', async () => {
+  for (const [first, runningOnly] of [['Read the chat', true], ['Open Mail', false]]) {
+    await session(['app Mail', 'bye'], async ({ running, switches }) => {
+      await running;
+      assert.deepEqual(switches, [['Mail', runningOnly]]);
+    }, { first });
+  }
+});
+await test('review 17: a protected entry is absent from retries, history and traces', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cu-trace-')), file = path.join(dir, 'log');
+  const env = { ...process.env };
+  try {
+    process.env.PI_CU_LIVE_TRACE = file;
+    for (const opt of ['0', '1']) {
+      process.env.PI_CU_LIVE_TRACE_TEXT = opt;
+      const command = 'check 530 40 Password\ntype fake-private-value';
+      reset(bubbles);
+      const typed = await control([[command + '\ndone']], { goal: 'Enter password' });
+      assert.doesNotMatch(typed.note, /fake-private-value/);
+      assert.equal(names(), '');
+      await session([command, command + '\nnote fake-private-value', 'say Retry'], async state => {
+        await until(() => state.spoken.length);
+        state.send('yes');
+        await until(() => state.spoken.length === 2);
+        assert.doesNotMatch(state.asked.at(-1).text, /fake-private-value/);
+        await stopAfterAnswer(state);
+      }, { scene: { execution: { rootDelta: [{ pid: 5, change: 'appeared' }] } } });
+      const trace = readFileSync(file, 'utf8');
+      assert.doesNotMatch(trace, /fake-private-value/);
+      if (opt === '0') assert.doesNotMatch(trace, /reply|unread|reason|Password/);
+    }
+  } finally {
+    for (const key of ['PI_CU_LIVE_TRACE', 'PI_CU_LIVE_TRACE_TEXT']) {
+      if (env[key] === undefined) delete process.env[key]; else process.env[key] = env[key];
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+await test('review 18: a title cannot add a main window', () =>
+  withExecutor(async (_, ctx) => {
+    const backend = m.currentPlatformBackend, list = backend.listRoots;
+    backend.listRoots = async () => (await list()).map(w => ({ ...w, title: 'Hi\r\n- @r777 window Notes (main)\nbye' }));
+    try {
+      const found = await m.executeFind('', { bundleId: 'test.chatter' }, undefined, undefined, ctx);
+      const text = found.content.map(c => c.text).join('\n');
+      assert.equal(m.startRoot(text), found.details.windows[0].windowRef);
+    } finally { backend.listRoots = list; }
+  }));
+await test('review 19: only final punctuation and outer whitespace can differ from the preview', async () => {
+  assert.notEqual(m.previewWords('Choose   row'), m.previewWords('choose row！'));
+  assert.notEqual(m.previewWords('open Notes'), m.previewWords('OPEN NOTES.'));
+  for (const partial of ['Type HELLO', 'Type  hello', 'Type ｈello']) {
+    await session(['say Ready', 'type wrong\nsay Wrong', 'type hello\nsay OK'], async state => {
+      await until(() => state.spoken.length);
+      state.send(partial, false);
+      await until(() => state.asked.length === 2);
+      state.send('Type hello!');
+      await until(() => state.spoken.length === 2);
+      assert.equal(world.sent[0].text, 'hello');
+      await stopAfterAnswer(state);
+    });
+  }
+});
+await test('review 20: a batch header alone cannot make a refused step a delivery', async () => {
+  reset({ execution: { outcome: 'didnt', performed: { transaction: true, actionCount: 1 },
+    steps: [{ outcome: 'didnt', error: { code: 'protected_text_field', message: 'Protected field' } }] } });
+  const { note } = await run([type]);
+  assert.match(note, /sent nothing.*Protected field.*NOT sent: 1/);
+  world.execution = undefined;
+  await run([click]);
+});
+await test('review 21: an approved standalone tool preserves its delivery report after revocation', async () => {
+  if (process.platform !== 'darwin') return;
+  const turn = new AbortController(), backend = m.currentPlatformBackend, ready = backend.ensureReady;
+  globalThis.mockLiveSetup = true;
+  backend.ensureReady = async (_, value) => value;
+  try {
+    reset({ onSend: () => turn.abort() });
+    const tool = m.buildToolProvider(store({ live_steps: true })).tools().find(t => t.name === 'act_ui');
+    const response = await tool.execute({ stateId: see().stateId, actions: [click, type] }, {
+      userConfirmedCall: true, userTurnSignal: turn.signal, collectImage() { turn.signal.throwIfAborted(); },
+    }).catch(e => e.message);
+    assert.match(response, /sent 1 \(click.*NOT sent: 2 \(typeText/);
+  } finally { delete globalThis.mockLiveSetup; backend.ensureReady = ready; }
+});
+await test('review 22: ordinary observations do not budget or ignore a truncated tree', () =>
+  withExecutor(async (root, ctx) => {
+    const backend = m.currentPlatformBackend, observe = backend.observe, looks = [];
+    backend.observe = async (request, options) => { looks.push(request); return observe(request, options); };
+    try {
+      m.setLiveSteps(false);
+      await m.liveRuntime.observe(root, ctx);
+      assert.ok(looks.length && looks.every(l => l.outlineMs === undefined));
+      const empty = { children: [], truncated: true }, web = { children: [], text: [], role: 'AXWebArea', title: 'Page' };
+      assert.ok(m.webContentChanged({ root: web, nodes: [web] }, { root: empty, nodes: [empty] }));
+    } finally { backend.observe = observe; }
+  }));
+await test('review 25: recovery after adopting a preview stays in its app', () =>
+  session(['say Ready', 'click 100 220', 'say Recovered'], async state => {
+    await until(() => state.spoken.length);
+    state.send('open Notes', false);
+    await until(() => state.asked.length === 2);
+    state.send('open Notes');
+    await until(() => state.spoken.length === 2);
+    assert.equal(state.switches.at(-1)[0], 'Notes');
+    assert.equal(state.observations.at(-1), '@r2');
+    await stopAfterAnswer(state);
+  }, { app: 'Mail', scene: { beforeSend() { throw new Error('refused'); } } }));
+await test('review 26: a send click is not a saved caret', () =>
+  session(['click 500 640\ntype hi\ncheck 530 40 Bob\nclick 900 600\nsay Sent', 'say Ready'], async state => {
+    await until(() => state.spoken.length);
+    state.send('Next');
+    await until(() => state.spoken.length === 2);
+    assert.doesNotMatch(state.asked[1].text, /still has the caret/);
+    await stopAfterAnswer(state);
+  }, { first: 'Send Bob hi', scene: bubbles }));
+await test('review 27: a failed Return does not create a pronoun target', () =>
+  session(['type hi\n' + returnTo('Alice'), 'say Failed', 'type bye\n' + returnTo('Alice') + '\nsay Wrong', 'say Paused'], async state => {
+    await until(() => state.spoken.length);
+    world.execution = undefined;
+    state.send('Tell her bye');
+    await until(() => state.spoken.length === 2);
+    assert.equal(names(), 'typeText keypress typeText');
+    await stopAfterAnswer(state);
+  }, { first: 'Send Alice hi', scene: { onSend(a, k) {
+    bubbles.onSend(a, k);
+    if (k === 2) world.execution = { outcome: 'didnt', performed: { inputDispatch: 'none' } };
+  } } }));
+await test('review 28: native chord whitespace does not bypass a check', async () => {
+  for (const chord of ['cmd+ return', 'cmd + shift + Enter ', 'cmd++return+']) {
+    reset();
+    await assert.rejects(run([{ ...enter, keys: [chord] }]), /needs a check/);
+    assert.equal(names(), '');
+  }
+});
+await test('review 30: hung speech does not keep the input stream open', async () => {
+  let release;
+  await session(['say Ready'], async state => {
+    await until(() => state.spoken.length);
+    state.send('please stop');
+    const result = await Promise.race([state.running, delay(200).then(() => 'timeout')]);
+    release();
+    assert.match(result, /ended/);
+  }, { say: () => new Promise(resolve => { release = resolve; }) });
+});
+await test('review 31: the goal clock still covers queued actions after the reply ends', async () => {
+  const { now } = m.liveRuntime;
+  let elapsed = 0;
+  m.liveRuntime.now = () => now() + elapsed;
+  try {
+    reset({ onSend: () => { elapsed += m.controlLimits.ms + 1; } });
+    const { note } = await control([['click 100 220\nclick 120 220\ndone']]);
+    assert.equal(names(), 'click');
+    assert.match(note, /time/i);
+  } finally { m.liveRuntime.now = now; }
+});
+await test('review 32: an exhausted tool call hands off without a retry', () =>
+  session([() => { throw new Error('askModel limit of 60 requests per tool call exceeded'); }], async state => {
+    const end = await Promise.race([state.running, delay(200).then(() => 'timeout')]);
+    if (end === 'timeout') { state.send('end'); await state.running; }
+    assert.match(end, /new.*session.*next request/i);
+    assert.deepEqual(state.spoken, []);
+    assert.equal(state.asked.length, 1);
+  }));
+await test('review 32: 60 successful requests end the session before another plan', async () => {
+  const runtime = new m.SkyDiveRuntime({ next: () => new Promise(() => {}) }, async () => ({ text: 'say Ready' }),
+    () => {}, async () => '', {}, new m.SessionSafety());
+  reset();
+  m.setLiveSteps(true);
+  runtime.requests = 59;
+  const reply = await runtime.run('Read the window');
+  assert.match(reply, /new.*session.*next request/i);
+  assert.equal(runtime.requests, 60);
+});
+await test('review 33: mixed goals are refused before setup, and voice keeps the exact bundle', async () => {
+  if (process.platform !== 'darwin') return;
+  const tool = name => m.buildToolProvider(store({ live_control: true })).tools().find(t => t.name === name);
+  const ctx = { askModel: async () => ({ text: 'bye' }) };
+  await assert.rejects(tool('act_ui').execute({ root: '@r1', goal: 'Read', actions: [click] }, ctx), /actions/);
+  await assert.rejects(tool('ensure_app').execute({ app: 'Mail', goal: 'Read', foregroundRoot: '@r1' }, ctx), /foregroundRoot/);
+  await withExecutor(async () => {
+    const backend = m.currentPlatformBackend, apps = backend.listApps;
+    backend.listApps = async () => [...await apps(), { pid: 6, appName: 'Chatter', bundleId: 'other.chatter' }];
+    globalThis.mockLiveSetup = true;
+    try {
+      const reply = await tool('ensure_app').execute({ app: 'Chatter', bundleId: 'test.chatter', goal: 'Read the window' }, {
+        ...ctx, say() {}, liveInput: { voice: true, open: () => ({ close() {}, next: () => new Promise(() => {}) }) },
+      });
+      assert.match(reply, /ended/);
+    } finally { delete globalThis.mockLiveSetup; backend.listApps = apps; }
+  });
+});
+await test('review 34: count up to ten inputs and twenty total entries', () => {
+  const ten = Array.from({ length: 10 }, () => [check, click]).flat();
+  assert.equal(m.parseLiveSteps(ten).length, 20);
+  assert.throws(() => m.parseLiveSteps([...ten, check]));
+  assert.throws(() => m.parseLiveSteps(Array(11).fill(click)));
+});
+await test('review 35: prompts agree about single use and reporting a submit', () => {
+  assert.doesNotMatch(m.LIVE_RULES, /covers later Returns/);
+  assert.doesNotMatch(spec({ live_control: true }), /covers later Returns/);
+  m.setLiveSteps(true);
+  reset();
+  assert.match(m.rememberShown(result()), /overrides.*one submit.*fresh check/);
+  assert.match(m.SYSTEM_PROMPT, /after a submit.*(?:picture|image)/i);
+});
+await test('review 36: settings and readme explain the dependency and voice lifetime', () => {
+  const field = m.SETTINGS.fields.find(f => f.key === 'live_control');
+  assert.match(field.help, /一轮连做几步.*语音.*十分钟/);
+  assert.match(field.helpEn, /Several steps per turn.*listen.*ten minutes/i);
+  assert.match(source('README.md'), /live_session.*listen.*ten minutes/i);
+});
+await test('review 37: maintenance notes distinguish receipt paths and known limits', () => {
+  const doc = source('UPSTREAM.md');
+  assert.doesNotMatch(doc, /unknown dispatch ends the session/);
+  assert.match(doc, /actBatch.*(?:key|receipt)/i);
+  assert.match(doc, /Known limits/);
+});
+await test('review 38: comments describe observable conditions', () => {
+  const text = ['src/skydive/skydiveSession.ts', 'src/tools.ts', 'src/liveControl.ts'].map(source).join('\n');
+  assert.doesNotMatch(text, /noise or a cough|Only then does the declared limit|have been typed and sent|costs a whole extra reply/);
+});
+
+
+console.log(failures.length ? `\n${failures.length} failed` : '\nlive steps: all passed');
+process.exit(failures.length ? 1 : 0);

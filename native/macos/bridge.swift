@@ -640,7 +640,10 @@ final class Bridge {
 			if client < 0 { continue }
 			var noSigPipe: Int32 = 1
 			_ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout.size(ofValue: noSigPipe)))
-			Thread.detachNewThread { [weak self] in self?.processClient(client) }
+			// The outline is built and encoded recursively. The default 512 KB stack overflows on deep windows such as a mail list.
+			let worker = Thread { [weak self] in self?.processClient(client) }
+			worker.stackSize = 16 << 20
+			worker.start()
 		}
 	}
 
@@ -1065,6 +1068,22 @@ final class Bridge {
 			return ["active": true]
 		case "getUserContext":
 			return try getUserContext()
+		case "userInput":
+			let windowId = UInt32(clamping: try intArg(request, "windowId"))
+			var answer: [String: Any] = ["active": userInputReaches(pid: Int32(clamping: try intArg(request, "pid")), window: windowId,
+				quiet: ForegroundInputGap.available(delivery: "hid"), sinceKey: ForegroundInputGap.secondsSinceLast(.keyDown),
+				sincePointer: ForegroundInputGap.secondsSincePointer(),
+				frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+				under: { topWindow(at: CGEvent(source: nil)?.location ?? .zero, candidates: onScreenWindows(), helperPid: getpid())?.id })]
+			// Did anyone but this run use the window after an observation? `since` is the time given in an earlier answer: a run
+			// that observes before each step outlives the few records kept here. No `used` in the answer means that nobody can tell.
+			let observed = optionalStringArg(request, "lookId").flatMap(lookRecord).flatMap { $0.windowId == windowId ? $0.observedAt : nil }
+			if let since = (request["since"] as? NSNumber)?.doubleValue ?? observed, WindowTouches.shared.knows(window: windowId, since: since) {
+				answer["since"] = since
+				answer["used"] = WindowTouches.shared.touched(window: windowId, since: since, agent: optionalStringArg(request, "runId"))
+			}
+			if boolArg(request, "windows") == true { answer["windows"] = openWindows(pid: Int32(clamping: try intArg(request, "pid"))) }
+			return answer
 		case "beginInputSuppression":
 			return try beginInputSuppression()
 		case "endInputSuppression":
@@ -1841,6 +1860,9 @@ final class Bridge {
 		return ["roots": roots]
 	}
 
+	/// When a window's outline last ran out of its `outlineMs`.
+	private let slowOutlines = NSCache<NSNumber, NSDate>()
+
 	/// AXWindows can omit windows on inactive Spaces. Keep their window-server identities
 	/// without raising the app or pairing them to an unrelated AX element by geometry.
 	private let observedVisualWindows: NSCache<NSNumber, NSNumber> = {
@@ -2126,14 +2148,25 @@ final class Bridge {
 			imagePayload = nil
 			transform = rectTransform(windowFrame: rootFrame, imageWidth: imageWidth, imageHeight: imageHeight)
 		}
+		// A caller that works from the picture sets `outlineMs`: a window whose tree takes longer (a long mail list) is answered
+		// with the picture and the window node alone, and is not walked again for a minute.
+		let outlineMs = includeImage ? optionalIntArg(request, "outlineMs") : nil
+		let slowKey = windowId.map { NSNumber(value: $0) }
+		let skipOutline = outlineMs != nil && slowKey.flatMap { slowOutlines.object(forKey: $0) }.map { Date().timeIntervalSince($0 as Date) < 60 } == true
 		// 读之前先问页面一次(见 flushPendingWebUpdates)。`flushWeb: false` 只给探针的对照组和负对照用。
-		let webFlush: [String: Any]? = (boolArg(request, "flushWeb") ?? true)
+		let webFlush: [String: Any]? = !skipOutline && (boolArg(request, "flushWeb") ?? true)
 			? flushPendingWebUpdates(pid: pid, window: window, windowId: windowId)
 			: nil
 		let describeStart = Date()
-		let outline = buildLookOutline(root: rootElement, observedAt: observedAt, transform: transform)
+		let outline = buildLookOutline(root: rootElement, observedAt: observedAt, transform: transform, budget: skipOutline ? 0 : outlineMs.map { Double($0) / 1000 } ?? 20)
+		let outlineCut = outlineMs != nil && (skipOutline || Date().timeIntervalSince(describeStart) * 1000 >= Double(outlineMs!))
+		if outlineCut {
+			outline.children = []
+			outline.truncated = true
+			if !skipOutline, let slowKey { slowOutlines.setObject(NSDate(), forKey: slowKey) }
+		}
 		let describeMs = elapsedMs(describeStart)
-		if let windowId, sameElement(rootElement, window) {
+		if !outlineCut, let windowId, sameElement(rootElement, window) {
 			rememberWebAreas(in: outline, pid: pid, windowId: windowId)
 			markUniqueControls(in: outline)
 		}
@@ -2281,13 +2314,13 @@ final class Bridge {
 		return CGRect(x: x1, y: y1, width: max(0, x2 - x1), height: max(0, y2 - y1))
 	}
 
-	private func buildLookOutline(root: AXUIElement, observedAt: TimeInterval, transform: @escaping (CGRect) -> CGRect) -> LookNode {
+	private func buildLookOutline(root: AXUIElement, observedAt: TimeInterval, transform: @escaping (CGRect) -> CGRect, budget: TimeInterval = 20) -> LookNode {
 		let rootNode = lookNode(element: root, observedAt: observedAt, transform: transform, offscreen: false)
 		let nodeLimit = 2000
 		// Apps with slow AX servers (e.g. Outlook) can take >30s to describe; the
 		// client aborts at 33s, so stop walking well before that and return a
 		// truncated outline instead.
-		let deadline = Date().addingTimeInterval(20.0)
+		let deadline = Date().addingTimeInterval(budget)
 		var walked = 1
 		var seen = Set<ObjectIdentifier>([ObjectIdentifier(root)])
 		var queue: [(AXUIElement, LookNode)] = [(root, rootNode)]
@@ -2613,6 +2646,18 @@ final class Bridge {
 
 	// Onscreen CGWindowList id set for one pid: ~1-2ms per call, so it can be
 	// polled tightly where a full AX enumeration cannot.
+	/// The app's windows and dialogs on screen. Menus, tooltips and small panels are left out.
+	private func openWindows(pid: Int32) -> [Int] {
+		guard let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return [] }
+		return entries.compactMap { entry in
+			guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid, (0...8).contains((entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1),
+				((entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0,
+				let bounds = entry[kCGWindowBounds as String] as? [String: Any], let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+				rect.width >= 120, rect.height >= 80 else { return nil }
+			return (entry[kCGWindowNumber as String] as? NSNumber)?.intValue
+		}
+	}
+
 	private func cgRootSignature(pid: Int32) -> Set<UInt32> {
 		guard let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return [] }
 		var ids = Set<UInt32>()
@@ -2971,6 +3016,8 @@ final class Bridge {
 				}
 			}
 		}
+		// Live control watches the picture itself: no baseline pictures, no wait for a change, a short look for new windows.
+		let livePace = boolArg(request, "livePace") ?? false
 		let eventsLive = !deferRootDelta && ensureRootObserver(pid: pid)
 		if let approach { awaitApproach(approach, budget: arrivalBudget) }
 		let eventCursor = eventsLive ? rootEventCursor(pid: pid) : 0
@@ -2986,7 +3033,7 @@ final class Bridge {
 		try requireCurrentView()
 		func finish(_ response: [String: Any]) -> [String: Any] {
 			if deferRootDelta { return response }
-			return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature)
+			return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature, wait: livePace ? 0.05 : 0.40)
 		}
 
 		func coordinatePoint() throws -> CGPoint {
@@ -3126,7 +3173,7 @@ final class Bridge {
 				throw BridgeFailure(message: "Cannot address this off-Space window. No input sent.", code: "window_not_found")
 			}
 			var pixelsBefore: PixelsBefore?
-			if window != nil && (action == "press" || action == "click" || (action == "scroll" && scrolls)) {
+			if !livePace && window != nil && (action == "press" || action == "click" || (action == "scroll" && scrolls)) {
 				let started = Date()
 				if let quiet = try? captureWindow(windowId: record.windowId).image, Date().timeIntervalSince(started) < 1.0 {
 					usleep(150_000)
@@ -3617,7 +3664,7 @@ final class Bridge {
 	// events can only accelerate the decision, never make it. A cheap
 	// CGWindowList id-set poll detects real-window appearance/closure early;
 	// the AX diff runs once at the first signal or at timeout.
-	private func attachRootDelta(to response: [String: Any], before: [String: [String: Any]], beforeFrontmostPid: pid_t?, pid: Int32, eventsLive: Bool, eventCursor: UInt64, beforeCgSignature: Set<UInt32>) -> [String: Any] {
+	private func attachRootDelta(to response: [String: Any], before: [String: [String: Any]], beforeFrontmostPid: pid_t?, pid: Int32, eventsLive: Bool, eventCursor: UInt64, beforeCgSignature: Set<UInt32>, wait: Double = 0.40) -> [String: Any] {
 		var output = response
 		var performed = output["performed"] as? [String: Any] ?? [:]
 
@@ -3625,7 +3672,7 @@ final class Bridge {
 		// rebuilt list row; a genuinely closed root also leaves the CG set.
 		let signalNotifications: Set<String> = ["AXWindowCreated", "AXSheetCreated", "AXMenuOpened", "AXMenuClosed", "AXFocusedWindowChanged"]
 		var source = "snapshot"
-		let deadline = Date().addingTimeInterval(0.40)
+		let deadline = Date().addingTimeInterval(wait)
 		while Date() < deadline {
 			if cgRootSignature(pid: pid) != beforeCgSignature { source = "cg-poll"; break }
 			if let beforeFrontmostPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != beforeFrontmostPid { source = "cg-poll"; break }
