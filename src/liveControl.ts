@@ -149,7 +149,13 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   let point: { x: number; y: number } | undefined;
   const notes: string[] = [], windowKey = `${start.pid}:${start.windowId}`, kept = left.get(windowKey);
   left.delete(windowKey);
-  let caretKept = false;
+  let caretKept = false, wrote = false;
+  /** In a call a reply that is only a sentence is meant for the caller. After a command it stays unreadable. */
+  const prose = (line: string): Command | undefined => {
+    const text = line.trim();
+    if (!voice || wrote || text.length > 200 || !/[\p{L}\p{N}”"’」）)][。！？.!?]$/u.test(text) || /^(?:[{[`]|\w+\s+\d|(?:click|double|scroll|type|key|check|note|wait|say|app|handoff|bye|done|stop)\b)/i.test(text)) return undefined;
+    return { action: 'say', text };
+  };
   const cleaned = (c: Command | undefined): Command | undefined => {
     const raw = c?.action === 'typeText' ? (c as { text?: string }).text : undefined;
     if (!raw || goal.includes(raw)) return c;
@@ -216,9 +222,10 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     let noted = false, ended = false, late = false, taken = 0, held = '', terminal: Exit | undefined, failure: unknown;
     const clock = setTimeout(() => { late = true; cut.abort(); }, Math.max(1_000, Math.min(controlLimits.replyMs, controlLimits.ms - (now() - began))));
     cut.signal.addEventListener('abort', () => { clearTimeout(clock); wake(); }, { once: true });
-    const parser = new LineActionParser(line => cleaned(parseCommand(line, { width, height }) ?? recheck(line)), !!voice, CUT_OFF,
+    const parser = new LineActionParser(line => { const c = cleaned(parseCommand(line, { width, height }) ?? recheck(line) ?? prose(line)); wrote = true; return c; }, !!voice, CUT_OFF,
       line => trace({ turn: turns, unread: line.slice(0, 120) }));
     let reply = '';
+    wrote = false;
     const prompt = voice ? voice.prompt(seen, { width, height }, note) : {
       instructions: CONTROL_INSTRUCTIONS,
       text: `Task: ${goal}${log.length ? `\n\nSent so far:\n${log.map((l, i) => `${i + 1}. ${l}`).join('\n')}` : ''}${notes.length ? `\n\nYour notes from earlier screens:\n${notes.join('\n')}` : ''}${note ? `\n\nHint: ${note}` : ''}\n\nScreenshot: ${width}x${height} pixels.`,

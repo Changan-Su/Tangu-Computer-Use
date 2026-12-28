@@ -1611,6 +1611,21 @@ await test('leftover citation marks are not typed, brackets that belong to the t
     }, { first, scene: bubbles });
   }
 });
+await test('live session: a reply that is only a sentence is said, never after a command', async () => {
+  await session(['已打开“我喜欢的音乐”。\n'], async ({ running, spoken, asked, send }) => {
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['已打开“我喜欢的音乐”。']);
+    assert.equal(asked.length, 1);
+    send('end');
+    await running;
+  });
+  await session(['click 100 220\n消息已发送。', '{"task_completed":true}.', 'click the button.', 'say 好了'], async ({ running, spoken, send }) => {
+    await until(() => spoken.length);
+    assert.deepEqual(spoken, ['好了']);
+    send('end');
+    await running;
+  }, { scene: bubbles });
+});
 await test('live session: a busy model is waited for and the call goes on', async () => {
   const busyMs = m.sessionTiming.busyMs;
   try {
