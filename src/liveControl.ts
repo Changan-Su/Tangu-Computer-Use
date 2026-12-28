@@ -29,7 +29,7 @@ export interface VoiceTiming {
   attempts: number;
   preview?: { requestAt: number; firstTextAt?: number };
 }
-type Exit = { action: 'done' | 'stop' | 'say' | 'app' | 'handoff' | 'bye' | 'uncertain' | 'busy' | 'rateLimit' | 'touched' | 'timeout'; text: string; host?: boolean };
+type Exit = { action: 'done' | 'stop' | 'say' | 'app' | 'handoff' | 'bye' | 'uncertain' | 'busy' | 'rateLimit' | 'touched' | 'timeout'; text: string; host?: boolean; retryAfterMs?: number };
 export type Command = LiveStep | { action: 'wait' } | { action: 'note'; text: string } | Exit;
 export interface VoiceTurn {
   header?: CheckStep;
@@ -322,7 +322,10 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       cut.abort();
       if (correction) return back('stopped. ' + correction);
       trace({ firstMs: thought, ...times() });
-      if (voice && rateLimited(failure)) return { action: 'rateLimit', text: '' };
+      if (voice && rateLimited(failure)) {
+        const retryAfterMs = (failure as { retryAfterMs?: unknown } | undefined)?.retryAfterMs;
+        return { action: 'rateLimit', text: '', retryAfterMs: typeof retryAfterMs === 'number' ? retryAfterMs : undefined };
+      }
       if (voice && (late || failure)) return { action: 'busy', text: failure ? String((failure as Error).message ?? failure) : 'no answer in time' };
       if (late) return back('stopped because the model did not answer in time. Check the attached screenshot, then continue from it.');
       if (failure && !log.length) throw new Error(`No input sent. Live control could not reach the model: ${(failure as Error).message}. Use actions instead.`);

@@ -483,8 +483,13 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
     const owner = owners.find(a => bundles.includes(a));
     if (owner) {
       if (owners.length !== 1 || bundles.length !== 1) return unavailable('No unique running app.');
-      const { details } = await discovery.find('', { pid: owner.pid }, readSignal(tcx.signal), undefined, pctx);
+      // A localized name may point to a different installed app. Both reads must agree before using the window.
+      const [installed, { details }] = await Promise.all([
+        (discovery.identifiers ?? macAppIdentifiers)(app, readSignal(tcx.signal), true),
+        discovery.find('', { pid: owner.pid }, readSignal(tcx.signal), undefined, pctx),
+      ]);
       tcx.signal?.throwIfAborted();
+      if (installed.length > 1 || (installed.length && installed[0] !== owner.bundleId)) return unavailable('No unique app.');
       const [window] = details.windows;
       if (details.hasMore || details.windows.length !== 1 || !window.windowId || window.pid !== owner.pid ||
           window.bundleId !== owner.bundleId || window.app !== owner.appName || window.windowTitle.toLowerCase() !== key) {

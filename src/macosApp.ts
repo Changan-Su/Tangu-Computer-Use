@@ -17,7 +17,8 @@ function run(argv) {
   }
   if (name.startsWith('/')) return JSON.stringify([id(name)].filter(Boolean));
   const direct = ObjC.unwrap(ws.fullPathForApplication(name));
-  if (direct && id(direct)) return JSON.stringify([id(direct)]);
+  const resolved = direct && id(direct);
+  if (resolved && argv[1] !== 'aliases') return JSON.stringify([resolved]);
   const roots = new Set(['/Applications', '/Applications/Utilities', '/System/Applications',
     '/System/Applications/Utilities', ObjC.unwrap($.NSHomeDirectory()) + '/Applications']);
   const bundles = new Set();
@@ -30,7 +31,7 @@ function run(argv) {
     for (const file of ObjC.deepUnwrap(fm.contentsOfDirectoryAtPathError(root, null)) || [])
       if (/\\.app$/i.test(file)) bundles.add(root + '/' + file);
   }
-  const ids = new Set(), wanted = normalize(name);
+  const ids = new Set(resolved ? [resolved] : []), wanted = normalize(name);
   function matches(props) {
     return !props.isNil() && ['CFBundleDisplayName', 'CFBundleName'].some(key => {
       const value = ObjC.unwrap(props.objectForKey(key));
@@ -60,8 +61,8 @@ function run(argv) {
   return JSON.stringify(Array.from(ids));
 }`;
 
-export async function macAppIdentifiers(name: string, signal?: AbortSignal): Promise<string[]> {
-  const { stdout } = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', lookup, '--', name], { signal, timeout: 5000 });
+export async function macAppIdentifiers(name: string, signal?: AbortSignal, includeAliases = false): Promise<string[]> {
+  const { stdout } = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', lookup, '--', name, ...(includeAliases ? ['aliases'] : [])], { signal, timeout: 5000 });
   return JSON.parse(stdout);
 }
 

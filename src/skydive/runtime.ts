@@ -3,6 +3,7 @@ import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from '../pi-compat.ts';
 import { named, controlLimits, rateLimited, readSignal, runLiveControl, seeWindow, startRoot, type VoiceTiming, type VoiceTurn } from '../liveControl.ts';
 import type { Ensure, SessionSafety, Stream } from '../liveSession.ts';
+import { asksToSend } from '../messageRequest.ts';
 import { cellsChanged, liveRuntime, seenOf, toFrame, type Frame, type Seen } from '../liveSteps.ts';
 import { currentPlatformBackend } from '../vendor/platform/index.ts';
 import { sessionText } from '../i18n.ts';
@@ -14,9 +15,9 @@ import { normalize, previewWords, PartialSpeech, sessionTiming, stopWords } from
 type Ask = NonNullable<ToolContext['askModel']>;
 const sameWindow = (a: Seen, b: Seen) => a.pid === b.pid && a.windowId === b.windowId;
 
-// The first action and a correction use the current window. Later comparisons can use older pictures.
+// A send uses the current recipient and draft. Other follow-ups can ask what changed between pictures.
 function firstPlan(request: Parameters<Ask>[0]) {
-  return { ...request, liveAction: true, images: request.images?.slice(-1) };
+  return { ...request, images: request.images?.slice(-1) };
 }
 
 /** History in the words of the instructions, because the model copies the form it reads there. */
@@ -276,6 +277,7 @@ export class SkyDiveRuntime {
 
   private async listen() {
     let lastSeq = -1;
+    let previous = this.live?.said;
     try {
       while (!this.stop.aborted) {
         const words = await this.input.next(this.stop);
@@ -287,10 +289,13 @@ export class SkyDiveRuntime {
         const text = words.text.trim();
         if (!text) continue;
         if (words.final) {
-          if (this.live && this.live.said?.at(-1)?.trim() !== text) {
+          // Each delivered final publishes a fresh snapshot, even when two utterances have the same words.
+          const said = this.live?.said;
+          if (this.live && (said === previous || said?.at(-1)?.trim() !== text)) {
             this.stopCurrent(sessionText(text).input);
             break;
           }
+          previous = said;
           this.submitText(text);
         } else if (words.seq > lastSeq) {
           lastSeq = words.seq;
@@ -316,7 +321,8 @@ export class SkyDiveRuntime {
         if (this.partial && this.target) {
           this.preview = new Preview(this.partial.text, this.partial.app, this.stop);
           this.partial = undefined;
-          void this.preview.start(this.prepareLook(this.target, this.preview.app), this.memory, this.ask, !!this.live?.voice && !!this.goal);
+          void this.preview.start(this.prepareLook(this.target, this.preview.app), this.memory, this.ask,
+            !!this.live?.voice && (!!this.goal || asksToSend(this.preview.words)));
         }
         if (this.speaking || !(this.pending.length || this.resume)) {
           await new Promise<void>(resolve => { this.wake = resolve; });
@@ -324,7 +330,9 @@ export class SkyDiveRuntime {
         }
         this.resume = false;
         const words = this.pending.splice(0);
-        const firstAction = !!this.live?.voice && !!words.length && (!this.target || !!this.goal);
+        const continuing = !!this.goal;
+        const firstAction = !!this.live?.voice && !!words.length &&
+          (!this.target || continuing || (words.length === 1 && asksToSend(words[0])));
         if (words.length) this.asking = false;
         for (const text of words) {
           this.memory.append(this.goal ? 'Correction' : 'User', text);
@@ -333,7 +341,7 @@ export class SkyDiveRuntime {
           this.goal = this.goal ? this.goal + '\nCorrection: ' + text : text;
           this.lastWords = text;
         }
-        if (words.length) this.safety.begin(words.length === 1 ? this.lastWords : '');
+        if (words.length) this.safety.begin(words.length === 1 ? this.lastWords : '', continuing);
         const turn = this.active = new AbortController();
         const prepared = this.preview;
         this.preview = undefined;
@@ -513,7 +521,14 @@ export class SkyDiveRuntime {
           this.asking = true;
           return;
         }
-        await pause(sessionTiming.busyMs[busy++], signal);
+        // A provider deadline avoids both early retries and waiting through another backoff interval.
+        const retry = limited ? run.retryAfterMs : undefined;
+        if (retry !== undefined && retry > 60_000) {
+          this.asking = true;
+          return;
+        }
+        const fallback = sessionTiming.busyMs[busy++];
+        await pause(retry !== undefined && retry > 0 ? retry : fallback, signal);
         switches--;
         continue;
       }
