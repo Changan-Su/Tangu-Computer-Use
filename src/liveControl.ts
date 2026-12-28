@@ -17,11 +17,25 @@ import { type CheckStep, cellsChanged, isCheck, liveRuntime, NO_FOCUS, WindowTou
 export const CONTROL_SETTING = 'live_control';
 export const controlLimits = { turns: 24, ms: 95_000, replyMs: 40_000, steps: 10, same: 3, visits: 3, notes: 20, noteChars: 240, waitMs: 600 };
 type Ask = NonNullable<ToolContext['askModel']>;
+// Only discovery and observation may be retried. An input needs its original receipt.
+export function readSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(2500);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+export interface VoiceTiming {
+  finalAt: number;
+  findMs: number;
+  lookMs: number;
+  attempts: number;
+  preview?: { requestAt: number; firstTextAt?: number };
+}
 type Exit = { action: 'done' | 'stop' | 'say' | 'app' | 'handoff' | 'bye' | 'uncertain' | 'busy' | 'rateLimit' | 'touched' | 'timeout'; text: string; host?: boolean };
 export type Command = LiveStep | { action: 'wait' } | { action: 'note'; text: string } | Exit;
 export interface VoiceTurn {
   header?: CheckStep;
-  prompt(seen: Seen, size: { width: number; height: number }, hint: string): Pick<Parameters<Ask>[0], 'instructions' | 'text' | 'images'>;
+  timing?: VoiceTiming;
+  previewFrame?: Frame;
+  prompt(seen: Seen, frame: Frame, hint: string): Pick<Parameters<Ask>[0], 'instructions' | 'text' | 'images'>;
   record(text: string, sent?: UiAction): string;
   redact(text: string): string;
   uncertain(step: UiAction): boolean;
@@ -181,7 +195,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const text = withoutCitationMarks(raw);
     return text === raw ? c : text ? { ...c, text } as Command : undefined;
   };
-  let decoded: { image: Seen['image']; frame: Frame } | undefined;
+  let decoded = voice?.previewFrame && { image: start.image, frame: voice.previewFrame };
   const frameOf = (image: Seen['image']): Frame => (decoded?.image.data === image.data ? decoded : decoded = { image, frame: toFrame(image) }).frame;
   /** Pictures since the last typed text. Coming back to one of them means that the loop goes back and forth. */
   let visited: Array<{ frame: Frame; times: number }> = [];
@@ -256,14 +270,23 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     };
     const parser = new LineActionParser(parse, !!voice, CUT_OFF, () => {});
     wrote = false;
-    const prompt = voice ? voice.prompt(seen, { width, height }, note) : {
+    const prompt = voice ? voice.prompt(seen, from, note) : {
       instructions: CONTROL_INSTRUCTIONS,
       text: `Task: ${goal}${log.length ? `\n\nSent so far:\n${log.map((l, i) => `${i + 1}. ${l}`).join('\n')}` : ''}${notes.length ? `\n\nYour notes from earlier screens:\n${notes.join('\n')}` : ''}${note ? `\n\nHint: ${note}` : ''}\n\nScreenshot: ${width}x${height} pixels.`,
       images: [`data:${seen.image.mimeType ?? 'image/jpeg'};base64,${seen.image.data}`],
     };
+    const tracing = voice && !!process.env.PI_CU_LIVE_TRACE;
+    const timing = tracing && turns === 0 ? voice.timing : undefined;
+    const requestAt = timing?.preview?.requestAt ?? (tracing ? now() : 0);
+    let firstTextAt = timing?.preview?.firstTextAt, dispatchAt: number | undefined;
     void ask({
       ...prompt, thinking: 'low', maxTokens: 4_096, signal: AbortSignal.any([cut.signal, over, ...ending]),
-      onText: (delta) => { if (!cut.signal.aborted && !over.aborted) { queue.push(...parser.feed(delta)); wake(); } },
+      onText: (delta) => {
+        if (cut.signal.aborted || over.aborted) return;
+        if (delta && tracing) firstTextAt ??= now();
+        queue.push(...parser.feed(delta));
+        wake();
+      },
     }).then(() => { queue.push(...parser.flush()); }, (error) => { failure = error; }).finally(() => { clearTimeout(clock); ended = true; wake(); });
     // A window that opened late is not in the result of the click. Asking here takes no extra time.
     const added = turns ? windowAdded() : known.then(ids => ids && false);
@@ -281,6 +304,12 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       }
     };
     const asked = now(), first = await next(), thought = now() - asked;
+    // firstMs measures the wait for a parsed command. A held reply may already have text at the final.
+    const times = () => tracing ? {
+      ...timing, preview: !!timing?.preview, requestAt, dispatchAt,
+      firstTextMs: firstTextAt === undefined ? undefined : firstTextAt - requestAt,
+      textToDispatchMs: firstTextAt === undefined || dispatchAt === undefined ? undefined : dispatchAt - firstTextAt,
+    } : {};
     const pause = voice?.finishThinking();
     const opened = await added;
     if (voice && stop?.aborted) cut.abort();
@@ -292,7 +321,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (!first) {
       cut.abort();
       if (correction) return back('stopped. ' + correction);
-      trace({ firstMs: thought });
+      trace({ firstMs: thought, ...times() });
       if (voice && rateLimited(failure)) return { action: 'rateLimit', text: '' };
       if (voice && (late || failure)) return { action: 'busy', text: failure ? String((failure as Error).message ?? failure) : 'no answer in time' };
       if (late) return back('stopped because the model did not answer in time. Check the attached screenshot, then continue from it.');
@@ -304,12 +333,13 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       continue;
     }
     if (pause && !exits(first)) { cut.abort(); return { action: pause, text: '' }; }
-    if (voice && exits(first)) { cut.abort(); return first; }
+    if (voice && exits(first)) { cut.abort(); trace({ firstMs: thought, ...times() }); return first; }
     if (correction && (exits(first) || first.action === 'wait')) { cut.abort(); return back('stopped. ' + correction); }
     if (first.action === 'done') { cut.abort(); trace({ firstMs: thought, totalMs: now() - began }); return back(`finished: ${(first as { text: string }).text || 'done'}. Confirm it on the attached screenshot and do not repeat these steps.`, true); }
     if (first.action === 'stop') { cut.abort(); return back(`stopped: ${(first as { text: string }).text || 'no reason given'}.`); }
     if (first.action === 'wait') {
       cut.abort();
+      if (voice) trace({ firstMs: thought, ...times() });
       if (voice) {
         await new Promise<void>(resolve => { const timer = setTimeout(resolve, controlLimits.waitMs); wake = () => { clearTimeout(timer); resolve(); }; });
         if (turn?.aborted || stop?.aborted) continue;
@@ -421,6 +451,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         deadline,
         more: async () => placed(await more()), tail: async () => { await more(true); },
         voice: !!voice, sent, uncertain, frameOf, cancel: () => cut.abort(),
+        dispatch: tracing ? at => { dispatchAt ??= at; } : undefined,
       });
     } catch (error) {
       cut.abort();
@@ -436,7 +467,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       throw error;
     }
     cut.abort();
-    trace({ firstMs: thought, stepsMs: now() - asked - thought, steps: steps.map(s => s.action) }, log.slice(sentFrom));
+    trace({ firstMs: thought, ...times(), stepsMs: now() - asked - thought, steps: steps.map(s => s.action) }, log.slice(sentFrom));
     const key = steps.map(words).join('\n');
     same = key === previous ? same + 1 : 1; previous = key;
     const followed = follow(run.result);

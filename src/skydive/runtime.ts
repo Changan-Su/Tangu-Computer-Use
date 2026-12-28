@@ -1,9 +1,9 @@
 // Ported from MiniSkydive (Apache-2.0), src/skydive_agent/agent/runtime.py@ea82529, changed for Forsion.
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from '../pi-compat.ts';
-import { named, controlLimits, rateLimited, runLiveControl, seeWindow, startRoot, type VoiceTurn } from '../liveControl.ts';
+import { named, controlLimits, rateLimited, readSignal, runLiveControl, seeWindow, startRoot, type VoiceTiming, type VoiceTurn } from '../liveControl.ts';
 import type { Ensure, SessionSafety, Stream } from '../liveSession.ts';
-import { cellsChanged, liveRuntime, seenOf, toFrame, type Seen } from '../liveSteps.ts';
+import { cellsChanged, liveRuntime, seenOf, toFrame, type Frame, type Seen } from '../liveSteps.ts';
 import { currentPlatformBackend } from '../vendor/platform/index.ts';
 import { sessionText } from '../i18n.ts';
 import { SharedKVCacheMemory } from './memory.ts';
@@ -13,6 +13,11 @@ import { normalize, previewWords, PartialSpeech, sessionTiming, stopWords } from
 
 type Ask = NonNullable<ToolContext['askModel']>;
 const sameWindow = (a: Seen, b: Seen) => a.pid === b.pid && a.windowId === b.windowId;
+
+// The first action and a correction use the current window. Later comparisons can use older pictures.
+function firstPlan(request: Parameters<Ask>[0]) {
+  return { ...request, liveAction: true, images: request.images?.slice(-1) };
+}
 
 /** History in the words of the instructions, because the model copies the form it reads there. */
 export const asCommand = (sent: string) => sent.replace(/^typeText (?:\d+ \d+ )?/, 'type ')
@@ -38,6 +43,8 @@ class Preview {
   private buffer = '';
   private response?: ReturnType<Ask>;
   private seen?: Seen;
+  frame?: Frame;
+  timing?: VoiceTiming['preview'];
   readonly signal: AbortSignal;
 
   constructor(readonly words: string, readonly app: string | undefined, stop: AbortSignal) {
@@ -46,23 +53,28 @@ class Preview {
 
   cancel() { this.cut.abort(); }
 
-  async start(picture: Promise<Seen | undefined>, memory: SharedKVCacheMemory, ask: Ask) {
+  async start(picture: Promise<Seen | undefined>, memory: SharedKVCacheMemory, ask: Ask, voice: boolean) {
     const signal = this.signal;
     const timer = setTimeout(() => this.cancel(), controlLimits.replyMs);
     try {
       const seen = await picture;
       if (!seen || signal.aborted) return;
       this.seen = seen;
+      this.frame = toFrame(seen.image);
+      const prompt = memory.fastAction(seen, this.frame, '', this.words);
+      if (process.env.PI_CU_LIVE_TRACE) this.timing = { requestAt: liveRuntime.now() };
       this.response = ask({
-        ...memory.fastAction(seen, toFrame(seen.image), '', this.words),
+        ...(voice ? firstPlan(prompt) : prompt),
         thinking: 'low', maxTokens: 4096, signal,
         onText: delta => {
           if (signal.aborted) return;
+          if (delta && this.timing) this.timing.firstTextAt ??= liveRuntime.now();
           if (this.sink) this.sink(delta);
           else this.buffer += delta;
         },
       });
-      await this.response;
+      const reply = await this.response;
+      if (reply.text && this.timing) this.timing.firstTextAt ??= liveRuntime.now();
     } catch { this.cancel(); }
     finally { clearTimeout(timer); }
   }
@@ -86,11 +98,11 @@ class Preview {
 }
 
 /** Samples are context only. Only the executor's observations can authorize input. */
-function recordFramesDuringThink(target: Seen, memory: SharedKVCacheMemory, signal: AbortSignal) {
+function recordFramesDuringThink(target: Seen, previous: Frame, memory: SharedKVCacheMemory, signal: AbortSignal) {
   const cut = new AbortController();
   const active = AbortSignal.any([cut.signal, signal]);
   const frames: Seen['image'][] = [];
-  let previous = target.image;
+  let lastSample = target.image.data;
   let remaining = 5;
   const sample = async () => {
     try {
@@ -99,12 +111,14 @@ function recordFramesDuringThink(target: Seen, memory: SharedKVCacheMemory, sign
         sampleOnly: true, readText: 'never', includeImage: true, maxDimension: 640, flushWeb: false,
       }, { signal: active, timeoutMs: 1000 });
       if (active.aborted || window.windowId !== target.windowId || !image?.jpegBase64) return;
-      if (image.jpegBase64 !== previous.data) {
+      // A small sample can look identical to the full window but have different JPEG bytes.
+      if (image.jpegBase64 !== lastSample) {
         const shot = { data: image.jpegBase64, mimeType: image.mimeType ?? 'image/jpeg' };
-        const a = toFrame(previous), b = toFrame(shot);
-        if (cellsChanged(a, b, 8) >= a.grid.length * 0.015) {
+        const next = toFrame(shot);
+        lastSample = shot.data;
+        if (cellsChanged(previous, next, 8) >= previous.grid.length * 0.015) {
           frames.push(shot);
-          previous = shot;
+          previous = next;
         }
       }
       if (--remaining) timer = setTimeout(sample, sessionTiming.thinkFrameMs);
@@ -151,12 +165,14 @@ export class SkyDiveRuntime {
   private asked = '';
   private opening?: string;
   private lastWords = '';
+  private finalAt = 0;
   private idle?: ReturnType<typeof setTimeout>;
   private reason = '';
   private wake = () => {};
 
   constructor(private input: Stream, ask: Ask, private say: (text: string) => void | Promise<void>,
-    private ensure: Ensure, private ctx: ExtensionContext, private safety: SessionSafety, private engine?: AbortSignal) {
+    private ensure: Ensure, private ctx: ExtensionContext, private safety: SessionSafety, private engine?: AbortSignal,
+    private readonly live?: { readonly voice?: boolean; readonly said?: readonly string[] }) {
     this.stop = engine ? AbortSignal.any([this.lifetime.signal, engine]) : this.lifetime.signal;
     // Previews, reviews and action plans share the host's allowance for this tool call.
     this.ask = async request => {
@@ -185,6 +201,7 @@ export class SkyDiveRuntime {
   }
 
   private submitText(text: string) {
+    if (process.env.PI_CU_LIVE_TRACE) this.finalAt = liveRuntime.now();
     this.clearLook();
     clearTimeout(this.gap);
     this.resume = this.partialStop = this.uncertain = false;
@@ -270,6 +287,10 @@ export class SkyDiveRuntime {
         const text = words.text.trim();
         if (!text) continue;
         if (words.final) {
+          if (this.live && this.live.said?.at(-1)?.trim() !== text) {
+            this.stopCurrent(sessionText(text).input);
+            break;
+          }
           this.submitText(text);
         } else if (words.seq > lastSeq) {
           lastSeq = words.seq;
@@ -283,7 +304,7 @@ export class SkyDiveRuntime {
 
   /** `said`: the user's own messages. `first` may be the main model's wording, which gives no permission. */
   async run(first: string, app?: string, root?: string, said: readonly string[] = []): Promise<string> {
-    this.opening = said.length ? said.join('\nCorrection: ') : first;
+    this.opening = said.join('\nCorrection: ');
     this.root = root;
     const wake = () => this.wake();
     this.stop.addEventListener('abort', wake, { once: true });
@@ -295,7 +316,7 @@ export class SkyDiveRuntime {
         if (this.partial && this.target) {
           this.preview = new Preview(this.partial.text, this.partial.app, this.stop);
           this.partial = undefined;
-          void this.preview.start(this.prepareLook(this.target, this.preview.app), this.memory, this.ask);
+          void this.preview.start(this.prepareLook(this.target, this.preview.app), this.memory, this.ask, !!this.live?.voice && !!this.goal);
         }
         if (this.speaking || !(this.pending.length || this.resume)) {
           await new Promise<void>(resolve => { this.wake = resolve; });
@@ -303,6 +324,7 @@ export class SkyDiveRuntime {
         }
         this.resume = false;
         const words = this.pending.splice(0);
+        const firstAction = !!this.live?.voice && !!words.length && (!this.target || !!this.goal);
         if (words.length) this.asking = false;
         for (const text of words) {
           this.memory.append(this.goal ? 'Correction' : 'User', text);
@@ -316,7 +338,7 @@ export class SkyDiveRuntime {
         const prepared = this.preview;
         this.preview = undefined;
         try {
-          const result = await this.runGoal(turn.signal, app, words.length === 1 ? prepared : undefined);
+          const result = await this.runGoal(turn.signal, firstAction, app, words.length === 1 ? prepared : undefined);
           if (result !== undefined) return result;
           if (this.requests >= 60) return sessionText(this.lastWords).allowance;
         } catch (error) {
@@ -358,21 +380,33 @@ export class SkyDiveRuntime {
     this.asking = true;
   }
 
-  private async runGoal(turn: AbortSignal, app?: string, prepared?: Preview): Promise<string | undefined> {
+  private async runGoal(turn: AbortSignal, first: boolean, app?: string, prepared?: Preview): Promise<string | undefined> {
     const signal = AbortSignal.any([this.stop, turn]);
     const t = sessionText(this.lastWords);
     const signatures: string[] = [];
+    let timing: VoiceTiming | undefined = process.env.PI_CU_LIVE_TRACE
+      ? { finalAt: this.finalAt, findMs: 0, lookMs: 0, attempts: 0 } : undefined;
     let trouble = 0, busy = 0, unseen = 0;
     for (let switches = 0; switches < controlLimits.turns; switches++) {
       signal.throwIfAborted();
       const candidate = prepared?.plannedWindow;
       const expected = candidate ?? this.target;
       let seen: Seen | undefined;
+      if (timing) timing.attempts++;
       try {
-        const requested = app && (named(this.asked, app) || matchInstantPartialPrep(this.lastWords) === app);
-        const root = app ? startRoot(await this.ensure(app, signal, !requested)) : expected?.root ?? this.root ?? '';
+        let root: string | undefined = expected?.root ?? this.root ?? '';
+        if (app) {
+          const requested = named(this.asked, app) || matchInstantPartialPrep(this.asked) === app;
+          const start = timing && liveRuntime.now();
+          try { root = startRoot(await this.ensure(app, signal, !requested)); }
+          finally { if (timing) timing.findMs += liveRuntime.now() - start!; }
+        }
         signal.throwIfAborted();
-        if (root !== undefined) seen = await seeWindow(root, this.ctx, signal);
+        if (root !== undefined) {
+          const start = timing && liveRuntime.now();
+          try { seen = await seeWindow(root, this.ctx, readSignal(signal)); }
+          finally { if (timing) timing.lookMs += liveRuntime.now() - start!; }
+        }
       } catch { /* Looked at again below. */ }
       signal.throwIfAborted();
       if (!seen || (!app && expected && !sameWindow(seen, expected))) {
@@ -390,10 +424,14 @@ export class SkyDiveRuntime {
         this.safety.knownHeader(seen, this.asked), prepared?.adopt(seen), this.safety.checkApproval(seen),
       ]);
       let reuse = adopted;
+      // Adoption requires an exact byte match against the new observation.
+      const previewFrame = adopted ? prepared?.frame : undefined;
+      if (timing && adopted) timing.preview = prepared?.timing;
       if (!reuse) prepared?.cancel();
       prepared = undefined;
       signal.throwIfAborted();
 
+      let planningFrame: Frame;
       let finishFrames: (() => void) | undefined;
       let reflector: PostActionReflector | undefined;
       let postAction = false;
@@ -401,8 +439,10 @@ export class SkyDiveRuntime {
         const model = reuse ?? this.ask;
         reuse = undefined;
         let streamed = false;
-        finishFrames = recordFramesDuringThink(this.target!, this.memory, request.signal!);
-        const response = model({ ...request, onText: delta => { streamed = true; request.onText?.(delta); } });
+        finishFrames = recordFramesDuringThink(this.target!, planningFrame, this.memory, request.signal!);
+        const prompt = first ? firstPlan(request) : request;
+        first = false;
+        const response = model({ ...prompt, onText: delta => { streamed = true; request.onText?.(delta); } });
         // A review costs a second request for the same picture, so it runs only when the loop repeats itself.
         if (postAction && signatures.indexOf(signatures.at(-1)!) < signatures.length - 1) {
           postAction = false;
@@ -415,9 +455,10 @@ export class SkyDiveRuntime {
         return reply;
       };
       const voice: VoiceTurn = {
-        header,
+        header, timing, previewFrame,
         prompt: (frame, size, hint) => {
           this.target = frame;
+          planningFrame = size;
           return this.memory.fastAction(frame, size, hint);
         },
         finishThinking: () => {
@@ -439,7 +480,7 @@ export class SkyDiveRuntime {
           this.uncertain = !send || !this.pending.length;
           return send;
         },
-        blocked: () => this.uncertain,
+        blocked: () => this.uncertain || !this.asked.trim(),
         confirm: (step, checks) => this.safety.review(this.target!, step, checks, this.asked),
         afterAction: (frame, signature) => {
           this.target = frame;
@@ -450,6 +491,7 @@ export class SkyDiveRuntime {
           return detectCycle(signatures) !== 0;
         },
       };
+      timing = undefined;
       let run: Awaited<ReturnType<typeof runLiveControl>> | undefined;
       let problem = '';
       try { run = await runLiveControl(seen, this.goal + this.safety.approvedQuestion, this.ctx, plan, this.stop, turn, voice); }

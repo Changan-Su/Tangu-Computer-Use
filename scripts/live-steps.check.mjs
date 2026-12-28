@@ -881,7 +881,7 @@ const until = async (condition, label = 'event') => {
 };
 const imageOf = page => 'data:image/jpeg;base64,' + picture(page);
 
-async function session(replies, exercise, { first = 'Read this window', said, app, review, ensure, say, scene = {} } = {}) {
+async function session(replies, exercise, { first = 'Read this window', said = [first], voice = true, updateSaid = true, app, review, ensure, say, scene = {} } = {}) {
   reset(scene);
   m.setLiveSteps(true);
   const originals = { ...m.liveRuntime }, timing = { ...m.sessionTiming };
@@ -941,7 +941,14 @@ async function session(replies, exercise, { first = 'Read this window', said, ap
     delivery.push([args[2].foregroundAllowed, args[2].livePace]);
     return originals.act(...args);
   };
-  const ctx = { signal: stop.signal, liveInput: { ...(said && { said }), open() { opened++; return input; } }, say: line => { spoken.push(line); return say?.(line); }, askModel };
+  const liveInput = { voice, said, open() { opened++; return input; } };
+  const next = input.next;
+  input.next = async signal => {
+    const words = await next(signal);
+    if (words.final && updateSaid) liveInput.said = [...liveInput.said, words.text].slice(-20);
+    return words;
+  };
+  const ctx = { signal: stop.signal, liveInput, say: line => { spoken.push(line); return say?.(line); }, askModel };
   const running = m.runLiveSession({ first, app }, ctx, { foregroundAllowed: true }, async (name, signal, preview) => {
     switches.push([name, !!preview]);
     return ensure ? ensure(name, signal, preview) : name === 'Notes' ? '- @r2 Notes' : '- @r1 App';
@@ -1083,6 +1090,204 @@ await test('voice speed: cancellation during setup prevents a stale opening comm
     signal: new AbortController().signal, askModel: count, say: count,
   }, {}, count), { name: 'AbortError' });
   assert.equal(calls, 0);
+});
+await test('first input: a unique running owner needs one window query and no installed app scan', async () => {
+  if (process.platform !== 'darwin') return;
+  reset();
+  const owner = { appName: 'PaperDesktop', pid: 52, bundleId: 'org.example.paper' };
+  const window = { app: owner.appName, pid: owner.pid, bundleId: owner.bundleId, windowTitle: 'Paper', windowId: 11, windowRef: '@r3' };
+  let lists = 0, scans = 0, finds = 0, windows = [window], more = false, apps = [owner];
+  const discovery = {
+    listApps: async () => { lists++; return apps; },
+    identifiers: async () => { scans++; return []; },
+    find: async (_, query) => {
+      finds++;
+      assert.deepEqual(query, { pid: owner.pid });
+      return { details: { windows, hasMore: more }, content: [] };
+    },
+  };
+  const find = runningOnly => m.runEnsureApp({ app: 'Paper', mode: 'roots' }, {}, { foregroundAllowed: false }, discovery, { runningOnly });
+  assert.deepEqual(m.shownRoots(await find(true)), []);
+  assert.deepEqual([lists, scans, finds], [1, 0, 0]);
+  assert.deepEqual(m.shownRoots(await find(false)), ['@r3']);
+  assert.deepEqual([lists, scans, finds], [2, 0, 1]);
+  for (const other of [{ appName: 'PaperEditor', bundleId: 'org.example.editor' }, { appName: 'Editor', bundleId: 'com.other.paper' }]) {
+    apps = [owner, { pid: 53, ...other }];
+    assert.deepEqual(m.shownRoots(await find(false)), []);
+  }
+  assert.equal(finds, 1);
+  apps = [owner];
+  for (const changed of [{ pid: 17 }, { app: 'Other' }, { bundleId: 'other' }, { windowTitle: 'Paper Inbox' }, { windowId: 0 }]) {
+    windows = [{ ...window, ...changed }];
+    assert.deepEqual(m.shownRoots(await find(false)), []);
+  }
+  windows = [window, window];
+  assert.deepEqual(m.shownRoots(await find(false)), []);
+  windows = [window]; more = true;
+  assert.deepEqual(m.shownRoots(await find(false)), []);
+  assert.equal(names(), '');
+});
+await test('first input: failed and empty window queries leave retries to the listening loop', async () => {
+  if (process.platform !== 'darwin') return;
+  reset();
+  let finds = 0;
+  const discovery = {
+    listApps: async () => [{ pid: 52, appName: 'Paper' }],
+    find: async () => {
+      if (++finds === 1) throw new Error('unavailable');
+      if (finds === 2) return { details: { windows: [] }, content: [] };
+      return { details: { windows: [{ pid: 52, windowId: 1, windowRef: '@r2' }] }, content: [] };
+    },
+  };
+  for (const attempt of [1, 2]) {
+    const found = await m.runEnsureApp({ app: 'Paper' }, {}, { foregroundAllowed: false }, discovery, { runningOnly: false });
+    assert.equal(finds, attempt);
+    assert.deepEqual(m.shownRoots(found), []);
+  }
+  assert.equal(names(), '');
+});
+await test('first input: the read deadline never cancels an input or outlives a stop', async () => {
+  const { timeout } = AbortSignal, reads = [], stop = new AbortController();
+  try {
+    AbortSignal.timeout = ms => {
+      const timer = new AbortController();
+      reads.push({ ms, timer });
+      return timer.signal;
+    };
+    const read = m.readSignal(stop.signal);
+    assert.equal(reads.length, 1);
+    assert.ok(reads[0].ms <= 2500);
+    reads[0].timer.abort();
+    assert.equal(read.aborted, true);
+    assert.equal(stop.signal.aborted, false);
+    const another = m.readSignal(stop.signal);
+    stop.abort();
+    assert.equal(another.aborted, true);
+  } finally { AbortSignal.timeout = timeout; }
+});
+await test('first input: unchanged samples and a matching preview reuse decoded pixels', async () => {
+  const full = picture(chat()), small = picture(chat([[900, 42, 2, 3, 0]]));
+  const { from } = Buffer;
+  let fullReads = 0, sampleReads = 0, samples = 0;
+  try {
+    Buffer.from = function (value, ...args) {
+      if (args[0] === 'base64') {
+        if (value === full) fullReads++;
+        if (value === small) sampleReads++;
+      }
+      return from(value, ...args);
+    };
+    // Some JPEGs also need the fallback decoder.
+    for (const data of [full, small]) m.toFrame({ data, mimeType: 'image/jpeg' });
+    const oneFull = fullReads, oneSample = sampleReads;
+    assert.ok(oneFull && oneSample);
+    fullReads = sampleReads = 0;
+    await session([async () => {
+      await until(() => samples >= 3);
+      return 'say Ready';
+    }, 'click 100 220\nsay Done'], async state => {
+      m.sessionTiming.thinkFrameMs = 5;
+      m.currentPlatformBackend.observe = async request => {
+        samples++;
+        return { window: request.target, image: { jpegBase64: small } };
+      };
+      await until(() => state.spoken.length);
+      assert.deepEqual([fullReads, sampleReads], [oneFull, oneSample]);
+      state.send('choose row', false);
+      await until(() => state.asked.length === 2);
+      assert.equal(names(), '');
+      assert.equal(fullReads, 2 * oneFull);
+      state.send('choose row.');
+      await until(() => state.spoken.length === 2);
+      assert.equal(fullReads, 2 * oneFull);
+      assert.equal(names(), 'click');
+      assert.ok(state.observations.length >= 4, 'the final and the executor still look again');
+      state.send('end');
+      await state.running;
+    });
+  } finally { Buffer.from = from; }
+});
+await test('first input: a correction previews one image and never types or sends early', async () => {
+  let interrupt;
+  const change = 'Actually, send “later” to Bob';
+  await session(['type hello\ncheck 530 40 Bob\nkey return\ntype old', 'type later\ncheck 530 40 Bob\nkey return', 'say Done'], async state => {
+    interrupt = () => state.send(change, false);
+    await until(() => state.asked.length === 2);
+    assert.equal(names(), 'typeText keypress');
+    assert.deepEqual(state.asked.map(q => [q.liveAction, q.images.length]), [[true, 1], [true, 1]]);
+    assert.equal(state.asked[1].images[0], imageOf(world.page));
+    state.send(change + '.');
+    await until(() => state.spoken.length);
+    assert.equal(names(), 'typeText keypress typeText keypress');
+    assert.equal(state.asked.length, 3);
+    assert.equal(state.asked[2].liveAction, undefined);
+    assert.equal(state.asked[2].images.length, 2);
+    state.send('end');
+    await state.running;
+  }, { first: 'Send Bob hello', scene: { onSend(a, k) { bubbles.onSend(a, k); if (k === 2) interrupt(); } } });
+});
+await test('first input: no voice hint on a typed task and no permission from a tool argument', async () => {
+  await session(['say Ready'], async state => {
+    await until(() => state.spoken.length);
+    assert.equal(state.asked[0].liveAction, undefined);
+    state.send('end');
+    await state.running;
+  }, { voice: false });
+  await session(['type hello\ncheck 530 40 Bob\nkey return'], async state => {
+    await until(() => state.spoken.length);
+    assert.equal(names(), '');
+    state.send('end');
+    await state.running;
+  }, { first: 'Send Bob hello', said: [] });
+});
+await test('first input: a matching preview cannot supply a final missing from said', async () => {
+  await session(['say Ready', 'type hello\ncheck 530 40 Bob\nkey return'], async state => {
+    await until(() => state.spoken.length);
+    state.send('Send Bob hello', false);
+    await until(() => state.asked.length === 2);
+    assert.equal(names(), '');
+    state.send('Send Bob hello');
+    assert.match(await state.running, /input failed/);
+    assert.equal(names(), '');
+    assert.ok(state.asked[1].signal.aborted);
+  }, { updateSaid: false });
+});
+await test('first input: trace separates lookup, observation, first text and dispatch without logging previews', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cu-timing-')), file = path.join(dir, 'trace');
+  const was = process.env.PI_CU_LIVE_TRACE, { now } = m.liveRuntime;
+  let clock = 100;
+  try {
+    process.env.PI_CU_LIVE_TRACE = file;
+    m.liveRuntime.now = () => clock;
+    await session([q => {
+      clock += 31; q.onText('click');
+      clock += 14; q.onText(' 100 220\nsay Ready\n');
+    }, q => { clock += 4; q.onText('click 100 220\nsay Done\n'); }, 'say Discard'], async state => {
+      await until(() => state.spoken.length);
+      state.send('choose row', false);
+      await until(() => state.asked.length === 2);
+      assert.equal(names(), 'click');
+      clock += 20;
+      state.send('choose row.');
+      await until(() => state.spoken.length === 2);
+      state.send('unspoken draft', false);
+      await until(() => state.asked.length === 3);
+      state.send('stop');
+      await state.running;
+      const rows = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+      assert.equal(rows.length, 2);
+      const { finalAt, findMs, lookMs, requestAt, firstTextMs, textToDispatchMs, dispatchAt } = rows[0];
+      assert.deepEqual([finalAt, findMs, lookMs, requestAt, firstTextMs, textToDispatchMs, dispatchAt], [100, 10, 12, 122, 31, 26, 179]);
+      assert.equal(rows[1].preview, true);
+      assert.equal(rows[1].firstTextMs, 4);
+      assert.equal(rows[1].finalAt - rows[1].requestAt, 24);
+      assert.doesNotMatch(JSON.stringify(rows), /choose row|unspoken draft|Discard/);
+    }, { app: 'Paper', ensure: () => { clock += 10; return '- @r1'; }, scene: { onObserve() { clock += 12; } } });
+  } finally {
+    m.liveRuntime.now = now;
+    if (was === undefined) delete process.env.PI_CU_LIVE_TRACE; else process.env.PI_CU_LIVE_TRACE = was;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 await test('voice speed: a new utterance cannot replay a missing receipt even after a preview', async () => {
   for (const lost of ['receipt', 'throw']) {

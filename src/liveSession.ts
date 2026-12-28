@@ -278,7 +278,7 @@ export async function runLiveSession(args: Args, ctx: SessionContext, pctx: Exte
   try { input = ctx.liveInput!.open(); }
   catch { return sessionText(args.first).input; }
   const runtime = new SkyDiveRuntime(input, ctx.askModel!, text => ctx.say!(text), ensure,
-    { ...pctx, foregroundAllowed: false }, new SessionSafety(), signal);
+    { ...pctx, foregroundAllowed: false }, new SessionSafety(), signal, ctx.liveInput);
   try { return await runtime.run(args.first.trim(), args.app?.trim(), args.root, said); }
   finally { input.close(); }
 }

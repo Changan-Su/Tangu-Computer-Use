@@ -248,6 +248,7 @@ export interface LiveFeed {
   /** Read notes and a terminal line only. A replacement page invalidates every pending input. */
   tail: () => Promise<void>;
   sent: (index: number) => void;
+  dispatch?: (at: number) => void;
   uncertain?: (index: number) => void;
   cancel: () => void;
   frameOf: (image: Shot) => Frame;
@@ -396,6 +397,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       const drafted = [draft, drafts.has(windowKey)] as const;
       if (writes(step)) { draft = true; drafts.add(windowKey); cap(drafts, 200); }
       const dispatchedAt = feed?.voice ? now() : 0;
+      if (feed?.voice) feed.dispatch?.(dispatchedAt);
       let result: AgentToolResult;
       try { result = await liveRuntime.act(stateId, input, ctx, signal); }
       catch (error) {
