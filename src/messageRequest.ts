@@ -1,0 +1,88 @@
+import { normalize } from './skydive/skydiveSession.ts';
+
+interface Request { recipient: string; follow: boolean; needsText: boolean }
+const clean = (text: string) => normalize(text).replace(/[\u200b-\u200f\u2060\ufeff]/g, '');
+const nameOf = (text: string) => clean(text).replace(/^["“‘'「『]|["”’'」』]$/gu, '').trim();
+const pronoun = /^(him|her|them|他|她|它|ta)$/i;
+const cancel = /^(?:no[,. ]*|not\b.*|don['’]t\b.*|do not\b.*|never\b.*|cancel(?: that| it| the message)?|stop(?: sending)?|forget it|never mind|不用了?|算了|取消.*|不是.*|先?[别不]再?发.*|先?不要.*)$/i;
+const replace = /^(?:no[, ]+)?(?:to )?([^,;.!?]+?)\s+instead$|^(?:不对[, ]*|不是.+?[, ]+)(?:是|换成|改成)?([^,;。]+)$/u;
+const title = /^(?:名为|叫|好友|联系人|(?:名称|姓名|名字)(?:完全匹配|精确为|准确为|为|是))\s*/u;
+
+function request(to: string, body: string, previous?: Request): Request {
+  const name = nameOf(to);
+  const follow = pronoun.test(name);
+  const message = body.trim().replace(/^[,:\s]+/, '');
+  return {
+    recipient: follow ? '' : name,
+    follow,
+    needsText: !message || /^(?:it|this|that|the draft|this draft|the message|这条|草稿)$/.test(message)
+      ? previous?.needsText ?? false : true,
+  };
+}
+
+/** Only the address in a send instruction supplies a name. The message itself may mention other people. */
+function instruction(text: string, previous?: Request): Request | undefined {
+  const words = text.replace(/^(?:(?:can|could|would) you |please |go ahead and |now |请|帮我|现在|再|继续|接着)*/i, '')
+    .replace(/^(?:in [^,]+,\s*|在[^,。]{1,35}?(?:中|里)\s*)/u, '');
+  if (/^(?:read|show|check|查看|看看|读|查阅|message\s+\S+\s+(?:sent|wrote|received)\b)/i.test(words)) return;
+  const chat = /^(?:open|find)\s+(.+?)\s+and\s+(?:send|post|reply)\b(.*)/i.exec(words);
+  if (chat) {
+    const explicit = instruction('send' + chat[2], previous);
+    return /\bto\s+[^,]+$/.test(chat[2]) && explicit ? explicit : request(chat[1], chat[2], previous);
+  }
+  const verb = /^(send|post|reply|publish|tell|text|message)\s+(.+)$/i.exec(words);
+  if (verb) {
+    const rest = verb[2].replace(/\s+instead$/, '').replace(/,\s*not\b.*$/, '');
+    const direct = /^([^\s,:]+)(?:[:,]|\s+(?:(?:the |a )?(?:text|message|words?|note)\b|(?:please|say|tell|i|we|you|he|she|they)\s|["“‘'「『]))/u.exec(rest);
+    if (direct && !/^(?:a|the|this|that|it|me)$/.test(direct[1])) return request(direct[1], rest.slice(direct[1].length), previous);
+    // Quoted text can itself contain "to <name>".
+    const address = rest.replace(/"[^"]*"|“[^”]*”|‘[^’]*’|'[^']*'/gu, '…');
+    const to = /^(?:(.*?)\s+)?to\s+([^,:;.!?]+?)(?:(?:[,:]\s*|\s+(?:saying|that|with the text)\s+)(.*))?$/.exec(address);
+    if (to && !/^(?:tell|message|text)$/.test(verb[1])) return request(to[2], to[3] || to[1] || '', previous);
+    const first = /^("[^"]+"|“[^”]+”|[^\s,:]+)(?:[\s,:]+(.*))?$/u.exec(rest);
+    if (first && !/^(?:me|the|a|this|that|it|from|to)$/.test(first[1])) return request(first[1], first[2] || '', previous);
+    return;
+  }
+  if (/^(?:打开|找到).+?(?:发送的|发来的|说的)/.test(words)) return;
+  const directed = /^(?:给|向|跟|和|对|找到|打开)\s*([^,:。;]+?)\s*(?:的(?:联系人或聊天|联系人|好友|聊天|对话))?\s*(?:依次|分别)?[, ]*(?:发送|发(?!现|生|来|过|票)|说|回复|通知)(.*)$/u.exec(words);
+  if (directed) return request(directed[1].replace(title, ''), directed[2], previous);
+  const reference = /^(?:告诉|回复|通知|发给)([他她它])(.*)$/.exec(words);
+  if (reference) return request(reference[1], reference[2], previous);
+  const target = /^(?:发给|发送给|告诉|回复|通知|发一条给)\s*(他|她|它|[^\s,:。;]+?)(?=[\s,:。;]|$)(.*)$/u.exec(words);
+  if (target) return request(target[1], target[2], previous);
+  if (/^(?:再|继续|接着)发(?!现|生|来|给)/.test(text) && !words.includes('给')) return request('她', words, previous);
+}
+
+/** A replacement of just the message keeps the addressee. A cancellation without a replacement clears both. */
+export function messageRequest(goal: string): Request | undefined {
+  let current: Request | undefined;
+  for (const line of goal.split('\nCorrection: ')) {
+    const words = clean(line);
+    const changed = /(?:^|[,。]\s*)(内容)?改成(.+)$/.exec(words);
+    if (changed && current) {
+      current = (!changed[1] && instruction(changed[2], current)) || { ...current, needsText: true };
+      continue;
+    }
+    const replacement = replace.exec(words);
+    if (replacement && current) {
+      const name = replacement[1] ?? replacement[2];
+      current = instruction(name, current) ?? request(name, '', current);
+      continue;
+    }
+    const corrected = words.replace(/^(?:不对|no)[, ]+/, '');
+    const next = instruction(corrected, current);
+    if (next) current = next;
+    else if (cancel.test(words) || cancel.test(corrected) || /^(?:read\b|show\b|查看|看看|读|查阅)/.test(words) || /(?:不要|别|不许|不用).*发/.test(words)) current = undefined;
+    if (/(?:[,.;。]\s*(?:but )?(?:do not|don't|never) send(?!.*\b(?:else|again|twice|extra)\b)|[,;。]\s*(?:先不|不要|别)发)/i.test(words)) current = undefined;
+  }
+  return current;
+}
+
+export function asksToSend(goal: string, recipient?: string): boolean {
+  const req = messageRequest(goal);
+  return !!req && (recipient === undefined || (!!req.recipient && req.recipient === clean(recipient)));
+}
+
+export function sameRecipient(goal: string): boolean {
+  return !!messageRequest(goal)?.follow;
+}

@@ -28,7 +28,7 @@ import type { PermissionStatus } from "./permissions.ts";
 import { ResourceScheduler } from "./runtime.ts";
 import { scoreWindow, shouldPreferForegroundModalWindow } from "./root-selection.ts";
 import { SavedStates, type CurrentCapture, type CurrentTarget, type OperationState } from "./state.ts";
-import { changesBetween, pictureChangedNear, renderChanges, stabilizeRefs, webContentChanged } from "./view.ts";
+import { changesBetween, pictureChangedNear, renderChanges, stabilizeRefs, webContentChanged as compareWebContent } from "./view.ts";
 export type { ActParams, EvaluateBrowserParams, ExpandUiParams, ImageMode, InspectUiParams, LaunchBrowserParams, FindParams, MouseButtonName, NavigateBrowserParams, ObserveParams, ObserveTargetParams, ReadTextParams, RootSelector, SearchUiParams, StateTargetParams, UiAction, WaitForParams } from "./contract.ts";
 
 interface ActivationFlags {
@@ -340,6 +340,12 @@ const COMMAND_TIMEOUT_MS = 15_000;
 const LOOK_TIMEOUT_MS = 33_000;
 // Screenshot-only work needs the tree only to notice a change the picture does not show yet. A long mail list takes over 30 s.
 const PIXELS_OUTLINE_MS = 1_500;
+
+function webContentChanged(...args: Parameters<typeof compareWebContent>): boolean {
+	// A live look can omit the entire tree when its time runs out.
+	if (livePace.getStore() && [args[0], args[1]].some(o => o.root.truncated && !o.root.children.length)) return false;
+	return compareWebContent(...args);
+}
 
 const ACTION_SETTLE_MS = 280;
 
@@ -690,7 +696,7 @@ export function formatWindowLine(window: ListWindowsDetails["windows"][number]):
 	const frame = `${Math.round(window.framePoints.x)},${Math.round(window.framePoints.y)} ${Math.round(window.framePoints.w)}x${Math.round(window.framePoints.h)}`;
 	const id = window.windowId ? `windowId ${window.windowId}` : window.nativeWindowRef ? `nativeRootRef ${window.nativeWindowRef}` : "unstable root id";
 	const pairing = window.pairing ? `, pairing ${window.pairing.confidence}/${Math.round(window.pairing.score)}` : "";
-	return `- ${window.windowRef} ${window.kind} ${window.app} pid ${window.pid} — ${window.windowTitle || "(untitled)"} (z ${window.zOrder}, ${id}, frame ${frame}${pairing}${flags ? `, ${flags}` : ""})`;
+	return `- ${window.windowRef} ${window.kind} ${window.app} pid ${window.pid} — ${window.windowTitle?.replace(/[\r\n\u2028\u2029]+/g, " ") || "(untitled)"} (z ${window.zOrder}, ${id}, frame ${frame}${pairing}${flags ? `, ${flags}` : ""})`;
 }
 
 async function getFrontmost(signal?: AbortSignal): Promise<FrontmostResult> {
@@ -1056,7 +1062,7 @@ async function performLook(target: ResolvedTarget, options: { readText: "auto" |
 		scopeRef: options.scopeRef,
 		maxDimension: options.maxDimension,
 		includeImage: options.includeImage,
-		...(operationState().pixelsOnly ? { outlineMs: PIXELS_OUTLINE_MS } : {}),
+		...(livePace.getStore() && operationState().pixelsOnly ? { outlineMs: PIXELS_OUTLINE_MS } : {}),
 		...(webFlushEnabled() ? {} : { flushWeb: false as const }),
 	}, { signal, timeoutMs: LOOK_TIMEOUT_MS });
 	const look = await observe();
@@ -1319,20 +1325,7 @@ function guardNativeDraft(requests: PlatformActRequest[], send: () => Promise<He
 	return guardNativeRecovery(target, requests, draft ? () => guardDraftSubmission(target, look, requests, send) : send, look);
 }
 
-/**
- * Live control: when the run is interrupted after a key went out, wait briefly for its receipt. Without it nobody can
- * tell whether a message was sent, and the next message to the same person would be refused as a possible repeat.
- */
-function untilReceipt(signal: AbortSignal | undefined): AbortSignal | undefined {
-	if (!signal) return undefined;
-	signal.throwIfAborted();
-	const late = new AbortController();
-	signal.addEventListener("abort", () => { setTimeout(() => late.abort(signal.reason), RECEIPT_MS).unref(); }, { once: true });
-	return late.signal;
-}
-
 function sendNativeAction(request: PlatformActRequest, options: { signal?: AbortSignal; timeoutMs?: number }): Promise<HelperActResult> {
-	if (livePace.getStore() && request.action === "keypress") options = { ...options, signal: untilReceipt(options.signal) };
 	return guardNativeDraft([request], () => {
 		beginActDispatch(nativeDispatchKind(request));
 		return currentPlatformBackend.act(request, options);
@@ -3375,7 +3368,6 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 
 /** Forsion: see `livePace` in pi-compat.ts and UPSTREAM.md. */
 const livePace = new AsyncLocalStorage<boolean>();
-const RECEIPT_MS = 2_000;
 const LIVE_SETTLE = { stepMs: 40, changeMs: 700, capMs: 1_600 };
 
 function makeToolExecutor<P, D>(tool: string, perform: (params: P, signal?: AbortSignal) => Promise<AgentToolResult<D>>) {

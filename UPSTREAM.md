@@ -329,11 +329,11 @@ On the native side `act()` now resolves its target first, starts the cursor flig
 finished (≤ 0.45 s, ≤ 2.0 s per `actBatch`, see `ArrivalWait`), and only then takes its before-evidence; AXPress / AX scroll get the
 same wait. `liveView` (window-capture paths only) carries `cursor` / `lastAction` / `actionCount` / `runId` / `turnActive`.
 
-### Screenshot-only looks do not wait for a slow tree
+### Live control and slow accessibility trees
 
-A screenshot-only look sends `outlineMs` (1.5 s, `PIXELS_OUTLINE_MS` in `bridge.ts`). When describing the window takes longer, `look`
+A Live control pixel observation sends `outlineMs` (1.5 s, `PIXELS_OUTLINE_MS` in `bridge.ts`). When describing the window takes longer, `look`
 returns the picture with the window node alone, marked truncated, and skips the tree of that window for the next minute.
-`webContentChanged` treats such a tree as no evidence. A mail list with a few hundred rows took over 33 s and timed out before.
+`webContentChanged` ignores such a tree during Live control. Ordinary observations use the helper’s default tree budget and change detection.
 An older helper ignores the field. Client threads in the helper have a 16 MB stack: the outline is encoded recursively and the default
 512 KB overflowed on the same window. Timing on a real app: `scripts/live-control-app.probe.mjs`.
 
@@ -343,7 +343,7 @@ An older helper ignores the field. Client threads in the helper have a 16 MB sta
 one-action rule in `performDesktopTransaction` still holds. One vendor change: `buildToolResult` in `bridge.ts` puts `lookId` in the
 details of a screenshot-only result, as it already does for other results. Without it no state offers Live steps, and
 `check:live-steps` fails. The setting is `live_steps` (off by
-default). When it is off, tool names, descriptions and schemas are the same as before. Whether the user is on the window comes
+default). `live_control` also enables Live steps. With both settings off, the ordinary tool definitions apply. Whether the user is on the window comes
 from the helper command `userInput` (`userInputReaches` in `foreground_activity.swift`). It was added without a protocol bump:
 a helper that lacks it makes the call fail before any input. The same answer says whether anyone but this run used the window since
 the screenshot the model saw (`used`, from `WindowTouches`): `requireCurrentView()` counts from the newest observation, and this
@@ -354,11 +354,11 @@ module observes again before every step. Checks: `check:live-steps` (offline; ad
 ### Live control (not in vendor)
 
 `src/liveControl.ts` sends the newest screenshot to the conversation's model through `ctx.askModel`. Each input goes through
-`runLiveSteps`. An unknown dispatch receipt ends the loop. After navigation invalidates the remaining inputs, the loop can still
+`runLiveSteps`. An unknown dispatch stops standalone steps and returns a typed goal to the caller. After navigation invalidates the remaining inputs, the loop can still
 read trailing notes and a `done` or `stop` line up to the first discarded command. Same-reply `done` requires a visible change
 and a check for new windows. The caller verifies the result on the final screenshot.
 
-`live_control` defaults to off and leaves the tool definitions unchanged when off. Only this loop sets `livePace` on the
+`live_control` defaults to off. Its initial observation and each loop set `livePace` on the
 extension context. `makeToolExecutor` keeps it in an `AsyncLocalStorage` for the duration of the call. With it,
 `settleMsForExecution` returns 0, the helper request carries `livePace: true` and `clickAfterArrival: false`, and the look after the
 action polls until the picture changed and stands still (`LIVE_SETTLE`: at most 700 ms without a change, 1600 ms in all). In
@@ -367,9 +367,9 @@ action polls until the picture changed and stands still (`LIVE_SETTLE`: at most 
 `finishLiveDetail` builds the optional magnified click detail only for the result returned to the caller. Intermediate
 steps compare the full screenshot at its original resolution.
 Because a window can now open after the click has returned, the loop asks for the app's windows in every round: `userInput` with
-`windows: true` answers `windows` (ids, without menus and small panels). A helper without it answers nothing, and then only
-`rootDelta` tells. `sendNativeAction` keeps waiting up to 2 s for
-the receipt of a key that is already out when the call is aborted, so the draft guard knows whether an interrupted Return was delivered. Checks: the `live control`
+`windows: true` answers `windows` (ids, without menus and small panels). A missing answer stops voice input. Typed control can still use `rootDelta`.
+The macOS client checks cancellation at the socket write. For a live key in `act` or a single-key `actBatch`, cancellation after the write allows up to two seconds for the receipt.
+The receipt reports dispatch. It cannot prove delivery to the recipient. Checks include the `live control`
 scenes of `check:live-steps`; times with `scripts/click-latency.probe.mjs --live`.
 
 ### Live session and MiniSkydive
@@ -377,7 +377,7 @@ scenes of `check:live-steps`; times with `scripts/click-latency.probe.mjs --live
 On macOS, `live_control` also enables `live_session({ first, app? })`. Start it during a voice call for work in an app.
 Typed requests use `ensure_app({ app, goal })`. The plugin needs the host's `askModel`, `liveInput.open()` and `say`.
 The session handles corrections, speaks short answers, and gives research, files and long writing back to the main model.
-It closes on request, on engine cancellation, or after ten minutes of silence. Waiting for speech costs no model call.
+It closes on request, engine cancellation, input failure, handoff or ten minutes of silence. Action plans, previews and reviews share 60 model requests per tool call. Waiting for speech costs no model call.
 
 The following TypeScript files in `src/skydive/` are adapted from
 [MiniSkydive](https://github.com/MiG-NJU/MiniSkydive/tree/ea8252910bd03098c0fe0563aabea74e0f2f65fd/src/skydive_agent)
@@ -394,13 +394,18 @@ at `ea8252910bd03098c0fe0563aabea74e0f2f65fd`. See [LICENSE.miniskydive](LICENSE
 
 `src/liveSession.ts` adapts the host capabilities and checks sensitive commands against spoken requests and confirmations.
 The model must identify sensitive controls on the picture. The plugin also checks command labels, drafts and keyboard shortcuts.
-All input goes through `runLiveSteps` in the background. An unknown dispatch ends the session. A partial can select a unique
+All voice input goes through `runLiveSteps` in the background. After an unknown dispatch the model can inspect the result.
+Further input waits for final words received after the uncertainty was recorded. User activity in the window pauses the task.
+A host confirmation covers one matching action on the same picture. A model question can only confirm a send to the named recipient.
+A partial can select a unique
 running window through `ensure_app` without launching or activating it. Its buffered reply is eligible only after a matching
-final transcript, an identical window picture and a check for intervening user input.
+final transcript (only outer spaces and trailing punctuation may differ), an identical window picture and a check for intervening user input.
 
 The host supplies a single text field and up to four images per call. It exposes neither interleaved message history nor
-cache prefill. The port does not store history on disk or include upstream input drivers, capture, audio, model clients,
-shell commands, server or ink. Run the offline scenes with `npm run check:live-steps`.
+cache prefill. History stays in memory. `PI_CU_LIVE_TRACE` names an optional timing file. Set `PI_CU_LIVE_TRACE_TEXT=1`
+to include recorded commands. Protected entries are masked. Run the offline scenes with `npm run check:live-steps`.
+
+**Known limits.** Without reading the window, an ordinary click can send a pre-existing draft (7). A stable label can be in the sidebar (9). Input during the first observation can escape the window watch (16). A slow tree read can make a picture older than its timestamp suggests (23). A failed window query can look empty and a dialog can open between checks (24). Parsing may trim spaces, merge commands into text or remove citation marks (29).
 
 ### PACKAGE_ROOT — no longer patched, but still guarded
 `platform/{macos,windows,linux}/helper.ts` locate `scripts/setup-helper.mjs` via
