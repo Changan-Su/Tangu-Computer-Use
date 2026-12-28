@@ -74,6 +74,10 @@ export class SharedKVCacheMemory {
     if (!partial) this.appendFrame(seen);
     const tail = [partial && line('Partial speech', partial), hint && line('Hint', hint),
       `Latest screen (${seen.root}): ${size.width}x${size.height} pixels.`].filter(Boolean).join('\n');
-    return this.messagesWithEphemeralUser('FAST_ACTION', tail, partial ? seen : undefined);
+    const prompt = this.messagesWithEphemeralUser('FAST_ACTION', tail, partial ? seen : undefined);
+    // Keep a change visible, but avoid uploading a stack of old or identical screenshots on each action.
+    const images = prompt.images!;
+    prompt.images = images.at(-2) === images.at(-1) ? images.slice(-1) : images.slice(-2);
+    return prompt;
   }
 }

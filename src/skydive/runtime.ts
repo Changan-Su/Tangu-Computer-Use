@@ -3,12 +3,12 @@ import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from '../pi-compat.ts';
 import { controlLimits, runLiveControl, seeWindow, startRoot, type VoiceTurn } from '../liveControl.ts';
 import type { Ensure, SessionSafety, Stream } from '../liveSession.ts';
-import { cellsChanged, liveRuntime, toFrame, type Seen } from '../liveSteps.ts';
+import { cellsChanged, liveRuntime, seenOf, toFrame, type LiveStep, type Seen } from '../liveSteps.ts';
 import { currentPlatformBackend } from '../vendor/platform/index.ts';
 import { sessionText } from '../i18n.ts';
 import { SharedKVCacheMemory } from './memory.ts';
 import { PostActionReflector } from './reflector.ts';
-import { normalize, PartialSpeech, sessionTiming, stopWords } from './skydiveSession.ts';
+import { normalize, PartialSpeech, sameRequest, sessionTiming, stopWords } from './skydiveSession.ts';
 
 type Ask = NonNullable<ToolContext['askModel']>;
 const sameWindow = (a: Seen, b: Seen) => a.pid === b.pid && a.windowId === b.windowId;
@@ -44,14 +44,12 @@ class Preview {
 
   cancel() { this.cut.abort(); }
 
-  async start(target: Seen, ctx: ExtensionContext, ensure: Ensure, memory: SharedKVCacheMemory, ask: Ask) {
+  async start(picture: Promise<Seen | undefined>, memory: SharedKVCacheMemory, ask: Ask) {
     const signal = this.signal;
     const timer = setTimeout(() => this.cancel(), controlLimits.replyMs);
     try {
-      const root = this.app ? startRoot(await ensure(this.app, signal, true)) : target.root;
-      if (!root || signal.aborted) return;
-      const seen = await seeWindow(root, ctx, signal);
-      if (!seen || (!this.app && !sameWindow(seen, target)) || signal.aborted) return;
+      const seen = await picture;
+      if (!seen || signal.aborted) return;
       this.seen = seen;
       this.response = ask({
         ...memory.fastAction(seen, toFrame(seen.image), '', this.words),
@@ -129,8 +127,10 @@ export class SkyDiveRuntime {
   private readonly memory = new SharedKVCacheMemory();
   private readonly speech = new PartialSpeech();
   private readonly pending: string[] = [];
+  private readonly uncertain = new Map<string, LiveStep[]>();
   private active?: AbortController;
   private preview?: Preview;
+  private look?: { app?: string; cut: AbortController; picture: Promise<Seen | undefined> };
   private partial?: { text: string; app?: string };
   private speaking = false;
   private resume = false;
@@ -162,6 +162,7 @@ export class SkyDiveRuntime {
   }
 
   private submitText(text: string) {
+    this.clearLook();
     clearTimeout(this.gap);
     this.resume = false;
     this.speech.reset();
@@ -172,7 +173,7 @@ export class SkyDiveRuntime {
       this.stopCurrent(sessionText(text).ended);
       return;
     }
-    if (this.preview && normalize(this.preview.words) !== normalize(text)) {
+    if (this.preview && !sameRequest(this.preview.words, text)) {
       this.preview.cancel();
       this.preview = undefined;
     }
@@ -184,12 +185,35 @@ export class SkyDiveRuntime {
   /** Speech that never became words does not end the task it paused. */
   private resumeAfterNoise() {
     if (!this.speaking) return;
+    this.clearLook();
     this.speech.reset();
     this.speaking = false;
     this.preview?.cancel();
     this.preview = this.partial = undefined;
     this.resume = !!this.goal && !this.asking;
     this.wake();
+  }
+
+  private clearLook() {
+    this.look?.cut.abort();
+    this.look = undefined;
+  }
+
+  // Look once while words settle. Only the fresh observation after the final can authorize a step.
+  private prepareLook(target: Seen, app?: string) {
+    if (this.look && this.look.app === app) return this.look.picture;
+    this.clearLook();
+    const cut = new AbortController();
+    const signal = AbortSignal.any([cut.signal, this.stop]);
+    const read = async () => {
+      const root = app ? startRoot(await this.ensure(app, signal, true)) : target.root;
+      if (!root || signal.aborted) return;
+      const seen = seenOf(await liveRuntime.observe(root, this.ctx, signal));
+      if (seen && !signal.aborted && (app || sameWindow(seen, target))) return seen;
+    };
+    const picture = read().catch(() => undefined);
+    this.look = { app, cut, picture };
+    return picture;
   }
 
   private submitPartialSpeech(text: string) {
@@ -205,6 +229,8 @@ export class SkyDiveRuntime {
       if (this.stop.aborted) return;
       this.partial = { text, app };
       this.wake();
+    }, app => {
+      if (!this.active && this.target && !this.stop.aborted) this.prepareLook(this.target, app);
     });
   }
 
@@ -244,7 +270,7 @@ export class SkyDiveRuntime {
         if (this.partial && this.target) {
           this.preview = new Preview(this.partial.text, this.partial.app, this.stop);
           this.partial = undefined;
-          void this.preview.start(this.target, this.ctx, this.ensure, this.memory, this.ask);
+          void this.preview.start(this.prepareLook(this.target, this.preview.app), this.memory, this.ask);
         }
         if (this.speaking || !(this.pending.length || this.resume)) {
           await new Promise<void>(resolve => { this.wake = resolve; });
@@ -282,6 +308,7 @@ export class SkyDiveRuntime {
       clearTimeout(this.idle);
       clearTimeout(this.gap);
       this.speech.reset();
+      this.clearLook();
       this.preview?.cancel();
     }
   }
@@ -319,8 +346,10 @@ export class SkyDiveRuntime {
       const selected = candidate && prepared?.app;
       if (selected) this.memory.append('App', selected);
       this.target = seen;
-      await this.safety.checkApproval(seen);
-      let reuse = await prepared?.adopt(seen);
+      const [header, adopted] = await Promise.all([
+        this.safety.knownHeader(seen, this.goal), prepared?.adopt(seen), this.safety.checkApproval(seen),
+      ]);
+      let reuse = adopted;
       if (!reuse) prepared?.cancel();
       prepared = undefined;
       signal.throwIfAborted();
@@ -344,7 +373,12 @@ export class SkyDiveRuntime {
         if (!streamed && reply.text && !request.signal?.aborted) request.onText?.(reply.text);
         return reply;
       };
+      const key = seen.pid + ':' + seen.windowId;
+      const uncertain = this.uncertain.get(key) ?? [];
+      this.uncertain.set(key, uncertain);
       const voice: VoiceTurn = {
+        header, uncertain,
+        missingReceipt: () => this.safety.missingReceipt(this.target!),
         prompt: (frame, size, hint) => {
           this.target = frame;
           return this.memory.fastAction(frame, size, hint);

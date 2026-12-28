@@ -27,7 +27,7 @@ try {
   writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export * from ${JSON.stringify(path.join(root, 'src/liveControl.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))}; export { executeFind } from ${JSON.stringify(path.join(root, 'src/vendor/bridge.ts'))}; export { currentPlatformBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/index.ts'))}; export { parseLookResponse } from ${JSON.stringify(path.join(root, 'src/vendor/outline.ts'))}; export { withOverlayRun } from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`);
   appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSession.ts'))}; export { default as plugin } from ${JSON.stringify(path.join(root, 'src/index.ts'))};`);
   appendFileSync(entry, `export { runEnsureApp } from ${JSON.stringify(path.join(root, 'src/tools.ts'))};`);
-  for (const file of ['memory', 'reflector', 'runtime', 'parser', 'prompts']) {
+  for (const file of ['memory', 'reflector', 'runtime', 'parser', 'prompts', 'skydiveSession']) {
     appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/skydive', file + '.ts'))};`);
   }
   await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', target: 'node20', outfile, logLevel: 'silent',
@@ -838,13 +838,14 @@ await test('live session: only Live control adds a voice tool with a model and a
   const settings = { live_control: true };
   const provider = m.buildToolProvider(store(settings));
   const tool = provider.tools().find(t => t.name === 'live_session');
-  assert.doesNotMatch(spec({}) + spec({ live_steps: true }), /live_session|liveInput/);
+  assert.doesNotMatch(spec({}) + spec({ live_steps: true }), /live_session|liveInput|directVoice/);
   if (process.platform !== 'darwin') return assert.equal(tool, undefined);
   assert.ok(tool);
   assert.equal(provider.tools().filter(t => t.name === 'live_session').length, 1);
   assert.equal(tool.mode, 'host');
   assert.equal(tool.capabilities.hostModel, true);
   assert.equal(tool.capabilities.liveInput, true);
+  assert.equal(tool.capabilities.directVoice, true);
   assert.equal(tool.capabilities.approval, 'command');
   assert.equal(tool.capabilities.parallel, false);
   assert.ok(tool.capabilities.defaultTimeoutMs > 600_000);
@@ -1059,6 +1060,138 @@ await test('live session: unknown input receipt wins over a correction and missi
       await running;
     }, { scene: { execution, onSend: () => correct('try again') } });
   }
+});
+await test('voice speed: cancellation during setup prevents a stale opening command', async () => {
+  const stop = new AbortController();
+  stop.abort();
+  let calls = 0;
+  const count = () => { calls++; };
+  await assert.rejects(m.runLiveSession({ first: 'Open Notes', app: 'Notes' }, {
+    liveInput: { voice: true, open: count }, userTurnSignal: stop.signal,
+    signal: new AbortController().signal, askModel: count, say: count,
+  }, {}, count), { name: 'AbortError' });
+  assert.equal(calls, 0);
+});
+await test('voice speed: a new utterance cannot replay a missing receipt even after a preview', async () => {
+  for (const lost of ['receipt', 'throw']) {
+    let interrupt;
+    await session(['type hello', 'type hello\nsay Wrong'], async ({ running, send, spoken, asked }) => {
+      interrupt = () => send('try again', false);
+      await until(() => asked.length === 2);
+      assert.equal(names(), 'typeText');
+      send('try again');
+      await until(() => spoken.length);
+      assert.match(spoken[0], /may have been sent/);
+      assert.equal(asked.length, 2);
+      assert.equal(names(), 'typeText');
+      send('end');
+      await running;
+    }, { scene: { execution: { performed: { inputDispatch: 'unknown' } }, onSend() {
+      interrupt();
+      if (lost === 'throw') throw new Error('lost receipt');
+    } } });
+  }
+});
+await test('voice speed: a lost send receipt rules out retry by click, Return or retyping', async () => {
+  for (const [first, retry] of [['key return', 'click 910 610'], ['click 910 610', 'key return'], ['key return', 'type hello']]) {
+    await session(['type hello\ncheck 530 40 Team\n' + first, 'check 530 40 Team\n' + retry + '\nsay Wrong'],
+      async ({ running, spoken, send, asked }) => {
+        await until(() => spoken.length);
+        assert.match(spoken[0], /may have been sent/);
+        assert.equal(asked.length, 2);
+        assert.equal(names(), first === 'key return' ? 'typeText keypress' : 'typeText click');
+        send('end');
+        await running;
+      }, { first: 'Send hello to Team', scene: { onSend(action, n) {
+        bubbles.onSend(action, n);
+        if (n === 2) world.execution = { performed: { inputDispatch: 'unknown' } };
+      } } });
+  }
+});
+await test('voice speed: a repeated draft in one reply is typed only once', () =>
+  session(['type hello\ntype hello\ncheck 530 40 Team\nkey return', 'say Paused'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    assert.equal(names(), 'typeText');
+    assert.match(asked[1].text, /typed once/);
+    send('end');
+    await running;
+  }, { first: 'Send hello to Team' }));
+await test('voice speed: the preview budget survives commas and applies to app names too', () => {
+  const { setTimeout, clearTimeout } = globalThis;
+  const speech = new m.PartialSpeech(), plans = [], looks = [];
+  let clock = 0, timer;
+  const advance = ms => {
+    clock += ms;
+    if (timer && timer.at <= clock) {
+      const fire = timer.fn;
+      timer = undefined;
+      fire();
+    }
+  };
+  const hear = text => speech.submit(text, () => {}, () => plans.push(text), app => looks.push([clock, app]));
+  try {
+    globalThis.setTimeout = (fn, ms) => timer = { at: clock + ms, fn };
+    globalThis.clearTimeout = () => { timer = undefined; };
+    const words = '等一下，后面两条都不要发了，改成发一条，我晚点到';
+    for (let n = 2; n <= words.length; n++) { advance(200); hear(words.slice(0, n)); }
+    assert.deepEqual(plans, []);
+    advance(250);
+    assert.deepEqual(plans, [words]);
+    speech.reset();
+    for (const app of ['Notes', 'Mail', 'Safari']) {
+      const at = clock;
+      hear('open ' + app);
+      if (app !== 'Safari') assert.deepEqual(looks.at(-1), [at, app]);
+      advance(400);
+    }
+    assert.deepEqual(plans.slice(1), ['open Notes', 'open Mail']);
+  } finally { Object.assign(globalThis, { setTimeout, clearTimeout }); }
+});
+await test('voice speed: one read while speech settles, no launch, model or input before a stop', () =>
+  session(['say Ready'], async ({ running, spoken, send, observations, asked, switches }) => {
+    await until(() => spoken.length);
+    m.sessionTiming.stableMs = 1000;
+    send('open Notes', false);
+    await delay(10);
+    assert.deepEqual(switches, [['Notes', true]]);
+    assert.deepEqual(observations.slice(1), ['@r2']);
+    send('stop');
+    await running;
+    assert.equal(asked.length, 1);
+    assert.equal(names(), '');
+  }));
+await test('voice speed: one plan for a navigation request with a closing courtesy', async () => {
+  for (const [partial, final] of [['click Play', 'Click Play, please.'], ['换成第五首', '换成第五首，谢谢。']]) {
+    await session(['say Ready', 'click 100 220\nsay Done'], async ({ running, spoken, send, asked, observations }) => {
+      await until(() => spoken.length);
+      send(partial.slice(0, -1), false);
+      send(partial, false);
+      await until(() => asked.length === 2);
+      assert.equal(observations.length, 2);
+      assert.equal(asked[1].images.length, 1);
+      assert.equal(names(), '');
+      send(final);
+      await until(() => spoken.length === 2);
+      assert.equal(names(), 'click');
+      assert.equal(asked.length, 2);
+      send('end');
+      await running;
+    });
+  }
+  for (const [partial, ending] of [['send Sam hi', ', please'], ['click Play', ', stop'], ['换成第五首', '不要播放'],
+    ['open Chat and type hi', ', thanks'], ['打开聊天发消息', '，谢谢'], ['play song 1', '0']]) {
+    assert.equal(m.sameRequest(partial, partial + ending), false);
+  }
+});
+await test('voice speed: keep only the last change in an action prompt', () => {
+  const memory = new m.SharedKVCacheMemory(), size = { width: W, height: H };
+  const frame = id => ({ stateId: String(id), root: '@r1', image: { data: String(id) } });
+  for (let i = 1; i <= 4; i++) memory.appendFrame(frame(i));
+  const images = q => q.images.map(url => url.split(',').at(-1));
+  assert.deepEqual(images(memory.fastAction(frame(5), size, '')), ['4', '5']);
+  assert.deepEqual(images(memory.fastAction(frame(5), size, '', 'play')), ['5']);
+  assert.deepEqual(images(memory.fastAction(frame(6), size, '', 'play')), ['5', '6']);
+  assert.deepEqual(images(memory.messagesWithEphemeralUser('LOW_THINK_REFLECT', '')), ['2', '3', '4', '5']);
 });
 await test('live session: held partial uses the same picture and normalized final exactly once', () =>
   session(['say Ready', 'click 100 220\nsay Done', 'bye'], async ({ running, send, spoken, asked }) => {
@@ -1449,6 +1582,57 @@ await test('live session: a request to send is recognised wherever the verb stan
   for (const goal of ['打开 Sakura 的聊天', '给 Sakura 写一条消息，先不发送', 'Draft a reply to Sakura, but do not send it', '看看 Sakura 发现了什么',
     '给 Sakura 发到了\nCorrection: 先别发', '给 Sakura 发到了\nCorrection: 不对，发给 Alex', 'Send hi to Sakura\nCorrection: send it to Alex instead',
     '给 Alex 发到了', '给 Sakura2 发到了', 'What did Sakura tell me', '不要给 Sakura 发消息', 'Open Sakura without sending anything', '给 Sakura 发到了\nCorrection: 不要再发了']) assert.equal(m.asksToSend(goal, 'Sakura'), false, goal);
+});
+await test('voice speed: a correction needs one held plan and an unchanged recipient at the original point', async () => {
+  for (const [line, submit, action] of [['check Sakura', 'key return', 'keypress'], ['check Sakura 我晚点到', 'click 910 610', 'click']]) {
+    let interrupt;
+    const correction = '等一下，后面两条都不要发了，改成发一条，我晚点到';
+    await session(['type 到了\ncheck 530 40 Sakura\n' + submit + '\ntype old',
+      'type 我晚点到\n' + line + '\n' + submit + '\nsay Sent'], async ({ running, spoken, send, asked }) => {
+      interrupt = () => send(correction, false);
+      await until(() => asked.length === 2);
+      assert.equal(names(), 'typeText ' + action);
+      assert.match(asked[1].instructions, /\ntype <text>\ncheck <x> <y> <name>\nkey return$/);
+      assert.match(asked[1].text, /Partial speech/);
+      let concurrent = 0, peak = 0;
+      world.onAsk = async () => {
+        peak = Math.max(peak, ++concurrent);
+        await Promise.resolve();
+        concurrent--;
+      };
+      send(correction + '。');
+      await until(() => spoken.length);
+      assert.equal(peak, 2, 'validate the preview and the previous label concurrently');
+      assert.equal(asked.length, 2);
+      assert.equal(names(), 'typeText ' + action + ' typeText ' + action);
+      assert.deepEqual(world.sent.filter(s => s.text).map(s => s.text), ['到了', '我晚点到']);
+      send('end');
+      await running;
+    }, { first: '在 Chat 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。', scene: {
+      onSend(action, n) { bubbles.onSend(action, n); if (n === 2) interrupt(); },
+    } });
+  }
+});
+await test('voice speed: a bare check cannot infer a different name, window, changed label or unconfirmed recipient', async () => {
+  for (const kind of ['longer', 'shorter', 'user', 'before', 'after', 'new name', 'new full name', 'unknown', 'no prior check', 'other window']) {
+    const name = kind === 'longer' ? 'Team East' : kind === 'shorter' ? 'Tea' : 'Team';
+    const hasPrior = kind !== 'no prior check';
+    const first = hasPrior ? 'type one\ncheck 530 40 Team\nkey return\nsay Ready' : 'say Ready';
+    await session([first, ...(kind === 'other window' ? ['app Notes'] : []),
+      'type two\ncheck ' + name + '\nkey return\nsay Wrong', 'say Paused'], async ({ running, spoken, send }) => {
+      await until(() => spoken.length);
+      if (kind === 'user') useWindow();
+      if (kind === 'unknown') observedAt.clear();
+      if (kind === 'before') world.page = chat([], OTHER_NAME);
+      if (kind === 'after') world.onSend = () => { world.page = chat([], OTHER_NAME); };
+      send(kind === 'new name' ? 'Send two to Team2' : kind === 'new full name' ? 'Send two to Team East' : 'Tell her two');
+      await until(() => spoken.length === 2);
+      assert.equal(names(), hasPrior ? 'typeText keypress typeText' : 'typeText', kind);
+      assert.equal(spoken.at(-1), 'Paused', kind);
+      send('end');
+      await running;
+    }, { first: 'Send one to Team' });
+  }
 });
 await test('live session: a check on the draft or a button goes back to the model, not to the caller', async () => {
   for (const wrong of ['到了', '发送']) {

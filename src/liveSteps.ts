@@ -236,6 +236,7 @@ export interface LiveFeed {
   /** Read notes and a terminal line only. A replacement page invalidates every pending input. */
   tail: () => Promise<void>;
   sent: (index: number) => void;
+  uncertain?: (index: number) => void;
   cancel: () => void;
   frameOf: (image: Shot) => Frame;
 }
@@ -388,8 +389,9 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
             error.message += ` ${REUSABLE}`;
           }
         }
-        if (!signal.aborted) throw withReport(error, sent, steps, index);
-        uncertain = true; reason = interrupted(); break;
+        const refused = error instanceof Error && (error.message.includes(NO_FOCUS) || error.message.includes('requires either ref or both x and y'));
+        if (!signal.aborted && (!feed?.voice || refused)) throw withReport(error, sent, steps, index);
+        uncertain = true; reason = interrupted() || 'the helper did not return a receipt'; break;
       }
       const details = result.details as Details | undefined, execution = details?.execution;
       const receipt = dispatched(execution);
@@ -439,6 +441,8 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   } catch (error) { throw sent.length ? withReport(error, sent, steps, index) : error; }
   finally { watching = false; clearTimeout(timer!); await inFlight; expectActSteps(steps.filter((s) => !isCheck(s)).length); }
 
+  // Keep the missing receipt across corrections, even if the next observation fails.
+  if (uncertain) feed?.uncertain?.(index);
   // Fast steps can finish between two watcher polls.
   if (feed && !reason && !signal.aborted && !await poll()) await poll();
   if (feed && !reason) reason = interrupted();

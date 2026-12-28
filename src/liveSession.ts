@@ -1,6 +1,6 @@
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from './pi-compat.ts';
-import { isCheck, liveRuntime, type CheckStep, type LiveStep, type Seen } from './liveSteps.ts';
+import { isCheck, liveRuntime, nameChanged, toFrame, type CheckStep, type LiveStep, type Seen } from './liveSteps.ts';
 import { sessionText } from './i18n.ts';
 import { named } from './liveControl.ts';
 import { SkyDiveRuntime } from './skydive/runtime.ts';
@@ -20,8 +20,8 @@ type Args = { first: string; app?: string; root?: string };
 /** In a call every multi-step task keeps listening, whichever tool the model picked for it. */
 export const spokenTask = (ctx: SessionContext): boolean => ctx.liveInput?.voice === true && !sessionProblem({ first: '-' }, ctx);
 
-export const SESSION_CAPABILITIES = { hostModel: true, liveInput: true } as const;
-export const SESSION_PROMPT = 'For a spoken conversation with a voice hint and work in an app, start live_session with the first request in the caller’s own words and the app name if known. It listens for follow-ups and speaks its answers. Do not repeat them. In typed chat use ensure_app with goal.';
+export const SESSION_CAPABILITIES = { hostModel: true, liveInput: true, directVoice: true } as const;
+export const SESSION_PROMPT = 'With a voice hint, call live_session immediately for app work. Set app if known. Copy the caller’s words into first. It listens and speaks. Do not repeat its answers. In typed chat use ensure_app with goal.';
 
 export function sessionProblem(args: Record<string, unknown>, ctx: SessionContext): string | undefined {
   const t = sessionText(typeof args.first === 'string' ? args.first : '');
@@ -111,6 +111,9 @@ export class SessionSafety {
   private pending?: Permission;
   private protectedField?: string;
   private recipient = '';
+  private sending?: { recipient: string; check?: CheckStep };
+  private header?: { seen: Seen; check: CheckStep };
+  private uncertainDrafts = new Map<string, string | undefined>();
   /** What was typed since the last click or Return, by window. */
   private typed = new Map<string, string>();
   private noted = new Map<string, number>();
@@ -118,6 +121,7 @@ export class SessionSafety {
   get approvedQuestion() { return this.approved ? '\n' + this.approved.question : ''; }
 
   begin(words: string) {
+    this.sending = undefined;
     this.approved = yes.test(normalize(words)) ? this.pending : undefined;
     this.pending = this.offered = undefined;
     this.noted.clear();
@@ -139,8 +143,37 @@ export class SessionSafety {
       seen.image.data !== current.image.data) this.approved = undefined;
   }
 
+  /** A prior send can supply a missing point only while the same name is still at that point. */
+  async knownHeader(current: Seen, goal: string): Promise<CheckStep | undefined> {
+    if (!this.header) return;
+    const { seen, check } = this.header;
+    const [first, ...changes] = goal.split('\nCorrection: ');
+    const continues = changes.length > 0 && !changes.some(words => newRecipient.test(normalize(words)))
+      && asRecipient(first, check.shown) && asksToSend(goal, check.shown);
+    if (windowKey(seen) !== windowKey(current) || normalize(check.shown) !== this.recipient ||
+      !(continues || sameRecipient(goal))) return;
+    const use = await liveRuntime.userOnWindow({ pid: seen.pid, windowId: seen.windowId }, seen.lookId).catch(() => undefined);
+    if (use?.active !== false || use.used !== false) return;
+    if (seen.image.data !== current.image.data && nameChanged(toFrame(seen.image), toFrame(current.image), check)) return;
+    return check;
+  }
+
+  // A lost send receipt leaves both the draft and the last recipient in doubt.
+  missingReceipt(seen: Seen) {
+    if (!this.sending) return;
+    const key = windowKey(seen);
+    this.uncertainDrafts.set(key, this.typed.get(key));
+    this.recipient = '';
+    this.header = this.sending = undefined;
+  }
+
   sent(seen: Seen, command: string) {
     const key = windowKey(seen);
+    if (this.sending) {
+      this.recipient = this.sending.recipient;
+      this.header = this.sending.check && { seen, check: this.sending.check };
+      this.sending = undefined;
+    } else if (!command.startsWith('typeText ')) this.header = undefined;
     if (command.startsWith('typeText ')) this.typed.set(key, (this.typed.get(key) ?? '') + command.replace(/^typeText (?:\d+ \d+ )?/, ''));
     else if (/^(?:click|double) |^keypress .*RETURN$/.test(command)) this.typed.delete(key);
     if (command.startsWith('typeText ') || /^keypress .*\+v$/i.test(command)) this.drafts.add(key);
@@ -151,6 +184,7 @@ export class SessionSafety {
 
   /** `note` sends the model back to correct its own step. `ask` is a question for the user. */
   review(seen: Seen, step: LiveStep, checks: CheckStep[], goal: string): { note?: string; ask?: string } | undefined {
+    this.sending = undefined;
     if (isCheck(step)) return;
     const key = step.keys?.[0] ?? '', label = checks.at(-1);
     let checked = label?.shown ?? '';
@@ -163,6 +197,14 @@ export class SessionSafety {
     const risk = /BACKSPACE$/.test(key) ? 'remove'
       : typing && (field === 'secret' || this.protectedField === windowKey(seen)) ? 'secret'
       : (step.action === 'click' || submit) && field !== 'secret' && field || (submit && checked ? 'send' : undefined);
+    // The same draft can be submitted with either Return or a click.
+    const window = windowKey(seen);
+    if (this.uncertainDrafts.has(window)) {
+      const draft = this.uncertainDrafts.get(window);
+      if ((risk === 'send' && typed === draft) || (step.action === 'typeText' && step.text === draft)) {
+        return { ask: sessionText(goal).uncertain };
+      }
+    }
     if (!risk) return;
     if (risk === 'secret') this.protectedField = windowKey(seen);
     const isDraft = (name: string) => !!typed && normalize(name) === normalize(typed) && !asRecipient(goal, name);
@@ -172,6 +214,7 @@ export class SessionSafety {
     const match = this.approved?.signature ? this.approved.signature === signature
       : this.approved && riskOf(this.approved.question) === risk && namesTarget(this.approved.question, checked);
     if (match && this.approved?.seen.image.data === seen.image.data) {
+      if (risk === 'send') this.sending = { recipient: '' };
       this.approved = undefined;
       return;
     }
@@ -192,7 +235,11 @@ export class SessionSafety {
       if (back) return back;
     } else if (risk === 'send' ? asksToSend(goal, checked) || (!!this.recipient && normalize(checked) === this.recipient && sameRecipient(goal))
       : requestsAction(latest, risk) && (!checked || namesTarget(latest, checked))) {
-      if (risk === 'send') this.recipient = normalize(checked);
+      // Remember the recipient only after dispatch. Clicking a matching search row opens a chat.
+      if (risk === 'send' && label && !(step.action === 'click' && label.shown === checked &&
+        Math.hypot(label.x - step.x!, label.y - step.y!) < 60)) {
+        this.sending = { recipient: normalize(checked), check: label.shown === checked ? label : undefined };
+      }
       return;
     }
     if (risk === 'send' && !named(goal, checked) && asksToSend(goal)) {
@@ -214,12 +261,14 @@ export class SessionSafety {
 export async function runLiveSession(args: Args, ctx: SessionContext, pctx: ExtensionContext, ensure: Ensure): Promise<string> {
   const problem = sessionProblem(args, ctx);
   if (problem) return problem;
-  ctx.signal?.throwIfAborted();
+  // A steer during helper setup arrives before the live reader can receive it.
+  const signal = ctx.userTurnSignal && ctx.signal ? AbortSignal.any([ctx.userTurnSignal, ctx.signal]) : ctx.userTurnSignal ?? ctx.signal;
+  signal?.throwIfAborted();
   let input: Stream;
   try { input = ctx.liveInput!.open(); }
   catch { return sessionText(args.first).input; }
   const runtime = new SkyDiveRuntime(input, ctx.askModel!, text => ctx.say!(text), ensure,
-    { ...pctx, foregroundAllowed: false }, new SessionSafety(), ctx.signal);
+    { ...pctx, foregroundAllowed: false }, new SessionSafety(), signal);
   try { return await runtime.run(args.first.trim(), args.app?.trim(), args.root); }
   finally { input.close(); }
 }

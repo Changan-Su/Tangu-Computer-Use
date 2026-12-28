@@ -19,6 +19,9 @@ type Ask = NonNullable<ToolContext['askModel']>;
 type Exit = { action: 'done' | 'stop' | 'say' | 'app' | 'handoff' | 'bye' | 'uncertain' | 'busy'; text: string };
 export type Command = LiveStep | { action: 'wait' } | { action: 'note'; text: string } | Exit;
 export interface VoiceTurn {
+  header?: CheckStep;
+  uncertain: LiveStep[];
+  missingReceipt(): void;
   prompt(seen: Seen, size: { width: number; height: number }, hint: string): Pick<Parameters<Ask>[0], 'instructions' | 'text' | 'images'>;
   record(kind: 'Sent' | 'Note', text: string): void;
   confirm(step: LiveStep, checks: CheckStep[]): { note?: string; ask?: string } | undefined;
@@ -115,7 +118,8 @@ const NO_POINT = 'requires either ref or both x and y';
 /** Is this the input that may already have gone out? A second click on Send repeats a message as surely as a second Return. */
 const repeats = (s: LiveStep, sent?: LiveStep): boolean => !!sent && !isCheck(s) && !isCheck(sent) && s.action === sent.action && (s.action === 'click'
   ? Math.hypot(s.x! - sent.x!, s.y! - sent.y!) < 16
-  : s.action !== 'scroll' && (s.text ?? s.keys?.join(' ')) === (sent.text ?? sent.keys?.join(' ')));
+  : s.action === 'scroll' ? s.scrollY === sent.scrollY && s.x === sent.x && s.y === sent.y
+  : (s.text ?? s.keys?.join(' ')) === (sent.text ?? sent.keys?.join(' ')));
 const submits = (s: LiveStep): boolean => !isCheck(s) && s.action === 'keypress' && /RETURN$/.test(s.keys?.[0] ?? '');
 /** Longer replies that end without a line break may have been cut off in the middle of a command. */
 const CUT_OFF = 1_200;
@@ -162,14 +166,11 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const text = withoutCitationMarks(raw);
     return text === raw ? c : text ? { ...c, text } as Command : undefined;
   };
-  const places = new Map<string, CheckStep>();
-  /** `check <name>` without a place means the place where this name was checked before. */
-  const recheck = (line: string) => { const name = voice && /^\s*check\s+(?!\d)(.+)$/i.exec(line)?.[1]; return name ? places.get(plain(name)) : undefined; };
   let decoded: { image: Seen['image']; frame: Frame } | undefined;
   const frameOf = (image: Seen['image']): Frame => (decoded?.image.data === image.data ? decoded : decoded = { image, frame: toFrame(image) }).frame;
   /** Pictures since the last typed text. Coming back to one of them means that the loop goes back and forth. */
   let visited: Array<{ frame: Frame; times: number }> = [];
-  let doubted: LiveStep | undefined, seen = start, note = '', last: AgentToolResult | undefined, same = 0, previous = '', waits = 0, refused = 0, wake = () => {};
+  let seen = start, note = '', last: AgentToolResult | undefined, same = 0, previous = '', waits = 0, refused = 0, wake = () => {};
   if (kept && now() - kept.at < LEFT_MS && kept.width === frameOf(start.image).width && kept.height === frameOf(start.image).height) {
     // Anyone who used the window in between may have moved the caret.
     const used = await liveRuntime.userOnWindow({ pid: start.pid, windowId: start.windowId }, kept.lookId).then((a) => a.active || a.used, () => true);
@@ -222,7 +223,20 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     let noted = false, ended = false, late = false, taken = 0, held = '', terminal: Exit | undefined, failure: unknown;
     const clock = setTimeout(() => { late = true; cut.abort(); }, Math.max(1_000, Math.min(controlLimits.replyMs, controlLimits.ms - (now() - began))));
     cut.signal.addEventListener('abort', () => { clearTimeout(clock); wake(); }, { once: true });
-    const parser = new LineActionParser(line => { const c = cleaned(parseCommand(line, { width, height }) ?? recheck(line) ?? prose(line)); wrote = true; return c; }, !!voice, CUT_OFF,
+    let header = turns === 0 ? voice?.header : undefined;
+    let draft: string | undefined;
+    const parse = (line: string): Command | undefined => {
+      let command = cleaned(parseCommand(line, { width, height }) ?? prose(line));
+      // Some replies repeat the exact draft after the name. Never split a name on spaces.
+      const bare = header && /^\s*check\s+(.+?)\s*$/i.exec(line)?.[1];
+      if (!command && header && bare && (bare === header.shown ||
+          (draft && goal.split('\nCorrection: ').at(-1)!.includes(draft) && bare === header.shown + ' ' + draft))) command = header;
+      if (command && command.action !== 'typeText' && command.action !== 'check') header = undefined;
+      draft = command?.action === 'typeText' ? (command as { text?: string }).text : undefined;
+      wrote = true;
+      return command;
+    };
+    const parser = new LineActionParser(parse, !!voice, CUT_OFF,
       line => trace({ turn: turns, unread: line.slice(0, 120) }));
     let reply = '';
     wrote = false;
@@ -289,8 +303,16 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const steps: LiveStep[] = [];
     /** A recipient that the task does not name is asked about once before Return: it may be another person with a similar name. */
     const admit = (s: LiveStep): LiveStep | undefined => {
-      if (isCheck(s)) { shownName = s.shown; checks.push(s); places.set(plain(s.shown), s); return s; }
-      if (repeats(s, doubted)) { terminal = { action: 'uncertain', text: '' }; return undefined; }
+      if (isCheck(s)) { shownName = s.shown; checks.push(s); return s; }
+      if (voice?.header && checks.includes(voice.header) && (checks.length !== 1 || !(submits(s) || s.action === 'click'))) {
+        held = 'Use the full visible header and both coordinates immediately before sending.';
+        return undefined;
+      }
+      if (voice?.uncertain.some(prior => repeats(s, prior))) { terminal = { action: 'uncertain', text: '' }; return undefined; }
+      if (voice && s.action === 'typeText' && repeats(s, steps.findLast(previous => !isCheck(previous)))) {
+        held = 'The text was typed once. Check the current field before continuing.';
+        return undefined;
+      }
       const review = voice?.confirm(s, checks);
       if (review?.note) { held = review.note; return undefined; }
       if (review?.ask) { terminal = { action: 'say', text: review.ask }; return undefined; }
@@ -313,6 +335,13 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (!step) { cut.abort(); note = held || 'A check sends nothing by itself. Write the command it protects after it.'; if (++refused > 2) return back('stopped because the replies were not usable commands.'); if (!await look()) return back('stopped because this window no longer gives a screenshot.'); continue; }
     let run: Awaited<ReturnType<typeof runLiveSteps>>;
     const sentFrom = log.length;
+    const uncertain = (index: number) => {
+      const step = steps[index];
+      if (!voice || !step || isCheck(step)) return;
+      voice.missingReceipt();
+      voice.uncertain.push(step);
+      voice.record('Note', step.action === 'typeText' ? 'The text may already be in the field. Never type it again.' : `May have been sent, never repeat: ${words(step)}`);
+    };
     const sent = (i: number) => {
       const s = steps[i];
       if (!isCheck(s) && s.action === 'click') point = { x: s.x!, y: s.y! };
@@ -325,7 +354,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     try {
       run = await runLiveSteps(seen, steps, ctx, stop, turn, {
         more: async () => placed(await more()), tail: async () => { await more(true); },
-        voice: !!voice, sent, frameOf, cancel: () => cut.abort(),
+        voice: !!voice, sent, uncertain, frameOf, cancel: () => cut.abort(),
       });
     } catch (error) {
       cut.abort();
@@ -348,7 +377,6 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (voice && run.uncertain) {
       // Never sent twice. The next picture shows whether it went out.
       const maybe = steps.filter((s) => !isCheck(s))[log.length - sentFrom];
-      if (maybe) { doubted = maybe; voice.record('Note', maybe.action === 'typeText' ? 'The text may already be in the field. Never type it again.' : `May have been sent, never repeat: ${words(maybe)}`); }
       if (turn?.aborted) continue;
       note = maybe && !isCheck(maybe) && maybe.action === 'typeText' ? 'If the newest picture shows the text in the field, it is not sent yet: go on with the check and the step that sends. If the field is empty, ask with say. Never type it again.'
         : 'The last input may have been sent. If the newest picture shows its effect, go on from there. If not, ask with say. Never write it again.';
