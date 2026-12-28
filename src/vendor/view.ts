@@ -149,8 +149,6 @@ export function changesBetween(base: Outline, next: Outline): OutlineDiff {
  * A press whose only effect is to move things is therefore not seen; a scroller's `scrollExtent` and `offscreen` still are.
  */
 export function webContentChanged(base: Outline, next: Outline, options: { effectOnly?: boolean } = {}): boolean {
-	// A tree cut short at its root (`outlineMs`) says nothing about the page.
-	if ([base, next].some((outline) => outline.root.truncated && !outline.root.children.length)) return false;
 	const before = webContentSignature(base, options.effectOnly === true);
 	const after = webContentSignature(next, options.effectOnly === true);
 	return before.length !== after.length || before.some((line, index) => line !== after[index]);

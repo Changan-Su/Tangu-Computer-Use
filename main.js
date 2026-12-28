@@ -481,7 +481,7 @@ function overlayPx(frac, natW, natH, scale, offX, offY) {
 // 解析不出动作 → 返回空,宿主照旧显示。⚠️依赖的是 vendor 的结果文字格式:check.mjs 钉着这些模板片段,vendor 升级改了格式会红。
 // 本插件引擎半身的全部工具(src/tools.ts 的 SPECS;check.mjs 断言两边一致)。
 const CU_TOOLS = ['jev_ui', 'find_roots', 'observe_ui', 'search_ui', 'expand_ui', 'inspect_ui', 'act_ui',
-  'ensure_app', 'read_text', 'wait_for', 'launch_browser', 'navigate_browser', 'evaluate_browser']
+  'ensure_app', 'read_text', 'wait_for', 'launch_browser', 'navigate_browser', 'evaluate_browser', 'live_session']
 const TL_TEXT_MAX = 24
 const TL_APP_MAX = 32
 const TL_CHAIN_MAX = 12
@@ -865,6 +865,11 @@ function describeCall(call, iconOf) {
       // 证据:回来的根列表里有窗口行(「- @rN <kind> <App> pid N …」)。「Opened X, but no window is observable yet.」不算打开好了 → 空
       if (!failed && done && !/^- @r\d+ \S+ .+? pid \d+ /m.test(result)) return null
       return out(tlSentence(L, failed ? 'error' : phase, 'open', '', app), app, bundleId)
+    }
+    case 'live_session': {
+      // The end of a call does not say what was done, so only the running and failed states have a sentence.
+      const app = tlClip(typeof args.app === 'string' ? args.app : '', TL_APP_MAX)
+      return done || !app ? null : out(tlSentence(L, phase, 'act', app, ''), app)
     }
     case 'search_ui': {
       // 证据:「Found N outline match(es); returned K.」(前面可能有一段 note),或命中行「@eN <role> "<label>" [<reason>…]」

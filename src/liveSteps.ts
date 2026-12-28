@@ -3,7 +3,7 @@
  * The host's model plans them on one screenshot; this module sends them one at a time through the ordinary executor, so
  * the recovery ledger, draft guard, window lock and screen_locked handling all apply to every step.
  *
- * Before each step it compares a frame at most 300 ms old with the screenshot the model saw:
+ * Before each step it compares a recent frame with the screenshot the model saw:
  * - a pointer step needs the picture around its point unchanged;
  * - the first step, and a pointer step after any other step, need the whole window mostly unchanged;
  * - a step covered by a `check` needs the name in it unchanged. Typing and keys without one need the whole window mostly unchanged;
@@ -16,13 +16,14 @@
  */
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import type { ToolContext } from '@forsion/tangu-agent';
-import { actReason, expectActSteps } from './actOutcome.ts';
+import { actReason, expectActSteps, nativeRefusedBeforeInput } from './actOutcome.ts';
 import { decodeBaseline } from './fastJpeg.ts';
 import { decodeScreenshot } from './pixelInspection.ts';
 import { currentOverlayRunId } from './overlayState.ts';
 import { executeAct, executeObserve, type UiAction } from './vendor/bridge.ts';
-import { macosHelper } from './vendor/platform/macos/helper.ts';
+import { HelperTransportError, macosHelper } from './vendor/platform/macos/helper.ts';
 
+export const secretLabel = /\b(password|passcode|pin|secret|verification code|api key|otp)\b|密码|密钥|验证码|口令/i;
 export const LIVE_SETTING = 'live_steps';
 export const supportsLiveSteps = (platform: NodeJS.Platform = process.platform): boolean => platform === 'darwin';
 
@@ -160,7 +161,7 @@ export const seenOf = (result: AgentToolResult): Seen | undefined => {
 };
 let enabled = false, offer = '';
 /** `extra` is what a result offers besides Live steps. */
-export const setLiveSteps = (on: boolean, extra = ''): void => { enabled = on; offer = extra; if (!on) { shown.clear(); carets.clear(); offered.clear(); drafts.clear(); } };
+export const setLiveSteps = (on: boolean, extra = ''): void => { enabled = on; offer = extra; if (!on) { shown.clear(); carets.clear(); offered.clear(); drafts.clear(); submitted.clear(); } };
 /** Returns the line to add to the result the model reads. */
 export function rememberShown(result: AgentToolResult): string {
   const seen = enabled ? seenOf(result) : undefined;
@@ -184,12 +185,21 @@ const carets = new Map<string, { x: number; y: number }>();
 /** Windows where a call typed text and nothing has submitted it since. Kept by window, because the model may observe it again in between. */
 const drafts = new Set<string>();
 
-const submits = (s: LiveStep): boolean => !isCheck(s) && (
-  (s.action === 'keypress' && (s.keys ?? []).some((k) => /(?:^|[+])(return|enter)$/i.test(String(k).trim()))) ||
-  (s.action === 'typeText' && /[\r\n]/.test(s.text ?? '')));
+/** Until another edit, a second Return or a click at the same point could repeat the submission. */
+const submitted = new Map<string, { name: string; x?: number; y?: number }>();
+const chord = (key: string) => key.split('+').map(k => k.trim().toLowerCase()).filter(Boolean).join('+');
+const submissionCount = (s: UiAction) => s.action === 'keypress'
+  ? (s.keys ?? []).filter(k => /(?:^|\+)(?:return|enter)$/.test(chord(k))).length
+  : s.action === 'typeText' ? (s.text?.match(/\r\n?|\n/g)?.length ?? 0) : 0;
+const submits = (s: UiAction) => submissionCount(s) > 0;
+const repeated = (s: UiAction, check: CheckStep | undefined, last: ReturnType<typeof submitted.get>) =>
+  !!last && (submits(s) || s.action === 'click' && (
+    (last.x !== undefined && Math.hypot(last.x - s.x!, last.y! - s.y!) < 16) ||
+    check && (last.name === check.shown || /^(send|submit|发送|提交)$/i.test(check.shown))));
+const NEW_TEXT = 'a second submit requires newly typed text and a new check';
 /** Leaves text that a later Return or click could send. */
-const writes = (s: UiAction): boolean => (s.action === 'typeText' && !/[\r\n]$/.test(s.text ?? '')) ||
-  (s.action === 'keypress' && (s.keys ?? []).some((k) => /^.$|[+]v$/iu.test(String(k).trim())));
+const writes = (s: UiAction): boolean => (s.action === 'typeText' && !!s.text && !/[\r\n]$/.test(s.text ?? '')) ||
+  (s.action === 'keypress' && (s.keys ?? []).some((k) => /^.$|[+]v$/iu.test(chord(k))));
 /** Why a step may not go out without a `check`, or ''. */
 const lacksCheck = (s: UiAction, draft: boolean): string => !submits(s) && !(s.action === 'click' && draft) ? ''
   : `${s.action === 'click' ? 'a click after typing can send the text, so it' : 'a step that submits'} needs a check of the recipient or title after the last click. Compare the name on screen letter by letter with the one asked for`;
@@ -210,7 +220,7 @@ export function refuseCheck(args: Record<string, unknown>): void {
 }
 
 export function parseLiveSteps(actions: unknown): LiveStep[] {
-  if (!Array.isArray(actions) || !actions.length || actions.length > MAX_STEPS) throw new Error(`No input sent. Pass 1 to ${MAX_STEPS} actions.`);
+  if (!Array.isArray(actions) || !actions.length || actions.length > 20 || actions.filter(a => a?.action !== 'check').length > MAX_STEPS) throw new Error(`No input sent. Pass 1 to ${MAX_STEPS} actions and at most 20 entries including checks.`);
   if (!actions.some((a) => a?.action !== 'check')) throw new Error(`No input sent. A check sends nothing by itself. Put it in the same call, before the action it protects. ${REUSABLE}`);
   return actions.map((a: Record<string, unknown>, i) => {
     const at = Number.isFinite(a?.x) && Number.isFinite(a?.y);
@@ -222,16 +232,18 @@ export function parseLiveSteps(actions: unknown): LiveStep[] {
     if (a.action === 'typeText' && typeof a.text !== 'string') throw new Error(`No input sent. Action ${i + 1} needs text.`);
     if (a.action === 'keypress' && !(Array.isArray(a.keys) && a.keys.length && a.keys.every((k) => typeof k === 'string'))) throw new Error(`No input sent. Action ${i + 1} needs keys, a list such as ["return"].`);
     if ((a.action === 'click' || a.action === 'scroll') && !at) throw new Error(`No input sent. Action ${i + 1} needs x and y from the screenshot.`);
+    if (submissionCount(a as unknown as UiAction) > 1) throw new Error('No input sent. Only one submit per action is allowed. Each needs a new check.');
     return a as unknown as UiAction;
   });
 }
 
 const label = (s: LiveStep, i: number): string => `${i + 1} (${isCheck(s) ? 'check' : s.action}${'x' in s && s.x !== undefined ? ` at ${s.x},${s.y}` : ''})`;
 
-/** `reason`: why the rest was dropped. `uncertain`: a step may have been sent. `opened`: a step opened another window. `taken`: someone is still using the window. */
-export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean; opened: boolean; canFinish: boolean }
+/** `reason`: why the rest was dropped. `uncertain`: a step may have been sent. `opened`: a step opened another window. `taken`: wait for the user before continuing. */
+export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean; opened: boolean; canFinish: boolean; unconfirmedSubmit: boolean }
 export interface LiveFeed {
   voice?: boolean;
+  deadline?: number;
   more: () => Promise<LiveStep | undefined>;
   /** Read notes and a terminal line only. A replacement page invalidates every pending input. */
   tail: () => Promise<void>;
@@ -301,11 +313,13 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
 
   const sent: string[] = [];
   let index = 0, reason = '', uncertain = false, newWindow = false, canFinish = false, check: CheckStep | undefined;
-  // `draft` stays set after a checked click, which may not have been the Send button. The next call starts from a new
-  // screenshot, so there the draft counts only until such a click.
+  // A stable header can anchor more typing after a send scrolls the chat. It cannot authorize a submit.
+  let header: CheckStep | undefined;
+  let unconfirmedSubmit = false;
   let draft = drafts.has(windowKey);
   let caret = carets.get(seen.stateId);
   const interrupted = () => {
+    if (feed?.deadline !== undefined && now() >= feed.deadline) return 'the goal ran out of time';
     if (stop?.aborted) return 'the run was stopped';
     if (turn?.aborted) return 'the user sent a new message. Read it before doing anything else';
     if (touched) return 'the user used this window';
@@ -322,13 +336,17 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   if (!await poll() && !await poll()) throw new Error('No input sent. The Computer Use helper could not say whether anyone used this window after this screenshot. Observe the window again. If this repeats, restart Forsion to update the helper, or turn off Several steps per turn in Computer Use settings.');
   // A plan that lacks a check is refused as a whole. The caret stays known too, because `carets` still has this state.
   if (!interrupted()) {
-    let checked = false, writing = draft;
+    let checked: CheckStep | undefined, writing = draft, prior = submitted.get(windowKey), justSubmitted = false;
     for (const [i, s] of steps.entries()) {
-      if (isCheck(s)) { checked = true; continue; }
-      const lacking = checked ? '' : lacksCheck(s, writing);
+      if (isCheck(s)) { checked = s; continue; }
+      const duplicate = (s.action === 'click' && (justSubmitted || (writing && (s.clickCount ?? 1) > 1))) || repeated(s, checked, prior);
+      const lacking = (!checked && lacksCheck(s, writing)) || (duplicate ? NEW_TEXT : '');
       if (lacking) throw new Error(`No input sent, because ${lacking}. This is about action ${label(s, i)}. ${REUSABLE}`);
-      if (pointing(s)) checked = false;
-      if (writes(s)) writing = true; else if (submits(s)) writing = false;
+      if (submits(s) || (writing && s.action === 'click')) prior = { name: checked!.shown, x: s.x, y: s.y };
+      if (submits(s)) justSubmitted = true;
+      if (writes(s)) justSubmitted = false;
+      if (pointing(s) || submits(s)) checked = undefined;
+      if (writes(s)) { writing = true; prior = undefined; } else if (submits(s)) writing = false;
     }
   }
   // Used up only now that a step can go out: after a malformed call, a corrected one may still use the same screenshot.
@@ -347,6 +365,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       if (reason = interrupted()) break;
       // Another call may have typed in this window since the plan was looked at.
       if (!check && (reason = lacksCheck(step, draft || drafts.has(windowKey)))) break;
+      if ((step.action === 'click' && (header || (draft && (step.clickCount ?? 1) > 1))) || repeated(step, check, submitted.get(windowKey))) { reason = NEW_TEXT; break; }
       const settled = frame;
       // The executor refuses a step when someone used the window after `frame`. Asked after `frame`, `poll` covers the time before it.
       // A slow answer can make `frame` too old, so then both are done again.
@@ -363,7 +382,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       if (cellsChanged(settled ?? before, frame!, NOISE) >= PAGE_CHANGED) { reason = 'the window shows something else now'; break; }
       const { x, y } = step;
       const typing = step.action === 'typeText' || step.action === 'keypress';
-      const name = typing ? covering() : check;
+      const name = typing ? covering() ?? header : check;
       // The spot can look the same on the page that an earlier step opened.
       if (pointing(step) && sent.length && cellsChanged(before, frame!, NOISE) >= PAGE_CHANGED) { reason = 'an earlier action changed the window'; break; }
       if (pointing(step) && pointChanged(before, frame!, x!, y!)) { reason = 'the screen changed at that point'; break; }
@@ -389,24 +408,46 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
             error.message += ` ${REUSABLE}`;
           }
         }
-        const refused = error instanceof Error && (error.message.includes(NO_FOCUS) || error.message.includes('requires either ref or both x and y'));
-        if (!signal.aborted && (!feed?.voice || refused)) throw withReport(error, sent, steps, index);
-        uncertain = true; reason = interrupted() || 'the helper did not return a receipt'; break;
+        if (!signal.aborted && !(error instanceof HelperTransportError)) throw withReport(error, sent, steps, index);
+        uncertain = true;
+        reason = interrupted() || 'the helper did not return a receipt';
+        break;
       }
       const details = result.details as Details | undefined, execution = details?.execution;
-      const receipt = dispatched(execution);
-      if (receipt === 'none') { if (writes(step)) { draft = drafted[0]; if (!drafted[1]) drafts.delete(windowKey); } last = result; reason = execution?.error?.message ?? execution?.steps?.[0]?.error?.message ?? 'the helper did not send it'; break; }
-      const missingReceipt = feed?.voice && !execution?.performed && !execution?.steps?.[0]?.performed &&
-        execution?.outcome !== 'worked';
-      if (feed && (receipt === 'unknown' || missingReceipt || (feed.voice && (execution?.error ?? execution?.steps?.[0]?.error)?.code === 'partial_text_input'))) {
+      const single = execution?.steps?.[0] ?? execution;
+      const error = single?.error ?? execution?.error;
+      const refused = !single?.performed && (nativeRefusedBeforeInput(error?.code) ||
+        (single?.outcome === 'didnt' && (error?.code === 'stale_ref' || error?.code === 'stale_look')));
+      const receipt = dispatched(execution) ?? (refused ? 'none' : undefined);
+      if (receipt === 'none') {
+        if (writes(step)) {
+          draft = drafted[0];
+          if (!drafted[1]) drafts.delete(windowKey);
+        }
+        last = result;
+        reason = error?.message ?? error?.code ?? 'the helper did not send it';
+        break;
+      }
+      const missingReceipt = !single?.performed && single?.outcome !== 'worked' && (feed?.voice || !!execution?.steps || (!feed && single?.outcome !== 'didnt'));
+      if (receipt === 'unknown' || missingReceipt || error?.code === 'partial_text_input') {
         last = result; uncertain = true; reason = 'the helper could not tell whether the last action went out'; break;
       }
       sent.push(label(step, index));
       feed?.sent(index);
-      if (submits(step) && !writes(step)) draft = false;
-      if (!draft || (step.action === 'click' && check)) drafts.delete(windowKey);
-      if (pointing(step)) { check = undefined; if (step.action === 'click') caret = { x: x!, y: y! }; }
-      else if (x !== undefined && y !== undefined && receipt !== 'unknown') caret = { x, y };
+      const sendClick = step.action === 'click' && draft;
+      if (writes(step)) { submitted.delete(windowKey); header = undefined; }
+      if (submits(step) || sendClick) {
+        submitted.set(windowKey, { name: check!.shown, ...(sendClick ? { x, y } : {}) });
+        cap(submitted, 200);
+        header = check;
+        draft = false;
+        check = undefined;
+      }
+      if (!draft) drafts.delete(windowKey);
+      if (pointing(step)) {
+        header = check = undefined;
+        if (step.action === 'click') caret = sendClick ? undefined : { x: x!, y: y! };
+      } else if (x !== undefined && y !== undefined) caret = { x, y };
       // A stale post-action picture cannot confirm the input or anchor another step.
       let timestamp = details?.capture?.timestamp;
       if (feed?.voice && !(timestamp && timestamp >= dispatchedAt) && !signal.aborted) {
@@ -416,23 +457,24 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       }
       const captured = take(result, timestamp ?? now());
       if (!captured) last = result;
+      if ((submits(step) || sendClick) && (!captured || cellsChanged(picture, captured, REPAINTED) === 0)) unconfirmedSubmit = true;
       let next = steps.slice(index + 1).find((s) => !isCheck(s));
       if (!next && feed && !signal.aborted && captured && execution && execution.outcome !== 'didnt' && !execution.error && !execution.steps?.[0]?.error && !execution.rootDelta?.length) {
         // A sent message can move the list of chats while the checked recipient stays in place.
-        if (cellsChanged(before, captured, NOISE) < PAGE_CHANGED || check && !nameChanged(before, captured, check)) {
+        if (cellsChanged(before, captured, NOISE) < PAGE_CHANGED || name && !nameChanged(before, captured, name)) {
           for (let added = await feed.more(); added; added = await feed.more()) { steps.push(added); if (!isCheck(added)) { next = added; break; } }
         } else await feed.tail();
         // A repaint permits a handoff for verification. It cannot confirm delivery to the recipient.
-        canFinish = !next && execution.frameChange !== 'similar' && (execution.outcome === 'worked' || execution.frameChange === 'changed')
+        canFinish = !unconfirmedSubmit && !next && execution.frameChange !== 'similar' && (execution.outcome === 'worked' || execution.frameChange === 'changed')
           && cellsChanged(picture, captured, REPAINTED) > 0;
       }
       // Clicking a field that already has the caret changes nothing on screen. The typed text is looked for before any Return.
       const focusing = step.action === 'click' && (step.clickCount ?? 1) === 1 && (step.button ?? 'left') === 'left' && next?.action === 'typeText';
-      const failed = execution?.error?.message ?? (execution?.outcome === 'didnt' && !focusing ? `action ${index + 1} had no effect` : '');
+      const failed = error?.message ?? error?.code ?? (execution?.outcome === 'didnt' && !focusing ? `action ${index + 1} had no effect` : '');
       const opened = execution?.rootDelta?.some((d) => d.pid === seen.pid && d.change === 'appeared');
       if (failed || opened) caret = undefined;
       if (opened) newWindow = true;
-      if (!next) { index++; break; }
+      if (!next) { reason = failed; index++; break; }
       // Typed text must be visible before anything can submit it.
       const unseen = step.action === 'typeText' && execution?.outcome !== 'worked' && (!captured || cellsChanged(picture, captured, REPAINTED) < 1);
       const why = failed || (!captured ? 'the window gave no new screenshot' : opened ? 'a new window opened' : unseen ? 'the typed text is not visible' : '');
@@ -444,7 +486,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   // Keep the missing receipt across corrections, even if the next observation fails.
   if (uncertain) feed?.uncertain?.(index);
   // Fast steps can finish between two watcher polls.
-  if (feed && !reason && !signal.aborted && !await poll()) await poll();
+  if (feed && !signal.aborted && !await poll()) await poll();
   if (feed && !reason) reason = interrupted();
   if (stop?.aborted) throw withReport(new Error(uncertain ? 'The run was stopped. The action below may have been sent.' : 'The run was stopped.'), sent, steps, Math.min(index, steps.length - 1));
   const left = steps.map((s, i) => [s, i] as const).slice(uncertain ? index + 1 : index).filter(([s]) => !isCheck(s)).map(([s, i]) => label(s, i));
@@ -458,16 +500,20 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     parts.push(`Stopped because ${reason.replace(/\.\s*$/, '')}.`);
     if (left.length) parts.push(`NOT sent: ${left.join(', ')}.`);
     if (turn?.aborted) actReason('cancelled');
-    if ((touched || others) && !turn?.aborted) {
+    if (feed && (touched || others)) {
+      taken = true;
+      parts.push('Wait for instructions before continuing in this window.');
+    } else if ((touched || others) && !turn?.aborted) {
       const free = await quiet(target, [stop, turn]);
       taken = !free;
       parts.push(free ? touched ? 'The user has stopped.' : 'Nobody is using it now.' : 'The user is still using this window. Ask them to say when it is free.');
     }
     // The model plans its next steps on this picture, so take it after everything has settled.
     const current = await observe(stop).catch(() => undefined);
-    parts.push(current ? 'The attached screenshot is current. Continue from it and do not repeat a step that was sent.'
+    if (!taken) parts.push(current ? 'The attached screenshot is current. Continue from it and do not repeat a step that was sent.'
       : 'No current screenshot could be taken. Observe the window before anything else, and do not repeat a step that was sent.');
   }
+  if (!last && feed && (touched || others)) throw new WindowTouched(parts.join(' '));
   if (!last) throw new Error(parts.join(' '));
   const final = seenOf(last);
   if (final && frame && caret) {
@@ -475,8 +521,10 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     carets.set(final.stateId, { x: caret.x * scale, y: caret.y * scale });
     cap(carets, 24);
   }
-  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow, canFinish };
+  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow, canFinish, unconfirmedSubmit };
 }
+
+export class WindowTouched extends Error {}
 
 /** Keep the error and say what came before it. */
 function withReport(error: unknown, sent: string[], steps: LiveStep[], index: number): unknown {
@@ -498,18 +546,22 @@ async function quiet(target: { pid: number; windowId: number }, signals: Array<A
   return false;
 }
 
-export const LIVE_RULES = 'When the state offers Live steps, send 1 to 10 actions planned on that one screenshot. This replaces the one-action rule here and in the computer-use skill. They run in order, and each is compared with the screenshot before it is sent. '
+const planRules = 'When the state offers Live steps, send 1 to 10 actions planned on that one screenshot. This replaces the one-action rule here and in the computer-use skill. They run in order, and each is compared with the screenshot before it is sent. '
   + 'Chain an action only if its target is already visible and the actions before it will not move or replace that target. An action that opens another page or loads something must be the last one: read the returned screenshot before continuing. '
   + 'typeText and keypress without coordinates go to the point clicked last. '
-  + 'Before every Return, and before every click after typing such as a Send button, add {action:"check", shown, x, y}: the recipient or title exactly as this screenshot draws it, and the point where it is drawn. Compare it letter by letter with the one asked for, because similar names are different people. If it differs, open the right one instead. One check covers later Returns until the next click, and that click. '
-  + 'If the user uses the window or sends a message, the remaining actions are dropped and the result says which. For any other Screenshot only state, ';
+  + 'Before every Return, and before every click after typing such as a Send button, add {action:"check", shown, x, y}: the recipient or title exactly as this screenshot draws it, and the point where it is drawn. Compare it letter by letter with the one asked for, because similar names are different people. If it differs, open the right one instead. ';
+const submitRule = 'Each check covers one submit. Before another submit, type new text and add a fresh check. Include at most 20 entries counting checks. ';
+const endRules = 'If the user uses the window or sends a message, the remaining actions are dropped and the result says which. For any other Screenshot only state, ';
+export const LIVE_RULES = planRules + submitRule + endRules;
+// The standalone tool definition is fixed. The instructions on each offered state take precedence.
+export const STEPS_ONLY_RULES = planRules + 'One check covers later Returns until the next click, and that click. ' + endRules;
 /** What `buildToolResult` in vendor/bridge.ts says about a screenshot-only state, and what it has to say when the state offers Live steps. */
 export const LIVE_WORDING = [
   ['Use one action with the image coordinates.', 'Send all actions you can already plan on this image in one act_ui call, with the image coordinates.'],
   ['send typeText alone with this stateId.', 'typeText needs no coordinates.'],
 ] as const;
 export const liveWording = (text: string): string => LIVE_WORDING.reduce((t, [one, several]) => t.replaceAll(one, several), text);
-const LIVE_STATE_NOTE = '\nLive steps: you may send several actions planned on this screenshot in one act_ui call.';
+const LIVE_STATE_NOTE = '\nLive steps: you may send several actions planned on this screenshot in one act_ui call. This state overrides any rule about reusing checks. ' + submitRule.trim();
 export const checkAction = { type: 'object', properties: {
   action: { const: 'check' },
   shown: { type: 'string', description: 'Recipient or title exactly as drawn in this screenshot' },

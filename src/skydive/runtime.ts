@@ -1,14 +1,15 @@
 // Ported from MiniSkydive (Apache-2.0), src/skydive_agent/agent/runtime.py@ea82529, changed for Forsion.
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from '../pi-compat.ts';
-import { controlLimits, runLiveControl, seeWindow, startRoot, type VoiceTurn } from '../liveControl.ts';
+import { named, controlLimits, rateLimited, runLiveControl, seeWindow, startRoot, type VoiceTurn } from '../liveControl.ts';
 import type { Ensure, SessionSafety, Stream } from '../liveSession.ts';
-import { cellsChanged, liveRuntime, seenOf, toFrame, type LiveStep, type Seen } from '../liveSteps.ts';
+import { cellsChanged, liveRuntime, seenOf, toFrame, type Seen } from '../liveSteps.ts';
 import { currentPlatformBackend } from '../vendor/platform/index.ts';
 import { sessionText } from '../i18n.ts';
 import { SharedKVCacheMemory } from './memory.ts';
 import { PostActionReflector } from './reflector.ts';
-import { normalize, PartialSpeech, sameRequest, sessionTiming, stopWords } from './skydiveSession.ts';
+import { matchInstantPartialPrep } from './parser.ts';
+import { normalize, previewWords, PartialSpeech, sessionTiming, stopWords } from './skydiveSession.ts';
 
 type Ask = NonNullable<ToolContext['askModel']>;
 const sameWindow = (a: Seen, b: Seen) => a.pid === b.pid && a.windowId === b.windowId;
@@ -18,6 +19,7 @@ export const asCommand = (sent: string) => sent.replace(/^typeText (?:\d+ \d+ )?
   .replace(/^keypress (?:\d+ \d+ )?(.*)$/, (_, key: string) => 'key ' + key.toLowerCase().replace(/\s+/g, '+'));
 
 const pause = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => {
+  if (signal.aborted) return resolve();
   const timer = setTimeout(resolve, ms);
   signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
 });
@@ -127,12 +129,16 @@ export class SkyDiveRuntime {
   private readonly memory = new SharedKVCacheMemory();
   private readonly speech = new PartialSpeech();
   private readonly pending: string[] = [];
-  private readonly uncertain = new Map<string, LiveStep[]>();
   private active?: AbortController;
   private preview?: Preview;
   private look?: { app?: string; cut: AbortController; picture: Promise<Seen | undefined> };
   private partial?: { text: string; app?: string };
   private speaking = false;
+  private partialStop = false;
+  private uncertain = false;
+  private requests = 0;
+  private announcedLimit = false;
+  private readonly ask: Ask;
   private resume = false;
   /** The task waits for an answer. Noise must not start it again. */
   private asking = false;
@@ -141,14 +147,31 @@ export class SkyDiveRuntime {
   private target?: Seen;
   private root?: string;
   private goal = '';
+  /** The user's words for this goal. Permission to send, delete or pay comes only from here. */
+  private asked = '';
+  private opening?: string;
   private lastWords = '';
   private idle?: ReturnType<typeof setTimeout>;
   private reason = '';
   private wake = () => {};
 
-  constructor(private input: Stream, private ask: Ask, private say: (text: string) => void | Promise<void>,
+  constructor(private input: Stream, ask: Ask, private say: (text: string) => void | Promise<void>,
     private ensure: Ensure, private ctx: ExtensionContext, private safety: SessionSafety, private engine?: AbortSignal) {
     this.stop = engine ? AbortSignal.any([this.lifetime.signal, engine]) : this.lifetime.signal;
+    // Previews, reviews and action plans share the host's allowance for this tool call.
+    this.ask = async request => {
+      const exhausted = () => this.stopCurrent(sessionText(this.lastWords).allowance);
+      if (this.requests >= 60) exhausted();
+      this.stop.throwIfAborted();
+      this.requests++;
+      try { return await ask({ ...request, text: this.safety.redact(request.text) }); }
+      catch (error) {
+        const message = String((error as Error)?.message ?? error);
+        const hostLimit = /(?:ask_?model|host_model|per tool call).*(?:limit|60|exhaust)|(?:limit|60 requests).*tool call/i.test(message);
+        if (this.requests >= 60 || (hostLimit && !rateLimited(error))) exhausted();
+        throw error;
+      }
+    };
   }
 
   private stopCurrent(reason: string) {
@@ -164,7 +187,7 @@ export class SkyDiveRuntime {
   private submitText(text: string) {
     this.clearLook();
     clearTimeout(this.gap);
-    this.resume = false;
+    this.resume = this.partialStop = this.uncertain = false;
     this.speech.reset();
     this.speaking = false;
     this.partial = undefined;
@@ -173,7 +196,7 @@ export class SkyDiveRuntime {
       this.stopCurrent(sessionText(text).ended);
       return;
     }
-    if (this.preview && !sameRequest(this.preview.words, text)) {
+    if (this.preview && previewWords(this.preview.words) !== previewWords(text)) {
       this.preview.cancel();
       this.preview = undefined;
     }
@@ -182,15 +205,14 @@ export class SkyDiveRuntime {
     this.wake();
   }
 
-  /** Speech that never became words does not end the task it paused. */
-  private resumeAfterNoise() {
+  private resumeAfterGap() {
     if (!this.speaking) return;
     this.clearLook();
     this.speech.reset();
     this.speaking = false;
     this.preview?.cancel();
     this.preview = this.partial = undefined;
-    this.resume = !!this.goal && !this.asking;
+    this.resume = !!this.goal && !this.asking && !this.partialStop && !this.uncertain;
     this.wake();
   }
 
@@ -208,7 +230,7 @@ export class SkyDiveRuntime {
     const read = async () => {
       const root = app ? startRoot(await this.ensure(app, signal, true)) : target.root;
       if (!root || signal.aborted) return;
-      const seen = seenOf(await liveRuntime.observe(root, this.ctx, signal));
+      const seen = seenOf(await liveRuntime.observe(root, { ...this.ctx, livePace: true }, signal));
       if (seen && !signal.aborted && (app || sameWindow(seen, target))) return seen;
     };
     const picture = read().catch(() => undefined);
@@ -218,7 +240,8 @@ export class SkyDiveRuntime {
 
   private submitPartialSpeech(text: string) {
     clearTimeout(this.gap);
-    this.gap = setTimeout(() => this.resumeAfterNoise(), sessionTiming.gapMs);
+    if (stopWords(text)) this.partialStop = true;
+    this.gap = setTimeout(() => this.resumeAfterGap(), sessionTiming.gapMs);
     this.speech.submit(text, () => {
       this.speaking = true;
       this.resetIdle();
@@ -258,7 +281,9 @@ export class SkyDiveRuntime {
     }
   }
 
-  async run(first: string, app?: string, root?: string): Promise<string> {
+  /** `said`: the user's own messages. `first` may be the main model's wording, which gives no permission. */
+  async run(first: string, app?: string, root?: string, said: readonly string[] = []): Promise<string> {
+    this.opening = said.length ? said.join('\nCorrection: ') : first;
     this.root = root;
     const wake = () => this.wake();
     this.stop.addEventListener('abort', wake, { once: true });
@@ -281,6 +306,8 @@ export class SkyDiveRuntime {
         if (words.length) this.asking = false;
         for (const text of words) {
           this.memory.append(this.goal ? 'Correction' : 'User', text);
+          this.asked = this.goal ? this.asked + '\nCorrection: ' + text : this.opening ?? text;
+          this.opening = undefined;
           this.goal = this.goal ? this.goal + '\nCorrection: ' + text : text;
           this.lastWords = text;
         }
@@ -291,6 +318,7 @@ export class SkyDiveRuntime {
         try {
           const result = await this.runGoal(turn.signal, app, words.length === 1 ? prepared : undefined);
           if (result !== undefined) return result;
+          if (this.requests >= 60) return sessionText(this.lastWords).allowance;
         } catch (error) {
           if (this.stop.aborted) break;
           if (!turn.signal.aborted || (error !== turn.signal.reason && (error as Error)?.name !== 'AbortError')) throw error;
@@ -313,8 +341,19 @@ export class SkyDiveRuntime {
     }
   }
 
+  private async speak(text: string) {
+    const signal = this.active ? AbortSignal.any([this.stop, this.active.signal]) : this.stop;
+    signal.throwIfAborted();
+    let cancel!: () => void;
+    const interrupted = new Promise<void>(resolve => { cancel = resolve; });
+    signal.addEventListener('abort', cancel, { once: true });
+    try { await Promise.race([this.say(text), interrupted]); }
+    finally { signal.removeEventListener('abort', cancel); }
+    signal.throwIfAborted();
+  }
+
   private async askCaller(text: string) {
-    await this.say(text);
+    await this.speak(text);
     this.memory.append('Said', text);
     this.asking = true;
   }
@@ -330,7 +369,8 @@ export class SkyDiveRuntime {
       const expected = candidate ?? this.target;
       let seen: Seen | undefined;
       try {
-        const root = app ? startRoot(await this.ensure(app, signal)) : expected?.root ?? this.root ?? '';
+        const requested = app && (named(this.asked, app) || matchInstantPartialPrep(this.lastWords) === app);
+        const root = app ? startRoot(await this.ensure(app, signal, !requested)) : expected?.root ?? this.root ?? '';
         signal.throwIfAborted();
         if (root !== undefined) seen = await seeWindow(root, this.ctx, signal);
       } catch { /* Looked at again below. */ }
@@ -338,16 +378,16 @@ export class SkyDiveRuntime {
       if (!seen || (!app && expected && !sameWindow(seen, expected))) {
         // A window that is still opening or was replaced gives no picture for a moment. No input depends on this look.
         if (++unseen > 2) return t.picture;
-        app ??= this.app;
+        if (!candidate) app ??= this.app;
         await pause(sessionTiming.lookAgainMs, signal);
         continue;
       }
       if (app) { this.app = app; app = undefined; this.memory.append('App', this.app); }
       const selected = candidate && prepared?.app;
-      if (selected) this.memory.append('App', selected);
+      if (selected) { this.app = selected; this.memory.append('App', selected); }
       this.target = seen;
       const [header, adopted] = await Promise.all([
-        this.safety.knownHeader(seen, this.goal), prepared?.adopt(seen), this.safety.checkApproval(seen),
+        this.safety.knownHeader(seen, this.asked), prepared?.adopt(seen), this.safety.checkApproval(seen),
       ]);
       let reuse = adopted;
       if (!reuse) prepared?.cancel();
@@ -370,15 +410,12 @@ export class SkyDiveRuntime {
           void reflector.evaluate(this.ask, this.memory, this.goal, signatures.length, request.signal!);
         }
         const reply = await response;
+        if (!request.signal?.aborted) this.announcedLimit = false;
         if (!streamed && reply.text && !request.signal?.aborted) request.onText?.(reply.text);
         return reply;
       };
-      const key = seen.pid + ':' + seen.windowId;
-      const uncertain = this.uncertain.get(key) ?? [];
-      this.uncertain.set(key, uncertain);
       const voice: VoiceTurn = {
-        header, uncertain,
-        missingReceipt: () => this.safety.missingReceipt(this.target!),
+        header,
         prompt: (frame, size, hint) => {
           this.target = frame;
           return this.memory.fastAction(frame, size, hint);
@@ -387,11 +424,23 @@ export class SkyDiveRuntime {
           finishFrames?.();
           const review = reflector?.finish();
           reflector = undefined;
-          if (review?.next_action_plan) this.memory.append('Review', review.next_action_plan);
+          if (review?.next_action_plan) this.memory.append('Review', this.safety.redact(review.next_action_plan));
           if (review && !review.should_continue) return review.task_completed ? 'done' : 'stop';
         },
-        record: (kind, text) => this.memory.append(kind, kind === 'Sent' ? asCommand(this.safety.sent(this.target!, text)) : text),
-        confirm: (step, checks) => this.safety.review(this.target!, step, checks, this.goal),
+        record: (text, sent) => {
+          const safe = sent ? this.safety.sent(this.target!, text, sent) : this.safety.redact(text);
+          this.memory.append(sent ? 'Sent' : 'Note', sent ? asCommand(safe) : safe);
+          return safe;
+        },
+        redact: text => this.safety.redact(text),
+        uncertain: step => {
+          const send = this.safety.missingReceipt(this.target!, step);
+          // A final correction can arrive while the helper is still confirming Return.
+          this.uncertain = !send || !this.pending.length;
+          return send;
+        },
+        blocked: () => this.uncertain,
+        confirm: (step, checks) => this.safety.review(this.target!, step, checks, this.asked),
         afterAction: (frame, signature) => {
           this.target = frame;
           this.memory.appendFrame(frame);
@@ -408,33 +457,45 @@ export class SkyDiveRuntime {
         signal.throwIfAborted();
         problem = (error as Error)?.message ?? String(error);
       }
+      signal.throwIfAborted();
       if (run && 'result' in run) problem = run.note;
-      else if (run?.action === 'busy') {
-        if (busy >= sessionTiming.busyMs.length) return void await this.askCaller(t.stuck);
-        if (!busy) await this.say(t.busy);
+      else if (run?.action === 'busy' || run?.action === 'rateLimit') {
+        const limited = run.action === 'rateLimit';
+        if (limited ? !this.announcedLimit : !busy) {
+          this.announcedLimit = limited;
+          await this.speak(t.busy);
+        }
+        if (busy >= sessionTiming.busyMs.length) {
+          if (!limited) return void await this.askCaller(t.stuck);
+          // A gap in speech must not restart retries. Keep the task until the caller finishes speaking.
+          this.asking = true;
+          return;
+        }
         await pause(sessionTiming.busyMs[busy++], signal);
         switches--;
         continue;
       }
       if (problem) {
         // One more look, also at a window that was replaced. Then the caller decides.
-        this.memory.append('Note', 'The last attempt stopped: ' + problem.slice(0, 300));
+        this.memory.append('Note', 'The last attempt stopped: ' + this.safety.redact(problem).slice(0, 300));
         if (++trouble > 1) return void await this.askCaller(t.stuck);
         app = this.app;
         continue;
       }
       if (!run || 'result' in run) return t.blocked;
+      if (run.action === 'touched') return void await this.askCaller(t.touched);
+      if (run.action === 'timeout') return void await this.askCaller(t.stuck);
       if (run.action === 'uncertain') return void await this.askCaller(t.uncertain);
       if (run.action === 'interrupted' || signal.aborted) return;
       if (run.action === 'bye') return t.ended;
-      if (run.action === 'handoff') return t.handoff.replace('{reason}', () => run.text);
+      if (run.action === 'handoff') return t.handoff.replace('{reason}', () => this.safety.redact(run.text));
       if (run.action === 'app') {
         app = run.text;
         continue;
       }
-      const spoken = run.text || (run.action === 'done' ? t.done : t.unclear);
-      await this.say(spoken);
-      this.safety.spoken(spoken, this.target);
+      const spoken = (run.host ? run.text : this.safety.redact(run.text)) || (run.action === 'done' ? t.done : t.unclear);
+      await this.speak(spoken);
+      this.safety.spoken(spoken, this.target, run.host);
       this.memory.append('Said', spoken);
       // An answer to a question belongs to the same task.
       if (/[?？]$/.test(spoken.trim())) this.asking = true;

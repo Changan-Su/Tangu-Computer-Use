@@ -894,6 +894,14 @@ for (const legacy of [false, true]) {
       if (locale === 'en') A.ok(!/[㐀-鿿]/.test(got.text.replace(/[“”][^“”]*[“”]|微信/g, '')), `英文句子的骨架里不许有汉字:${got.text}`)
     }
   }
+  // 一次通话做很多件事，结束时没有「做成了什么」的证据，所以只有进行中和失败有句子
+  const inCall = (phase, locale, args = { app: 'Chatter', first: 'x' }) => T.describeCall({ tool: 'live_session', args, result: 'x', phase, locale, earlier: [] }, () => undefined)
+  A.equal(inCall('running', 'en').text, 'Working in Chatter')
+  A.equal(inCall('error', 'en').text, "Couldn't finish the actions in Chatter")
+  A.equal(inCall('done', 'zh'), null)
+  A.equal(inCall('running', 'zh').text, '正在 Chatter 中操作')
+  A.equal(inCall('running', 'zh', { first: 'x' }), null, '没有 App → 空')
+  covered.add('live_session')
   A.deepEqual([...covered].sort(), [...T.CU_TOOLS].sort(), '表驱动断言必须覆盖每一种工具')
   // 认不出结果(没有做成的证据)→ 空,不替它报「已…」
   A.equal(run('unknownDone', D, 'zh'), null, '结果里认不出做成没做成 → 空(宿主照旧显示)')
@@ -932,6 +940,7 @@ for (const legacy of [false, true]) {
       if (got) full.get(calls[byId[id]].tool).add(`${phase}.${locale}`)
     }
   }
+  full.delete('live_session') // 上面单独核对过，结束时没有句子
   for (const [tool, seen] of full) A.equal(seen.size, 6, `${tool}:running / done / error × zh / en 都要有句子(只有 ${[...seen]})`)
   // 图标:只在学到过「App 名 → bundleId」时给;ensure_app 直接用参数里的 bundleId
   A.deepEqual(run('pressSend', D, 'zh').icon, { appBundleId: 'com.example.chatter' })

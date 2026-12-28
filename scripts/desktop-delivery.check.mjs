@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import net from 'node:net';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'cu-delivery-'));
 try {
@@ -21,6 +23,7 @@ try {
       export { withActOutcome } from './src/actOutcome.ts';
       export { executionNote, foregroundNote } from './src/foregroundNote.ts';
       export { fixture } from './src/vendor/platform/index.ts';
+      export { macosHelper } from './src/vendor/platform/macos/helper.ts';
     `, resolveDir: process.cwd() },
     outfile: out, platform: 'node', bundle: true, format: 'esm',
     define: { 'process.platform': '"darwin"', 'process.env.TANGU_HOME': JSON.stringify(dir) },
@@ -94,7 +97,7 @@ try {
       },
     }],
   });
-  const { executeFind, executeObserve, executeAct, executeWaitFor, shutdownComputerUseSession, buildToolProvider, runEnsureApp, syncSettings, withOverlayRun, clickReceipt, jevRuntime, withActOutcome, executionNote, foregroundNote, fixture } =
+  const { executeFind, executeObserve, executeAct, executeWaitFor, shutdownComputerUseSession, buildToolProvider, runEnsureApp, syncSettings, withOverlayRun, clickReceipt, jevRuntime, withActOutcome, executionNote, foregroundNote, fixture, macosHelper } =
     await import(pathToFileURL(out).href);
   const pctx = { cwd: dir, foregroundAllowed: true };
   const tcx = (runId, collectImage = () => true) => ({ runId, collectImage });
@@ -1044,13 +1047,22 @@ try {
       await chat.clickAt(chatPoints.contact);
       await chat.typeHere('到了');
       const user = new AbortController();
-      fixture.answer = (_request, options) => new Promise((resolve, reject) => {
-        const failed = () => reject(new Error('Operation aborted.'));
-        options.signal.addEventListener('abort', failed, { once: true });
-        setTimeout(() => user.abort(), 10); setTimeout(resolve, 120);
-      });
+      // Only the helper client knows when Return has been written. Deliver its receipt after cancellation.
+      const create = net.createConnection;
+      net.createConnection = () => {
+        const socket = new EventEmitter();
+        queueMicrotask(() => socket.emit('connect'));
+        return Object.assign(socket, {
+          setEncoding() {}, end() {}, destroy() { socket.destroyed = true; },
+          write() {
+            queueMicrotask(() => user.abort());
+            setTimeout(() => { if (!socket.destroyed) socket.emit('data', '{"ok":true}\n'); }, 25);
+          },
+        });
+      };
+      fixture.answer = (request, options) => macosHelper.daemonCommand('act', request, 1000, options.signal);
       try { await assert.rejects(executeAct('', { stateId: chat.state(), actions: [own] }, user.signal, undefined, { ...pctx, livePace: live })); }
-      finally { delete fixture.answer; }
+      finally { delete fixture.answer; net.createConnection = create; }
       await chat.look();
       await chat.step({ action: 'typeText', text: '我晚点到', ...chatPoints.composer });
       if (live) await chat.step(next); else await chat.refused(next);
