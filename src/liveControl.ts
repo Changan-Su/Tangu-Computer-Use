@@ -54,7 +54,7 @@ export interface VoiceTurn {
   retrySearch?(answer: string, screen: VoiceScreen): boolean;
   confirm(step: LiveStep, checks: CheckStep[], screen?: VoiceScreen): VoiceDecision | undefined;
   finishThinking(): 'done' | 'stop' | undefined;
-  afterAction(seen: Seen, signature: string): boolean;
+  afterAction(seen: Seen, signature: string, advanced: boolean): boolean;
 }
 export function rateLimited(error: unknown): boolean {
   const e = error as { status?: number; statusCode?: number; code?: string | number; message?: string } | undefined;
@@ -582,7 +582,15 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (run.uncertain) return turn?.aborted ? steered('stopped. ' + run.note) : back('stopped. ' + run.note);
     if (correction && !submitted) return back('stopped. ' + (held || correction));
     correction = mismatch ? held : undefined;
-    const cycle = voice && followed && sentFrom < log.length && voice.afterAction(seen, log.slice(sentFrom).join('|'));
+    // Equal wheel distances can uncover different rows. Only a single acknowledged scroll into
+    // a visibly new screen counts. A caret, a return to an earlier view or a batch cannot qualify.
+    const scrolled = spoken && followed && !run.reason && !run.opened && run.canFinish &&
+      steps.length === 1 && steps[0].action === 'scroll' ? frameOf(seen.image) : undefined;
+    const advanced = !!scrolled && from.width === scrolled.width && from.height === scrolled.height &&
+      cellsChanged(from, scrolled, SAME.delta) >= from.grid.length * 0.015 &&
+      !visited.some(v => cellsChanged(v.frame, scrolled, SAME.delta) < SAME.cells);
+    if (advanced) same = 0;
+    const cycle = voice && followed && sentFrom < log.length && voice.afterAction(seen, log.slice(sentFrom).join('|'), advanced);
     if (turn?.aborted) continue;
     if (spoken && run.opened) return windowChanged();
     if (run.opened) return back('stopped because the last step opened another window. Call find_roots for this app and look at that window first.');

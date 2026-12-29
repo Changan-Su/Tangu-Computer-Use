@@ -495,11 +495,17 @@ export class SkyDiveRuntime {
         titleCheck: (shown, screen) => this.safety.titleCheck(this.target!, shown, this.asked, screen),
         retrySearch: (answer, screen) => this.safety.retrySearch(this.target!, answer, this.asked, screen),
         confirm: (step, checks, screen) => this.safety.review(this.target!, step, checks, this.asked, this.live?.voice, screen),
-        afterAction: (frame, signature) => {
+        afterAction: (frame, signature, advanced) => {
           this.target = frame;
           this.memory.appendFrame(frame);
+          const action = signature.trim().toLowerCase();
+          // Retain the last scroll so the very next unchanged picture can still end a loop.
+          if (advanced && signatures.at(-1) === action) {
+            postAction = false;
+            return false;
+          }
           postAction = true;
-          signatures.push(signature.trim().toLowerCase());
+          signatures.push(action);
           if (signatures.length > 8) signatures.shift();
           return detectCycle(signatures) !== 0;
         },

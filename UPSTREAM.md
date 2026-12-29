@@ -416,6 +416,10 @@ starts streaming, the plugin can start the usual pre-input observation. The pars
 The ordinary time, pixel, window and user activity checks apply. The second Next Track press needs an explicit request
 for two presses, a receipt for the first single click and a stable target in the same window.
 
+After a single acknowledged voice scroll, equal distances can reveal new items. A visibly different
+picture of the same window must show a new view. A stationary list, an earlier view or a missing receipt
+cannot relax the cycle check. The same rule does not extend to clicks or keys.
+
 Voice commands name each click. Apple Vision reads the window JPEG locally while the model plans. Its labels stay
 out of the prompt and trace. The plugin compares the name at the click point and the current chat title against the
 spoken recipient. After acknowledged typing, `header <name>` supplies a check only if the model reads the full

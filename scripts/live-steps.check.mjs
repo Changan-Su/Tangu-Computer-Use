@@ -2242,6 +2242,44 @@ const stopAfterAnswer = async ({ running, send, spoken }) => {
   await running;
 };
 const ink = (text, x, y, width = 90, height = 28) => ({ text, x, y, width, height });
+const scrollList = 'scroll 600 330 320';
+const listPage = offset => chat(Array.from({ length: 7 }, (_, i) => [340 + offset * 55, 108 + i * 58, 150, 28, 50]));
+await test('voice scroll: equal distances on different list pages still let the caller reach a later item', async () => {
+  await session([scrollList, scrollList, scrollList, 'click 455 230 Song', 'say Found.'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'scroll scroll scroll click');
+    assert.equal(state.asked.length, 5);
+    assert.equal(state.reviews.length, 0);
+  }, { first: 'Play item 24.', scene: { page: listPage(0), onSend(a, n) { if (a.action === 'scroll') world.page = listPage(n); } } });
+});
+await test('voice scroll: unchanged, flickering, returning and unverified pages keep the cycle guard', async () => {
+  for (const kind of ['same', 'caret', 'bounce', 'similar', 'typed']) {
+    const scene = { page: listPage(0), onSend(_a, n) {
+      if (kind === 'same') return;
+      if (kind === 'caret') world.page = chat([[530 + n * 2, 580, 1, 15, 0]]);
+      else world.page = listPage(kind === 'bounce' ? n % 2 : n);
+    } };
+    if (kind === 'similar') scene.execution = { frameChange: 'similar' };
+    await session([scrollList, scrollList, 'click 455 230 Song\nsay Wrong'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'scroll scroll', kind);
+      assert.equal(state.asked.length, 2, kind);
+    }, { first: 'Play item 24.', voice: kind !== 'typed', scene });
+  }
+});
+await test('voice scroll: stop at the bottom, never repeat a scroll without a receipt', async () => {
+  for (const lost of [false, true]) {
+    const scene = { page: listPage(0), onSend(_a, n) {
+      world.page = listPage(Math.min(n, 2));
+      if (lost && n === 2) world.execution = { performed: { inputDispatch: 'unknown' } };
+    } };
+    await session([scrollList, scrollList, scrollList, 'click 455 230 Song\nsay Wrong'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), lost ? 'scroll scroll' : 'scroll scroll scroll');
+      assert.equal(state.spoken.includes('Wrong'), false);
+    }, { first: 'Play item 24.', scene });
+  }
+});
 await test('voice screen: exact title, sidebar, split suffix and a Send button mislabeled as input', async () => {
   const label = { ...check, shown: 'Sakura' };
   const screen = new m.VoiceScreen(W, H, [ink('Sakura', 530, 40), ink('Sakura', 120, 85), ink('发送 （S）', 900, 600)]);
