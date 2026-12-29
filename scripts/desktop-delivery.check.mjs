@@ -31,6 +31,12 @@ try {
     plugins: [{
       name: 'fixture-native-backend',
       setup(b) {
+        b.onResolve({ filter: /\/wheel\.ts$/ }, args => args.namespace === 'wheel-fixture' ? undefined : { path: 'wheel', namespace: 'wheel-fixture' });
+        b.onLoad({ filter: /.*/, namespace: 'wheel-fixture' }, () => ({resolveDir: process.cwd(), contents: `
+          import {fixture} from './src/vendor/platform/index.ts';
+          export const wheelFix = async () => fixture.wheelFix ?? { sign: 1, gain: 1 };
+          export { applyWheelFix } from './src/wheel.ts';
+        `}));
         b.onResolve({ filter: /onboarding\.ts$/ }, () => ({path: 'onboarding', namespace: 'setup-fixture'}));
         b.onLoad({ filter: /.*/, namespace: 'setup-fixture' }, () => ({resolveDir: process.cwd(), contents: `
           import {fixture} from './src/vendor/platform/index.ts';
@@ -136,6 +142,21 @@ try {
     return { root, stateId: frame.details.capture.stateId, frame };
   }
   const act = (stateId, actions) => executeAct('', { stateId, actions }, undefined, undefined, pctx);
+
+  await check('voice PID scrolling keeps its direction when a wheel utility reverses physical input', async () => {
+    fixture.wheelFix = { sign: -1, gain: 3 };
+    fixture.batchReply = { outcome: 'worked', steps: [{ outcome: 'worked', performed: { delivery: 'pid', verification: 'pixels' } }] };
+    try {
+      for (const voiceSession of [true, false]) {
+        const { stateId } = await observe('test.local', 'pixels');
+        const actions = [{ action: 'scroll', x: 12, y: 20, scrollX: 0, scrollY: 60 }];
+        await executeAct('', { stateId, actions }, undefined, undefined, { ...pctx, livePace: true, foregroundAllowed: false, voiceSession });
+        assert.deepEqual(fixture.requests.map(r => r.params.delivery), voiceSession ? ['pid', 'pid'] : ['pid']);
+        assert.deepEqual(fixture.requests.map(r => r.params.scrollY), voiceSession ? [0, -20] : [60]);
+        assert.equal(fixture.activations.length, 0);
+      }
+    } finally { delete fixture.wheelFix; delete fixture.batchReply; }
+  });
 
   await check('a compact repaint returns its exact pixels enlarged for reading small identifiers', async () => {
     const png = new PNG({width:240, height:140});

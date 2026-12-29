@@ -1,6 +1,8 @@
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from './pi-compat.ts';
-import { isCheck, liveRuntime, nameChanged, secretLabel, toFrame, type CheckStep, type LiveStep, type Seen } from './liveSteps.ts';
+import { isCheck, liveRuntime, nameChanged, pointChanged, secretLabel, toFrame, type CheckStep, type LiveStep, type Seen } from './liveSteps.ts';
+import type { VoiceDecision } from './liveControl.ts';
+import type { VoiceScreen } from './voiceScreen.ts';
 import type { UiAction } from './vendor/bridge.ts';
 import { sessionText } from './i18n.ts';
 import { asksToSend, messageRequest, sameRecipient } from './messageRequest.ts';
@@ -43,6 +45,11 @@ type Risk = keyof typeof risks;
 const riskOf = (text: string) => (Object.keys(risks) as Risk[]).find(key => risks[key].test(text));
 const negative = /\b(don['’]?t|not|never|without|no|avoid|instead)\b|不要|别|禁止|不许|先不/i;
 const yes = /^(yes|ok|okay|confirm|go ahead|do it|是的?|好[的啊]?|可以|确认|同意)$/i;
+// A double click can mean a different action. Only two separate, acknowledged presses are allowed.
+const nextTrack = /^(?:下一首(?:歌)?|下一曲|next (?:track|song))$/i;
+const twice = /^(?:(?:请)?(?:帮我)?(?:在\s*[a-z][\w-]{1,47}\s*(?:里|中)\s*)?连按(?:两|2)次(?:底栏的)?下一首(?:歌)?|(?:please )?(?:in [a-z][\w-]{1,47},\s*)?(?:press|click) (?:the )?next (?:track|song)(?: button)? twice)[。.!！]*$/i;
+const readDraft = /\b(?:read|show|check)\b.*\bdrafts?\b|(?:读|念|查看|看看).*草稿|草稿.*(?:读|念|看)/i;
+const fieldLabel = /^(?:search(?: box| field)?|input(?: field)?|message(?: field| box)?|compose|搜索(?:框|栏)?|查找|(?:消息|聊天|文本)?输入(?:框|栏)?|编辑框)$/i;
 const windowKey = (seen: Seen) => seen.pid + ':' + seen.windowId;
 
 /** Does the request use this name for a person or chat, and not only as the words to send? A search types the name too. */
@@ -69,6 +76,18 @@ function messageQuestion(text: string) {
 // Dictation can add punctuation to a message between attempts.
 const draftKey = (text: string) => normalize(text.replace(/[\u200b-\u200f\u2060\ufeff]/g, ''));
 
+// This can veto a plan, never authorize one. Keep case and internal spaces in dictated text.
+function dictatedMessage(goal: string): string | undefined {
+  const words = goal.split('\nCorrection: ').findLast(line => !yes.test(normalize(line)) && normalize(line) !== '发吧');
+  if (!words) return;
+  const body = /(?:^|[，,。；;]\s*)(?:内容(?:是|为|改成)|改成发(?:送)?一条(?:消息)?)[，,：:\s]*(.+)$/u.exec(words)?.[1]
+    ?? /\bsend (?:exactly|verbatim) (["“].+?["”])(?:\s+to\b|[.!]|$)/i.exec(words)?.[1];
+  if (!body) return;
+  const text = body.trim().replace(/[。.]$/u, '').trim();
+  const quoted = /^(?:"(.+)"|“(.+)”)$/u.exec(text);
+  return quoted ? quoted[1] ?? quoted[2] : text;
+}
+
 function repeats(step: UiAction, prior: UiAction) {
   if (step.action !== prior.action) return false;
   if (step.action === 'click') return Math.hypot(step.x! - prior.x!, step.y! - prior.y!) < 16;
@@ -79,7 +98,11 @@ function repeats(step: UiAction, prior: UiAction) {
 /** A spoken approval covers one matching action, target and window on the same picture. */
 export class SessionSafety {
   private drafts = new Set<string>();
-  private lastClick?: { window: string; step: UiAction };
+  private priorDraft = new Set<string>();
+  private lastClick?: { window: string; step: UiAction; search: boolean };
+  private focusingSearch = false;
+  private nextPress?: { window: string; step: UiAction; seen: Seen; count: number };
+  private pressingNext = false;
   private offered?: Permission;
   private approved?: Permission;
   private pending?: Permission;
@@ -104,14 +127,22 @@ export class SessionSafety {
 
   get approvedQuestion() { return this.approved ? '\n' + this.approved.question : ''; }
 
-  begin(words: string, continuing = false) {
+  begin(words: string, continuing = false, spoken = false) {
     if (!continuing) this.submitted.clear();
     this.lastClick = undefined;
+    this.focusingSearch = false;
+    this.nextPress = undefined;
+    this.pressingNext = false;
     this.sending = undefined;
     // Only typing acknowledged after these words can distinguish a replacement from a retry.
     for (const [key, lost] of this.unconfirmed) if (lost.drafts.size) this.typed.delete(key);
     const reply = normalize(words);
     this.approved = yes.test(reply) || (reply === '发吧' && this.pending?.risk === 'send') ? this.pending : undefined;
+    // A new spoken request does not adopt a previous unsent draft. Keep the field protected.
+    if (spoken && !this.approved && !(continuing && (yes.test(reply) || reply === '发吧'))) {
+      for (const key of this.typed.keys()) this.priorDraft.add(key);
+      this.typed.clear();
+    }
     this.pending = this.offered = undefined;
     this.noted.clear();
   }
@@ -165,7 +196,12 @@ export class SessionSafety {
 
   sent(seen: Seen, command: string, step: UiAction) {
     const key = windowKey(seen);
-    this.lastClick = step.action === 'click' ? { window: key, step } : undefined;
+    if (this.pressingNext && step.action === 'click') {
+      this.nextPress = { window: key, step, seen, count: (this.nextPress?.count ?? 0) + 1 };
+    }
+    this.pressingNext = false;
+    this.lastClick = step.action === 'click' ? { window: key, step, search: this.focusingSearch } : undefined;
+    this.focusingSearch = false;
     const typing = step.action === 'typeText';
     const submit = /RETURN$/.test(step.keys?.[0] ?? '');
     if (this.sending && (step.action === 'click' || submit)) {
@@ -179,6 +215,7 @@ export class SessionSafety {
       this.header = this.sending.check && { seen, check: this.sending.check };
       this.sending = undefined;
       this.drafts.delete(key);
+      this.priorDraft.delete(key);
     } else if (!typing) this.header = undefined;
     if (typing && this.protectedField?.window === key) return 'typeText [private]';
     if (typing && step.text) {
@@ -196,6 +233,23 @@ export class SessionSafety {
     return this.redact(command);
   }
 
+  /** Only a new draft and a name read independently on this picture can supply a title check. */
+  titleCheck(seen: Seen, shown: string, goal: string, screen: VoiceScreen) {
+    const request = messageRequest(goal);
+    const recipient = request?.recipient || (request?.follow ? this.recipient : '');
+    const text = this.typed.get(windowKey(seen));
+    if (!request?.needsText || !recipient || !text || normalize(text) === recipient) return;
+    return screen.titleCheck(shown, recipient);
+  }
+
+  retrySearch(seen: Seen, answer: string, goal: string, screen: VoiceScreen) {
+    const request = messageRequest(goal), name = request?.recipient;
+    if (!name || !request.needsText || this.noted.has('search') || this.drafts.has(windowKey(seen)) ||
+        !/[?？]/.test(answer) || !normalize(answer).includes(name) || !screen.unsearched(name)) return false;
+    this.noted.set('search', 1);
+    return true;
+  }
+
   searchHint(seen: Seen, goal: string) {
     const text = this.typed.get(windowKey(seen));
     if (!text || !asksToSend(goal, text)) return '';
@@ -203,17 +257,83 @@ export class SessionSafety {
   }
 
   /** `note` sends the model back to correct its own step. `ask` is a question for the user. */
-  review(seen: Seen, step: LiveStep, checks: CheckStep[], goal: string, spoken = false): { note?: string; ask?: string; uncertain?: boolean } | undefined {
+  review(seen: Seen, step: LiveStep, checks: CheckStep[], goal: string, spoken = false, screen?: VoiceScreen): VoiceDecision | undefined {
     this.sending = undefined;
     if (isCheck(step)) return;
-    // A repaint or a wait cannot authorize a second press. A new final can.
-    if (spoken && step.action === 'click' && this.lastClick?.window === windowKey(seen) &&
-        (step.clickCount ?? 1) === (this.lastClick.step.clickCount ?? 1) && repeats(step, this.lastClick.step)) {
-      return { ask: sessionText(goal).stuck };
-    }
+    this.pressingNext = false;
+    this.focusingSearch = false;
     const key = step.keys?.[0] ?? '', label = checks.at(-1);
+    const request = messageRequest(goal);
+    const typed = this.typed.get(windowKey(seen));
+    const recipient = request?.recipient || (request?.follow ? this.recipient : '');
+    const about = riskOf(goal);
+    const adverb = /^(?:exactly|verbatim)$/i.test(recipient) && /\bsend (?:exactly|verbatim)\b/i.test(goal);
+    if (spoken && (adverb || (request?.follow && !recipient))) {
+      return { withheld: 'address', ask: sessionText(goal).blind };
+    }
+    const reading = spoken && !request && readDraft.test(goal);
+    if (reading && (step.action === 'typeText' || key)) {
+      return { withheld: 'draft', note: 'Read the draft without typing or pressing keys. If it is not visible, ask.' };
+    }
+    if (spoken && key && !/^(?:RETURN|TAB|ESCAPE|UP|DOWN|LEFT|RIGHT|SPACE|BACKSPACE|cmd\+(?:a|BACKSPACE|RETURN))$/.test(key)) {
+      return { note: 'Nothing was pressed. Use literal text or a supported navigation key. Do not paste unknown clipboard contents.' };
+    }
+    if (spoken && step.action === 'click') {
+      const near = label && Math.hypot(label.x - step.x!, label.y - step.y!) < 48;
+      if (!near || !screen) return { note: 'Nothing was clicked. Each click needs a check of the exact control at its point: click <x> <y> <label>. For an icon, name its function.' };
+      if ((reading || (!request && /(?:\b(?:read|show|check|open|find)\b.*\b(?:draft|messages?|chat|conversation)\b|(?:读|查看|看看|打开|进入|找到).*(?:草稿|对话|聊天|消息))/i.test(goal))) &&
+          !screen.matches({ ...label, x: step.x!, y: step.y! })) {
+        return { note: 'Read the conversation without clicking an icon. Only navigate using verified visible text.' };
+      }
+      const printed = screen.at(step.x!, step.y!);
+      const field = riskOf(label.shown);
+      if (printed.some(text => riskOf(text) && riskOf(text) !== field)) {
+        return { note: 'Nothing was clicked. A sensitive control is here. Read the exact button text first.' };
+      }
+      if ((about === 'pay' || about === 'remove' || about === 'secret' || field === 'pay' || field === 'remove') &&
+          (!screen.matches({ ...label, x: step.x!, y: step.y! }) ||
+           (!field && /^(?:ok|yes|confirm|continue|done|确定|确认|继续|完成|是)$/i.test(label.shown)))) {
+        return { note: 'Nothing was clicked. Verify the exact visible control and the action it confirms. If unclear, ask the caller.' };
+      }
+      const last = goal.split('\nCorrection: ').at(-1)!.trim();
+      const next = nextTrack.test(label.shown);
+      if (next && ((step.clickCount ?? 1) !== 1 || negative.test(last) || /[?？]$/.test(last))) {
+        return { note: 'Use one single click per requested Next Track press. Ask if the request is unclear.' };
+      }
+      if (twice.test(last)) {
+        const prior = this.nextPress;
+        if (!next || field || this.drafts.has(windowKey(seen))) return { note: 'Only the Next Track button is requested. Name that icon and click once at a time.' };
+        if (prior && (prior.count >= 2 || prior.window !== windowKey(seen) || !repeats(step, prior.step) ||
+          (prior.seen.image.data !== seen.image.data && pointChanged(toFrame(prior.seen.image), toFrame(seen.image), step.x!, step.y!)))) {
+          return { ask: sessionText(goal).stuck };
+        }
+        this.pressingNext = true;
+      } else if (this.lastClick?.window === windowKey(seen) &&
+          (step.clickCount ?? 1) === (this.lastClick.step.clickCount ?? 1) && repeats(step, this.lastClick.step)) {
+        if (recipient && !typed && !this.noted.has('focus') && /^(?:search(?: box| field)?|搜索(?:框|栏)?|查找)$/i.test(label.shown) &&
+            screen.searchAt(step.x!, step.y!)) {
+          this.noted.set('focus', 1);
+          return { note: 'Already clicked Search. Do not click it again. Check the focus, then type the full name only if Search has focus.' };
+        }
+        return { ask: sessionText(goal).stuck };
+      }
+      // A blank patch beside a draft might be an icon, even if the model calls it an input.
+      const isField = fieldLabel.test(label.shown);
+      this.focusingSearch = !!recipient && isField && (step.clickCount ?? 1) === 1 && screen.searchAt(step.x!, step.y!);
+      if (isField && request?.needsText && recipient && !typed && (this.priorDraft.has(windowKey(seen)) || screen.hasDraft(recipient))) {
+        return { withheld: 'draft', ask: sessionText(goal).existing };
+      }
+      if (recipient && !field && (isField
+        ? !screen.fieldAt(step.x!, step.y!) || (!this.focusingSearch && !screen.hasRecipient(recipient))
+        : !screen.matches({ ...label, x: step.x!, y: step.y! }, false, recipient))) {
+        const misses = this.noted.get('address') ?? 0;
+        if (misses >= 2) return { ask: sessionText(goal).blind };
+        this.noted.set('address', misses + 1);
+        return { withheld: 'address', note: 'Nothing was clicked. Search for the exact full name. Click the matching text only. If no exact result, ask.' };
+      }
+    }
     let checked = label?.shown ?? '';
-    const submit = /RETURN$/.test(key) || (step.action === 'click' && this.drafts.has(windowKey(seen)));
+    const submit = /RETURN$/.test(key) || (step.action === 'click' && (this.drafts.has(windowKey(seen)) || (spoken && risks.send.test(checked))));
     // A separate check can supply the item or payee beside a sensitive button.
     const sensitive = checks.findLast(c => risks.pay.test(c.shown) || risks.remove.test(c.shown) || risks.secret.test(c.shown));
     const field = riskOf(sensitive?.shown ?? checked);
@@ -221,7 +341,24 @@ export class SessionSafety {
     else if (field === 'pay' || field === 'remove') checked = checks.map(c => c.shown).join(' · ');
     if (step.action === 'click') this.protectedField = field === 'secret' ? { window: windowKey(seen), label: checked } : undefined;
     const typing = step.action === 'typeText' || /\+v$/i.test(key);
-    const typed = this.typed.get(windowKey(seen));
+    if (spoken && typing && about === 'secret' && field !== 'secret' && this.protectedField?.window !== windowKey(seen)) {
+      if (step.text) this.privateText.add(step.text);
+      return { note: 'Nothing was typed. Check the exact protected field first. Never repeat private text in a reply.' };
+    }
+    // A name alone is not proof that the caret is in Search, especially in another conversation.
+    const searching = this.lastClick?.search && this.lastClick.window === windowKey(seen);
+    const searchName = searching && !typed && step.action === 'typeText' && step.text && normalize(step.text) === recipient;
+    if (spoken && request?.needsText && recipient && typing && !searchName &&
+        (searching || !screen?.hasRecipient(recipient))) {
+      return { withheld: 'title', note: 'Nothing was typed. Click the visible Search field before entering the name. Verify the exact chat title before typing the message.' };
+    }
+    if (spoken && typed && request?.needsText && step.action === 'typeText' && step.text && draftKey(typed) === draftKey(step.text)) {
+      return { withheld: 'draft', note: 'Already typed. Do not type it again. Verify the exact chat header before sending.' };
+    }
+    if (spoken && !typed && request?.needsText && recipient && (typing || key === 'cmd+a' || key === 'SPACE') &&
+        (this.priorDraft.has(windowKey(seen)) || screen?.hasDraft(recipient))) {
+      return { withheld: 'draft', ask: sessionText(goal).existing };
+    }
     if (submit && this.edits.has(windowKey(seen))) return { uncertain: true };
     const sent = this.submitted.get(windowKey(seen));
     if (sent) {
@@ -231,6 +368,14 @@ export class SessionSafety {
     }
     const lost = this.unconfirmed.get(windowKey(seen));
     if (lost?.inputs.some(prior => repeats(step, prior))) return { uncertain: true };
+    const dictated = spoken && request?.needsText && recipient ? dictatedMessage(goal) : undefined;
+    const mismatch = (): VoiceDecision => lost?.drafts.size
+      ? { uncertain: true }
+      : { withheld: 'draft', ask: sessionText(goal).wording };
+    if (dictated && step.action === 'typeText' && step.text && !searchName) {
+      const proposed = (typed ?? '') + step.text;
+      if (!dictated.startsWith(proposed) && proposed.replace(/[。.]$/u, '') !== dictated) return mismatch();
+    }
     if (/BACKSPACE$/.test(key) && typed !== undefined) return;
     const risk = /BACKSPACE$/.test(key) ? 'remove'
       : typing && (field === 'secret' || this.protectedField?.window === windowKey(seen)) ? 'secret'
@@ -242,7 +387,6 @@ export class SessionSafety {
       }
     }
     // The step itself gives no sign of what a click presses. In a task about deleting or paying, its label must be read first.
-    const about = riskOf(goal);
     if (!risk && step.action === 'click' && !label && (about === 'pay' || about === 'remove')) {
       return { note: 'Nothing was clicked. This task deletes or pays, so write a check with the text on the control before every click.' };
     }
@@ -258,7 +402,6 @@ export class SessionSafety {
     const signature = JSON.stringify([windowKey(seen), risk, checked, checks, step]);
     const match = this.approved?.signature ? this.approved.signature === signature
       : risk === 'send' && this.approved?.recipient === normalize(checked);
-    const request = messageRequest(goal);
     const allowed = risk === 'send' && (asksToSend(goal, checked) ||
       (!!this.recipient && normalize(checked) === this.recipient && request?.follow));
     const once = (key: string, note: string, times = 1) => {
@@ -275,11 +418,20 @@ export class SessionSafety {
       this.drafts.delete(windowKey(seen));
       return;
     }
-    if (risk === 'send' && (allowed || match) && request?.needsText && !typed && /RETURN$/.test(key)) {
-      return { note: 'Return was not pressed. The existing draft may be unrelated. Check the field and enter the requested message before sending.' };
+    if (risk === 'send' && (allowed || match) && request?.needsText && !typed && (spoken || /RETURN$/.test(key))) {
+      const halted = spoken ? 'Nothing was sent.' : 'Return was not pressed.';
+      return { withheld: 'draft', note: halted + ' The existing draft may be unrelated. Check the field and enter the requested message before sending.' };
     }
-    const target = { recipient: normalize(checked), check: label?.shown === checked ? label : undefined };
-    if (match && this.approved?.seen.image.data === seen.image.data) {
+    if (risk === 'send' && dictated && typed && typed !== dictated && typed.replace(/[。.]$/u, '') !== dictated) return mismatch();
+    const header = spoken ? checks.findLast(c => c.shown === checked) : label?.shown === checked ? label : undefined;
+    if (spoken && risk === 'send' && !button && !draft && (!header || !screen?.matches(header, true, recipient || this.approved?.recipient))) {
+      const point = recipient && screen?.titlePoint(recipient);
+      return { withheld: 'title', note: point
+        ? `Nothing was sent. Do not type again. Read the chat title at ${point}. Use check ${point} <full name> before sending only if it matches.`
+        : 'Nothing was sent. Check the full name at the top of the active conversation, not the sidebar. If it is unclear, ask.' };
+    }
+    const target = { recipient: normalize(checked), check: header };
+    if (match && !(spoken && (button || draft)) && this.approved?.seen.image.data === seen.image.data) {
       this.approved = undefined;
       if (risk === 'send') this.sending = target;
       return;
@@ -319,7 +471,7 @@ export async function runLiveSession(args: Args, ctx: SessionContext, pctx: Exte
   try { input = ctx.liveInput!.open(); }
   catch { return sessionText(args.first).input; }
   const runtime = new SkyDiveRuntime(input, ctx.askModel!, text => ctx.say!(text), ensure,
-    { ...pctx, foregroundAllowed: false }, new SessionSafety(), signal, ctx.liveInput);
+    { ...pctx, foregroundAllowed: false, voiceSession: ctx.liveInput!.voice === true }, new SessionSafety(), signal, ctx.liveInput);
   try { return await runtime.run(args.first.trim(), args.app?.trim(), args.root, said); }
   finally { input.close(); }
 }

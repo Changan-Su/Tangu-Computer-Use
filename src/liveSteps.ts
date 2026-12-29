@@ -16,6 +16,7 @@
  */
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import type { ToolContext } from '@forsion/tangu-agent';
+import { readVoiceScreen } from './voiceScreen.ts';
 import { actReason, expectActSteps, nativeRefusedBeforeInput } from './actOutcome.ts';
 import { decodeBaseline } from './fastJpeg.ts';
 import { decodeScreenshot } from './pixelInspection.ts';
@@ -45,6 +46,7 @@ const NAME = { halfHeight: 18, halfWidth: 110 };
 /** Injected by the offline check. */
 export const liveTiming = { freshMs: 300, freshWaitMs: 2000, slowLookMs: 1200, pollMs: 100, quietMs: 800, quietWaitMs: 8000 };
 export const liveRuntime = {
+  readVoiceScreen,
   observe: (root: string, ctx: ExtensionContext, signal?: AbortSignal) => executeObserve('', { root, mode: 'pixels' }, signal, undefined, ctx),
   act: (stateId: string, action: UiAction, ctx: ExtensionContext, signal?: AbortSignal) => executeAct('', { stateId, actions: [action] }, signal, undefined, ctx),
   /**
@@ -59,8 +61,14 @@ export const liveRuntime = {
     return answer;
   },
   /** Ids of the app's windows on screen, without menus and small panels. undefined = the helper cannot tell. */
-  windows: async (target: { pid: number; windowId: number }): Promise<number[] | undefined> =>
-    (await macosHelper.command<{ windows?: number[] }>('userInput', { ...target, runId: currentOverlayRunId(), windows: true }, { timeoutMs: 1000 })).windows,
+  windows: async (target: { pid: number; windowId: number }, voice?: true | string): Promise<number[] | undefined> => {
+    const { windows } = await macosHelper.command<{ windows?: number[] }>('userInput', {
+      ...target, runId: currentOverlayRunId(), windows: true,
+      ...(voice ? { voiceSession: true, voiceLookId: typeof voice === 'string' ? voice : undefined } : {}),
+    }, { timeoutMs: 1000 });
+    if (!voice) return windows;
+    return Array.isArray(windows) && windows.every(id => Number.isSafeInteger(id) && id > 0) ? windows : undefined;
+  },
   now: () => Date.now(),
 };
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -249,6 +257,8 @@ export interface LiveFeed {
   tail: () => Promise<void>;
   sent: (index: number) => void;
   dispatch?: (at: number) => void;
+  sameWindows?: () => Promise<boolean>;
+  recheck?: Promise<{ started: number; result: AgentToolResult } | undefined>;
   uncertain?: (index: number) => void;
   cancel: () => void;
   frameOf: (image: Shot) => Frame;
@@ -292,8 +302,14 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     return frame = decoded.frame;
   };
   const observe = async (cancel?: AbortSignal) => { const when = now(); return take(await liveRuntime.observe(seen.root, ctx, cancel), when); };
-  let lookMs = 0;
+  let lookMs = 0, recheck = feed?.recheck;
   const fresh = async (until: number) => {
+    if (recheck) {
+      const early = await recheck;
+      recheck = undefined;
+      // The usual comparisons below still run. A slow or failed read gets no special trust.
+      if (early && now() - early.started <= liveTiming.freshMs && !take(early.result, early.started)) return false;
+    }
     while (!frame || now() - at > liveTiming.freshMs) {
       if (now() > until || signal.aborted) return signal.aborted;
       try {
@@ -315,6 +331,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   const sent: string[] = [];
   let index = 0, reason = '', uncertain = false, newWindow = false, canFinish = false, check: CheckStep | undefined;
   // A stable header can anchor more typing after a send scrolls the chat. It cannot authorize a submit.
+  const anchors: CheckStep[] = [];
   let header: CheckStep | undefined;
   let unconfirmedSubmit = false;
   let draft = drafts.has(windowKey);
@@ -362,7 +379,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   try {
     for (; index < steps.length; index++) {
       const step = steps[index];
-      if (isCheck(step)) { check = step; continue; }
+      if (isCheck(step)) { check = step; if (feed?.sameWindows) anchors.push(step); continue; }
       if (reason = interrupted()) break;
       // Another call may have typed in this window since the plan was looked at.
       if (!check && (reason = lacksCheck(step, draft || drafts.has(windowKey)))) break;
@@ -373,6 +390,11 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       const until = now() + liveTiming.freshWaitMs;
       do {
         if (!await fresh(until)) { reason = `no fresh screenshot of this window was available to compare with (the last look took ${Math.round(lookMs)} ms)`; break; }
+        if (!signal.aborted && feed?.sameWindows && !await feed.sameWindows()) {
+          newWindow = true;
+          reason = 'the app opened another window or its windows could not be verified';
+          break;
+        }
         if (!signal.aborted && !await poll() && !await poll()) { reason = 'the helper could not tell whether someone else used this window'; break; }
       } while (!signal.aborted && now() - at > liveTiming.freshMs);
       if (reason) break;
@@ -387,6 +409,8 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       // The spot can look the same on the page that an earlier step opened.
       if (pointing(step) && sent.length && cellsChanged(before, frame!, NOISE) >= PAGE_CHANGED) { reason = 'an earlier action changed the window'; break; }
       if (pointing(step) && pointChanged(before, frame!, x!, y!)) { reason = 'the screen changed at that point'; break; }
+      // A Send label does not replace the recipient check that precedes it.
+      if (anchors.some(anchor => anchor !== name && nameChanged(before, frame!, anchor))) { reason = 'a checked label changed since the screenshot'; break; }
       if (name && nameChanged(before, frame!, name)) { reason = `the place that showed "${name.shown.slice(0, 80)}" changed since the screenshot`; break; }
       if (typing && !name && cellsChanged(before, frame!, NOISE) >= PAGE_CHANGED) { reason = 'an earlier action opened something else'; break; }
       // Keys go to the point clicked last. The helper still verifies the window's keyboard focus.
@@ -422,6 +446,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
         (single?.outcome === 'didnt' && (error?.code === 'stale_ref' || error?.code === 'stale_look')));
       const receipt = dispatched(execution) ?? (refused ? 'none' : undefined);
       if (receipt === 'none') {
+        if (feed?.sameWindows && error?.code === 'user_active') newWindow = true;
         if (writes(step)) {
           draft = drafted[0];
           if (!drafted[1]) drafts.delete(windowKey);
@@ -436,6 +461,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       }
       sent.push(label(step, index));
       feed?.sent(index);
+      if (pointing(step) || submits(step)) anchors.length = 0;
       const sendClick = step.action === 'click' && draft;
       if (writes(step)) { submitted.delete(windowKey); header = undefined; }
       if (submits(step) || sendClick) {

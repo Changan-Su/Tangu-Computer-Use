@@ -143,7 +143,8 @@ replay it** (`npm run check:actions`, part of `npm run check`, goes red if it is
   model: 1800 against a 1520 px capture of a 760 pt window went twice as far as meant. Windows and Linux
   are untouched (their wheel units are not pixels).
 - `wheelAction()` in `bridge.ts`, called from `helperAct()` before a coordinate scroll (macOS), with the policy
-  that scroll goes out under (background first, foreground on retry); Mos rewrites pid-posted wheel events too.
+  that scroll goes out under (background first, foreground on retry). Mos rewrites pid-posted wheel events too.
+  A voice scroll uses this path with strict background delivery. The normal headless batch skips wheel adjustment.
   It imports `applyWheelFix` / `wheelFix` from `src/wheel.ts` (the one import that reaches out of vendor):
   - It first sends one zero-distance wheel event to the same point. With a smooth-scrolling mouse utility
     running (Mos), the first wheel event aimed at a window that was not the previous scroll target never
@@ -397,7 +398,7 @@ The model must identify sensitive controls on the picture. The plugin also check
 All voice input goes through `runLiveSteps` in the background. After an unknown dispatch the model can inspect the result.
 Further input waits for final words. A correction can arrive while the helper is confirming a send. In that window,
 a new send needs different text typed after the correction and a fresh recipient check. User activity pauses the task.
-A rate limit triggers one spoken notice and waits of 3, 6, 12, 20 and 30 seconds. Speech interrupts the wait.
+A rate limit triggers one spoken notice. The session honors a retry delay of up to a minute. Longer delays wait for the caller. Without a provider delay it waits 3, 6, 12, 20 and 30 seconds. Speech interrupts the wait.
 If the last retry is also rate limited, the task waits for the caller's next words.
 A host confirmation covers one matching action on the same picture. A model question can only confirm a send to the named recipient.
 A partial can select a unique
@@ -408,7 +409,36 @@ The host supplies a single text field and up to four images per call. It exposes
 cache prefill. History stays in memory. `PI_CU_LIVE_TRACE` names an optional timing file. Set `PI_CU_LIVE_TRACE_TEXT=1`
 to include recorded commands. Protected entries are masked. Run the offline scenes with `npm run check:live-steps`.
 
-**Known limits.** Without reading the window, an ordinary click can send a pre-existing draft (7). A stable label can be in the sidebar (9). Input during the first observation can escape the window watch (16). A slow tree read can make a picture older than its timestamp suggests (23). A failed window query can look empty and a dialog can open between checks (24). Parsing may trim spaces, merge commands into text or remove citation marks (29).
+In a call, a short app name can match an installed app’s localized name. The macOS helper reads those names
+on each lookup, in parallel. An older helper can use the original lookup. A failed read cannot rule out a second match.
+The first observation starts after the spoken request is final and the host has approved the tool. Once a command
+starts streaming, the plugin can start the usual pre-input observation. The parser still needs a complete command.
+The ordinary time, pixel, window and user activity checks apply. The second Next Track press needs an explicit request
+for two presses, a receipt for the first single click and a stable target in the same window.
+
+Voice commands name each click. Apple Vision reads the window JPEG locally while the model plans. Its labels stay
+out of the prompt and trace. The plugin compares the name at the click point and the current chat title against the
+spoken recipient. After acknowledged typing, `header <name>` supplies a check only if the model reads the full
+spoken name and the same picture has exactly one matching chat title. The check itself sends no input.
+A changed title blocks Send even if the button did not move. The model may search for an exact match when only
+longer names are visible. Without the right title, typing the name requires an acknowledged click on a
+visible search box in that window. A pronoun needs a confirmed prior recipient. One retry can redirect the
+model to an empty search box.
+
+Reading a draft does not allow typing or keystrokes. A visible draft or text left by an earlier spoken request
+can stop a new message. An explicit confirmation can still finish its own request on the same picture.
+A rejected title check does not allow typing the same text again on a new picture.
+For a single explicitly dictated message, recognized instructions such as “内容是” or “改成发一条” can veto
+different text. This comparison cannot grant permission to send. Free-form wording still relies on the model.
+The helper registers its input watch and takes the window list before capture. It checks again before dispatch.
+A lost watch or unreadable list cannot grant input. Voice text keeps spaces after the command separator.
+Suspicious joined commands and citation marks require a literal match in the caller’s words.
+
+**Known limits.** Text recognition can miss an icon, misread a short name or overlook a draft. The title and composer
+checks assume a chat with a title near the top and an editor at the bottom. Unusual layouts can prompt a question.
+The window list omits small panels, menus and dialogs owned by other processes. A window can change between
+the last check and delivery. Test with the matching helper before distribution. Older helpers cannot verify voice
+observations and the plugin will stop before sending input.
 
 ### PACKAGE_ROOT — no longer patched, but still guarded
 `platform/{macos,windows,linux}/helper.ts` locate `scripts/setup-helper.mjs` via

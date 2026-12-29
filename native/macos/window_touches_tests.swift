@@ -26,6 +26,16 @@ import Foundation
 		}
 		let inside = CGPoint(x: 200, y: 300)
 
+		let fresh = WindowTouches(now: { clock })
+		fresh.listenForTests()
+		fresh.windows = { screen }
+		fresh.focusedWindow = { focused[$0] }
+		clock = 101
+		let started = fresh.beginObservation(window: 1, pid: 7)
+		fresh.input(isKey: true, pid: 7, window: 0, point: .zero, at: 101.1)
+		clock = 102
+		check(fresh.knows(window: 1, since: started) && fresh.touched(window: 1, since: started, agent: "a"), "the first observation must not certify an interval it missed")
+
 		var t = touches()
 		check(!t.touched(window: 1, since: 101, agent: "a"), "an unused window is current")
 		t.input(isKey: false, pid: 0, window: 1, point: inside, at: 102)

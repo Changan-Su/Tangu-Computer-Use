@@ -1,0 +1,162 @@
+import type { CheckStep, Frame, Seen } from './liveSteps.ts';
+import { macosHelper } from './vendor/platform/macos/helper.ts';
+
+interface Label { text: string; x: number; y: number; width: number; height: number }
+const searchField = /^(?:[qo.]?\s*(?:搜索|查找|search)(?:\.{3}|…)?)$/i;
+const sameText = (s: string) => s.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+
+/** Local recognition on the exact JPEG the model used. Never put these labels into a prompt, trace or chat. */
+export class VoiceScreen {
+  constructor(private width: number, private height: number, private labels: Label[], private pixels?: Uint8Array) {}
+
+  /** Recognition describes glyphs. Buttons also have padding on both sides. */
+  at(x: number, y: number): string[] {
+    return this.labels.filter(b => Math.abs(y - b.y) <= b.height / 2 + 18 &&
+      Math.abs(x - b.x) <= b.width / 2 + 48).map(b => b.text);
+  }
+
+  // Vision can split "Sakura Lee" into two observations. Neither half proves a full name.
+  private entire(b: Label, name: string): boolean {
+    return sameText(b.text) === name && !this.labels.some(other => other !== b &&
+      Math.abs(other.y - b.y) < b.height / 2 && Math.abs(other.x - b.x) < (b.width + other.width) / 2 + b.height * 0.75);
+  }
+
+  /** A sidebar row can sit quite high in the window. Only the title band counts. */
+  private title(name: string) {
+    const matches = this.labels.filter(b => b.x >= this.width * 0.25 && b.y <= this.height * 0.12 && this.entire(b, name));
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  hasRecipient(name: string): boolean {
+    return !!this.title(sameText(name));
+  }
+
+  titleCheck(shown: string, expected: string): CheckStep | undefined {
+    if (sameText(shown) !== sameText(expected)) return;
+    const title = this.title(sameText(shown));
+    if (title) return { action: 'check', x: Math.round(title.x), y: Math.round(title.y), shown };
+  }
+
+  /** A retry may point at a unique title. The model still needs to read it on the new picture. */
+  titlePoint(name: string): string | undefined {
+    const title = this.title(sameText(name));
+    return title && `${Math.round(title.x)} ${Math.round(title.y)}`;
+  }
+
+  /** The normal list may contain only longer names. An empty search field is not a list of search results. */
+  unsearched(name: string): boolean {
+    const wanted = sameText(name);
+    if (!wanted || this.labels.some(b => this.entire(b, wanted))) return false;
+    const field = this.labels.find(b => b.y < this.height * 0.2 && b.x < this.width * 0.45 &&
+      searchField.test(sameText(b.text)));
+    return !!field && this.labels.some(b => b.y > field.y && b.x < this.width * 0.45 &&
+      sameText(b.text).startsWith(wanted) && sameText(b.text) !== wanted);
+  }
+
+  searchAt(x: number, y: number): boolean {
+    // The placeholder is left-aligned. Limit padding to its row and stop before a neighboring label.
+    return this.labels.some(b => searchField.test(sameText(b.text)) && Math.abs(y - b.y) <= b.height / 2 + 10 &&
+      x >= b.x - b.width / 2 - 16 && x <= b.x + b.width / 2 + this.width * 0.1 &&
+      !this.labels.some(other => other !== b && Math.abs(other.y - b.y) < b.height / 2 &&
+        other.x > b.x && other.x - other.width / 2 <= x));
+  }
+
+  /** A field label cannot turn a name or an unrelated button into a search box. */
+  fieldAt(x: number, y: number): boolean {
+    return this.labels.every(b => Math.abs(x - b.x) > b.width / 2 + 10 || Math.abs(y - b.y) > b.height / 2 + 6 ||
+      searchField.test(sameText(b.text)) || /^(?:type a message|输入消息|message)$/i.test(sameText(b.text)));
+  }
+
+  /** Only identify a toolbar when several evenly spaced icons and the controls on the opposite
+   * side share a row. A solitary symbol might be a one-character draft. */
+  private editor(title: Label, send: Label) {
+    const { width, height, pixels } = this;
+    if (!pixels || pixels.length !== width * height * 4) return;
+    const left = Math.max(0, Math.floor(title.x - title.width / 2) - 12);
+    const right = Math.floor(send.x - send.width / 2);
+    if (right - left < width * 0.25) return;
+    // Group runs of foreground pixels by their distance from the middle background.
+    const bands = (y: number, end: number) => {
+      const ref = 4 * (y * width + Math.floor((left + right) / 2));
+      const runs: { start: number; end: number }[] = [];
+      for (let x = left; x < end; x++) {
+        const i = 4 * (y * width + x);
+        if (Math.max(Math.abs(pixels[i] - pixels[ref]), Math.abs(pixels[i+1] - pixels[ref+1]),
+          Math.abs(pixels[i+2] - pixels[ref+2])) < 40) continue;
+        const last = runs.at(-1);
+        if (!last || x - last.end > width * 0.012) runs.push({ start: x, end: x });
+        else last.end = x;
+      }
+      return runs;
+    };
+    const rows: { y: number; buttons: ReturnType<typeof bands> }[] = [];
+    for (let y = Math.round(height * 0.65); y < height * 0.84; y += 2) {
+      const runs = bands(y, width - 8);
+      if (runs.length < 4 || runs.at(-1)!.start < width * 0.8) continue;
+      const [a, b, c] = runs;
+      const d = b.start - a.start, e = c.start - b.start;
+      if (a.start - left < width * 0.045 && c.end - left < width * 0.23 &&
+          [a, b, c].every(r => r.end - r.start < width * 0.04) &&
+          Math.min(d, e) > width * 0.02 && Math.abs(d - e) < width * 0.018) {
+        rows.push({ y, buttons: runs.filter(r => r.end - r.start < width * 0.04) });
+      }
+    }
+    if (rows.length < 3 || rows.at(-1)!.y - rows[0].y > width * 0.04) return;
+    const margin = Math.floor(width * 0.008), top = rows.at(-1)!.y + margin;
+    if (send.y - send.height - top < title.height) return;
+    // OCR can miss an entire line, especially in dark mode. A narrow caret alone is normal.
+    for (let y = top; y < send.y - send.height; y += 2) {
+      const ink = bands(y, right - 20);
+      if (ink.length && ink.at(-1)!.end - ink[0].start > 4) return { text: true };
+    }
+    // Vision can group several buttons into one label. Require aligned ink at both ends.
+    const icons = (b: Label) => {
+      if (b.y < rows[0].y - margin || b.y + b.height / 2 > top || b.width > width * 0.25) return false;
+      const x1 = b.x - b.width / 2, x2 = b.x + b.width / 2;
+      return rows.some(({ buttons }) => {
+        const hits = buttons.filter(r => r.start <= x2 && r.end >= x1);
+        return hits.length >= (b.width <= b.height * 1.6 ? 1 : 2) &&
+          hits[0].start - x1 <= 2 * margin && x2 - hits.at(-1)!.end <= 2 * margin;
+      });
+    };
+    return { text: false, icons };
+  }
+
+  /** Visible text in a bottom composer is a reason to stop. Its absence never grants a send. */
+  hasDraft(recipient: string): boolean {
+    const title = this.title(sameText(recipient));
+    if (!title) return false;
+    const send = this.labels.find(b => b.x >= this.width * 0.55 && b.y >= this.height * 0.75 &&
+      /^(?:send|发送)(?:\(s\))?$/.test(sameText(b.text).replace(/\s/g, '')));
+    const editor = send && this.editor(title, send);
+    if (editor?.text) return true;
+    const right = send ? send.x - send.width / 2 : this.width;
+    return this.labels.some(b => b !== send && !editor?.icons?.(b) && b.y > this.height * 0.77 &&
+      b.x >= title.x - title.width / 2 - 12 && b.x < right &&
+      /\S/u.test(b.text));
+  }
+
+  /** A matching row elsewhere (in particular in the conversation list) does not establish the active chat. */
+  matches(point: CheckStep, header = false, expected?: string): boolean {
+    const name = sameText(point.shown);
+    if (expected && name !== sameText(expected)) return false;
+    if (!name || (header && (point.x < this.width * 0.25 || point.y > this.height * 0.12))) return false;
+    const hit = this.labels.find(b => Math.abs(point.y - b.y) <= b.height / 2 + 10 &&
+      Math.abs(point.x - b.x) <= b.width / 2 + 32 && this.entire(b, name) &&
+      (!header || (b.x >= this.width * 0.25 && b.y <= this.height * 0.12)));
+    if (!hit) return false;
+    // Even two exact, vertically aligned search results need disambiguation.
+    if (header) return this.title(name) === hit;
+    return !expected || !this.labels.some(b => b !== hit &&
+      Math.abs(b.x - hit.x) < hit.height * 2 && this.entire(b, name));
+  }
+}
+
+export async function readVoiceScreen(seen: Seen, size: Frame, signal: AbortSignal) {
+  const labels = await macosHelper.command<Label[]>('voiceLabels', {
+    lookId: seen.lookId, pid: seen.pid, windowId: seen.windowId, jpegBase64: seen.image.data,
+  }, { signal, timeoutMs: 20_000 });
+  if (!Array.isArray(labels) || !labels.length || labels.some(b => !b || typeof b.text !== 'string' ||
+    ![b.x, b.y, b.width, b.height].every(Number.isFinite) || b.width <= 0 || b.height <= 0 || b.x < 0 || b.x > size.width || b.y < 0 || b.y > size.height)) return;
+  return new VoiceScreen(size.width, size.height, labels, size.data);
+}

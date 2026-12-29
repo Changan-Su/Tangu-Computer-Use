@@ -164,6 +164,8 @@ private struct LookRecord {
 	var textSelection: CFRange? = nil
 	/// When the picture that coordinates refer to was requested. See WindowTouches.
 	let observedAt: TimeInterval
+	/// Voice only. The window list from before the first pixel was read.
+	var voiceWindows: [Int]? = nil
 }
 
 private struct WindowGrid {
@@ -1052,6 +1054,26 @@ final class Bridge {
 			// main-queue timer would never fire.
 			DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { exit(0) }
 			return ["shuttingDown": true]
+		case "voiceLabels":
+			// Use only pixels from this request. Never recapture a different window or retain an extra image.
+			guard let record = optionalStringArg(request, "lookId").flatMap(lookRecord), record.voiceWindows != nil,
+				optionalIntArg(request, "pid") == Int(record.pid), optionalIntArg(request, "windowId") == Int(record.windowId),
+				let encoded = optionalStringArg(request, "jpegBase64"), encoded.utf8.count <= 4_000_000,
+				let bytes = Data(base64Encoded: encoded), let provider = CGDataProvider(data: bytes as CFData),
+				let image = CGImage(jpegDataProviderSource: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+				image.width == record.imageWidth, image.height == record.imageHeight else {
+				throw BridgeFailure(message: "Cannot read this voice observation.", code: "stale_look")
+			}
+			return try recognizeText(in: image, outputWidth: image.width, outputHeight: image.height).map { box -> [String: Any] in
+				["text": box.string, "x": box.rect.midX, "y": box.rect.midY, "width": box.rect.width, "height": box.rect.height]
+			}
+		case "voiceAppIdentifiers":
+			let name = try stringArg(request, "name")
+			guard name.range(of: "^[a-zA-Z][a-zA-Z0-9_-]{1,47}$", options: .regularExpression) != nil else {
+				throw BridgeFailure(message: "Expected a short app name.", code: "invalid_request")
+			}
+			do { return try VoiceAppNames.identifiers(name) }
+			catch { throw BridgeFailure(message: "Could not check installed application names.", code: "read_failed") }
 		case "listApps":
 			return listApps()
 		case "listWindows":
@@ -1082,7 +1104,18 @@ final class Bridge {
 				answer["since"] = since
 				answer["used"] = WindowTouches.shared.touched(window: windowId, since: since, agent: optionalStringArg(request, "runId"))
 			}
-			if boolArg(request, "windows") == true { answer["windows"] = openWindows(pid: Int32(clamping: try intArg(request, "pid"))) }
+			if boolArg(request, "windows") == true {
+				let owner = Int32(clamping: try intArg(request, "pid"))
+				if let id = optionalStringArg(request, "voiceLookId") {
+					if let record = lookRecord(for: id), record.pid == owner, record.windowId == windowId {
+						answer["windows"] = record.voiceWindows
+					}
+				} else if boolArg(request, "voiceSession") == true {
+					answer["windows"] = openWindows(pid: owner, includeBackground: true)
+				} else {
+					answer["windows"] = openWindows(pid: owner) ?? []
+				}
+			}
 			return answer
 		case "beginInputSuppression":
 			return try beginInputSuppression()
@@ -2039,7 +2072,12 @@ final class Bridge {
 		let requestedRoot = windowRef.flatMap { refStore.window(for: $0) }
 		let requestedRole = requestedRoot.flatMap { stringAttribute($0, attribute: kAXRoleAttribute as CFString) } ?? ""
 		let isMenuRoot = requestedRole == "AXMenu" || (windowRef?.hasPrefix("cgmenu:") == true)
-		let observedAt = WindowTouches.shared.beginObservation(window: windowId ?? 0)
+		let voicePid = boolArg(request, "voiceSession") == true ? optionalIntArg(request, "expectedPid").flatMap(Int32.init(exactly:)) : nil
+		let observedAt = WindowTouches.shared.beginObservation(window: windowId ?? 0, pid: voicePid)
+		let voiceWindows = voicePid.flatMap { openWindows(pid: $0, includeBackground: true) }
+		if voicePid != nil && voiceWindows?.contains(Int(windowId ?? 0)) != true {
+			throw BridgeFailure(message: "Cannot verify the app's windows.", code: "window_list_unknown")
+		}
 		let captureStart = Date()
 		let shouldCapture = !isMenuRoot && (includeImage || readText == "always" || windowRef?.hasPrefix("cgwindow:") == true)
 		let capture = try shouldCapture ? windowId.map { try captureWindow(windowId: $0) } : nil
@@ -2076,7 +2114,7 @@ final class Bridge {
 		if let windowRef, windowRef.hasPrefix("cgmenu:"), refStore.window(for: windowRef) == nil {
 			let frame = windowId.flatMap { windowInfo(windowId: $0)?.bounds } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
 			let lookId = freshLookId()
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId ?? 0, windowFrame: frame, imageWidth: max(1, Int(frame.width)), imageHeight: max(1, Int(frame.height)), hasImage: false, observedAt: observedAt), publishTarget: publishTarget)
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId ?? 0, windowFrame: frame, imageWidth: max(1, Int(frame.width)), imageHeight: max(1, Int(frame.height)), hasImage: false, observedAt: observedAt, voiceWindows: voiceWindows), publishTarget: publishTarget)
 			let outline = LookNode(element: nil, ref: windowRef, role: "AXMenu", subrole: "", identifier: "", title: "Menu", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: max(1, frame.width), height: max(1, frame.height)), pictureOnly: true)
 			return [
 				"lookId": lookId,
@@ -2097,7 +2135,7 @@ final class Bridge {
 			guard let jpeg = jpegData(image: image, quality: 0.8) else { throw BridgeFailure(message: "Window image unavailable", code: "encoding_failed") }
 			let width = image.width, height = image.height, lookId = freshLookId()
 			let grid = pictureGrid(image)
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection, observedAt: observedAt), publishTarget: publishTarget)
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection, observedAt: observedAt, voiceWindows: voiceWindows), publishTarget: publishTarget)
 			let outline = LookNode(element: nil, ref: ref, role: "AXWindow", subrole: "", identifier: "", title: "", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: width, height: height), pictureOnly: true)
 			var picture: [String: Any] = ["jpegBase64": jpeg.base64EncodedString(), "width": width, "height": height]
 			if let grid { picture["grid"] = grid.payload }
@@ -2202,7 +2240,7 @@ final class Bridge {
 			grid: grid ?? baseRecord?.grid, maxDimension: grid == nil ? baseRecord?.maxDimension : maxDimension,
 			focusedElement: grid == nil && baseRecord != nil ? baseRecord?.focusedElement : capturedFocus,
 			textSelection: grid == nil && baseRecord != nil ? baseRecord?.textSelection : capturedSelection,
-			observedAt: grid == nil ? baseRecord?.observedAt ?? observedAt : observedAt
+			observedAt: grid == nil ? baseRecord?.observedAt ?? observedAt : observedAt, voiceWindows: voiceWindows
 		), publishTarget: publishTarget)
 		let scale = (capture?.frame.width ?? rootFrame.width) > 0 ? Double(imageWidth) / (capture?.frame.width ?? rootFrame.width) : displayScaleFactor(for: rootFrame)
 		let pairing = pairingForWindow(window, pid: pid)
@@ -2261,7 +2299,8 @@ final class Bridge {
 			lookRecords.removeValue(forKey: oldest)
 		}
 		lookRecordLock.unlock()
-		WindowTouches.shared.observed(window: record.windowId, pid: record.pid, at: record.observedAt)
+		// A voice watch was installed before capture. Never backdate a replacement if it was evicted.
+		if record.voiceWindows == nil { WindowTouches.shared.observed(window: record.windowId, pid: record.pid, at: record.observedAt) }
 		// Tangu:每次观察也算"agent 正在看这个窗口",liveView 据此选画面(唯一的 look 收口点,
 		// 比在 look() 的各个分支里各挂一次可靠)。**不点光效** —— 光效只表示"正在动手"。
 		if publishTarget && record.windowId != 0 {
@@ -2647,10 +2686,12 @@ final class Bridge {
 	// Onscreen CGWindowList id set for one pid: ~1-2ms per call, so it can be
 	// polled tightly where a full AX enumeration cannot.
 	/// The app's windows and dialogs on screen. Menus, tooltips and small panels are left out.
-	private func openWindows(pid: Int32) -> [Int] {
-		guard let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return [] }
+	private func openWindows(pid: Int32, includeBackground: Bool = false) -> [Int]? {
+		guard let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return nil }
+		let layers = (includeBackground ? -1 : 0)...8
 		return entries.compactMap { entry in
-			guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid, (0...8).contains((entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1),
+			guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+				let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue, layers.contains(layer),
 				((entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0,
 				let bounds = entry[kCGWindowBounds as String] as? [String: Any], let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
 				rect.width >= 120, rect.height >= 80 else { return nil }
@@ -2724,6 +2765,11 @@ final class Bridge {
 	private func requireCurrentView(_ record: LookRecord, action: String, target: [String: Any], agent: String?) throws {
 		func outdated(_ reason: String) -> BridgeFailure {
 			BridgeFailure(message: "No input sent for this step. \(reason) after your last observation. Check the window again before you continue, using the newest state.", code: "user_active", inputDispatch: "none", delivery: "none")
+		}
+		if let windows = record.voiceWindows {
+			guard WindowTouches.shared.knows(window: record.windowId, since: record.observedAt),
+				let current = openWindows(pid: record.pid, includeBackground: true),
+				current.contains(Int(record.windowId)), Set(current).isSubset(of: Set(windows)) else { throw outdated("The app's windows changed or could not be verified") }
 		}
 		if record.hasImage, target["x"] != nil, ["press", "click", "scroll", "drag", "moveMouse"].contains(action),
 			let now = windowInfo(windowId: record.windowId)?.bounds, !now.insetBy(dx: -1, dy: -1).contains(record.windowFrame) || !record.windowFrame.insetBy(dx: -1, dy: -1).contains(now) {

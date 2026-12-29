@@ -20,6 +20,7 @@ const macosSourcePaths = [
 	"activity_recorder.swift",
 	"hotkey_monitor.swift",
 	"capture_overlays.swift",
+	"voice_app_names.swift",
 	"window_catalog.swift",
 	"window_touches.swift",
 	"wire_protocol.swift",

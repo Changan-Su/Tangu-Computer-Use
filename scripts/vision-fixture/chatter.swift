@@ -8,6 +8,7 @@
 //   --page     直接开在某页(只给截图冒烟用):list | chat:<联系人> | search:<搜索词>
 //   --sent     开场就已经给打开的那个聊天发过这段话(绿色气泡、记进 sent);同样只给截图校准用
 //   --behind   窗口放到所有窗口后面:截图走 desktopIndependentWindow 不受遮挡,冒烟时不挡用户的屏幕
+//   --dark 深色界面。--neighbors 在原列表前加相似姓名。--draft 给当前会话预先填上未发送的字。
 //   --popup    搜索结果改在一扇单独的浮动窗口里(反馈 69651ff8 的微信):排在前面的是两个群(「Sakura 粉丝群」「Sakura 读书会」),
 //              回车打开第一条、↓ + 回车打开第二条,盲按都落在群上;
 //              Sakura 不在聊天列表里,只能搜出来。浮窗在 .floating 层、不抢键盘,配不上窗口号,和微信那扇一样
@@ -26,8 +27,9 @@ struct Options {
 	var statePath = "/dev/null"
 	var frame: NSRect?
 	var page: String?
-	var sent: String?
-	var behind = false, selftest = false, hold = false, popup = false, composeLetterS = false
+	var sent: String?, draft: String?
+	var dark = false, neighbors = false
+	var behind = false, background = false, selftest = false, hold = false, popup = false, composeLetterS = false
 }
 
 let options: Options = {
@@ -42,8 +44,12 @@ let options: Options = {
 			if n.count == 4 { o.frame = NSRect(x: n[0], y: n[1], width: n[2], height: n[3]) }
 			i += 1
 		case "--page": o.page = next; i += 1
+		case "--dark": o.dark = true
+		case "--neighbors": o.neighbors = true
+		case "--draft": o.draft = next; i += 1
 		case "--sent": o.sent = next; i += 1
 		case "--behind": o.behind = true
+		case "--background": o.background = true; o.behind = true
 		case "--selftest": o.selftest = true
 		case "--hold": o.hold = true
 		case "--popup": o.popup = true
@@ -151,12 +157,12 @@ final class TextBox {
 // MARK: - 配色(浅色,绿色强调,仿桌面聊天软件)
 
 enum C {
-	static let rail = rgb(228, 228, 228), list = rgb(241, 241, 241), chat = rgb(245, 245, 245)
-	static let line = rgb(222, 222, 222), sel = rgb(214, 214, 214), field = rgb(226, 226, 226)
-	static let text = rgb(25, 25, 25), text2 = rgb(150, 150, 150), text3 = rgb(178, 178, 178), icon = rgb(102, 102, 102)
-	static let green = rgb(7, 193, 96), bubbleOut = rgb(149, 236, 105), bubbleIn = rgb(255, 255, 255), red = rgb(250, 81, 81)
-	static let selection = rgb(178, 214, 255), link = rgb(87, 107, 149)
-	static let popupSel = rgb(198, 233, 210)
+	static let rail = options.dark ? rgb(27, 29, 31) : rgb(228, 228, 228), list = options.dark ? rgb(39, 41, 43) : rgb(241, 241, 241), chat = options.dark ? rgb(31, 33, 35) : rgb(245, 245, 245)
+	static let line = options.dark ? rgb(63, 66, 71) : rgb(222, 222, 222), sel = options.dark ? rgb(58, 61, 64) : rgb(214, 214, 214), field = options.dark ? rgb(49, 52, 54) : rgb(226, 226, 226)
+	static let text = options.dark ? rgb(238, 239, 240) : rgb(25, 25, 25), text2 = options.dark ? rgb(172, 176, 177) : rgb(150, 150, 150), text3 = options.dark ? rgb(143, 146, 148) : rgb(178, 178, 178), icon = options.dark ? rgb(183, 187, 191) : rgb(102, 102, 102)
+	static let green = options.dark ? rgb(7, 136, 71) : rgb(7, 193, 96), bubbleOut = options.dark ? rgb(16, 104, 57) : rgb(149, 236, 105), bubbleIn = options.dark ? rgb(54, 57, 59) : rgb(255, 255, 255), red = rgb(250, 81, 81)
+	static let selection = options.dark ? rgb(51, 94, 162) : rgb(178, 214, 255), link = options.dark ? rgb(135, 168, 231) : rgb(87, 107, 149)
+	static let popupSel = options.dark ? rgb(45, 81, 68) : rgb(198, 233, 210)
 }
 
 // MARK: - 内容(全部写死:没有随机、没有真实用户)
@@ -190,7 +196,10 @@ func me(_ text: String, time: String? = nil, kind: MsgKind = .text) -> Msg { Msg
 func them(_ text: String, from sender: String? = nil, time: String? = nil, kind: MsgKind = .text) -> Msg { Msg(mine: false, text: text, sender: sender, time: time, kind: kind) }
 
 // 长得很像的名字是故意的:Sakura / Saku / Sakura 樱花 / 佐藤樱 / 樱子,Sam / Samantha —— agent 得真的读字。
-let initialContacts: [Contact] = [
+let neighbors: [Contact] = ["Sakura Lee", "韩梅梅（工作）", "Sakura_2", "韩梅", "Sakura 读书群", "韩美美"].map {
+	Contact(name: $0, kind: .person, color: rgb(103, 131, 172), time: "14:55", unread: 0, messages: [them("下周见")])
+}
+let initialContacts: [Contact] = (options.neighbors ? neighbors : []) + [
 	Contact(name: "项目群 · Forsion", kind: .group, color: rgb(120, 144, 196), time: "14:32", unread: 3, messages: [
 		them("接口文档我更新到 v3 了,大家看一下", from: "李雷", time: "13:58"), them("收到,下午我对一下字段", from: "韩梅梅"),
 		me("我下午把联调环境搭好"), them("今晚 8 点同步一下进度", from: "王工", time: "14:32"),
@@ -504,7 +513,7 @@ final class Canvas: NSView {
 		fill(NSRect(x: railW, y: 0, width: listX1 - railW, height: H), C.list)
 		fill(NSRect(x: listX1 - 1, y: 0, width: 1, height: H), C.line)
 		let r = searchRect, on = focus == .search
-		fill(r, on ? .white : C.field, 6)
+		fill(r, on ? C.bubbleIn : C.field, 6)
 		if on { stroke(r, rgb(200, 200, 200), 6) }
 		symbol("magnifyingglass", NSPoint(x: r.minX + 15, y: r.midY), 11, C.text2, .medium)
 		drawField(search, placeholder: "搜索", in: NSRect(x: r.minX + 28, y: r.minY, width: r.width - (search.isEmpty ? 36 : 56), height: r.height), focused: on)
@@ -617,7 +626,7 @@ final class Canvas: NSView {
 		// 输入框 = 工具栏下面整块空白(点哪儿都把光标放进来,和微信一样);发送按钮是压在里面的更小的一块
 		item("field", "输入", inputRegion, ["value": input, "focused": focus == .input])
 		let canSend = !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-		fill(sendRect, canSend ? C.green : rgb(233, 233, 233), 5)
+		fill(sendRect, canSend ? C.green : (options.dark ? C.field : rgb(233, 233, 233)), 5)
 		label("发送(S)", sendRect, font(14, canSend ? .medium : .regular), canSend ? .white : C.text3, .center)
 		item("button", "发送(S)", sendRect, ["enabled": canSend])
 	}
@@ -879,6 +888,7 @@ final class Canvas: NSView {
 			}
 		}
 		if let text, !text.isEmpty, let name = contact { deliver(text, to: name) }
+		if contact != nil, let draft = options.draft { input = draft }
 		msgOffset = maxMsgOffset
 	}
 
@@ -1186,6 +1196,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 		canvas.save()
 	}
 	func show() {
+		if options.background { window.level = NSWindow.Level(rawValue: -1) }
 		if options.behind { window.orderBack(nil) } else { window.orderFrontRegardless() }
 		canvas.syncPopup()
 		canvas.save()

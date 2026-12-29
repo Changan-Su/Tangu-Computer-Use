@@ -149,6 +149,7 @@ export interface PlatformObserveRequest {
 	sampleOnly?: boolean;
 	/** Keep Agent Desk on its current window when materializing a visual wait's final actionable frame. */
 	preserveLiveTarget?: boolean;
+	voiceSession?: boolean;
 	/** Existing immutable look whose untouched refs/coordinate geometry survive a scoped refresh. */
 	baseLookId?: string;
 	readText: "auto" | "always" | "never";

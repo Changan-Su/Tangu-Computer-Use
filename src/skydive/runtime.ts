@@ -141,7 +141,7 @@ function recordFramesDuringThink(target: Seen, previous: Frame, memory: SharedKV
 export class SkyDiveRuntime {
   private readonly lifetime = new AbortController();
   private readonly stop: AbortSignal;
-  private readonly memory = new SharedKVCacheMemory();
+  private readonly memory: SharedKVCacheMemory;
   private readonly speech = new PartialSpeech();
   private readonly pending: string[] = [];
   private active?: AbortController;
@@ -174,6 +174,7 @@ export class SkyDiveRuntime {
   constructor(private input: Stream, ask: Ask, private say: (text: string) => void | Promise<void>,
     private ensure: Ensure, private ctx: ExtensionContext, private safety: SessionSafety, private engine?: AbortSignal,
     private readonly live?: { readonly voice?: boolean; readonly said?: readonly string[] }) {
+    this.memory = new SharedKVCacheMemory(undefined, ctx.voiceSession);
     this.stop = engine ? AbortSignal.any([this.lifetime.signal, engine]) : this.lifetime.signal;
     // Previews, reviews and action plans share the host's allowance for this tool call.
     this.ask = async request => {
@@ -341,7 +342,7 @@ export class SkyDiveRuntime {
           this.goal = this.goal ? this.goal + '\nCorrection: ' + text : text;
           this.lastWords = text;
         }
-        if (words.length) this.safety.begin(words.length === 1 ? this.lastWords : '', continuing);
+        if (words.length) this.safety.begin(words.length === 1 ? this.lastWords : '', continuing, this.live?.voice);
         const turn = this.active = new AbortController();
         const prepared = this.preview;
         this.preview = undefined;
@@ -490,7 +491,10 @@ export class SkyDiveRuntime {
           return send;
         },
         blocked: () => this.uncertain || !this.asked.trim(),
-        confirm: (step, checks) => this.safety.review(this.target!, step, checks, this.asked, this.live?.voice),
+        literal: raw => this.asked.split('\nCorrection: ').at(-1)!.includes(raw),
+        titleCheck: (shown, screen) => this.safety.titleCheck(this.target!, shown, this.asked, screen),
+        retrySearch: (answer, screen) => this.safety.retrySearch(this.target!, answer, this.asked, screen),
+        confirm: (step, checks, screen) => this.safety.review(this.target!, step, checks, this.asked, this.live?.voice, screen),
         afterAction: (frame, signature) => {
           this.target = frame;
           this.memory.appendFrame(frame);
@@ -541,6 +545,7 @@ export class SkyDiveRuntime {
         continue;
       }
       if (!run || 'result' in run) return t.blocked;
+      if (run.action === 'windowChanged') return void await this.askCaller(t.windowChanged);
       if (run.action === 'touched') return void await this.askCaller(t.touched);
       if (run.action === 'timeout') return void await this.askCaller(t.stuck);
       if (run.action === 'uncertain') return void await this.askCaller(t.uncertain);

@@ -1048,7 +1048,7 @@ function captureForLook(look: LookResponse): CurrentCapture {
 		width: look.image?.width ?? 0,
 		height: look.image?.height ?? 0,
 		scaleFactor: look.window.scaleFactor,
-		timestamp: Date.now(),
+		timestamp: livePace.getStore() === "voice" ? Math.floor(look.capturedAt * 1000) : Date.now(),
 		...(look.image?.overlays ? { overlays: look.image.overlays } : {}),
 	};
 }
@@ -1063,6 +1063,7 @@ async function performLook(target: ResolvedTarget, options: { readText: "auto" |
 		maxDimension: options.maxDimension,
 		includeImage: options.includeImage,
 		...(livePace.getStore() && operationState().pixelsOnly ? { outlineMs: PIXELS_OUTLINE_MS } : {}),
+		...(livePace.getStore() === "voice" ? { voiceSession: true } : {}),
 		...(webFlushEnabled() ? {} : { flushWeb: false as const }),
 	}, { signal, timeoutMs: LOOK_TIMEOUT_MS });
 	const look = await observe();
@@ -2546,7 +2547,10 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 	// Strict-headless batches have one immutable delivery class. When foreground
 	// fallback is permitted, decide independently per action so a completed
 	// background prefix is never replayed as part of a foreground batch.
-	const singleMacClick = currentPlatformBackend.name === "macos" && actions.length === 1 && actions[0].action === "click" && actions[0].x !== undefined;
+	// A voice scroll also needs the single-action wheel primer and direction adjustment.
+	// Keep its strict background policy. A physical scroll can reach a different window.
+	const singleMacPointer = currentPlatformBackend.name === "macos" && actions.length === 1 && actions[0].x !== undefined &&
+		(actions[0].action === "click" || (livePace.getStore() === "voice" && actions[0].action === "scroll"));
 	const batch = currentPlatformBackend.actBatch?.bind(currentPlatformBackend);
 	// Keep native batches for unrelated commands. Draft-related steps need individual delivery
 	// receipts, including a partially completed sequence or an ambiguous transport failure.
@@ -2556,7 +2560,7 @@ async function dispatchUiTransaction(actions: UiAction[], target: ResolvedTarget
 	const draftSequence = currentPlatformBackend.name === "macos" && target.bundleId !== "com.google.Chrome" && !sameFieldEdits &&
 		actions.length > 1 && (actions.some(a => a.action === "typeText" || a.action === "setText") ||
 			(hasLiveDraft(target) && actions.some(a => a.action === "click" || a.action === "press" || a.action === "keypress")));
-	if (headless && batch && !singleMacClick && !draftSequence) {
+	if (headless && batch && !singleMacPointer && !draftSequence) {
 		const actionState: ActionState = { currentFocus: false };
 		const requests = actions.map((action) => helperActRequest(target, scrollInPoints(prepareUiAction(action, actionState, look, true) as NativePreparedAction, target, look), "ax_only"));
 		const textLength = actions.reduce((sum, action) => sum + (action.text?.length ?? 0), 0);
@@ -2965,7 +2969,7 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			timings.describeMs = capture.look.timings?.describeMs;
 			// A native zoom or slide can still be animating when input returns. Only observe again; never repeat the input.
 			if (state.pixelsOnly) {
-				const live = livePace.getStore() === true, watching = Date.now();
+				const live = !!livePace.getStore(), watching = Date.now();
 				const whole = look.image && { x: 0, y: 0, w: look.image.width, h: look.image.height };
 				const moved = (image: typeof look.image) => !whole || pictureChangedNear(look.image?.grid, image?.grid, whole, 0) !== false;
 				const deadline = watching + (live ? LIVE_SETTLE.capMs : 650);
@@ -3367,7 +3371,7 @@ async function executeTool<P, T>(tool: string, ctx: ExtensionContext, params: P,
 }
 
 /** Forsion: see `livePace` in pi-compat.ts and UPSTREAM.md. */
-const livePace = new AsyncLocalStorage<boolean>();
+const livePace = new AsyncLocalStorage<boolean | "voice">();
 const LIVE_SETTLE = { stepMs: 40, changeMs: 700, capMs: 1_600 };
 
 function makeToolExecutor<P, D>(tool: string, perform: (params: P, signal?: AbortSignal) => Promise<AgentToolResult<D>>) {
@@ -3380,7 +3384,7 @@ function makeToolExecutor<P, D>(tool: string, perform: (params: P, signal?: Abor
 	): Promise<AgentToolResult<D>> => {
 		const loaded = loadComputerUseConfig(ctx.cwd);
 		const policy = ctx.foregroundAllowed === false ? { ...loaded, config: { ...loaded.config, headless: true } } : loaded;
-		return livePace.run(ctx.livePace === true, () => operationConfig.run(policy, () => browserConversation.run(ctx.browserOwner ?? "standalone", async () => {
+		return livePace.run(ctx.livePace && ctx.voiceSession ? "voice" : ctx.livePace === true, () => operationConfig.run(policy, () => browserConversation.run(ctx.browserOwner ?? "standalone", async () => {
 			const browser = toolSurface(tool, params as Record<string, unknown>) === "browser";
 			try {
 				return applyOutputEnvelope(tool, await executeTool(tool, ctx, params, signal, () => perform(params, signal)), browser);

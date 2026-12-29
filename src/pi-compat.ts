@@ -24,6 +24,8 @@ export interface ExtensionContext {
   foregroundAllowed?: boolean;
   /** Live control: do not wait in the helper after an input, watch the picture instead. */
   livePace?: boolean;
+  /** Use the voice capture clock and watch the exact window before reading it. */
+  voiceSession?: boolean;
   jevEnabled?: boolean;
   compactBrowserControls?: boolean;
   browserPanelZoom?: boolean;

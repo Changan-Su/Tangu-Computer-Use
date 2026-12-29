@@ -30,7 +30,7 @@ try {
   writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export * from ${JSON.stringify(path.join(root, 'src/liveControl.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))}; export { executeFind } from ${JSON.stringify(path.join(root, 'src/vendor/bridge.ts'))}; export { currentPlatformBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/index.ts'))}; export { parseLookResponse } from ${JSON.stringify(path.join(root, 'src/vendor/outline.ts'))}; export { withOverlayRun } from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`);
   appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSession.ts'))}; export { default as plugin } from ${JSON.stringify(path.join(root, 'src/index.ts'))};`);
   appendFileSync(entry, `export { runEnsureApp } from ${JSON.stringify(path.join(root, 'src/tools.ts'))};`);
-  for (const file of ['vendor/platform/macos/helper', 'vendor/view', 'skydive/skydiveSession']) {
+  for (const file of ['vendor/platform/macos/helper', 'vendor/view', 'skydive/skydiveSession', 'macosApp', 'voiceScreen']) {
     appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src', file + '.ts'))};`);
   }
   for (const file of ['memory', 'reflector', 'runtime', 'parser', 'prompts']) {
@@ -89,7 +89,12 @@ m.liveRuntime.userOnWindow = async (_target, since) => {
   await world.onAsk?.();
   return { active: world.busy, used: (world.usedAt ?? -1) >= from, since: from };
 };
-m.liveRuntime.windows = async () => world.windows ?? [windowId];
+m.liveRuntime.windows = async target => world.windows ?? [target.windowId];
+// Synthetic pages draw rectangles instead of glyphs. Test the recognizer's geometry separately below.
+m.liveRuntime.readVoiceScreen = async () => 'screen' in world ? world.screen : {
+  at: () => [], hasDraft: () => false, hasRecipient: () => true, titlePoint: () => undefined, unsearched: () => false, searchAt: () => false, fieldAt: () => true,
+  matches: (label, header) => !header || (label.x >= W / 4 && label.y <= H / 5),
+};
 m.liveRuntime.observe = async () => { world.onObserve?.(); return result(); };
 m.liveRuntime.act = async (_state, action, ctx, signal) => {
   world.paces.push(ctx?.livePace);
@@ -464,6 +469,23 @@ async function withExecutor(testRun) {
     });
   } finally { Object.assign(m.liveRuntime, { observe, act, userOnWindow }); }
 }
+await test('voice window: a slow outline cannot give old pixels a newer capture time', () =>
+  withExecutor(async (root, ctx) => {
+    const capture = m.currentPlatformBackend.observe, started = Date.now() - 2400;
+    const calls = [];
+    m.currentPlatformBackend.observe = async (params, ...rest) => {
+      calls.push(params);
+      return { ...await capture(params, ...rest), capturedAt: started / 1000 };
+    };
+    try {
+      const voice = await m.liveRuntime.observe(root, { ...ctx, livePace: true, voiceSession: true });
+      assert.equal(voice.details.capture.timestamp, started);
+      assert.equal(calls.at(-1).voiceSession, true);
+      const typed = await m.liveRuntime.observe(root, { ...ctx, livePace: true });
+      assert.ok(typed.details.capture.timestamp > started);
+      assert.equal(calls.at(-1).voiceSession, undefined);
+    } finally { m.currentPlatformBackend.observe = capture; }
+  }));
 await test('the results of the real executor offer Live steps, and the fake ones above have no field that those lack', () =>
   withExecutor(async (root, ctx, asked) => {
     const first = await m.liveRuntime.observe(root, ctx);
@@ -993,7 +1015,7 @@ await test('live session: capability checks precede setup and the main prompt fo
 });
 await test('live session: stream complete lines before the model finishes, keep notes, then wait for words', () =>
   session([async q => {
-    q.onText('cli'); q.onText('ck 100 220');
+    q.onText('cli'); q.onText('ck 100 220 Input');
     await delay(5);
     assert.equal(names(), '');
     q.onText('\nnote saved value\n');
@@ -1022,7 +1044,7 @@ await test('live session: stream complete lines before the model finishes, keep 
   }, { scene: bubbles }));
 await test('live session: a final correction drops unsent inputs but keeps the task and acknowledged input', async () => {
   let correct;
-  await session(['click 100 220\ntype old\nsay wrong', 'say Changed.', 'bye'], async ({ running, send, spoken, asked }) => {
+  await session(['click 100 220 Input\ntype old\nsay wrong', 'say Changed.', 'bye'], async ({ running, send, spoken, asked }) => {
     correct = send;
     await until(() => spoken.length);
     assert.equal(names(), 'click');
@@ -1055,7 +1077,7 @@ await test('live control: no explanation follows a placeholder that is taken wor
 });
 await test('live session: noise that never becomes words pauses the task and then lets it go on', async () => {
   let hear;
-  await session(['click 100 220\ntype old\nsay wrong', 'say Planned for words that never came.', 'say Finished.', 'bye'], async ({ running, send, spoken, asked }) => {
+  await session(['click 100 220 Input\ntype old\nsay wrong', 'say Planned for words that never came.', 'say Finished.', 'bye'], async ({ running, send, spoken, asked }) => {
     hear = () => send('well then', false);
     await until(() => spoken.length);
     assert.deepEqual(spoken, ['Finished.']);
@@ -1069,7 +1091,7 @@ await test('live session: noise that never becomes words pauses the task and the
 await test('live session: unknown input receipt wins over a correction and missing execution evidence stops the loop', async () => {
   for (const execution of [{ performed: { inputDispatch: 'unknown' } }, { steps: [{ performed: { inputDispatch: 'unknown' } }] }, { outcome: undefined }]) {
     let correct;
-    await session(['click 100 220\nclick 140 220', 'say Which one?'], async ({ running, asked, send, spoken }) => {
+    await session(['click 100 220 Input\nclick 140 220 Input', 'say Which one?'], async ({ running, asked, send, spoken }) => {
       correct = send;
       await until(() => spoken.length);
       assert.equal(names(), 'click');
@@ -1090,6 +1112,27 @@ await test('voice speed: cancellation during setup prevents a stale opening comm
     signal: new AbortController().signal, askModel: count, say: count,
   }, {}, count), { name: 'AbortError' });
   assert.equal(calls, 0);
+});
+await test('first input: installed aliases come from the helper and malformed or failed reads cannot clear a conflict', async () => {
+  const original = m.macosHelper.command;
+  let answer = ['test.other'];
+  try {
+    m.macosHelper.command = async (cmd, args) => {
+      assert.equal(cmd, 'voiceAppIdentifiers');
+      assert.deepEqual(args, { name: 'Paper' });
+      if (answer instanceof Error) throw answer;
+      return answer;
+    };
+    const lookup = () => m.macAppIdentifiers('Paper', undefined, true);
+    assert.deepEqual(await lookup(), answer);
+    answer = [];
+    assert.deepEqual(await lookup(), []);
+    for (answer of [null, {}, [''], [42], 'test.other']) await assert.rejects(lookup(), /invalid/i);
+    answer = new m.HelperCommandError('incomplete lookup', 'read_failed');
+    await assert.rejects(lookup(), /incomplete lookup/);
+    const cancelled = AbortSignal.abort();
+    await assert.rejects(m.macAppIdentifiers('Paper', cancelled, true), { name: 'AbortError' });
+  } finally { m.macosHelper.command = original; }
 });
 await test('first input: check installed names while querying the unique running window once', async () => {
   if (process.platform !== 'darwin') return;
@@ -1209,7 +1252,7 @@ await test('first input: unchanged samples and a matching preview reuse decoded 
     await session([async () => {
       await until(() => samples >= 3);
       return 'say Ready';
-    }, 'click 100 220\nsay Done'], async state => {
+    }, 'click 100 220 Input\nsay Done'], async state => {
       m.sessionTiming.thinkFrameMs = 5;
       m.currentPlatformBackend.observe = async request => {
         samples++;
@@ -1233,7 +1276,7 @@ await test('first input: unchanged samples and a matching preview reuse decoded 
 });
 await test('spoken timing: a follow-up message uploads the current image once, with no early input', async () => {
   for (const preview of [true, false]) {
-    await session(['say Ready', 'click 100 220\nsay Done'], async state => {
+    await session(['say Ready', 'click 100 220 Input\nsay Done'], async state => {
       await until(() => state.spoken.length);
       world.page = other;
       if (preview) {
@@ -1338,8 +1381,8 @@ await test('first input: trace separates lookup, observation, first text and dis
     m.liveRuntime.now = () => clock;
     await session([q => {
       clock += 31; q.onText('click');
-      clock += 14; q.onText(' 100 220\nsay Ready\n');
-    }, q => { clock += 4; q.onText('click 100 220\nsay Done\n'); }, 'say Discard'], async state => {
+      clock += 14; q.onText(' 100 220 Input\nsay Ready\n');
+    }, q => { clock += 4; q.onText('click 100 220 Input\nsay Done\n'); }, 'say Discard'], async state => {
       await until(() => state.spoken.length);
       state.send('choose row', false);
       await until(() => state.asked.length === 2);
@@ -1387,7 +1430,7 @@ await test('voice speed: a new utterance cannot replay a missing receipt even af
   }
 });
 await test('voice speed: a lost send receipt rules out retry by click, Return or retyping', async () => {
-  for (const [first, retry] of [['key return', 'click 910 610'], ['click 910 610', 'key return'], ['key return', 'type hello']]) {
+  for (const [first, retry] of [['key return', 'click 910 610 Send'], ['click 910 610 Send', 'key return'], ['key return', 'type hello']]) {
     await session(['type hello\ncheck 530 40 Team\n' + first, 'check 530 40 Team\n' + retry + '\nsay Wrong'],
       async ({ running, spoken, send, asked }) => {
         await until(() => spoken.length);
@@ -1456,7 +1499,7 @@ await test('voice speed: one read while speech settles, no launch, model or inpu
   }));
 await test('voice speed: a closing courtesy changes the final words and requires a fresh plan', async () => {
   for (const [partial, final] of [['click Play', 'Click Play, please.'], ['换成第五首', '换成第五首，谢谢。']]) {
-    await session(['say Ready', 'click 140 220\nsay Wrong', 'click 100 220\nsay Done'], async ({ running, spoken, send, asked, observations }) => {
+    await session(['say Ready', 'click 140 220 Input\nsay Wrong', 'click 100 220 Input\nsay Done'], async ({ running, spoken, send, asked, observations }) => {
       await until(() => spoken.length);
       send(partial.slice(0, -1), false);
       send(partial, false);
@@ -1489,7 +1532,7 @@ await test('voice speed: keep only the last change in an action prompt', () => {
   assert.deepEqual(images(memory.messagesWithEphemeralUser('LOW_THINK_REFLECT', '')), ['2', '3', '4', '5']);
 });
 await test('live session: held partial uses the same picture and matching final exactly once', () =>
-  session(['say Ready', 'click 100 220\nsay Done', 'bye'], async ({ running, send, spoken, asked }) => {
+  session(['say Ready', 'click 100 220 Input\nsay Done', 'bye'], async ({ running, send, spoken, asked }) => {
     await until(() => spoken.length);
     send('um', false);
     send('你好帮我把', false);
@@ -1513,7 +1556,7 @@ await test('live session: held partial uses the same picture and matching final 
   }));
 await test('live session: an in-flight partial streams only after final approval', () =>
   session(['say Ready', async q => {
-    q.onText('click 100 220\n');
+    q.onText('click 100 220 Input\n');
     await until(() => names() === 'click', 'adoption');
     q.onText('say Done\n');
   }], async ({ running, send, spoken, asked }) => {
@@ -1530,7 +1573,7 @@ await test('live session: an in-flight partial streams only after final approval
     await running;
   }));
 for (const invalid of ['words', 'picture', 'user', 'unknown']) await test('live session: discard preview on changed ' + invalid, () =>
-  session(['say Ready', 'click 100 220\nsay wrong', 'say Correct', 'bye'], async ({ running, send, spoken, asked }) => {
+  session(['say Ready', 'click 100 220 Input\nsay wrong', 'say Correct', 'bye'], async ({ running, send, spoken, asked }) => {
     await until(() => spoken.length);
     send('choose row', false);
     await until(() => asked.length === 2);
@@ -1549,7 +1592,7 @@ for (const invalid of ['words', 'picture', 'user', 'unknown']) await test('live 
   }));
 await test('live session: interrupt slow planning with a stop, an engine abort or a read failure', async () => {
   for (const how of ['stop', 'engine', 'read', 'malformed']) {
-    await session([q => new Promise(resolve => q.signal.addEventListener('abort', () => resolve('click 100 220')))],
+    await session([q => new Promise(resolve => q.signal.addEventListener('abort', () => resolve('click 100 220 Input')))],
       async ({ running, send, stop, asked }) => {
         await until(() => asked.length);
         if (how === 'engine') {
@@ -1581,7 +1624,7 @@ await test('live session: idle timeout closes the input without requesting anoth
 });
 
 await test('live session: app resolves a new window through ensure_app and handoff returns the reason', () =>
-  session(['app "Notes"\nclick 100 220', 'handoff research a file'], async ({ running, asked, switches, observations }) => {
+  session(['app "Notes"\nclick 100 220 Input', 'handoff research a file'], async ({ running, asked, switches, observations }) => {
     assert.match(await running, /Handoff: research a file/);
     assert.deepEqual(switches, [['Mail', true], ['Notes', true]]);
     assert.deepEqual(observations, ['@r1', '@r2']);
@@ -1612,7 +1655,7 @@ await test('live session: instant preparation accepts only an exact running app 
       assert.deepEqual(m.shownRoots(found), apps.length === 1 ? ['@r2'] : []);
     }
   }
-  await session(['say Ready', 'click 100 220', 'say Corrected'], async ({ running, send, switches, spoken, asked, observations }) => {
+  await session(['say Ready', 'click 100 220 Input', 'say Corrected'], async ({ running, send, switches, spoken, asked, observations }) => {
     await until(() => spoken.length);
     send('open Notes', false);
     await until(() => asked.length === 2);
@@ -1629,7 +1672,7 @@ await test('live session: instant preparation accepts only an exact running app 
 });
 await test('live session: partial cancellation stops the old chain, rejects filler and deduplicates growth', async () => {
   let interrupt;
-  await session(['click 100 220\ntype stale', 'say wrong', 'say right'], async ({ running, asked, send, spoken }) => {
+  await session(['click 100 220 Input\ntype stale', 'say wrong', 'say right'], async ({ running, asked, send, spoken }) => {
     interrupt = send;
     await until(() => asked.length === 2);
     assert.equal(names(), 'click');
@@ -1651,7 +1694,7 @@ await test('live session: partial cancellation stops the old chain, rejects fill
 });
 await test('live session: a partial stop cancels the current step without planning or speaking', async () => {
   let interrupt;
-  await session(['click 100 220\nclick 200 220\nsay done'], async ({ running, asked, send, spoken }) => {
+  await session(['click 100 220 Input\nclick 200 220 Input\nsay done'], async ({ running, asked, send, spoken }) => {
     interrupt = send;
     await until(() => names() === 'click');
     await delay(40);
@@ -1667,10 +1710,10 @@ await test('live session: no window list, ambiguous roots and a replaced target 
     assert.match(await running, /verify/);
     assert.equal(asked.length, 0);
   }, { app: 'Notes', ensure: () => { throw new Error('unavailable'); } });
-  await session(['click 100 220', 'click 100 220'], async ({ running, spoken, send }) => {
+  await session(['click 100 220 Input', 'click 100 220 Input'], async ({ running, spoken, send }) => {
     m.liveRuntime.windows = async () => { throw new Error('unknown'); };
     await until(() => spoken.length);
-    assert.match(spoken[0], /got stuck/);
+    assert.match(spoken[0], /could not verify the same window/);
     assert.equal(names(), '');
     send('end');
     await running;
@@ -1679,7 +1722,7 @@ await test('live session: no window list, ambiguous roots and a replaced target 
     assert.match(await running, /verify/);
     assert.equal(asked.length, 0);
   }, { app: 'Notes', ensure: () => '- @r1 A\n- @r2 B' });
-  await session(['say Ready', 'click 100 220'], async ({ running, spoken, send }) => {
+  await session(['say Ready', 'click 100 220 Input'], async ({ running, spoken, send }) => {
     await until(() => spoken.length);
     windowId++;
     send('next');
@@ -1689,7 +1732,7 @@ await test('live session: no window list, ambiguous roots and a replaced target 
 });
 await test('live session: parser stops at an invalid command and never executes unsupported verbs', async () => {
   for (const command of ['run_bash echo', 'open_url https://invalid', 'circle 1 1 1', 'key cmd+tab', 'click 99999 200', 'type draftsay stop', 'say ""']) {
-    await session([command + '\nclick 100 220', 'handoff blocked'], async ({ running }) => {
+    await session([command + '\nclick 100 220 Input', 'handoff blocked'], async ({ running }) => {
       assert.match(await running, /blocked/);
       assert.equal(names(), '');
     });
@@ -1697,8 +1740,8 @@ await test('live session: parser stops at an invalid command and never executes 
 });
 for (const [command, question] of [
   ['check 530 40 Team\nkey return', /send.*Team/],
-  ['check 530 40 Delete\nclick 100 220', /delete/],
-  ['check 530 40 Pay\nclick 100 220', /payment/],
+  ['check 100 220 Delete\nclick 100 220', /delete/],
+  ['check 100 220 Pay\nclick 100 220', /payment/],
   ['check 530 40 Password\ntype dummyPass123', /private information/],
   ['check 530 40 Draft\nkey cmd+delete', /delete/],
 ]) await test('live session: confirm ' + command.split('\n').at(-1) + ' only on a matching final', () =>
@@ -1732,7 +1775,7 @@ await test('live session: an explicit message passes, negation and a similar rec
   }
 });
 await test('live session: a draft click needs a checked recipient and approval on the post-typing picture', () =>
-  session(['type draft\ncheck 530 40 Team\nclick 100 220', 'check 530 40 Team\nclick 100 220\nsay Sent'],
+  session(['type draft\ncheck 530 40 Team\nclick 100 220 Send', 'check 530 40 Team\nclick 100 220 Send\nsay Sent'],
     async ({ running, spoken, send }) => {
       await until(() => spoken.length);
       assert.match(spoken[0], /send.*Team/);
@@ -1745,8 +1788,8 @@ await test('live session: a draft click needs a checked recipient and approval o
     }, { scene: bubbles }));
 await test('live session: a changed target, changed picture or unrelated yes cannot authorize payment', async () => {
   for (const kind of ['target', 'picture', 'unrelated', 'no']) {
-    await session([kind === 'unrelated' ? 'say Ready?' : 'check 530 40 Pay\nclick 100 220',
-      'check 530 40 ' + (kind === 'target' ? 'Buy' : 'Pay') + '\nclick 100 220\nsay wrong'],
+    await session([kind === 'unrelated' ? 'say Ready?' : 'check 100 220 Pay\nclick 100 220',
+      'check 100 220 ' + (kind === 'target' ? 'Buy' : 'Pay') + '\nclick 100 220\nsay wrong'],
     async ({ running, spoken, send }) => {
       await until(() => spoken.length);
       if (kind === 'picture') world.page = other;
@@ -1803,7 +1846,7 @@ await test('live session: first post-action frame is fresh, motion is chronologi
     world.page = other;
     await until(() => world.samples > 0);
     world.page = chat();
-    q.onText('click 100 220\n');
+    q.onText('click 100 220 Input\n');
   }, 'say Done'], async ({ running, send, spoken, asked, reviews }) => {
     const act = m.liveRuntime.act;
     m.liveRuntime.act = async (...args) => {
@@ -1827,7 +1870,7 @@ await test('live session: only a timely, well-formed review can pause the next i
   const complete = '{"task_completed":true,"need_continue":false,"next_step":"verified"}';
   assert.equal(m.parseReflectionJson('~~~json\n' + complete + '\n~~~').task_completed, true);
   // Only a loop that comes back to an earlier step is reviewed.
-  await session(['click 100 220', 'click 300 220', 'click 100 220', async () => { await delay(10); return 'click 200 220\nsay wrong'; }],
+  await session(['click 100 220 Input', 'click 300 220 Input', 'click 100 220 Input', async () => { await delay(10); return 'click 200 220 Input\nsay wrong'; }],
     async ({ running, send, spoken, reviews }) => {
       await until(() => spoken.length);
       assert.equal(reviews.length, 1);
@@ -1840,8 +1883,8 @@ await test('live session: only a timely, well-formed review can pause the next i
 await test('live session: cycles of one, two and three steps pause the fast loop', async () => {
   assert.equal(m.detectCycle(['a', 'b', 'c', 'b']), 0);
   for (const n of [1, 2, 3]) {
-    const steps = Array.from({ length: n }, (_, i) => 'click ' + (100 + i * 20) + ' 220');
-    await session([...steps, ...steps, 'click 300 220\nsay wrong'], async ({ running, send, spoken, asked }) => {
+    const steps = Array.from({ length: n }, (_, i) => 'click ' + (100 + i * 20) + ' 220 Input');
+    await session([...steps, ...steps, 'click 300 220 Input\nsay wrong'], async ({ running, send, spoken, asked }) => {
       await until(() => spoken.length);
       assert.equal(asked.length, 2 * n);
       assert.equal(world.sent.length, n === 1 ? 1 : 2 * n);
@@ -1880,7 +1923,7 @@ await test('live session: a request to send is recognised wherever the verb stan
     '给 Alex 发到了', '给 Sakura2 发到了', 'What did Sakura tell me', '不要给 Sakura 发消息', 'Open Sakura without sending anything', '给 Sakura 发到了\nCorrection: 不要再发了']) assert.equal(m.asksToSend(goal, 'Sakura'), false, goal);
 });
 await test('voice speed: a correction needs one held plan and an unchanged recipient at the original point', async () => {
-  for (const [line, submit, action] of [['check Sakura', 'key return', 'keypress'], ['check Sakura 我晚点到', 'click 910 610', 'click']]) {
+  for (const [line, submit, action] of [['check Sakura', 'key return', 'keypress'], ['check Sakura 我晚点到', 'click 910 610 Send', 'click']]) {
     let interrupt;
     const correction = '等一下，后面两条都不要发了，改成发一条，我晚点到';
     await session(['type 到了\ncheck 530 40 Sakura\n' + submit + '\ntype old',
@@ -1888,7 +1931,8 @@ await test('voice speed: a correction needs one held plan and an unchanged recip
       interrupt = () => send(correction, false);
       await until(() => asked.length === 2);
       assert.equal(names(), 'typeText ' + action);
-      assert.match(asked[1].instructions, /\ntype <text>\ncheck <x> <y> <name>\nkey return$/);
+      assert.match(asked[1].instructions, /check <x> <y> <name>/);
+      assert.match(asked[1].instructions, /\ntype <text>\nheader <name>\nkey return$/);
       assert.match(asked[1].text, /Partial speech/);
       let concurrent = 0, peak = 0;
       world.onAsk = async () => {
@@ -1923,8 +1967,9 @@ await test('voice speed: a bare check cannot infer a different name, window, cha
       if (kind === 'after') world.onSend = () => { world.page = chat([], OTHER_NAME); };
       send(kind === 'new name' ? 'Send two to Team2' : kind === 'new full name' ? 'Send two to Team East' : 'Tell her two');
       await until(() => spoken.length === 2);
-      assert.equal(names(), hasPrior ? 'typeText keypress typeText' : 'typeText', kind);
-      assert.equal(spoken.at(-1), 'Paused', kind);
+      assert.equal(names(), hasPrior ? 'typeText keypress typeText' : '', kind);
+      if (hasPrior) assert.equal(spoken.at(-1), 'Paused', kind);
+      else assert.match(spoken.at(-1), /full name/i);
       send('end');
       await running;
     }, { first: 'Send one to Team', scene: bubbles });
@@ -1951,7 +1996,7 @@ await test('live session: a name typed into a search field is a person, the word
     ['给 Sakura 依次发三条消息，到了，在楼下', '在楼下'], ['Send "here" to Sakura', 'here'], ['给 Sakura2 发到了', 'Sakura']])
     assert.equal(m.asRecipient(goal, name), false, goal);
   // Search, open the result, write, check the header, then check the button too.
-  await session(['click 500 640\ntype Team', 'check 530 40 Team\nclick 530 40', 'click 500 640\ntype 周五见\ncheck 530 40 Team\ncheck 500 640 周五见\nkey return', 'say 好了'],
+  await session(['click 500 640 Input\ntype Team', 'check 530 40 Team\nclick 530 40', 'click 500 640 Input\ntype 周五见\ncheck 530 40 Team\ncheck 500 640 周五见\nkey return', 'say 好了'],
     async ({ running, send, spoken }) => {
       await until(() => spoken.length);
       assert.deepEqual(spoken, ['好了']);
@@ -1959,7 +2004,7 @@ await test('live session: a name typed into a search field is a person, the word
       send('end');
       await running;
     }, { first: '给 Team 发一条，周五见。' });
-  for (const first of ['打开 Team 的聊天', 'Open Team']) await session(['click 500 640\ntype Team', 'check 530 40 Team\nclick 530 40', 'say 好了'], async ({ running, send, spoken }) => {
+  for (const first of ['打开 Team 的聊天', 'Open Team']) await session(['click 500 640 Input\ntype Team', 'check 530 40 Team\nclick 530 40', 'say 好了'], async ({ running, send, spoken }) => {
     await until(() => spoken.length);
     assert.deepEqual(spoken, ['好了']);
     send('end');
@@ -1970,7 +2015,7 @@ await test('live session: "her" is the person who got the last message, a new na
   for (const goal of ['再跟她说一句，记得带伞。', '告诉他我到了', '再发一条，我到了', 'Tell her I am late']) assert.equal(m.sameRecipient(goal), true, goal);
   for (const goal of ['再发一条给韩梅梅', '再给韩梅梅发一条', '看看她说了什么', '先别给她发', 'Tell Alex I am late', '你好', '发一条到了']) assert.equal(m.sameRecipient(goal), false, goal);
   for (const [next, allowed] of [['再跟她说一句，记得带伞', true], ['再跟 Alex 说一句，记得带伞', false]]) {
-    await session(['click 500 640\ntype 到了\ncheck 530 40 Team\nkey return', 'say 好了',
+    await session(['click 500 640 Input\ntype 到了\ncheck 530 40 Team\nkey return', 'say 好了',
       'type 记得带伞\ncheck 530 40 Team\nkey return', ...(allowed ? ['say 也好了'] : ['check 530 40 Team\nkey return'])], async ({ running, send, spoken }) => {
       await until(() => spoken.length);
       send(next);
@@ -1995,9 +2040,9 @@ await test('live session: another person is reopened first and asked about only 
 });
 await test('live session: mentioning a payment or a secret does not request the action', async () => {
   for (const [first, action, question] of [
-    ['What does Pay mean?', 'check 530 40 Pay\nclick 100 220', /payment/],
+    ['What does Pay mean?', 'check 100 220 Pay\nclick 100 220', /payment/],
     ['查看密码框', 'check 530 40 密码\ntype private', /私密信息/],
-    ['Which one is Delete?', 'check 530 40 Delete\nclick 100 220', /delete/],
+    ['Which one is Delete?', 'check 100 220 Delete\nclick 100 220', /delete/],
   ]) {
     await session([action + '\nsay wrong'], async ({ running, spoken, send }) => {
       await until(() => spoken.length);
@@ -2050,7 +2095,7 @@ await test('live session: a failed preview read never implies permission or a mi
     await running;
   }, { ensure: () => { throw new Error('lookup failed'); } }));
 await test('live session: observe user takeover before using a checked input', () =>
-  session([async () => { useWindow(); return 'click 100 220'; }, 'say Paused'], async ({ running, spoken, send, asked }) => {
+  session([async () => { useWindow(); return 'click 100 220 Input'; }, 'say Paused'], async ({ running, spoken, send, asked }) => {
     await until(() => spoken.length);
     assert.equal(asked.length, 1);
     assert.match(spoken[0], /window/);
@@ -2084,7 +2129,7 @@ await test('leftover citation marks are not typed, brackets that belong to the t
   for (const [raw, clean] of [['周五见】【。', '周五见。'], ['到了】', '到了'], ['见附件【3†source】。', '见附件。'], ['【通知】【重要】明天放假', '【通知】【重要】明天放假'], ['【通知', '【通知']])
     assert.equal(m.withoutCitationMarks(raw), clean);
   for (const [first, typed] of [['给 Team 发 周五见。', '周五见。'], ['给 Team 发 周五见】【。', '周五见】【。']]) {
-    await session(['type 周五见】【。\nsay 好了'], async ({ running, spoken, send }) => {
+    await session(['type 周五见】【。\nsay 好了', 'type 周五见。\nsay 好了'], async ({ running, spoken, send }) => {
       await until(() => spoken.length);
       assert.equal(world.sent[0].text, typed);
       send('end');
@@ -2100,7 +2145,7 @@ await test('live session: a reply that is only a sentence is said, never after a
     send('end');
     await running;
   });
-  await session(['click 100 220\n消息已发送。', '{"task_completed":true}.', 'click the button.', 'say 好了'], async ({ running, spoken, send }) => {
+  await session(['click 100 220 Input\n消息已发送。', '{"task_completed":true}.', 'click the button.', 'say 好了'], async ({ running, spoken, send }) => {
     await until(() => spoken.length);
     assert.deepEqual(spoken, ['好了']);
     send('end');
@@ -2112,7 +2157,7 @@ await test('live session: a busy model is waited for and the call goes on', asyn
   try {
     m.sessionTiming.busyMs = [5, 5];
     const busy = () => { throw new Error('429 Rate limit exceeded'); };
-    await session([busy, busy, 'click 100 220\nsay Ready'], async ({ running, spoken, send }) => {
+    await session([busy, busy, 'click 100 220 Input\nsay Ready'], async ({ running, spoken, send }) => {
       await until(() => spoken.length === 2);
       assert.match(spoken[0], /busy/);
       assert.equal(spoken[1], 'Ready');
@@ -2133,14 +2178,26 @@ await test('live session: a busy model is waited for and the call goes on', asyn
   } finally { m.sessionTiming.busyMs = busyMs; }
 });
 await test('live session: a question keeps the task, so the answer may leave out the name', () =>
-  session(['click 500 640\ntype 到了\nsay 现在发吗？', 'check 530 40 Team\nkey return\nsay 好了'], async ({ running, spoken, send, asked }) => {
+  session(['click 500 640 Input\ntype 到了\nsay 现在发吗？', 'check 530 40 Team\nkey return\nsay 好了'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    send('发吧');
+    await until(() => spoken.length === 2);
+    assert.match(asked[1].text, /Correction: "发吧/);
+    assert.match(asked[1].text, /still has the caret/);
+    assert.equal(names(), 'click typeText keypress');
+    assert.ok(world.sent.at(-1).x !== undefined || world.sent.at(-1).ref, 'Return goes to the field used before');
+    send('end');
+    await running;
+  }, { first: '给 Team 发到了' }));
+await test('live session: a spoken correction cannot press Return on text left by a preceding question', () =>
+  session(['click 500 640 Input\ntype 到了\nsay 现在发吗？', 'check 530 40 Team\nkey return\nsay 好了', 'say Paused'], async ({ running, spoken, send, asked }) => {
     await until(() => spoken.length);
     send('不发这条，改成发一条我晚点到');
     await until(() => spoken.length === 2);
     assert.match(asked[1].text, /Correction: "不发这条/);
     assert.match(asked[1].text, /still has the caret/);
-    assert.equal(names(), 'click typeText keypress');
-    assert.ok(world.sent.at(-1).x !== undefined || world.sent.at(-1).ref, 'Return goes to the field used before');
+    assert.equal(names(), 'click typeText');
+    assert.equal(world.sent.at(-1).text, '到了');
     send('end');
     await running;
   }, { first: '给 Team 发到了' }));
@@ -2180,8 +2237,478 @@ const stopAfterAnswer = async ({ running, send, spoken }) => {
   send('end');
   await running;
 };
+const ink = (text, x, y, width = 90, height = 28) => ({ text, x, y, width, height });
+await test('voice screen: exact title, sidebar, split suffix and a Send button mislabeled as input', async () => {
+  const label = { ...check, shown: 'Sakura' };
+  const screen = new m.VoiceScreen(W, H, [ink('Sakura', 530, 40), ink('Sakura', 120, 85), ink('发送 （S）', 900, 600)]);
+  assert.equal(screen.matches(label, true), true);
+  assert.equal(screen.matches({ ...label, x: 120, y: 85 }, true), false);
+  assert.equal(screen.matches({ ...label, shown: 'Saku' }, true), false);
+  for (const names of [[ink('Sakura Lee', 530, 40)], [ink('Sakura', 530, 40), ink('Lee', 608, 40, 46)]]) {
+    assert.equal(new m.VoiceScreen(W, H, names).matches(label, true), false);
+  }
+  for (const action of ['click 900 600 Input', 'click 980 600 Input', 'double 900 600 Input']) {
+    await session([action, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', action);
+      assert.doesNotMatch(JSON.stringify(state.asked), /发送 （S）/);
+    }, { first: 'Read the draft', scene: { screen } });
+  }
+});
+await test('voice screen: reject an unverifiable read, mistaken row and stale header even if the button stays still', async () => {
+  const name = ink('Alice', 530, 40);
+  for (const [screen, step] of [[null, 'click 100 220 Input'],
+    [new m.VoiceScreen(W, H, [ink('Alice Lee', 100, 220)]), 'click 100 220 Alice'],
+    [new m.VoiceScreen(W, H, [ink('Alicia', 530, 40)]), 'check 530 40 Alice\nkey return']]) {
+    await session([step, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', step);
+    }, { first: 'Send the draft to Alice', scene: { screen } });
+  }
+  await session(['check 530 40 Alice\nclick 900 600 Send', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+  }, { first: 'Send the draft to Alice', scene: { screen: new m.VoiceScreen(W, H, [name, ink('Send', 900, 600)]),
+    onObserve() { world.onObserve = () => { world.page = chat([], OTHER_NAME); }; } } });
+});
+await test('voice authority: an invented label, shortcut or bare password cannot authorize sensitive input', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('OK', 100, 220), ink('Alice', 530, 40)]);
+  for (const [first, action] of [
+    ['Pay $2', 'click 100 220 Control'], ['Delete the file', 'click 100 220 OK'],
+    ['输入密码', 'type secret-value'], ['Type a password', 'check 530 40 Search\ntype secret-value'],
+    ['Read this draft', 'key cmd+shift+RETURN'], ['Read the window', 'key cmd+v'],
+  ]) {
+    await session([action, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', action);
+    }, { first, scene: { screen } });
+  }
+});
+await test('voice address: keep punctuation and internal spaces, stop on duplicate exact results', async () => {
+  for (const [recipient, label, extra] of [
+    ['Sakura', 'Sakura.', []], ['韩梅梅', '韩 梅梅', []], ['Sakura', 'Sakura', [ink('Sakura', 121, 375)]]]) {
+    const screen = new m.VoiceScreen(W, H, [ink(label, 120, 220), ...extra]);
+    await session(['click 120 220 ' + label, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', label);
+    }, { first: '给' + recipient + '发一条消息，到了', scene: { screen } });
+  }
+});
+await test('voice address: verify a conversation before typing and reject a nearby row disguised as a field', async () => {
+  const entries = [ink('Alice Lee', 530, 40), ink('Alice', 315, 110), ink('Alice Lee', 315, 153)];
+  const screen = new m.VoiceScreen(W, H, entries);
+  for (const step of ['type hello', 'click 315 153 Input', 'click 315 153 Search',
+    'check 315 110 Alice\nclick 315 153', 'check 315 110 Alice\nkey return']) {
+    await session([step, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', step);
+    }, { first: step.includes('return') ? 'Send the draft to Alice' : 'Send hello to Alice', scene: { screen } });
+  }
+  await session(['click 315 110 Alice', 'say Selected'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click');
+  }, { first: 'Send hello to Alice', scene: { screen } });
+});
+await test('voice screen: confirm an icon toolbar before treating a composer as empty, even when OCR missed the draft', async () => {
+  const name = ink('Alice', 380, 40, 60, 18), send = ink('Send', 915, 651, 62, 22);
+  const emoji = ink('④', 360, 540, 18, 18), content = ink('Hi', 370, 574, 28, 18);
+  // Three equally spaced buttons on the left, calls on the right and a narrow caret in the editor.
+  const frame = (dark, draft = false, toolbar = true) => {
+    const data = new Uint8Array(W * H * 4).fill(dark ? 20 : 245);
+    const rect = (x, y, w, h) => {
+      for (let j = y; j < y + h; j++) data.fill(dark ? 245 : 30, 4 * (j * W + x), 4 * (j * W + x + w));
+    };
+    if (toolbar) for (const x of [360, 400, 440, 912]) rect(x - 8, 532, 16, 16);
+    if (draft === 'thin') {
+      rect(351, 566, 1, 16);
+      rect(357, 566, 1, 16);
+    } else rect(350, 566, draft ? 31 : 2, 16);
+    return data;
+  };
+  for (const dark of [false, true]) {
+    const screen = (labels, draft = false, toolbar = true) =>
+      new m.VoiceScreen(W, H, [name, send, ...labels], frame(dark, draft, toolbar));
+    assert.equal(screen([emoji]).hasDraft('Alice'), false);
+    // Recognition can combine adjacent icons into one wide text box.
+    const tools = ink('x 口', 402, 540, 108, 24);
+    assert.equal(screen([tools]).hasDraft('Alice'), false);
+    assert.equal(screen([tools], 'thin').hasDraft('Alice'), true);
+    assert.equal(screen([tools], false, false).hasDraft('Alice'), true);
+    assert.equal(screen([ink('Hi', 640, 540, 30, 22)]).hasDraft('Alice'), true);
+    assert.equal(screen([ink('Hi', 402, 568, 30, 22)]).hasDraft('Alice'), true);
+    assert.equal(screen([]).hasDraft('Alice'), false);
+    assert.equal(screen([], true).hasDraft('Alice'), true);
+    assert.equal(screen([content]).hasDraft('Alice'), true);
+    assert.equal(screen([emoji], false, false).hasDraft('Alice'), true);
+    assert.equal(screen([emoji, content], true).hasDraft('Alice'), true);
+  }
+});
+await test('voice trace: name a rejected check without saving the text or the image', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cu-guard-')), file = path.join(dir, 'trace');
+  const was = process.env.PI_CU_LIVE_TRACE;
+  try {
+    process.env.PI_CU_LIVE_TRACE = file;
+    const screen = new m.VoiceScreen(W, H, [ink('Alice Lee', 180, 220)]);
+    await session(['click 180 220 Alice Lee', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      const log = readFileSync(file, 'utf8');
+      assert.doesNotMatch(log, /Alice|SECRET|base64/);
+      assert.equal(JSON.parse(log.split('\n')[0]).withheld, 'address');
+      assert.equal(names(), '');
+    }, { first: 'Send SECRET to Alice', scene: { screen } });
+    await session(['type hello', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      const log = readFileSync(file, 'utf8');
+      assert.match(log, /"withheld":"focus"/);
+      assert.doesNotMatch(log, /Alice|hello|base64|private detail/);
+      assert.equal(names(), '');
+    }, { first: 'Send hello to Alice', scene: { beforeSend: () => { throw new Error('private detail ' + m.NO_FOCUS); } } });
+  } finally {
+    if (was === undefined) delete process.env.PI_CU_LIVE_TRACE; else process.env.PI_CU_LIVE_TRACE = was;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+await test('voice address: ask for the full name after repeated mismatches, without opening a similar contact', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('韩美美', 180, 220)]);
+  const wrong = 'click 180 220 韩美美';
+  await session([wrong, wrong, wrong, 'say 任务结束'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+    assert.match(state.spoken[0], /完整名字|完整姓名/);
+  }, { first: '在 Chatter 里给韩梅美发一句，周五见。', scene: { screen } });
+});
+await test('voice search: a second click on Search stays blocked while the model rechecks focus', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Search', 145, 45), ink('Alice Lee', 150, 220)]);
+  const press = 'click 145 45 Search';
+  await session([press + '\n' + press, 'type Alice', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click typeText');
+    assert.equal(world.sent[1].text, 'Alice');
+    assert.match(state.asked[1].text, /already clicked.*search/i);
+  }, { first: 'Send hello to Alice', scene: { screen } });
+  await session([press, press, press, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click');
+    assert.ok(state.asked.length <= 3);
+  }, { first: 'Send hello to Alice', scene: { screen } });
+});
+await test('voice draft: reading a draft cannot change its text, even on a second picture', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Old text', 580, 558)]);
+  for (const [first, command] of [
+    ['Read this draft', 'type hello'],
+    ['请读出这里的草稿', 'key space'],
+    ['打开 Alice 的对话，读出输入框里的草稿。', 'key cmd+a\ntype hello'],
+    ['Read the current draft', 'key cmd+backspace'],
+    ['读出这条草稿', 'key cmd+a'],
+    ['Read this draft', 'note draft\ntype hello'],
+    ['把草稿读出来', 'type hello'],
+    ['Show the draft', 'check 530 40 Alice\nkey return'],
+  ]) {
+    await session([command, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', command);
+    }, { first, scene: { screen } });
+  }
+});
+await test('voice draft: a stale plan cannot type a cancelled message after a real correction', async () => {
+  const first = '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。';
+  const correction = '等一下，后面两条都不要发了，改成发一条，我晚点到。';
+  const submit = 'check 530 40 Sakura\nkey return';
+  for (const stale of ['在楼下', '你慢慢来', '到了', '我晚点到我晚点到']) {
+    let change;
+    await session(['type 到了\n' + submit + '\ntype 在楼下', 'type ' + stale + '\n' + submit, 'say Paused'], async state => {
+      change = () => state.send(correction);
+      await stopAfterAnswer(state);
+      assert.deepEqual(world.sent.map(a => a.text || a.keys[0]), ['到了', 'RETURN'], stale);
+    }, { first, scene: { onSend(a, k) {
+      bubbles.onSend(a, k);
+      if (k === 2) change();
+    } } });
+  }
+});
+await test('voice draft: explicit text is checked in the caller’s words, not the model’s paraphrase', async () => {
+  const scene = { ...bubbles, screen: new m.VoiceScreen(W, H, [ink('Alice', 530, 40)]) };
+  const first = 'Send tomorrow to Alice';
+  for (const [words, type, expected] of [
+    ['在 Chatter 里给 Alice 发一条消息，内容是今天。', 'type tomorrow', ''],
+    ['给 Alice 发一条消息，内容是今天。', 'type 今', 'typeText'],
+    ['给 Alice 发一条消息，内容是今天。', 'type 今\ntype 天', 'typeText typeText keypress'],
+    ['给 Alice 发一条消息，内容是今天。', 'type 今天。', 'typeText keypress'],
+    ['给 Alice 发一条消息，内容为“今天”。', 'type 昨天', ''],
+    ['给 Alice 发一条消息，内容为“今天”。', 'type 今天', 'typeText keypress'],
+    ['Open Alice and send exactly "Today"', 'type Tomorrow', ''],
+    ['Open Alice and send exactly "Today"', 'type Today', 'typeText keypress'],
+  ]) {
+    await session([type + '\nheader Alice\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), expected, words + ' ' + type);
+    }, { first, said: [words], scene });
+  }
+});
+await test('voice draft: an English adverb cannot be the recipient of a dictated message', async () => {
+  for (const word of ['exactly', 'verbatim']) {
+    const scene = { ...bubbles, screen: new m.VoiceScreen(W, H, [ink(word, 530, 40)]) };
+    await session(['type Today\nheader ' + word + '\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '');
+    }, { first: 'Send ' + word + ' "Today" to Alice', scene });
+  }
+});
+await test('voice draft: a later request cannot submit or overwrite the text left by an earlier one', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40)]);
+  for (const command of ['key space', 'check 530 40 Alice\nkey return', 'header Alice\nkey return', 'type tomorrow\ncheck 530 40 Alice\nkey return']) {
+    await session(['type today\nsay Drafted.', command, 'say Paused.'], async state => {
+      await until(() => state.spoken.length);
+      assert.equal(names(), 'typeText');
+      state.send('Send tomorrow to Alice');
+      await until(() => state.spoken.length > 1);
+      assert.equal(names(), 'typeText', command);
+      assert.equal(world.sent[0].text, 'today');
+      state.send('end');
+      await state.running;
+    }, { first: 'Send today to Alice', scene: { screen, ...bubbles } });
+  }
+});
+await test('voice title: a named header needs a unique title, spoken recipient, new text and unchanged pixels', async () => {
+  const title = ink('Alice', 530, 40, 60, 20);
+  const screen = (...labels) => new m.VoiceScreen(W, H, labels);
+  const first = 'Send hello to Alice';
+  const send = 'type hello\nheader Alice\nkey return';
+  await session([send, 'say Sent'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'typeText keypress');
+    assert.deepEqual(world.sent[1].keys, ['RETURN']);
+  }, { first, scene: { ...bubbles, screen: screen(title, ink('Alice Liu', 100, 220)) } });
+  for (const [command, expected, scene, said = [first]] of [
+    ['header Alice\nkey return', '', { screen: screen(title) }],
+    [send, '', { screen: screen(title, ink('Alice', 800, 40)) }],
+    [send, '', { screen: screen(ink('Alice', 130, 80)) }],
+    [send, '', { screen: screen(title, ink('Lee', 584, 40, 40, 20)) }],
+    [send, '', { screen: screen(title, ink('prior draft', 560, 600)) }],
+    [send, '', { screen: screen(title) }, ['Send hello to Bob']],
+    [send.replace('header Alice', 'header Bob'), 'typeText', { screen: screen(title) }],
+    [send, 'typeText', { screen: screen(title), onSend: () => { world.page = chat([], OTHER_NAME); } }],
+    [send.replace('\nheader', 'header'), '', { screen: screen(title) }],
+    ['type hello\nheader Alice', 'typeText', { screen: screen(title) }],
+  ]) {
+    await session([command, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), expected, command);
+    }, { first, said, scene });
+  }
+  assert.equal(m.parseCommand('header Alice', { width: W, height: H }), undefined);
+});
+await test('voice search: only near matches and a blank search box warrant one fresh look before a premature choice', async () => {
+  const first = 'Send hello to Alice', question = 'Which Alice?';
+  const field = ink('Q 搜索', 166, 43), similar = ink('Alice Liu', 180, 130);
+  const screen = new m.VoiceScreen(W, H, [field, similar, ink('Alice_2', 180, 200)]);
+  await session(['say ' + question, 'say Please confirm the exact name.'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+    assert.equal(state.asked.length, 2);
+    assert.match(state.asked[1].text, /search.*empty.*full name/i);
+    assert.doesNotMatch(state.asked[1].text, /Alice Liu|Alice_2/);
+    assert.deepEqual(state.spoken, ['Please confirm the exact name.']);
+  }, { first, scene: { screen } });
+  for (const [labels, said] of [
+    [[field, similar, ink('Alice', 150, 200)], [first]],
+    [[field, similar, ink('Alice', 530, 40)], [first]],
+    [[similar], [first]], [[field], [first]], [[field, similar], ['Read this window']],
+  ]) {
+    await session(['say ' + question, 'say Unexpected'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(state.asked.length, 1);
+      assert.deepEqual(state.spoken, [question]);
+      assert.equal(names(), '');
+    }, { first, said, scene: { screen: new m.VoiceScreen(W, H, labels) } });
+  }
+});
+await test('voice guard: search past similar names before asking for a choice', () => {
+  const prompt = m.SPOKEN_PROMPT;
+  assert.match(prompt, /only similar names.*search.*before asking/i);
+  assert.doesNotMatch(m.SYSTEM_PROMPT, /only similar names/i);
+});
+await test('voice guard: a rejected header must not append the same draft on the next picture', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Alice', 100, 220)]);
+  const safety = new m.SessionSafety();
+  const goal = 'Send hello to Alice';
+  const picture = { pid: 5, windowId: 11, image: { data: 'same' } };
+  const type = { action: 'typeText', text: 'hello' };
+  safety.begin(goal);
+  assert.equal(safety.review(picture, type, [], goal, true, screen), undefined);
+  safety.sent(picture, 'typeText hello', type);
+  const send = { action: 'keypress', keys: ['RETURN'] };
+  const wrong = { action: 'check', x: 100, y: 220, shown: 'Alice' };
+  const refused = safety.review(picture, send, [wrong], goal, true, screen);
+  assert.equal(refused?.withheld, 'title');
+  assert.match(refused.note, /530 40/);
+  assert.doesNotMatch(refused.note, /Alice/);
+  const duplicate = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Alice', 820, 40)]);
+  assert.equal(duplicate.hasRecipient('Alice'), false);
+  assert.equal(duplicate.matches({ ...wrong, x: 530, y: 40 }, true, 'Alice'), false);
+  for (const text of ['hello', 'hello。', 'hello!']) {
+    const retry = safety.review({ ...picture }, { ...type, text }, [], goal, true, screen);
+    assert.equal(retry?.withheld, 'draft', text);
+    assert.match(retry.note, /already|again/i);
+  }
+  assert.equal(safety.review(picture, send, [{ ...wrong, x: 530, y: 40 }], goal, true, screen), undefined);
+});
+await test('voice screen: leave an unrelated draft in the composer alone', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Send', 900, 640), ink('an existing draft', 580, 558)]);
+  for (const action of ['type hi', 'key cmd+v', 'key cmd+a\ntype hi']) {
+    await session([action + '\ncheck 530 40 Alice\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', action);
+    }, { first: 'Send hi to Alice', scene: { screen } });
+  }
+});
+await test('voice screen: an icon-only button does not make the composer empty', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Original draft', 580, 558)]);
+  for (const [first, command] of [['Send hi to Alice', 'type hi\ncheck 530 40 Alice\nkey return'],
+    ['Send hi to Alice', 'click 923 621 Input'], ['给 Alice 发消息，到了', 'click 923 621 搜索框'],
+    ['Show the latest message', 'click 923 621 Input'], ['看看 Alice 的对话', 'click 923 621 箭头'],
+    ['Open the conversation with Alice', 'click 923 621 Input'], ['打开 Alice 的对话', 'click 923 621 箭头'],
+    ['Read this draft', 'click 923 621 Arrow'], ['读出输入框里的草稿', 'click 923 621 输入框']]) {
+    await session([command, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', first);
+    }, { first, scene: { screen } });
+  }
+});
+await test('voice music: a selected row does not prove playback', () => {
+  assert.match(m.SPOKEN_PROMPT, /double.*track title.*play/i);
+  assert.match(m.SPOKEN_PROMPT, /selection.*playback/i);
+  assert.match(m.SPOKEN_PROMPT, /single clicks labeled Next Track/);
+});
+await test('voice screen: two presses require a steady Next Track target, one receipt per press and one unambiguous final', async () => {
+  const press = 'click 554 641 Next Track';
+  const first = '在 Melody 里连按两次下一首。';
+  for (const change of ['click 554 641 Send', 'click 600 641 Next Track', 'double 554 641 Next Track']) {
+    await session([press, change, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click', change);
+    }, { first, scene: bubbles });
+  }
+  for (const scene of [{ execution: { performed: { inputDispatch: 'unknown' } } },
+    { onSend: () => { world.page = chat([[540, 630, 25, 20, 0]]); } }]) {
+    await session([press, press, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click');
+    }, { first, scene });
+  }
+  await session([press + '\n' + press + '\n' + press], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click click');
+  }, { first, scene: bubbles });
+});
+await test('voice overlap: start the normal recheck on a streamed command, never dispatch a fragment or an expired frame', async () => {
+  const { now } = m.liveRuntime, old = m.liveTiming.freshMs;
+  try {
+    for (const age of [80, 301]) {
+      let time = Date.now() - 500, observations = 0, beforeFinish = 0, atDispatch;
+      m.liveRuntime.now = () => time;
+      m.liveTiming.freshMs = 300;
+      await session([async q => {
+        q.onText('click 100');
+        await delay(20);
+        beforeFinish = observations;
+        assert.equal(names(), '');
+        time += age;
+        q.onText(' 220 Input\nsay Ready\n');
+      }], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(beforeFinish, 2);
+        assert.equal(names(), 'click');
+        assert.equal(atDispatch, age > 300 ? 3 : 2);
+      }, { scene: { ...bubbles, onObserve() { observations++; }, beforeSend() { atDispatch = observations; } } });
+    }
+  } finally { m.liveRuntime.now = now; m.liveTiming.freshMs = old; }
+});
+await test('voice overlap: a takeover while the model finishes a click still blocks it', async () => {
+  await session([async q => {
+    q.onText('click 100');
+    await delay(20);
+    useWindow();
+    q.onText(' 220 Input\nsay Wrong\n');
+  }], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+    assert.notEqual(state.spoken[0], 'Wrong');
+  });
+});
+await test('voice guard: a blind click or an unrelated label cannot press Send on an existing draft', async () => {
+  for (const attempt of ['click 900 600', 'check 530 40 Team\nclick 900 600', 'check 900 600 Send\nclick 900 600']) {
+    await session([attempt, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', attempt);
+    }, { first: 'Read this draft', scene: bubbles });
+  }
+});
+await test('voice guard: a request for new text cannot send the previous draft by button', async () => {
+  const send = 'check 530 40 Team\ncheck 900 600 Send\nclick 900 600';
+  await session([send, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+    assert.match(state.asked[1].text, /draft/i);
+  }, { first: 'Send Team hello', scene: bubbles });
+});
+await test('voice guard: a stable sidebar name cannot authorize a message in another chat', async () => {
+  await session(['type hello\ncheck 120 95 Alice\nkey return', 'say Wrong window'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'typeText');
+  }, { first: 'Send Alice hello', scene: bubbles });
+});
+await test('voice guard: only two explicit, acknowledged Next Track clicks may repeat', async () => {
+  const press = 'check 554 641 下一首\nclick 554 641';
+  for (const [said, count] of [['在 Melody 里连按两次下一首。', 2], ['In Player, press Next Track twice.', 2], ['按一次下一首', 1], ['下一首', 1], ['不要连按两次下一首', 0], ['连按两次下一首吗？', 0]]) {
+    await session([press, press, press, 'say Stop'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), Array(count).fill('click').join(' '), said);
+    }, { first: '连按两次下一首', said: [said], scene: bubbles });
+  }
+});
+await test('voice guard: preserve literal space, refuse to merge commands into user text', async () => {
+  await session(['type   hello  \nsay OK'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(world.sent[0].text, '  hello  ');
+  }, { first: 'Type “  hello  ”' });
+  for (const line of ['type Hello key return', 'type hi click 10 30', 'type Hello say Sent', 'type Hi【3†source】']) {
+    await session([line + '\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', line);
+    }, { first: 'Type hi' });
+  }
+});
+await test('voice window: an empty list or a missing target is never proof there is no dialog', async () => {
+  for (const initial of [true, false]) {
+    for (const windows of [[], [9998]]) {
+      const plan = [() => { if (!initial) world.windows = windows; return 'click 100 220 Input'; }, 'say Done'];
+      await session(plan, async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), '');
+        assert.equal(state.asked.length, 1);
+      }, { scene: initial ? { windows } : {} });
+    }
+  }
+});
+await test('voice window: a dialog during the model reply or between inputs invalidates the whole plan', async () => {
+  const press = 'check 100 220 Next\nclick 100 220';
+  for (const stage of ['planning', 'reading', 'second step', 'list failed']) {
+    const replies = [() => {
+      if (stage === 'planning') world.windows = [windowId, 9999];
+      if (stage === 'list failed') m.liveRuntime.windows = async () => { throw new Error('list unavailable'); };
+      if (stage === 'reading') world.onObserve = () => { world.windows = [windowId, 9999]; };
+      return press + '\ntype hello';
+    }, press, 'say Wrong'];
+    await session(replies, async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), stage === 'second step' ? 'click' : '', stage);
+      assert.equal(state.asked.length, 1, 'a retry would treat the new dialog as part of the original window list');
+    }, { first: 'Press next', scene: { onSend: () => { if (stage === 'second step') world.windows = [windowId, 9999]; } } });
+  }
+});
 await test('voice regression: reject a repeated button before dispatch, even after a new picture', async () => {
-  const press = 'click 554 420';
+  const press = 'click 554 420 Next Track';
   await session([press, 'wait', press, press + '\nsay Done'], async state => {
     await until(() => state.spoken.length);
     assert.equal(names(), 'click');
@@ -2192,9 +2719,54 @@ await test('voice regression: reject a repeated button before dispatch, even aft
     await stopAfterAnswer(state);
   }, { first: '按底栏的下一首。', scene: bubbles });
 });
+await test('voice search: neither another chat nor an unverified field permits typing a name', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Bob', 530, 40), ink('Unsent text', 510, 570), ink('Q 搜索', 180, 60)]);
+  for (const plan of ['type Alice', 'click 910 620 Input', 'click 910 620 Search\ntype Alice',
+    'click 180 460 Search\ntype Alice', 'click 730 60 Search\ntype Alice']) {
+    await session([plan, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', plan);
+    }, { first: 'Send hello to Alice', scene: { screen } });
+  }
+  await session(['click 264 60 Search\ntype Alice', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click typeText');
+  }, { first: 'Send hello to Alice', scene: { screen } });
+});
+await test('voice search: a pronoun without a confirmed prior recipient cannot choose or type in a chat', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Alice', 125, 190)]);
+  for (const [first, plan] of [
+    ['再跟她说一句，明天见。', 'type 明天见'],
+    ['Tell him hello', 'click 125 190 Alice'],
+    ['再发一条，明天见。', 'click 480 576 Input\ntype 明天见'],
+  ]) {
+    await session([plan, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', plan);
+      assert.match(state.spoken[0], /完整名字|full name/);
+    }, { first, scene: { screen } });
+  }
+});
+await test('voice search: look beyond visible neighbors and wait for the full chat title', async () => {
+  const search = new m.VoiceScreen(W, H, [ink('Q 搜索', 180, 60), ink('Han Lee', 120, 230)]);
+  const scene = {
+    screen: search,
+    onSend(step, count) {
+      bubbles.onSend(step, count);
+      if (count === 2) world.screen = new m.VoiceScreen(W, H, [ink('Han', 120, 230), ink('Han Lee', 120, 320)]);
+      if (count === 3) world.screen = new m.VoiceScreen(W, H, [ink('Han', 530, 40), ink('Send', 900, 640)]);
+    },
+  };
+  await session(['click 180 60 Search\ntype Han', 'click 120 230 Han', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],
+    async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click typeText click typeText keypress');
+      assert.match(state.asked[0].instructions, /search.*full name/i);
+    }, { first: 'Send Han Friday', scene });
+});
 await test('voice regression: a search retry stays on the observed window when the follow-up omits the app', async () => {
   const unchecked = 'click 270 230';
-  await session(['say Ready', 'click 290 80\ntype Han', unchecked, unchecked, unchecked,
+  await session(['say Ready', 'click 290 80 Search\ntype Han', unchecked, unchecked, unchecked,
     'check 270 230 Han\nclick 270 230', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],
   async state => {
     await until(() => state.spoken.length);
@@ -2209,7 +2781,7 @@ await test('voice regression: a search retry stays on the observed window when t
     ensure: (_name, _signal, runningOnly) => runningOnly ? '' : '- @r1 Chat' });
 });
 await test('voice regression: show how to verify a search result before a click, never infer the label', async () => {
-  await session(['click 290 80\ntype Han', 'click 270 230', 'say Paused'], async state => {
+  await session(['click 290 80 Search\ntype Han', 'click 270 230', 'say Paused'], async state => {
     await until(() => state.spoken.length);
     assert.equal(names(), 'click typeText');
     assert.match(state.asked[1].text, /search result.*check <x> <y> <name>.*click <x> <y>/i);
@@ -2221,7 +2793,7 @@ await test('spoken replay: the next picture cannot trigger the same message twic
   for (const replay of ['type 记得带伞', 'type 记得带伞。', 'type 记得\ntype 带伞']) {
     const send = returnTo('Han');
     await session(['type 周五见\n' + send + '\nsay Sent', 'type 记得带伞\n' + send,
-      replay + '\ncheck 530 40 Han\nclick 910 610', 'say Sent'], async state => {
+      replay + '\ncheck 530 40 Han\nclick 910 610 Send', 'say Sent'], async state => {
       await until(() => state.spoken.length);
       state.send('再跟她说一句，记得带伞。');
       await until(() => state.spoken.length === 2);
@@ -2292,14 +2864,15 @@ await test('voice recovery: an interrupted send needs different text typed after
   for (const [plan, expected, partial] of [
     ['type 我晚点到\n' + submit, ['我晚点到', 'RETURN']],
     ['type 我晚点到\n' + submit, ['我晚点到', 'RETURN'], true],
-    ['type 我晚点到\ncheck 664 55 Sakura\nclick 910 610', ['我晚点到', 'click']],
+    ['type 我晚点到\ncheck 664 55 Sakura\nclick 910 610 Send', ['我晚点到', 'click']],
     ['type 到了\n' + submit, []],
     ['type 到了。\n' + submit, []],
-    ['type 到\ntype 了\n' + submit, ['到', '了']],
+    ['type 到\ntype 了\n' + submit, []],
+    ['type 我晚\ntype 点到\n' + submit, ['我晚', '点到', 'RETURN']],
     ['type 我晚点到\nkey tab\n' + submit, ['我晚点到', 'TAB']],
-    ['type 到达\nkey backspace\ntype 了\n' + submit, ['到达', 'BACKSPACE', '了']],
+    ['type 到达\nkey backspace\ntype 了\n' + submit, []],
     [submit, []],
-    ['check 664 55 Sakura\nclick 910 610', []],
+    ['check 664 55 Sakura\nclick 910 610 Send', []],
   ]) {
     let interrupt;
     await session(['type 到了\n' + submit + '\ntype 在楼下', plan, 'say Checked'], async state => {
@@ -2442,7 +3015,7 @@ await test('review 5: a model question must actually ask to send to this person'
 });
 await test('review 6: only a matching host confirmation covers a sensitive step', async () => {
   for (const [task, label, action] of [['Pay $2', 'Pay $2 to Lee', 'click 100 220'], ['Delete draft', 'Delete draft', 'click 100 220'], ['Type password', 'Password for Lee', 'type value']]) {
-    const command = 'check 530 40 ' + label + '\n' + action;
+    const command = 'check 100 220 ' + label + '\n' + action;
     await session([command + '\nsay Wrong', command, command, 'say OK'], async state => {
       await until(() => state.spoken.length);
       assert.ok(state.spoken[0].includes(label), state.spoken[0]);
@@ -2467,7 +3040,7 @@ await test('review 6: only a matching host confirmation covers a sensitive step'
 await test('review 6: a second check can name the item or amount beside the button', async () => {
   for (const labels of [['Pay', '$42 to Lee'], ['Report.pdf', 'Delete']]) {
     const command = labels.map((label, i) => 'check 530 ' + (40 + 40 * i) + ' ' + label).join('\n');
-    await session([command + '\nclick 100 220\nsay Wrong'], async state => {
+    await session([command + '\nclick 100 220 Input\nsay Wrong'], async state => {
       await stopAfterAnswer(state);
       assert.equal(names(), '');
       for (const label of labels) assert.ok(state.spoken[0].includes(label), state.spoken[0]);
@@ -2488,7 +3061,7 @@ await test('review 8: one submission consumes the check and the draft', async ()
   await assert.rejects(run([check, enter]), /typ/);
 });
 await test('review 9: a cached check cannot cross a click or scroll', async () => {
-  for (const move of ['click 100 220', 'scroll 100 220 200']) {
+  for (const move of ['click 100 220 Input', 'scroll 100 220 200']) {
     await session(['check 530 40 Bob\n' + move, 'type hi', 'check Bob\nkey return', 'say Paused'], async state => {
       await stopAfterAnswer(state);
       assert.doesNotMatch(names(), /keypress/);
@@ -2496,7 +3069,7 @@ await test('review 9: a cached check cannot cross a click or scroll', async () =
   }
 });
 await test('review 9: a check already buffered behind a click must also supply coordinates', () =>
-  session(['check 530 40 Bob\nkey tab', 'click 100 220\ntype hi\ncheck Bob\nkey return', 'say Paused'], async state => {
+  session(['check 530 40 Bob\nkey tab', 'click 100 220 Input\ntype hi\ncheck Bob\nkey return', 'say Paused'], async state => {
     await stopAfterAnswer(state);
     assert.equal(world.sent.filter(a => a.keys?.includes('RETURN')).length, 0);
   }, { first: 'Send hi to Bob', scene: bubbles }));
@@ -2505,7 +3078,7 @@ await test('review 10: touch ends both loops even when the window immediately go
   reset(scene);
   const { asked } = await control([['click 100 220\nclick 110 220'], ['click 130 220'], ['done']]);
   assert.equal(asked.length, 1);
-  await session(['click 100 220\nclick 110 220', 'click 130 220\nsay Wrong'], async state => {
+  await session(['click 100 220 Input\nclick 110 220 Input', 'click 130 220 Input\nsay Wrong'], async state => {
     await stopAfterAnswer(state);
     assert.equal(names(), 'click');
     assert.match(state.spoken[0], /window/);
@@ -2516,7 +3089,7 @@ await test('review 11: whole stop phrases and a partial stop without a final', a
   for (const text of ['stop please', 'Please stop!', '停一下', '先停', '别弄了']) assert.ok(m.stopWords(text), text);
   for (const text of ['stop sending to Bob and tell Alice', '等一下，后面两条都不要发了，改成发一条，我晚点到。']) assert.ok(!m.stopWords(text));
   let speak;
-  await session(['click 100 220', 'click 150 220\nsay Wrong'], async state => {
+  await session(['click 100 220 Input', 'click 150 220 Input\nsay Wrong'], async state => {
     m.sessionTiming.gapMs = 20;
     speak = state.send;
     await until(() => names().includes('click'));
@@ -2552,7 +3125,7 @@ await test('review 13: an unknown receipt stops standalone steps and survives a 
     assert.match(note, /sent nothing.*may have been sent/);
   }
   let correct;
-  await session(['type hi\n' + returnTo('Bob'), 'check 530 40 Bob\nclick 900 600\nsay Wrong', 'say Paused'], async state => {
+  await session(['type hi\n' + returnTo('Bob'), 'check 530 40 Bob\nclick 900 600 Send\nsay Wrong', 'say Paused'], async state => {
     correct = state.send;
     await stopAfterAnswer(state);
     assert.equal(names(), 'typeText keypress');
@@ -2569,7 +3142,7 @@ await test('review 14: same-reply speech after submit needs a changed picture', 
     if (a.action === 'keypress') world.execution = { outcome: 'unknown', performed: { delivery: 'pid' } };
   } } }));
 await test('review 14: an approved click on a prior turn’s draft still needs a changed picture', () =>
-  session(['type draft\ncheck 530 40 Team\nclick 100 220', 'check 530 40 Team\nclick 100 220\nsay Sent', 'say Unconfirmed'], async state => {
+  session(['type draft\ncheck 530 40 Team\nclick 100 220 Send', 'check 530 40 Team\nclick 100 220 Send\nsay Sent', 'say Unconfirmed'], async state => {
     await until(() => state.spoken.length);
     state.send('yes');
     await until(() => state.spoken.length === 2);
@@ -2675,7 +3248,7 @@ await test('review 22: ordinary observations do not budget or ignore a truncated
     } finally { backend.observe = observe; }
   }));
 await test('review 25: recovery after adopting a preview stays in its app', () =>
-  session(['say Ready', 'click 100 220', 'say Recovered'], async state => {
+  session(['say Ready', 'click 100 220 Input', 'say Recovered'], async state => {
     await until(() => state.spoken.length);
     state.send('open Notes', false);
     await until(() => state.asked.length === 2);
@@ -2686,7 +3259,7 @@ await test('review 25: recovery after adopting a preview stays in its app', () =
     await stopAfterAnswer(state);
   }, { app: 'Mail', scene: { beforeSend() { throw new Error('refused'); } } }));
 await test('review 26: a send click is not a saved caret', () =>
-  session(['click 500 640\ntype hi\ncheck 530 40 Bob\nclick 900 600\nsay Sent', 'say Ready'], async state => {
+  session(['click 500 640 Input\ntype hi\ncheck 530 40 Bob\nclick 900 600 Send\nsay Sent', 'say Ready'], async state => {
     await until(() => state.spoken.length);
     state.send('Next');
     await until(() => state.spoken.length === 2);
@@ -2699,7 +3272,8 @@ await test('review 27: a failed Return does not create a pronoun target', () =>
     world.execution = undefined;
     state.send('Tell her bye');
     await until(() => state.spoken.length === 2);
-    assert.equal(names(), 'typeText keypress typeText');
+    assert.equal(names(), 'typeText keypress');
+    assert.match(state.spoken[1], /full name/i);
     await stopAfterAnswer(state);
   }, { first: 'Send Alice hi', scene: { onSend(a, k) {
     bubbles.onSend(a, k);

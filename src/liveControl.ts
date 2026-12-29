@@ -7,12 +7,13 @@
  * The model sees one picture at a time, so `note` is its only memory of screens it has left.
  */
 import { asksToSend, messageRequest } from './messageRequest.ts';
+import type { VoiceScreen } from './voiceScreen.ts';
 import { LineActionParser } from './skydive/parser.ts';
 import { appendFileSync } from 'node:fs';
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import { finishLiveDetail, type UiAction } from './vendor/bridge.ts';
-import { type CheckStep, cellsChanged, isCheck, liveRuntime, NO_FOCUS, WindowTouched, secretLabel, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type Frame, type LiveStep, type Seen } from './liveSteps.ts';
+import { type CheckStep, cellsChanged, isCheck, liveRuntime, NO_FOCUS, WindowTouched, secretLabel, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type Frame, type LiveFeed, type LiveStep, type Seen } from './liveSteps.ts';
 
 export const CONTROL_SETTING = 'live_control';
 export const controlLimits = { turns: 24, ms: 95_000, replyMs: 40_000, steps: 10, same: 3, visits: 3, notes: 20, noteChars: 240, waitMs: 600 };
@@ -29,8 +30,15 @@ export interface VoiceTiming {
   attempts: number;
   preview?: { requestAt: number; firstTextAt?: number };
 }
-type Exit = { action: 'done' | 'stop' | 'say' | 'app' | 'handoff' | 'bye' | 'uncertain' | 'busy' | 'rateLimit' | 'touched' | 'timeout'; text: string; host?: boolean; retryAfterMs?: number };
-export type Command = LiveStep | { action: 'wait' } | { action: 'note'; text: string } | Exit;
+type Exit = { action: 'done' | 'stop' | 'say' | 'app' | 'handoff' | 'bye' | 'uncertain' | 'busy' | 'rateLimit' | 'touched' | 'windowChanged' | 'timeout'; text: string; host?: boolean; retryAfterMs?: number };
+export type Command = LiveStep | { action: 'header'; text: string } | { action: 'wait' } | { action: 'note'; text: string } | Exit;
+export interface VoiceDecision {
+  note?: string;
+  ask?: string;
+  uncertain?: boolean;
+  withheld?: 'address' | 'title' | 'draft';
+}
+
 export interface VoiceTurn {
   header?: CheckStep;
   timing?: VoiceTiming;
@@ -40,7 +48,10 @@ export interface VoiceTurn {
   redact(text: string): string;
   uncertain(step: UiAction): boolean;
   blocked(): boolean;
-  confirm(step: LiveStep, checks: CheckStep[]): { note?: string; ask?: string; uncertain?: boolean } | undefined;
+  literal?(raw: string): boolean;
+  titleCheck?(shown: string, screen: VoiceScreen): CheckStep | undefined;
+  retrySearch?(answer: string, screen: VoiceScreen): boolean;
+  confirm(step: LiveStep, checks: CheckStep[], screen?: VoiceScreen): VoiceDecision | undefined;
   finishThinking(): 'done' | 'stop' | undefined;
   afterAction(seen: Seen, signature: string): boolean;
 }
@@ -113,7 +124,10 @@ const words = (s: LiveStep): string => isCheck(s) ? `check ${s.x} ${s.y} ${s.sho
 const GOAL_HELP = 'Live control sees only the window and goal. State the requested result briefly, preserving exact names, text and constraints. Omit procedure. It works in the background and checks recipients. Verify the report against the last screenshot, answer directly and never repeat sent or uncertain inputs. ';
 
 /** The optional text column contains only commands recorded after dispatch. */
-function trace(row: { firstMs: number; stepsMs?: number; totalMs?: number; steps?: string[] }, sent?: string[]) {
+function trace(row: {
+  firstMs: number; dispatchAt?: number; stepsMs?: number; totalMs?: number; steps?: string[];
+  withheld?: VoiceDecision['withheld'] | 'guard' | 'search' | 'focus' | 'point' | 'freshness' | 'dispatch';
+}, sent?: string[]) {
   const file = process.env.PI_CU_LIVE_TRACE;
   if (!file) return;
   const text = process.env.PI_CU_LIVE_TRACE_TEXT === '1' ? sent : undefined;
@@ -189,6 +203,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (!voice || wrote || text.length > 200 || !/[\p{L}\p{N}”"’」）)][。！？.!?]$/u.test(text) || /^(?:[{[`]|\w+\s+\d|(?:click|double|scroll|type|key|check|note|wait|say|app|handoff|bye|done|stop)\b)/i.test(text)) return undefined;
     return { action: 'say', text };
   };
+  const spoken = !!voice && ctx.voiceSession === true;
   const cleaned = (c: Command | undefined): Command | undefined => {
     const raw = c?.action === 'typeText' ? (c as { text?: string }).text : undefined;
     if (!raw || goal.includes(raw)) return c;
@@ -207,12 +222,18 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (!used) note = 'The text field used last still has the caret. To write there, type without clicking it again.';
   }
   for (const s of ending) s.addEventListener('abort', () => wake(), { once: true, signal: over });
-  const windows = (): Promise<number[] | undefined> => liveRuntime.windows({ pid: start.pid, windowId: start.windowId }).catch(() => undefined);
-  const known = windows().then((ids) => ids && new Set(ids));
+  const windows = (initial?: string): Promise<number[] | undefined> =>
+    liveRuntime.windows({ pid: start.pid, windowId: start.windowId }, spoken ? initial ?? true : undefined).catch(() => undefined);
+  // Never adopt a dialog that opened while the model was reading the first picture.
+  const known = windows(start.lookId).then((ids) => ids && new Set(ids));
+  const windowChanged = (): Exit => ({ action: 'windowChanged', text: '' });
   const windowAdded = async () => {
     const initial = await known;
-    if (!initial) return undefined;
-    return (!!voice || initial.size > 0) && (await windows())?.some((id) => !initial.has(id));
+    if (!initial || (spoken && !initial.has(start.windowId))) return undefined;
+    if (!voice && !initial.size) return false;
+    const current = await windows();
+    if (spoken && !current?.includes(start.windowId)) return undefined;
+    return current?.some(id => !initial.has(id));
   };
   /** The user wrote a new message: keep the place of the caret for the run that carries it out. */
   const keepCaret = () => {
@@ -258,7 +279,19 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     let header = turns === 0 ? voice?.header : undefined;
     let draft: string | undefined;
     const parse = (line: string): Command | undefined => {
-      let command = cleaned(parseCommand(line, { width, height }) ?? prose(line));
+      let command: Command | undefined;
+      if (spoken && /^\s*header\s/i.test(line)) {
+        const text = line.trim().slice(6).trim();
+        if (!text || /[\r\n\u2028\u2029]/.test(text)) return;
+        command = { action: 'header', text };
+      } else if (spoken && /^\s*type\b/i.test(line)) {
+        // One separator belongs to the command. Every other space belongs to the caller.
+        const raw = /^\s*type ([^\r\n\u2028\u2029]+)\r?$/i.exec(line)?.[1];
+        if (!raw || !raw.trim()) return;
+        const joined = JOINED.test(raw) || /header\s+\S/i.test(raw) || /\s(?:check\s+\d+\s+\d+\s|check\s+\S.*\s\d+\s+\d+$|(?:click|double|scroll)\s+\d+\s+\d+|(?:key|type|say|app|handoff|note)\s+\S|(?:wait|bye|stop|done)\s*$)/i.test(raw);
+        if ((joined || withoutCitationMarks(raw) !== raw) && !voice?.literal?.(raw)) return;
+        command = { action: 'typeText', text: raw };
+      } else command = cleaned(parseCommand(line, { width, height }) ?? prose(line));
       // Some replies repeat the exact draft after the name. Never split a name on spaces.
       const bare = header && /^\s*check\s+(.+?)\s*$/i.exec(line)?.[1];
       if (!command && header && bare && (bare === header.shown ||
@@ -268,7 +301,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       wrote = true;
       return command;
     };
-    const parser = new LineActionParser(parse, !!voice, CUT_OFF, () => {});
+    const parser = new LineActionParser(parse, !!voice, CUT_OFF, () => {}, spoken);
     wrote = false;
     const prompt = voice ? voice.prompt(seen, from, note) : {
       instructions: CONTROL_INSTRUCTIONS,
@@ -279,25 +312,50 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const timing = tracing && turns === 0 ? voice.timing : undefined;
     const requestAt = timing?.preview?.requestAt ?? (tracing ? now() : 0);
     let firstTextAt = timing?.preview?.firstTextAt, dispatchAt: number | undefined;
+    const requestSignal = AbortSignal.any([cut.signal, over, ...ending]);
+    const requested = tracing ? now() : 0;
+    let recheck: LiveFeed['recheck'], recognitionMs: number | undefined, mayRecheck = spoken;
+    const read = spoken ? liveRuntime.readVoiceScreen(seen, from, requestSignal).catch(() => undefined).finally(() => {
+      if (tracing) recognitionMs = now() - requested;
+    }) : undefined;
     void ask({
-      ...prompt, thinking: 'low', maxTokens: 4_096, signal: AbortSignal.any([cut.signal, over, ...ending]),
+      ...prompt, thinking: 'low', maxTokens: 4_096, signal: requestSignal,
       onText: (delta) => {
         if (cut.signal.aborted || over.aborted) return;
         if (delta && tracing) firstTextAt ??= now();
         queue.push(...parser.feed(delta));
+        // On a final, overlap the ordinary pre-input read with the rest of the command.
+        // A preview streams into this callback only after the caller's words were verified.
+        const head = mayRecheck && queue.find(cmd => cmd.action !== 'note');
+        if (head && (exits(head) || head.action === 'wait')) mayRecheck = false;
+        if (mayRecheck && !requestSignal.aborted && !parser.broken &&
+            (head || /^\s*(?:click|double|scroll|type|key|check|header)\b/i.test(parser.rest))) {
+          mayRecheck = false;
+          const started = now();
+          recheck = liveRuntime.observe(seen.root, ctx, readSignal(requestSignal))
+            .then(result => ({ result, started }), () => undefined);
+        }
         wake();
       },
     }).then(() => { queue.push(...parser.flush()); }, (error) => { failure = error; }).finally(() => { clearTimeout(clock); ended = true; wake(); });
     // A window that opened late is not in the result of the click. Asking here takes no extra time.
-    const added = turns ? windowAdded() : known.then(ids => ids && false);
+    const added = !spoken && turns ? windowAdded() : known.then(ids => ids && false);
     note = '';
-    const next = async (): Promise<Exclude<Command, { action: 'note' }> | undefined> => {
+    const next = async (): Promise<Exclude<Command, { action: 'note' | 'header' }> | undefined> => {
       for (;;) {
         while (!queue.length && !ended && !parser.broken && !cut.signal.aborted && !ending.some((s) => s.aborted)) {
           await new Promise<void>((resolve) => { wake = resolve; });
         }
         if (cut.signal.aborted || ending.some((s) => s.aborted)) return undefined;
         const command = queue.shift();
+        if (command?.action === 'header') {
+          const screen = await read;
+          const check = screen && voice?.titleCheck?.(command.text, screen);
+          if (check) return check;
+          cut.abort();
+          held = 'No verified chat title for this draft. Do not type again. Check the full name on the active title or ask.';
+          return;
+        }
         if (command?.action !== 'note') return command;
         const fact = redact((command as { text: string }).text.trim()).slice(0, controlLimits.noteChars);
         if (fact && !notes.includes(fact) && notes.length < controlLimits.notes) { notes.push(fact); voice?.record(fact); noted = true; }
@@ -306,16 +364,17 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const asked = now(), first = await next(), thought = now() - asked;
     // firstMs measures the wait for a parsed command. A held reply may already have text at the final.
     const times = () => tracing ? {
-      ...timing, preview: !!timing?.preview, requestAt, dispatchAt,
+      ...timing, preview: !!timing?.preview, requestAt, dispatchAt, recognitionMs, recheck: !!recheck,
       firstTextMs: firstTextAt === undefined ? undefined : firstTextAt - requestAt,
       textToDispatchMs: firstTextAt === undefined || dispatchAt === undefined ? undefined : dispatchAt - firstTextAt,
     } : {};
     const pause = voice?.finishThinking();
-    const opened = await added;
+    const opened = spoken ? await windowAdded() : await added;
     if (voice && stop?.aborted) cut.abort();
     stop?.throwIfAborted();
     if (turn?.aborted) { cut.abort(); continue; }
     if (outOfTime()) { cut.abort(); return timeout(); }
+    if (spoken && opened !== false) { cut.abort(); return windowChanged(); }
     if (voice && opened === undefined) { cut.abort(); return back('stopped because the window list is unknown.'); }
     if (opened) { cut.abort(); return back('stopped because the app opened another window. Call find_roots for this app and look at that window first.'); }
     if (!first) {
@@ -331,12 +390,24 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       if (failure && !log.length) throw new Error(`No input sent. Live control could not reach the model: ${(failure as Error).message}. Use actions instead.`);
       if (failure) return back(`stopped because the model could not be reached (${(failure as Error).message}). Continue from the attached screenshot with actions.`);
       if (++refused > 2) return back('stopped because the replies were not usable commands. Continue from the attached screenshot with actions.');
-      note = noted ? 'Your notes are kept. Now write the next command.' : 'Your last reply had no usable command. Reply with commands only.';
+      note = held || (noted ? 'Your notes are kept. Now write the next command.' : 'Your last reply had no usable command. Reply with commands only.');
       if (!await look()) return back('stopped because this window no longer gives a screenshot.');
       continue;
     }
     if (pause && !exits(first)) { cut.abort(); return { action: pause, text: '' }; }
-    if (voice && exits(first)) { cut.abort(); trace({ firstMs: thought, ...times() }); return first; }
+    if (voice && exits(first)) {
+      // Give a premature choice of similar contacts one more look. Never synthesize a click or a send.
+      const screen = spoken && !turns && !pause && first.action === 'say' ? await read : undefined;
+      cut.abort();
+      if (screen && !turn?.aborted && !stop?.aborted && !voice.blocked() && voice.retrySearch?.(first.text, screen)) {
+        trace({ firstMs: thought, ...times(), withheld: 'search' });
+        note = 'Search is still empty. These are similar names in the list. Search for the full name first. If no exact result, ask.';
+        if (await look()) continue;
+        return windowChanged();
+      }
+      trace({ firstMs: thought, ...times() });
+      return first;
+    }
     if (correction && (exits(first) || first.action === 'wait')) { cut.abort(); return back('stopped. ' + correction); }
     if (first.action === 'done') { cut.abort(); trace({ firstMs: thought, totalMs: now() - began }); return back(`finished: ${(first as { text: string }).text || 'done'}. Confirm it on the attached screenshot and do not repeat these steps.`, true); }
     if (first.action === 'stop') { cut.abort(); return back(`stopped: ${(first as { text: string }).text || 'no reason given'}.`); }
@@ -352,9 +423,13 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       continue;
     }
 
+    const screen = await read;
+    if (spoken && !screen) { cut.abort(); return windowChanged(); }
+    if (requestSignal.aborted) { cut.abort(); continue; }
     waits = 0;
     const steps: LiveStep[] = [];
     let checks: CheckStep[] = [];
+    let withheld: VoiceDecision['withheld'];
     const admit = (s: LiveStep): LiveStep | undefined => {
       if (outOfTime()) return;
       if (isCheck(s)) {
@@ -362,7 +437,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         return s;
       }
       if (voice?.blocked()) { terminal = { action: 'uncertain', text: '' }; return; }
-      if (voice?.header && checks.includes(voice.header) && (checks.length !== 1 || !(submits(s) || s.action === 'click'))) {
+      const sendButton = spoken && s.action === 'click' && checks.length === 2 && checks[0] === voice?.header &&
+        /^(?:send|发送)(?:\s*[（(]s[)）])?$/i.test(checks[1].shown);
+      if (voice?.header && checks.includes(voice.header) && !sendButton && (checks.length !== 1 || !(submits(s) || s.action === 'click'))) {
         held = 'Use the full visible header and both coordinates immediately before sending.';
         return;
       }
@@ -397,7 +474,8 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
           return;
         }
       }
-      const review = voice?.confirm(s, checks);
+      const review = voice?.confirm(s, checks, screen);
+      withheld = review?.withheld;
       if (review?.uncertain) { terminal = { action: 'uncertain', text: '' }; return; }
       if (review?.note) { held = review.note; return; }
       if (review?.ask) { terminal = { action: 'say', text: review.ask, host: true }; return; }
@@ -414,6 +492,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     // A check sends nothing, so it waits for the step it covers.
     let step: LiveStep | undefined = admit(first as LiveStep);
     for (; step; step = await more()) { steps.push(step); if (!isCheck(step)) break; }
+    if (spoken && !step && (held || withheld)) trace({ firstMs: thought, ...times(), withheld: withheld ?? 'guard' });
     if (!step && outOfTime()) { cut.abort(); return timeout(); }
     if (!voice && !step && terminal?.action === 'stop') { cut.abort(); return back('stopped. ' + terminal.text); }
     if (!step && correction) { cut.abort(); return back('stopped. ' + (held || correction)); }
@@ -454,6 +533,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         deadline,
         more: async () => placed(await more()), tail: async () => { await more(true); },
         voice: !!voice, sent, uncertain, frameOf, cancel: () => cut.abort(),
+        sameWindows: spoken ? async () => await windowAdded() === false : undefined, recheck,
         dispatch: tracing ? at => { dispatchAt ??= at; } : undefined,
       });
     } catch (error) {
@@ -461,6 +541,12 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       if (voice && error instanceof WindowTouched) return { action: 'touched', text: '' };
       if (outOfTime()) return timeout();
       const message = redact(error instanceof Error ? error.message : String(error));
+      if (spoken && tracing && !turn?.aborted && !stop?.aborted) {
+        const withheld = message.includes(NO_POINT) ? 'point' : message.includes(NO_FOCUS) ? 'focus'
+          : message.includes('No fresh picture after input') ? 'freshness' : 'dispatch';
+        trace({ firstMs: thought, ...times(), dispatchAt: log.length > sentFrom ? dispatchAt : undefined,
+          withheld, steps: steps.map(s => s.action) }, log.slice(sentFrom));
+      }
       // Refused before any input for a reason the loop can correct itself.
       if (!correction && !stop?.aborted && ++refused <= 2 && (message.startsWith('No input sent, because') || message.includes(NO_FOCUS) || message.includes(NO_POINT))) {
         note = message.includes(NO_POINT) ? 'Nothing was sent: no text field has the caret. Click the text field first, then write the keys or text.' : message.replace(/ Nothing was sent, so this screenshot.*$/, '');
@@ -491,6 +577,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     correction = mismatch ? held : undefined;
     const cycle = voice && followed && sentFrom < log.length && voice.afterAction(seen, log.slice(sentFrom).join('|'));
     if (turn?.aborted) continue;
+    if (spoken && run.opened) return windowChanged();
     if (run.opened) return back('stopped because the last step opened another window. Call find_roots for this app and look at that window first.');
     if (voice && terminal && (run.unconfirmedSubmit || (submitted && !run.canFinish))) {
       note = 'No visible change confirmed the submission. Inspect the latest picture and report only what it shows. Never repeat the input.';
@@ -506,6 +593,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       const opened = await windowAdded();
       stop?.throwIfAborted();
       if (turn?.aborted) continue;
+      if (spoken && opened !== false) return windowChanged();
       if (voice && opened === undefined) return back('stopped because the window list is unknown.');
       if (opened) return back('stopped because the app opened another window. Call find_roots for this app and look at that window first.');
       if (voice) return terminal;

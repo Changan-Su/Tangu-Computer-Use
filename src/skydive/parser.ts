@@ -43,10 +43,21 @@ export class LineActionParser {
   broken = false;
 
   constructor(private parse: (line: string) => Command | undefined, private voice: boolean,
-    private cutoff: number, private unread: (line: string) => void) {}
+    private cutoff: number, private unread: (line: string) => void, private namedClicks = false) {}
 
   private consumeLine(line: string): Command[] {
     if (this.broken || !line.trim()) return [];
+    // Keep the compact click syntax local to spoken input. A check is never an input.
+    const named = this.namedClicks && /^\s*(click|double)\s+(\d+)[\s,]+(\d+)\s+(.+?)\s*$/i.exec(line);
+    if (named) {
+      const [, action, x, y, text] = named;
+      const check = this.parse(`check ${x} ${y} ${text}`);
+      const click = this.parse(`${action} ${x} ${y}`);
+      if (check?.action === 'check' && click?.action === 'click') return [check, click];
+      this.broken = true;
+      this.unread(line);
+      return [];
+    }
     const action = this.voice ? parseActionLine(line, this.parse) : this.parse(line);
     if (action) return [action];
     this.broken = true;
