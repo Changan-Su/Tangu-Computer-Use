@@ -439,8 +439,13 @@ An older or concurrent draft stays protected. An identical error message cannot 
 The voice planner gets a field hint when writing needs a first click. For recognized requests to type in
 a named chat without sending, verify the exact title and an empty composer too. An explicit quoted body
 can veto a different draft. These checks never grant send permission.
+When a named draft matches the exact quoted text, an input receipt, a visibly changed picture
+and a final window check let the host report typing without claiming that the app saved it.
 A refusal can come at the end of a spoken request or in a correction. If the final words put a send on hold,
 discard the pending plan before looking for a window. A later request must stand on its own.
+A final request to wait for permission or cancel the remaining messages can omit the send verb.
+Only an explicitly dictated, quoted body at the end of a single request can be set aside when
+checking for a pause. A condition following the quote still counts.
 The veto recognizes common English and Chinese phrases. An explicit request to read or type a draft
 keeps its own restrictions. A request for one replacement still needs the recipient and the new wording.
 

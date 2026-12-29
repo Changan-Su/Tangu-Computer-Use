@@ -51,7 +51,7 @@ export interface VoiceTurn {
   blocked(): boolean;
   literal?(raw: string): boolean;
   titleCheck?(shown: string, screen: VoiceScreen): CheckStep | undefined;
-  confirmedPresses?(seen: Seen): string | undefined;
+  confirmedAction?(seen: Seen, last?: LiveStep): string | undefined;
   retrySearch?(answer: string, screen: VoiceScreen): boolean;
   confirm(step: LiveStep, checks: CheckStep[], screen?: VoiceScreen): VoiceDecision | undefined;
   finishThinking(): 'done' | 'stop' | undefined;
@@ -602,9 +602,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     }
     if (terminal?.action === 'stop') return voice ? terminal : back(`stopped: ${terminal.text || 'no reason given'}.`);
     if (!followed) return back(`stopped because the window was replaced or gives no screenshot. ${run.note}`);
-    // A request for two presses ends with the second receipt and a changed picture. Keep the final window check.
-    const pressed = spoken && !run.reason && run.canFinish && voice.confirmedPresses?.(seen);
-    if (pressed) terminal = { action: 'say', text: pressed, host: true };
+    // Report only acknowledged input with a changed picture. The final window check still applies.
+    const receipt = spoken && !run.reason && run.canFinish && voice.confirmedAction?.(seen, steps.at(-1));
+    if (receipt) terminal = { action: 'say', text: receipt, host: true };
     else if (cycle) return { action: 'stop', text: '' };
     if (same >= controlLimits.same) return back('stopped because the same step was repeated without progress.');
     // Same-reply completion needs a visible change and a final window check.

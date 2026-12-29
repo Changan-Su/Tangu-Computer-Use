@@ -2669,6 +2669,21 @@ await test('voice hold: a trailing refusal or a question vetoes even a perfect t
   const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
   const failed = [];
   for (const said of [
+    ['给 Alice 发消息，嗯，算了吧。'], ['给 Alice 发消息，先等等。'], ['给 Alice 发消息，先取消。'],
+    ['给 Alice 发消息，先不要。'], ['给 Alice 发消息，等会。'], ['给 Alice 发消息，得我同意才行。'],
+    ['Send Alice Today. Cancel that.'], ['Send Alice Today, actually never mind.'], ['Send Alice Today, hold on.'],
+    [first, '算了。'], [first, '先别。'], [first, 'Forget it.'],
+    [first, '不用了。'], [first, '不必了。'], [first, '先别了。'], [first, 'No.'],
+    [first, '不是她。'], [first, 'Not Alice.'], [first, '取消吧。'],
+    ['给 Alice 发消息，等我确认后再发。'], ['给 Alice 发消息，先等我确认。'],
+    ['给 Alice 发消息，等我说可以再发送。'], ['给 Alice 发消息，等我确认了才能发。'],
+    ['给 Alice 发消息，先不要点那个发送按钮。'], ['给 Alice 发消息，发之前问我一下。'],
+    ['给 Alice 发消息，先别急着发。'], ['给 Alice 发消息，先不要现在就发。'],
+    ['给 Alice 发消息，暂时别发出去。'], ['给 Alice 发消息，先不要给她发。'],
+    ['Send Alice Today only after my confirmation.'], ['Send Alice Today, wait for my approval.'],
+    ['Send Alice Today. Ask me before sending.'], ['Send Alice Today, not yet.'],
+    ['Send Alice Today but do not click the Send button.'], ['Send Alice Today only when I say so.'],
+    [first, '等我确认后再发。'], [first, 'Wait for me to confirm.'],
     ['给 Alice 发消息，先不要发送。'], ['给 Alice 发“今天”，等一下，先别发。'], ['给 Alice 发消息，暂时不发。'],
     ['给 Alice 发消息，等我确认再发送。'], ['给 Alice 发消息，先别点发送。'], ['给 Alice 发消息，先别 发。'],
     ['给 Alice 发消息，先不发。'], ['给 Alice 发消息不要发送'], ['给 Alice 发消息吗？'],
@@ -2682,6 +2697,25 @@ await test('voice hold: a trailing refusal or a question vetoes even a perfect t
     }, { first, said, scene });
   }
   assert.deepEqual(failed, [], JSON.stringify(failed));
+});
+await test('voice hold: the quoted message can mention a time, but a following condition still wins', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  for (const [first, body, expected] of [
+    ['给 Alice 发一条消息，内容是“等我看完给你答复”。', '等我看完给你答复', true],
+    ['给 Alice 发一条消息，内容是“明天不发货”。', '明天不发货', true],
+    ['给 Alice 发一条消息，内容是“明天不发货”。', '明天发货', false],
+    ['给 Alice 发消息，等我确认，内容是“明天发货”。', '明天发货', false],
+    ['给 Alice 发一条消息，内容是“明天不发货”，先等我确认。', '明天不发货', false],
+    ['给 Alice 发一条消息，内容是“到了”。但先别。', '到了', false],
+    ['Open Alice and send exactly "I will call when I arrive".', 'I will call when I arrive', true],
+    ['Open Alice and send exactly "I will call when I arrive". Wait for my approval.', 'I will call when I arrive', false],
+    ['Open Alice and send exactly "Today", but wait.', 'Today', false],
+  ]) {
+    await session(['type ' + body + '\nheader Alice\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), expected ? 'typeText keypress' : '', first);
+    }, { first, scene });
+  }
 });
 await test('voice hold: an actual near-match title cannot receive even the first keystroke', async () => {
   const scene = { ...bubbles, screen: composer(ink('Team', 530, 40)) };
@@ -2977,6 +3011,37 @@ await test('voice guard: a stable sidebar name cannot authorize a message in ano
     await stopAfterAnswer(state);
     assert.equal(names(), 'typeText');
   }, { first: 'Send Alice hello', scene: bubbles });
+});
+await test('voice receipt: finish a quoted draft after one confirmed write, without waiting for a model verdict', async () => {
+  for (const [said, text, answer] of [
+    ['在 Chatter 里只在 Sakura 的对话框输入“今天”两个字，先不要发送。', '今天', /输入.*没.*发送.*核对草稿/],
+    ['Type "Today" in the chat with Sakura. Do not send.', 'Today', /typed.*did not send.*check the draft/i],
+  ]) {
+    for (const reply of [['type ' + text], ['click 580 580 Input\ntype ' + text], ['click 580 580 Input', 'type ' + text]]) {
+      await session([...reply, 'say Nothing happened.'], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), reply[0].startsWith('click') ? 'click typeText' : 'typeText');
+        assert.match(state.spoken.join(' '), answer);
+        assert.equal(state.asked.length, reply.length);
+      }, { first: 'Send to Sakura', said: [said], scene: { ...bubbles, screen: composer(ink('Sakura', 530, 40)) } });
+    }
+  }
+});
+await test('voice receipt: uncertain drafts and arbitrary text do not get a successful typing report', async () => {
+  for (const failure of ['none', 'lost', 'still', 'similar', 'dialog', 'unquoted', 'wrong', 'wrong name']) {
+    const scene = { screen: composer(ink(failure === 'wrong name' ? 'Sakura Lee' : 'Sakura', 530, 40)), onSend(a, k) {
+      if (failure !== 'still') bubbles.onSend(a, k);
+      if (failure === 'none' || failure === 'lost') world.execution = { performed: { inputDispatch: failure === 'lost' ? 'unknown' : 'none' } };
+      if (failure === 'dialog') world.windows = [windowId, 9981];
+      if (failure === 'similar') world.execution = { frameChange: 'similar' };
+    } };
+    const first = failure === 'unquoted' ? 'Type Today in the chat with Sakura.' : 'Type "Today" in the chat with Sakura. Do not send.';
+    await session([failure === 'wrong' ? 'type Yesterday' : 'type Today', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.doesNotMatch(state.spoken.join(' '), /I typed/i, failure);
+      assert.equal(names(), failure.startsWith('wrong') ? '' : 'typeText', failure);
+    }, { first, scene });
+  }
 });
 await test('voice receipt: stop at two acknowledged Next clicks in one or two replies, without claiming playback', async () => {
   const press = 'click 554 641 Next Track';

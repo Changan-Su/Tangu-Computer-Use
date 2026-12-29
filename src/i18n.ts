@@ -1,5 +1,6 @@
 // Spoken fallbacks follow the caller's language.
 const en = {
+  drafted: 'I typed the text and did not send it. Please check the draft.',
   done: 'Done.',
   unclear: 'What should I do next?',
   send: 'Should I send this message to {target}?',
@@ -30,6 +31,7 @@ const en = {
 };
 
 const zh: typeof en = {
+  drafted: '已输入文字，没有发送。请核对草稿。',
   done: '好了。',
   unclear: '接下来要我做什么？',
   send: '要把这条消息发给{target}吗？',

@@ -241,8 +241,11 @@ export class SessionSafety {
     return screen.titleCheck(shown, recipient);
   }
 
-  confirmedPresses(seen: Seen, goal: string) {
-    if (this.nextPress?.count === 2 && this.nextPress.window === windowKey(seen)) return sessionText(goal).pressedTwice;
+  confirmedAction(seen: Seen, goal: string, last?: LiveStep) {
+    const key = windowKey(seen);
+    if (this.nextPress?.count === 2 && this.nextPress.window === key) return sessionText(goal).pressedTwice;
+    if (last?.action !== 'typeText' || !last.text || last.text !== this.typed.get(key) || messageRequest(goal)) return;
+    if (namedDraft(goal)?.literal === last.text) return sessionText(goal).drafted;
   }
 
   retrySearch(seen: Seen, answer: string, goal: string, screen: VoiceScreen) {

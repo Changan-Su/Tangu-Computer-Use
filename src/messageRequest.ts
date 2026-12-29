@@ -1,4 +1,4 @@
-import { normalize } from './skydive/skydiveSession.ts';
+import { normalize, stopWords } from './skydive/skydiveSession.ts';
 
 interface Request { recipient: string; follow: boolean; needsText: boolean }
 const clean = (text: string) => normalize(text).replace(/[\u200b-\u200f\u2060\ufeff]/g, '');
@@ -110,18 +110,38 @@ export function namedDraft(goal: string) {
 
 export const readDraft = /\b(?:read|show|check)\b.*\bdrafts?\b|(?:读|念|查看|看看).*草稿|草稿.*(?:读|念|看)/i;
 
+// A pause can be a separate clause with no second send verb. Use only the last
+// clause for standalone stop words so “wait, send this instead” stays a correction.
+function waitsForCaller(zh: string, en: string) {
+  const last = clean(en).split(/[,;。.!?]/u).at(-1)!.trim().replace(/^(?:(?:actually|sorry|please|but) +|但(?:是)?)/, '');
+  if (stopWords(last) || /^(?:先?(?:别了?|不要了?|不用了?|不必了?|算了吧?|等会儿?|稍等(?:一下)?)|never mind|forget it|cancel (?:that|it)|not (?:now|yet))$/.test(last)) return true;
+  return /等(?:待|到)?我(?:再)?(?:说|看|检查|核对|确认|同意|允许|批准|点头|回复)|(?:确认|同意|批准)(?:了|完|好)?(?:之?后)?(?:再发|才)/u.test(zh)
+    || /先(?:问我|让我|跟我确认|向我确认|征得我)|发(?:送|出)?之?前.{0,8}(?:问|确认|同意|批准)|(?:等|待|稍后|晚点|过会)[^,。;!?]{0,16}再发/u.test(zh)
+    || /\b(?:wait (?:for|until|till)|(?:after|once|when|until|if|unless|upon) (?:i|my|we|you)|ask me (?:first|before)|(?:before|prior to) (?:you )?send(?:ing)?)\b/i.test(en);
+}
+
 /** A refusal can follow the send verb. A veto stops a stale plan before the first observation.
  * Only the normal recipient, draft and approval checks can authorize input. */
 export function holdSpokenMessage(goal: string): boolean {
-  if (!messageRequest(goal) && (namedDraft(goal) || readDraft.test(goal))) return false;
-  for (const raw of goal.split('\nCorrection: ').reverse()) {
-    const line = raw.normalize('NFKC').toLowerCase().replace(/[\u200b-\u200f\u2060\ufeff]/g, '').trim();
+  const request = messageRequest(goal);
+  if (!request && (namedDraft(goal) || readDraft.test(goal))) return false;
+  const lines = goal.split('\nCorrection: ');
+  const messaging = !!request || lines.some(line => instruction(clean(line)));
+  for (const raw of lines.reverse()) {
+    // Only omit a final quoted body with the same markers that dictatedMessage checks.
+    // Do this before normalization. A following condition must remain visible.
+    const words = request?.needsText && lines.length === 1
+      ? raw.trim().replace(/([，,。；;]\s*内容(?:是|为|改成)[，,：:\s]*|\bsend (?:exactly|verbatim) )(?:"[^"“”\n]+"|“[^"“”\n]+”)[.。]?$/iu, '$1…')
+      : raw;
+    const line = words.normalize('NFKC').toLowerCase().replace(/[\u200b-\u200f\u2060\ufeff]/g, '').trim();
     // A replacement cancels the remaining messages, not the one explicitly dictated instead.
     const zh = line.replace(/\s+/g, '').replace(/(?:不|不要|别)发(?:了|这条|那条|上一条)?(?=[,。;]改成发(?:送)?一条[,。;:]*[^,。;:])/u, '');
-    if (/(?:不要|不用|不许|禁止|停止|取消|别|不)(?:再|直接|马上|现在|点(?:击)?|按|给.{1,24}?)?发(?!现|生|来|票)|(?:等等|等一下|稍后|晚点|等我确认|等我同意)再发/u.test(zh) ||
-        /\b(?:do not|don['’]?t|never|stop|cancel|without|hold off on)\s+(?:(?:actually|click|press|hit)\s+)?(?:send(?:ing)?|post(?:ing)?)\b(?!\s+(?:anything else|twice|again)\b)/i.test(line)) return true;
-    const send = instruction(clean(line));
-    if (send && (/\?$|(?:吗|么|对不对|好不好|行不行)[。.!]*$|\b(?:after|once|when|until|if) i (?:confirm|approve)\b/u.test(line))) return true;
+    if (/(?:禁止|停止|取消|别|不)(?!(?:要|用|许)?重复发)(?:(?:要|用|许)?给[^,。;!?]{1,24}|[^,。;!?]{0,10})发(?!现|生|来|票)/u.test(zh) ||
+        /\b(?:do not|don['’]?t|never|stop|cancel|without|hold off on)\s+(?:\w+\s+){0,4}(?:send(?:ing)?|post(?:ing)?)\b(?!\s+(?:anything else|twice|again)\b)/i.test(line)) return true;
+    if ((messaging || /(?:再|才|才能)发/u.test(zh)) && waitsForCaller(zh, line)) return true;
+    if (messaging && !request && cancel.test(clean(raw))) return true;
+    const send = instruction(clean(raw));
+    if (send && (/\?$|(?:吗|么|对不对|好不好|行不行)[。.!]*$/u.test(line))) return true;
     if (send?.recipient) return false;
   }
   return false;

@@ -503,7 +503,7 @@ export class SkyDiveRuntime {
         blocked: () => this.uncertain || !this.asked.trim(),
         literal: raw => this.asked.split('\nCorrection: ').at(-1)!.includes(raw),
         titleCheck: (shown, screen) => this.safety.titleCheck(this.target!, shown, this.asked, screen),
-        confirmedPresses: frame => this.safety.confirmedPresses(frame, this.asked),
+        confirmedAction: (frame, last) => this.safety.confirmedAction(frame, this.asked, last),
         retrySearch: (answer, screen) => this.safety.retrySearch(this.target!, answer, this.asked, screen),
         confirm: (step, checks, screen) => this.safety.review(this.target!, step, checks, this.asked, this.live?.voice, screen),
         afterAction: (frame, signature, advanced) => {
