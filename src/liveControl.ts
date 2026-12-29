@@ -13,6 +13,7 @@ import { appendFileSync } from 'node:fs';
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import { finishLiveDetail, type UiAction } from './vendor/bridge.ts';
+import { isMissingBackgroundPoint } from './vendor/actions.ts';
 import { type CheckStep, cellsChanged, isCheck, liveRuntime, NO_FOCUS, WindowTouched, secretLabel, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type Frame, type LiveFeed, type LiveStep, type Seen } from './liveSteps.ts';
 
 export const CONTROL_SETTING = 'live_control';
@@ -541,15 +542,16 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       if (voice && error instanceof WindowTouched) return { action: 'touched', text: '' };
       if (outOfTime()) return timeout();
       const message = redact(error instanceof Error ? error.message : String(error));
+      const noPoint = spoken ? isMissingBackgroundPoint(error) : message.includes(NO_POINT);
       if (spoken && tracing && !turn?.aborted && !stop?.aborted) {
-        const withheld = message.includes(NO_POINT) ? 'point' : message.includes(NO_FOCUS) ? 'focus'
+        const withheld = noPoint ? 'point' : message.includes(NO_FOCUS) ? 'focus'
           : message.includes('No fresh picture after input') ? 'freshness' : 'dispatch';
         trace({ firstMs: thought, ...times(), dispatchAt: log.length > sentFrom ? dispatchAt : undefined,
           withheld, steps: steps.map(s => s.action) }, log.slice(sentFrom));
       }
       // Refused before any input for a reason the loop can correct itself.
-      if (!correction && !stop?.aborted && ++refused <= 2 && (message.startsWith('No input sent, because') || message.includes(NO_FOCUS) || message.includes(NO_POINT))) {
-        note = message.includes(NO_POINT) ? 'Nothing was sent: no text field has the caret. Click the text field first, then write the keys or text.' : message.replace(/ Nothing was sent, so this screenshot.*$/, '');
+      if (!correction && !stop?.aborted && ++refused <= 2 && (message.startsWith('No input sent, because') || message.includes(NO_FOCUS) || noPoint)) {
+        note = noPoint ? 'Nothing was sent: no text field has the caret. Click the text field first, then write the keys or text.' : message.replace(/ Nothing was sent, so this screenshot.*$/, '');
         if (await look()) continue;
       }
       if (error instanceof Error && log.length && !voice) error.message += ` [${report('was interrupted.')} Do not repeat them.]`;

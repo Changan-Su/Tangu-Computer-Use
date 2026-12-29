@@ -30,6 +30,7 @@ try {
   writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export * from ${JSON.stringify(path.join(root, 'src/liveControl.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))}; export { executeFind } from ${JSON.stringify(path.join(root, 'src/vendor/bridge.ts'))}; export { currentPlatformBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/index.ts'))}; export { parseLookResponse } from ${JSON.stringify(path.join(root, 'src/vendor/outline.ts'))}; export { withOverlayRun } from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`);
   appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSession.ts'))}; export { default as plugin } from ${JSON.stringify(path.join(root, 'src/index.ts'))};`);
   appendFileSync(entry, `export { runEnsureApp } from ${JSON.stringify(path.join(root, 'src/tools.ts'))};`);
+  appendFileSync(entry, `export { prepareAction } from ${JSON.stringify(path.join(root, 'src/vendor/actions.ts'))};`);
   for (const file of ['vendor/platform/macos/helper', 'vendor/view', 'skydive/skydiveSession', 'macosApp', 'voiceScreen']) {
     appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src', file + '.ts'))};`);
   }
@@ -2201,11 +2202,12 @@ await test('live session: a spoken correction cannot press Return on text left b
     send('end');
     await running;
   }, { first: '给 Team 发到了' }));
+const withoutField = a => m.prepareAction(a, {}, { headless: true, pixelsOnly: true });
 await test('live session: keys without a field send the model back to click it first', async () => {
   await session(['type hi', 'say Ready'], async ({ running, spoken, asked, send }) => {
     const act = m.liveRuntime.act; let once = false;
     m.liveRuntime.act = async (...args) => {
-      if (!once) { once = true; throw new Error('typeText requires either ref or both x and y. Foreground input is unavailable for this operation, so focus cannot be used.'); }
+      if (!once) { once = true; withoutField(args[1]); }
       return act(...args);
     };
     await until(() => spoken.length);
@@ -2321,6 +2323,45 @@ function composerPixels(title) {
 function composer(title, ...labels) {
   return new m.VoiceScreen(W, H, [title, ...labels, ink('Send', 915, 650, 60, 20)], composerPixels(title));
 }
+const noBackgroundPoint = 'typeText requires either ref or both x and y. Foreground input is unavailable for this operation, so focus cannot be used.';
+await test('voice focus: a rejected first write must let the next field click establish a point', async () => {
+  const first = '在 Chatter 里只在 Sakura 的对话框输入“今天”两个字，先不要发送。';
+  for (const retry of [['click 580 550 Input\ntype 今天'], ['click 580 550 Input', 'type 今天']]) {
+    let refused = 0;
+    await session(['type 今天', ...retry, 'say 已输入'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click typeText');
+      assert.equal(refused, 1);
+      assert.deepEqual(at(1), [580, 550]);
+      assert.equal(world.sent[1].text, '今天');
+    }, { first, scene: { ...bubbles, beforeSend(a) {
+      if (a.action === 'typeText' && a.x === undefined) {
+        refused++;
+        withoutField(a);
+      }
+    } } });
+  }
+});
+await test('voice focus: a possible dispatch, explicit point or older draft must still guard the next click', async () => {
+  for (const variant of ['same text', 'other error', 'point', 'draft', 'concurrent', 'nonvoice']) {
+    reset(bubbles);
+    if (variant === 'draft') await run([type]);
+    const action = variant === 'point' ? { ...type, x: 501, y: 521 } : type;
+    world.beforeSend = async () => {
+      if (variant === 'same text') throw new Error(noBackgroundPoint);
+      if (variant === 'other error') throw new Error('Unknown delivery: ' + noBackgroundPoint);
+      if (variant === 'concurrent') {
+        world.beforeSend = undefined;
+        await run([type]);
+      }
+      withoutField(type);
+    };
+    const feed = variant === 'nonvoice' ? undefined : { voice: true, sameWindows: async () => true, sent: () => assert.fail(), frameOf: m.toFrame };
+    await assert.rejects(m.runLiveSteps(see(), m.parseLiveSteps([action]), {}, undefined, undefined, feed), /requires either ref/);
+    world.beforeSend = undefined;
+    await assert.rejects(run([click]), /needs a check/, variant);
+  }
+});
 await test('voice screen: a second local reading is only requested for a new message', async () => {
   const read = m.liveRuntime.readVoiceScreen;
   try {

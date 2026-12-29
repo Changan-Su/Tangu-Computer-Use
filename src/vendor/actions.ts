@@ -106,14 +106,23 @@ export function targetIsFrontmost(front: { pid: number; windowId?: number }, tar
 	return front.pid === target.pid && Boolean(front.windowId) && front.windowId === target.windowId;
 }
 
+// Only a local preparation failure proves this background input never reached the helper.
+// Keep the original Error and its public text. A matching string from the helper is not a receipt.
+const missingBackgroundPoints = new WeakSet<Error>();
+export function isMissingBackgroundPoint(error: unknown): boolean {
+	return error instanceof Error && missingBackgroundPoints.has(error);
+}
+
 // Read by the model: say how to fix the call, not just what is missing.
 function missingTarget(operation: PreparedAction["action"], env: ActionEnvironment): Error {
 	if (isKeyboard(operation)) {
 		actReason(env.headless ? "policy" : "focus_changed");
 		if (env.pixelsOnly && !env.headless) return new Error(`${operation} has no focus to follow. No input sent. Use one action per screenshot. Supply both x and y from the latest native screenshot to route keys to that window. Coordinates do not focus a field. Check the intended caret before typing; if focus is uncertain, observe or request exact-window recovery.`);
-		return new Error(env.headless
+		const error = new Error(env.headless
 			? `${operation} requires either ref or both x and y. Foreground input is unavailable for this operation, so focus cannot be used.`
 			: `${operation} has no focus to follow: nothing earlier in this act_ui call clicked a coordinate or an editable control, and the target window is not known to be frontmost (it is in the background, or a press since the start of this call may have changed that). Either put such a click before it in the same act_ui call, or pass x and y (any point in the window; the keys go to whatever already has focus there).`);
+		if (env.headless) missingBackgroundPoints.add(error);
+		return error;
 	}
 	if (operation === "scroll") {
 		return new Error("scroll has no position. Either pass ref or both x and y, or put a click or moveMouse earlier in the same act_ui call so it scrolls there.");

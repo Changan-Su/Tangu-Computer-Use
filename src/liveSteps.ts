@@ -22,6 +22,7 @@ import { decodeBaseline } from './fastJpeg.ts';
 import { decodeScreenshot } from './pixelInspection.ts';
 import { currentOverlayRunId } from './overlayState.ts';
 import { executeAct, executeObserve, type UiAction } from './vendor/bridge.ts';
+import { isMissingBackgroundPoint } from './vendor/actions.ts';
 import { HelperTransportError, macosHelper } from './vendor/platform/macos/helper.ts';
 
 export const secretLabel = /\b(password|passcode|pin|secret|verification code|api key|otp)\b|密码|密钥|验证码|口令/i;
@@ -191,7 +192,8 @@ export function shownFor(stateId: unknown): Seen | undefined {
 /** Where the last click of a call landed, by the state that call returned. Typing alone in the next call goes there. */
 const carets = new Map<string, { x: number; y: number }>();
 /** Windows where a call typed text and nothing has submitted it since. Kept by window, because the model may observe it again in between. */
-const drafts = new Set<string>();
+// Identify the writer so a late refusal cannot remove another call's draft.
+const drafts = new Map<string, symbol>();
 
 /** Until another edit, a second Return or a click at the same point could repeat the submission. */
 const submitted = new Map<string, { name: string; x?: number; y?: number }>();
@@ -419,17 +421,23 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
         ...(step.scrollX !== undefined ? { scrollX: Math.round(step.scrollX * scale) } : {}), ...(step.scrollY !== undefined ? { scrollY: Math.round(step.scrollY * scale) } : {}) };
       const picture = frame!;
       const drafted = [draft, drafts.has(windowKey)] as const;
-      if (writes(step)) { draft = true; drafts.add(windowKey); cap(drafts, 200); }
+      const writer = writes(step) ? Symbol() : undefined;
+      if (writer) { draft = true; drafts.set(windowKey, writer); cap(drafts, 200); }
+      const undoWrite = () => {
+        if (writer && !drafted[1] && drafts.get(windowKey) === writer) drafts.delete(windowKey);
+      };
       const dispatchedAt = feed?.voice ? now() : 0;
       if (feed?.voice) feed.dispatch?.(dispatchedAt);
       let result: AgentToolResult;
       try { result = await liveRuntime.act(stateId, input, ctx, signal); }
       catch (error) {
+        // Voice will observe again and must still click the field. No old screenshot is restored.
+        if (feed?.sameWindows && !point && !sent.length && step.action === 'typeText' && isMissingBackgroundPoint(error)) undoWrite();
         // Refused before any input, because the call named no point for the keys: the corrected call may use this screenshot.
         if (!sent.length && error instanceof Error && error.message.includes(NO_FOCUS)) {
           await poll();
           if (!signal.aborted && !misses) {
-            if (writes(step) && !drafted[1]) drafts.delete(windowKey);
+            undoWrite();
             shown.set(seen.stateId, seen);
             error.message += ` ${REUSABLE}`;
           }
@@ -449,7 +457,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
         if (feed?.sameWindows && error?.code === 'user_active') newWindow = true;
         if (writes(step)) {
           draft = drafted[0];
-          if (!drafted[1]) drafts.delete(windowKey);
+          undoWrite();
         }
         last = result;
         reason = error?.message ?? error?.code ?? 'the helper did not send it';

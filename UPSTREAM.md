@@ -425,6 +425,10 @@ longer names are visible. Without the right title, typing the name requires an a
 visible search box in that window. A pronoun needs a confirmed prior recipient. One retry can redirect the
 model to an empty search box.
 
+A first background write can lack a target. Only a local refusal marked in `src/vendor/actions.ts` can undo
+that write's provisional draft for a missing point. A new observation and a field click are still required.
+An older or concurrent draft stays protected. An identical error message cannot prove non-delivery.
+
 Reading a draft does not allow typing or keystrokes. A request to send an existing draft leaves its text alone.
 New text needs a verified empty composer. A previous unsent message, an unreadable Send control, an unfamiliar
 toolbar or even a single ambiguous stroke can stop input. If the bottom corner lacks a label, the helper can
