@@ -425,8 +425,11 @@ longer names are visible. Without the right title, typing the name requires an a
 visible search box in that window. A pronoun needs a confirmed prior recipient. One retry can redirect the
 model to an empty search box.
 
-Reading a draft does not allow typing or keystrokes. A visible draft or text left by an earlier spoken request
-can stop a new message. An explicit confirmation can still finish its own request on the same picture.
+Reading a draft does not allow typing or keystrokes. A request to send an existing draft leaves its text alone.
+New text needs a verified empty composer. A previous unsent message, an unreadable Send control, an unfamiliar
+toolbar or even a single ambiguous stroke can stop input. If the bottom corner lacks a label, the helper can
+read that part of the same JPEG again locally. Only an isolated Send label can be added. This read cannot
+supply a recipient. An explicit confirmation can still finish its own request on the same picture.
 A rejected title check does not allow typing the same text again on a new picture.
 For a single explicitly dictated message, recognized instructions such as “内容是” or “改成发一条” can veto
 different text. This comparison cannot grant permission to send. Free-form wording still relies on the model.
@@ -435,7 +438,8 @@ A lost watch or unreadable list cannot grant input. Voice text keeps spaces afte
 Suspicious joined commands and citation marks require a literal match in the caller’s words.
 
 **Known limits.** Text recognition can miss an icon, misread a short name or overlook a draft. The title and composer
-checks assume a chat with a title near the top and an editor at the bottom. Unusual layouts can prompt a question.
+checks assume a chat title near the top and to the right of the sidebar, and a bottom editor
+with a labeled Send button. Wide windows, icon-only buttons and unusual layouts can stop a valid message.
 The window list omits small panels, menus and dialogs owned by other processes. A window can change between
 the last check and delivery. Test with the matching helper before distribution. Older helpers cannot verify voice
 observations and the plugin will stop before sending input.

@@ -315,7 +315,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const requestSignal = AbortSignal.any([cut.signal, over, ...ending]);
     const requested = tracing ? now() : 0;
     let recheck: LiveFeed['recheck'], recognitionMs: number | undefined, mayRecheck = spoken;
-    const read = spoken ? liveRuntime.readVoiceScreen(seen, from, requestSignal).catch(() => undefined).finally(() => {
+    const read = spoken ? liveRuntime.readVoiceScreen(seen, from, requestSignal, !!request?.needsText).catch(() => undefined).finally(() => {
       if (tracing) recognitionMs = now() - requested;
     }) : undefined;
     void ask({

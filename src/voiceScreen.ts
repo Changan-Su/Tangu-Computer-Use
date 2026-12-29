@@ -69,49 +69,90 @@ export class VoiceScreen {
 
   /** Only identify a toolbar when several evenly spaced icons and the controls on the opposite
    * side share a row. A solitary symbol might be a one-character draft. */
-  private editor(title: Label, send: Label) {
+  private toolbar(title: Label | undefined, right: number, bottom: number) {
     const { width, height, pixels } = this;
     if (!pixels || pixels.length !== width * height * 4) return;
-    const left = Math.max(0, Math.floor(title.x - title.width / 2) - 12);
-    const right = Math.floor(send.x - send.width / 2);
+    const left = title ? Math.max(0, Math.floor(title.x - title.width / 2) - 12) : Math.floor(width * 0.14);
     if (right - left < width * 0.25) return;
-    // Group runs of foreground pixels by their distance from the middle background.
-    const bands = (y: number, end: number) => {
-      const ref = 4 * (y * width + Math.floor((left + right) / 2));
+    const middle = Math.floor(title ? (left + right) / 2 : width * 0.65);
+    const gap = width * (title ? 0.012 : 0.006);
+    const marked = (x: number, y: number) => {
+      const i = 4 * (y * width + x), ref = 4 * (y * width + middle);
+      return Math.max(Math.abs(pixels[i] - pixels[ref]), Math.abs(pixels[i+1] - pixels[ref+1]),
+        Math.abs(pixels[i+2] - pixels[ref+2])) >= 40;
+    };
+    const bands = (y: number) => {
       const runs: { start: number; end: number }[] = [];
-      for (let x = left; x < end; x++) {
-        const i = 4 * (y * width + x);
-        if (Math.max(Math.abs(pixels[i] - pixels[ref]), Math.abs(pixels[i+1] - pixels[ref+1]),
-          Math.abs(pixels[i+2] - pixels[ref+2])) < 40) continue;
+      for (let x = left; x < width - 8; x++) {
+        if (!marked(x, y)) continue;
         const last = runs.at(-1);
-        if (!last || x - last.end > width * 0.012) runs.push({ start: x, end: x });
+        if (!last || x - last.end > gap) runs.push({ start: x, end: x });
         else last.end = x;
       }
       return runs;
     };
     const rows: { y: number; buttons: ReturnType<typeof bands> }[] = [];
-    for (let y = Math.round(height * 0.65); y < height * 0.84; y += 2) {
-      const runs = bands(y, width - 8);
+    for (let y = Math.round(height * 0.65); y < height * 0.9 && y < bottom; y += 2) {
+      const runs = bands(y);
       if (runs.length < 4 || runs.at(-1)!.start < width * 0.8) continue;
-      const [a, b, c] = runs;
-      const d = b.start - a.start, e = c.start - b.start;
-      if (a.start - left < width * 0.045 && c.end - left < width * 0.23 &&
-          [a, b, c].every(r => r.end - r.start < width * 0.04) &&
-          Math.min(d, e) > width * 0.02 && Math.abs(d - e) < width * 0.018) {
-        rows.push({ y, buttons: runs.filter(r => r.end - r.start < width * 0.04) });
+      // For an unreadable submit control search the whole row. Only the strict,
+      // title-aligned version of this test can ever establish an empty composer.
+      const buttons = runs.filter(r => r.end - r.start < width * 0.04);
+      for (let i = 0; i < runs.length - 3; i++) {
+        const a = runs[i], b = runs[i + 1], c = runs[i + 2];
+        if (title && (i || a.start - left >= width * 0.045 || c.end - left >= width * 0.23)) break;
+        if (!title && a.start > width * 0.6) break;
+        const d = b.start - a.start, e = c.start - b.start;
+        if (Math.min(d, e) > width * (title ? 0.02 : 0.015) && Math.abs(d - e) < width * 0.018 &&
+            [a, b, c].every(r => r.end - r.start < width * 0.04)) {
+          rows.push({ y, buttons });
+          break;
+        }
       }
     }
-    if (rows.length < 3 || rows.at(-1)!.y - rows[0].y > width * 0.04) return;
+    if (rows.length < 3 || (title && rows.at(-1)!.y - rows[0].y > width * 0.04)) return;
+    return { left, rows, bands, marked };
+  }
+
+  /** An unreadable button below chat controls can submit a draft on the very first click. */
+  nearSubmit(x: number, y: number): boolean {
+    if (x < this.width * 0.75 || y < this.height * 0.88) return false;
+    return !!this.toolbar(undefined, x, y);
+  }
+
+  private emptyEditor(title: Label, send: Label): boolean {
+    const { width, height } = this;
+    const right = Math.floor(send.x - send.width / 2);
+    const toolbar = this.toolbar(title, right, send.y - send.height);
+    if (!toolbar) return false;
+    const { left, rows, bands, marked } = toolbar;
+    // In an unfocused field a single letter can look just like a caret. A contrasting
+    // background on either side of the Send label can veto input, never authorize it.
+    const before = Math.round(send.x - send.width * 0.65), after = Math.round(send.x + send.width * 0.65);
+    const center = Math.round(send.y);
+    if (before < left || after >= width || center >= height || marked(before, center) || marked(after, center)) return false;
     const margin = Math.floor(width * 0.008), top = rows.at(-1)!.y + margin;
-    if (send.y - send.height - top < title.height) return;
-    // OCR can miss an entire line, especially in dark mode. A narrow caret alone is normal.
-    for (let y = top; y < send.y - send.height; y += 2) {
-      const ink = bands(y, right - 20);
-      if (ink.length && ink.at(-1)!.end - ink[0].start > 4) return { text: true };
+    if (send.y - send.height - top < title.height) return false;
+    // A full stop and a caret can fit in five columns. Inspect every row and accept
+    // at most one continuous, narrow, vertical stroke at the start of the first line.
+    let first = -1, last = -1, start = width, end = 0;
+    for (let y = top; y < send.y - send.height; y++) {
+      const ink = bands(y);
+      if (!ink.length) continue;
+      if (first < 0) first = y;
+      else if (y !== last + 1) return false;
+      last = y;
+      start = Math.min(start, ink[0].start);
+      end = Math.max(end, ink.at(-1)!.end);
+      if (end - start >= 4) return false;
+    }
+    if (first >= 0 && (first - top > title.height || start - left > title.height ||
+        last - first + 1 < Math.max(6, title.height * 0.35) || last - first + 1 > title.height * 1.5)) {
+      return false;
     }
     // Vision can group several buttons into one label. Require aligned ink at both ends.
     const icons = (b: Label) => {
-      if (b.y < rows[0].y - margin || b.y + b.height / 2 > top || b.width > width * 0.25) return false;
+      if (b.y < rows[0].y - margin || b.y > rows.at(-1)!.y + margin / 2 || b.y + b.height / 2 > top + margin / 2 || b.width > width * 0.25) return false;
       const x1 = b.x - b.width / 2, x2 = b.x + b.width / 2;
       return rows.some(({ buttons }) => {
         const hits = buttons.filter(r => r.start <= x2 && r.end >= x1);
@@ -119,21 +160,17 @@ export class VoiceScreen {
           hits[0].start - x1 <= 2 * margin && x2 - hits.at(-1)!.end <= 2 * margin;
       });
     };
-    return { text: false, icons };
+    return !this.labels.some(b => b !== send && b.y > height * 0.77 &&
+      b.x >= left && b.x < right && /\S/u.test(b.text) && !icons(b));
   }
 
-  /** Visible text in a bottom composer is a reason to stop. Its absence never grants a send. */
+  /** Treat an unverified composer in the intended conversation as a possible draft. */
   hasDraft(recipient: string): boolean {
     const title = this.title(sameText(recipient));
     if (!title) return false;
-    const send = this.labels.find(b => b.x >= this.width * 0.55 && b.y >= this.height * 0.75 &&
+    const buttons = this.labels.filter(b => b.x >= this.width * 0.55 && b.y >= this.height * 0.75 &&
       /^(?:send|发送)(?:\(s\))?$/.test(sameText(b.text).replace(/\s/g, '')));
-    const editor = send && this.editor(title, send);
-    if (editor?.text) return true;
-    const right = send ? send.x - send.width / 2 : this.width;
-    return this.labels.some(b => b !== send && !editor?.icons?.(b) && b.y > this.height * 0.77 &&
-      b.x >= title.x - title.width / 2 - 12 && b.x < right &&
-      /\S/u.test(b.text));
+    return buttons.length !== 1 || !this.emptyEditor(title, buttons[0]);
   }
 
   /** A matching row elsewhere (in particular in the conversation list) does not establish the active chat. */
@@ -152,9 +189,9 @@ export class VoiceScreen {
   }
 }
 
-export async function readVoiceScreen(seen: Seen, size: Frame, signal: AbortSignal) {
+export async function readVoiceScreen(seen: Seen, size: Frame, signal: AbortSignal, checkComposer = false) {
   const labels = await macosHelper.command<Label[]>('voiceLabels', {
-    lookId: seen.lookId, pid: seen.pid, windowId: seen.windowId, jpegBase64: seen.image.data,
+    lookId: seen.lookId, pid: seen.pid, windowId: seen.windowId, jpegBase64: seen.image.data, checkComposer,
   }, { signal, timeoutMs: 20_000 });
   if (!Array.isArray(labels) || !labels.length || labels.some(b => !b || typeof b.text !== 'string' ||
     ![b.x, b.y, b.width, b.height].every(Number.isFinite) || b.width <= 0 || b.height <= 0 || b.x < 0 || b.x > size.width || b.y < 0 || b.y > size.height)) return;

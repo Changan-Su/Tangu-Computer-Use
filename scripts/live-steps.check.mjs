@@ -92,7 +92,7 @@ m.liveRuntime.userOnWindow = async (_target, since) => {
 m.liveRuntime.windows = async target => world.windows ?? [target.windowId];
 // Synthetic pages draw rectangles instead of glyphs. Test the recognizer's geometry separately below.
 m.liveRuntime.readVoiceScreen = async () => 'screen' in world ? world.screen : {
-  at: () => [], hasDraft: () => false, hasRecipient: () => true, titlePoint: () => undefined, unsearched: () => false, searchAt: () => false, fieldAt: () => true,
+  at: () => [], nearSubmit: () => false, hasDraft: () => false, hasRecipient: () => true, titlePoint: () => undefined, unsearched: () => false, searchAt: () => false, fieldAt: () => true,
   matches: (label, header) => !header || (label.x >= W / 4 && label.y <= H / 5),
 };
 m.liveRuntime.observe = async () => { world.onObserve?.(); return result(); };
@@ -2309,6 +2309,99 @@ await test('voice address: verify a conversation before typing and reject a near
     assert.equal(names(), 'click');
   }, { first: 'Send hello to Alice', scene: { screen } });
 });
+// A chat used by positive send tests must have a recognizable empty composer.
+function composerPixels(title) {
+  const data = new Uint8Array(W * H * 4).fill(240);
+  const left = Math.round(title.x - title.width / 2);
+  for (const x of [left, left + 40, left + 80, 915]) {
+    for (let y = 532; y < 548; y++) data.fill(30, 4 * (y * W + x), 4 * (y * W + x + 16));
+  }
+  return data;
+}
+function composer(title, ...labels) {
+  return new m.VoiceScreen(W, H, [title, ...labels, ink('Send', 915, 650, 60, 20)], composerPixels(title));
+}
+await test('voice screen: a second local reading is only requested for a new message', async () => {
+  const read = m.liveRuntime.readVoiceScreen;
+  try {
+    for (const [first, expected] of [['Send hello to Alice', true], ['Play music', false], ['Read this draft', false]]) {
+      const calls = [];
+      m.liveRuntime.readVoiceScreen = async (...args) => { calls.push(args[3]); return read(...args); };
+      await session(['say Paused'], async state => { await stopAfterAnswer(state); }, { first });
+      assert.deepEqual(calls, [expected], first);
+    }
+  } finally { m.liveRuntime.readVoiceScreen = read; }
+});
+await test('voice screen: short and narrow drafts survive a missing OCR label, even on a tall window', () => {
+  const title = ink('Alice', 380, 40, 60, 20);
+  const picture = { pid: 5, windowId: 11, image: { data: 'same' } };
+  const goal = 'Send hello to Alice';
+  const type = { action: 'typeText', text: 'hello' };
+  const safety = new m.SessionSafety();
+  safety.begin(goal);
+  for (const height of [680, 1100]) {
+    const send = ink('Send', 915, height - 30, 62, 20);
+    const frame = (marks, toolbar = true) => {
+      const data = new Uint8Array(W * height * 4).fill(23);
+      const rect = (x, y, w, h) => {
+        for (let i = y; i < y + h; i++) data.fill(230, 4 * (i * W + x), 4 * (i * W + x + w));
+      };
+      if (toolbar) for (const x of [360, 400, 440, 912]) rect(x - 8, height - 148, 16, 16);
+      for (const [x, y, w, h] of marks) rect(x, height - 114 + y, w, h);
+      return data;
+    };
+    const screen = (data, ...labels) => new m.VoiceScreen(W, height, [title, ...labels], data);
+    const review = (view) => safety.review(picture, type, [], goal, true, view);
+    for (const marks of [[], [[350, 0, 2, 16]]]) assert.equal(review(screen(frame(marks), send)), undefined);
+    for (const marks of [
+      [[350, 11, 2, 2]], [[350, 11, 2, 2], [353, 0, 2, 16]],
+      [[350, 0, 1, 2], [350, 4, 1, 10]], [[350, 0, 2, 15], [353, 0, 2, 16]],
+      [[350, 0, 2, 15], [350, 25, 2, 15]], [[355, 0, 20, 18]], [[900, 25, 18, 20]],
+    ]) {
+      const data = frame(marks);
+      for (const view of [screen(data, send), screen(data)]) {
+        assert.equal(review(view)?.withheld, 'draft', JSON.stringify({ height, marks }));
+      }
+    }
+    for (const data of [undefined, new Uint8Array(4), frame([], false)]) {
+      assert.equal(review(screen(data, send))?.withheld, 'draft');
+    }
+  }
+});
+await test('voice screen: an ordinary first click cannot press an unreadable submit icon below a chat toolbar', async () => {
+  const title = ink('Alice', 380, 40, 60, 20);
+  const data = composerPixels(title);
+  for (let y = 566; y < 582; y++) data.fill(30, 4 * (y * W + 351), 4 * (y * W + 402));
+  const draft = new m.VoiceScreen(W, H, [title], data);
+  const wide = new Uint8Array(W * H * 4).fill(230);
+  for (const x of [190, 209, 228, 247, 946]) {
+    for (let y = 532; y < 542; y++) wide.fill(30, 4 * (y * W + x), 4 * (y * W + x + 10));
+  }
+  for (const [screen, click, expected] of [
+    [draft, 'click 915 650 Arrow', ''], [draft, 'click 915 650 Input', ''],
+    [new m.VoiceScreen(W, H, [ink('Search', 105, 40)], wide), 'click 955 654 Arrow', ''],
+    [draft, 'click 120 220 Settings', 'click'],
+    [new m.VoiceScreen(W, H, [title], new Uint8Array(W * H * 4)), 'click 915 650 Arrow', 'click'],
+  ]) {
+    await session([click, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), expected, click);
+    }, { first: 'Open settings', scene: { screen } });
+  }
+});
+await test('voice screen: an active Send button can reveal a draft that looks like a caret', () => {
+  const title = ink('Alice', 380, 40, 60, 20);
+  for (const filled of [false, true]) {
+    const data = composerPixels(title);
+    // An unfocused field containing just a lowercase L looks like an empty focused field.
+    for (let y = 566; y < 582; y++) data.fill(30, 4 * (y * W + 351), 4 * (y * W + 353));
+    if (filled) {
+      for (let y = 632; y < 668; y++) data.fill(110, 4 * (y * W + 858), 4 * (y * W + 972));
+    }
+    const view = new m.VoiceScreen(W, H, [title, ink('Send', 915, 650, 60, 20)], data);
+    assert.equal(view.hasDraft('Alice'), filled);
+  }
+});
 await test('voice screen: confirm an icon toolbar before treating a composer as empty, even when OCR missed the draft', async () => {
   const name = ink('Alice', 380, 40, 60, 18), send = ink('Send', 915, 651, 62, 22);
   const emoji = ink('④', 360, 540, 18, 18), content = ink('Hi', 370, 574, 28, 18);
@@ -2427,7 +2520,7 @@ await test('voice draft: a stale plan cannot type a cancelled message after a re
   }
 });
 await test('voice draft: explicit text is checked in the caller’s words, not the model’s paraphrase', async () => {
-  const scene = { ...bubbles, screen: new m.VoiceScreen(W, H, [ink('Alice', 530, 40)]) };
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
   const first = 'Send tomorrow to Alice';
   for (const [words, type, expected] of [
     ['在 Chatter 里给 Alice 发一条消息，内容是今天。', 'type tomorrow', ''],
@@ -2455,7 +2548,7 @@ await test('voice draft: an English adverb cannot be the recipient of a dictated
   }
 });
 await test('voice draft: a later request cannot submit or overwrite the text left by an earlier one', async () => {
-  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40)]);
+  const screen = composer(ink('Alice', 530, 40));
   for (const command of ['key space', 'check 530 40 Alice\nkey return', 'header Alice\nkey return', 'type tomorrow\ncheck 530 40 Alice\nkey return']) {
     await session(['type today\nsay Drafted.', command, 'say Paused.'], async state => {
       await until(() => state.spoken.length);
@@ -2471,7 +2564,7 @@ await test('voice draft: a later request cannot submit or overwrite the text lef
 });
 await test('voice title: a named header needs a unique title, spoken recipient, new text and unchanged pixels', async () => {
   const title = ink('Alice', 530, 40, 60, 20);
-  const screen = (...labels) => new m.VoiceScreen(W, H, labels);
+  const screen = composer;
   const first = 'Send hello to Alice';
   const send = 'type hello\nheader Alice\nkey return';
   await session([send, 'say Sent'], async state => {
@@ -2529,7 +2622,7 @@ await test('voice guard: search past similar names before asking for a choice', 
   assert.doesNotMatch(m.SYSTEM_PROMPT, /only similar names/i);
 });
 await test('voice guard: a rejected header must not append the same draft on the next picture', async () => {
-  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Alice', 100, 220)]);
+  const screen = composer(ink('Alice', 530, 40), ink('Alice', 100, 220));
   const safety = new m.SessionSafety();
   const goal = 'Send hello to Alice';
   const picture = { pid: 5, windowId: 11, image: { data: 'same' } };
@@ -2552,6 +2645,22 @@ await test('voice guard: a rejected header must not append the same draft on the
     assert.match(retry.note, /already|again/i);
   }
   assert.equal(safety.review(picture, send, [{ ...wrong, x: 530, y: 40 }], goal, true, screen), undefined);
+});
+await test('voice draft: sending an existing draft never grants permission to edit it', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Old text', 580, 558), ink('Send', 915, 650)]);
+  for (const first of ['Send the draft to Alice', '给 Alice 发草稿']) {
+    for (const command of ['type new text', 'click 905 605 Input', 'key space', 'key cmd+a', 'key backspace']) {
+      await session([command + '\ncheck 530 40 Alice\nkey return', 'say Paused'], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), '', first + ' ' + command);
+      }, { first, scene: { screen } });
+    }
+    await session(['check 530 40 Alice\nkey return', 'say Sent'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'keypress');
+      assert.deepEqual(world.sent[0].keys, ['RETURN']);
+    }, { first, scene: { screen, ...bubbles } });
+  }
 });
 await test('voice screen: leave an unrelated draft in the composer alone', async () => {
   const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Send', 900, 640), ink('an existing draft', 580, 558)]);
@@ -2754,7 +2863,7 @@ await test('voice search: look beyond visible neighbors and wait for the full ch
     onSend(step, count) {
       bubbles.onSend(step, count);
       if (count === 2) world.screen = new m.VoiceScreen(W, H, [ink('Han', 120, 230), ink('Han Lee', 120, 320)]);
-      if (count === 3) world.screen = new m.VoiceScreen(W, H, [ink('Han', 530, 40), ink('Send', 900, 640)]);
+      if (count === 3) world.screen = composer(ink('Han', 530, 40));
     },
   };
   await session(['click 180 60 Search\ntype Han', 'click 120 230 Han', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],

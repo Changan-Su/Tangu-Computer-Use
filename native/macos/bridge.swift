@@ -213,12 +213,6 @@ private final class RootAXObserverState {
 	}
 }
 
-private struct OCRBox {
-	let string: String
-	let confidence: Double
-	let rect: CGRect
-}
-
 final class LookNode {
 	let element: AXUIElement?
 	let ref: String
@@ -1064,7 +1058,13 @@ final class Bridge {
 				image.width == record.imageWidth, image.height == record.imageHeight else {
 				throw BridgeFailure(message: "Cannot read this voice observation.", code: "stale_look")
 			}
-			return try recognizeText(in: image, outputWidth: image.width, outputHeight: image.height).map { box -> [String: Any] in
+			func read(_ part: CGImage) throws -> [OCRBox] {
+				try recognizeText(in: part, outputWidth: part.width, outputHeight: part.height)
+			}
+			let full = try read(image)
+			let labels = boolArg(request, "checkComposer") == true
+				? try voiceComposerLabels(in: image, full: full, read: read) : full
+			return labels.map { box -> [String: Any] in
 				["text": box.string, "x": box.rect.midX, "y": box.rect.midY, "width": box.rect.width, "height": box.rect.height]
 			}
 		case "voiceAppIdentifiers":

@@ -287,7 +287,8 @@ export class SessionSafety {
       }
       const printed = screen.at(step.x!, step.y!);
       const field = riskOf(label.shown);
-      if (printed.some(text => riskOf(text) && riskOf(text) !== field)) {
+      if (printed.some(text => riskOf(text) && riskOf(text) !== field) ||
+          (field !== 'send' && screen.nearSubmit(step.x!, step.y!) && !screen.matches({ ...label, x: step.x!, y: step.y! }))) {
         return { note: 'Nothing was clicked. A sensitive control is here. Read the exact button text first.' };
       }
       if ((about === 'pay' || about === 'remove' || about === 'secret' || field === 'pay' || field === 'remove') &&
@@ -320,6 +321,9 @@ export class SessionSafety {
       // A blank patch beside a draft might be an icon, even if the model calls it an input.
       const isField = fieldLabel.test(label.shown);
       this.focusingSearch = !!recipient && isField && (step.clickCount ?? 1) === 1 && screen.searchAt(step.x!, step.y!);
+      if (isField && request && !request.needsText && !this.focusingSearch) {
+        return { withheld: 'draft', note: 'Leave the existing draft unchanged. Verify the chat header before sending.' };
+      }
       if (isField && request?.needsText && recipient && !typed && (this.priorDraft.has(windowKey(seen)) || screen.hasDraft(recipient))) {
         return { withheld: 'draft', ask: sessionText(goal).existing };
       }
@@ -348,6 +352,10 @@ export class SessionSafety {
     // A name alone is not proof that the caret is in Search, especially in another conversation.
     const searching = this.lastClick?.search && this.lastClick.window === windowKey(seen);
     const searchName = searching && !typed && step.action === 'typeText' && step.text && normalize(step.text) === recipient;
+    if (spoken && request && !request.needsText && !searchName &&
+        (typing || key === 'cmd+a' || key === 'SPACE' || /BACKSPACE$/.test(key))) {
+      return { withheld: 'draft', note: 'No edits were requested. Check the chat header and leave the existing draft unchanged.' };
+    }
     if (spoken && request?.needsText && recipient && typing && !searchName &&
         (searching || !screen?.hasRecipient(recipient))) {
       return { withheld: 'title', note: 'Nothing was typed. Click the visible Search field before entering the name. Verify the exact chat title before typing the message.' };
