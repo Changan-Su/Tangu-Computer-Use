@@ -1844,7 +1844,7 @@ await test('live session: cycles of one, two and three steps pause the fast loop
     await session([...steps, ...steps, 'click 300 220\nsay wrong'], async ({ running, send, spoken, asked }) => {
       await until(() => spoken.length);
       assert.equal(asked.length, 2 * n);
-      assert.equal(world.sent.length, 2 * n);
+      assert.equal(world.sent.length, n === 1 ? 1 : 2 * n);
       assert.notEqual(spoken[0], 'wrong');
       send('end');
       await running;
@@ -2180,6 +2180,43 @@ const stopAfterAnswer = async ({ running, send, spoken }) => {
   send('end');
   await running;
 };
+await test('voice regression: reject a repeated button before dispatch, even after a new picture', async () => {
+  const press = 'click 554 420';
+  await session([press, 'wait', press, press + '\nsay Done'], async state => {
+    await until(() => state.spoken.length);
+    assert.equal(names(), 'click');
+    assert.notEqual(state.spoken[0], 'Wrong');
+    state.send('Press Next again');
+    await until(() => state.spoken.length === 2);
+    assert.equal(names(), 'click click');
+    await stopAfterAnswer(state);
+  }, { first: '按底栏的下一首。', scene: bubbles });
+});
+await test('voice regression: a search retry stays on the observed window when the follow-up omits the app', async () => {
+  const unchecked = 'click 270 230';
+  await session(['say Ready', 'click 290 80\ntype Han', unchecked, unchecked, unchecked,
+    'check 270 230 Han\nclick 270 230', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],
+  async state => {
+    await until(() => state.spoken.length);
+    state.send('Send Han Friday');
+    const result = await Promise.race([state.running, until(() => state.spoken.length === 2)]);
+    assert.equal(result, undefined);
+    assert.deepEqual(state.switches, [['Chat', false]]);
+    assert.equal(names(), 'click typeText click typeText keypress');
+    assert.equal(state.spoken[1], 'Sent');
+    await stopAfterAnswer(state);
+  }, { app: 'Chat', first: 'Open Chat and read the title', scene: bubbles,
+    ensure: (_name, _signal, runningOnly) => runningOnly ? '' : '- @r1 Chat' });
+});
+await test('voice regression: show how to verify a search result before a click, never infer the label', async () => {
+  await session(['click 290 80\ntype Han', 'click 270 230', 'say Paused'], async state => {
+    await until(() => state.spoken.length);
+    assert.equal(names(), 'click typeText');
+    assert.match(state.asked[1].text, /search result.*check <x> <y> <name>.*click <x> <y>/i);
+    await stopAfterAnswer(state);
+  }, { first: 'Send Han Friday', scene: bubbles });
+});
+
 await test('spoken replay: the next picture cannot trigger the same message twice', async () => {
   for (const replay of ['type 记得带伞', 'type 记得带伞。', 'type 记得\ntype 带伞']) {
     const send = returnTo('Han');

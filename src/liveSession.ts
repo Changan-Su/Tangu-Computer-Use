@@ -79,6 +79,7 @@ function repeats(step: UiAction, prior: UiAction) {
 /** A spoken approval covers one matching action, target and window on the same picture. */
 export class SessionSafety {
   private drafts = new Set<string>();
+  private lastClick?: { window: string; step: UiAction };
   private offered?: Permission;
   private approved?: Permission;
   private pending?: Permission;
@@ -105,6 +106,7 @@ export class SessionSafety {
 
   begin(words: string, continuing = false) {
     if (!continuing) this.submitted.clear();
+    this.lastClick = undefined;
     this.sending = undefined;
     // Only typing acknowledged after these words can distinguish a replacement from a retry.
     for (const [key, lost] of this.unconfirmed) if (lost.drafts.size) this.typed.delete(key);
@@ -163,6 +165,7 @@ export class SessionSafety {
 
   sent(seen: Seen, command: string, step: UiAction) {
     const key = windowKey(seen);
+    this.lastClick = step.action === 'click' ? { window: key, step } : undefined;
     const typing = step.action === 'typeText';
     const submit = /RETURN$/.test(step.keys?.[0] ?? '');
     if (this.sending && (step.action === 'click' || submit)) {
@@ -193,10 +196,21 @@ export class SessionSafety {
     return this.redact(command);
   }
 
+  searchHint(seen: Seen, goal: string) {
+    const text = this.typed.get(windowKey(seen));
+    if (!text || !asksToSend(goal, text)) return '';
+    return 'To open a search result, verify its exact visible name. Write check <x> <y> <name> then click <x> <y> on separate lines. Click once. Wait for the chat header before typing the message.';
+  }
+
   /** `note` sends the model back to correct its own step. `ask` is a question for the user. */
-  review(seen: Seen, step: LiveStep, checks: CheckStep[], goal: string): { note?: string; ask?: string; uncertain?: boolean } | undefined {
+  review(seen: Seen, step: LiveStep, checks: CheckStep[], goal: string, spoken = false): { note?: string; ask?: string; uncertain?: boolean } | undefined {
     this.sending = undefined;
     if (isCheck(step)) return;
+    // A repaint or a wait cannot authorize a second press. A new final can.
+    if (spoken && step.action === 'click' && this.lastClick?.window === windowKey(seen) &&
+        (step.clickCount ?? 1) === (this.lastClick.step.clickCount ?? 1) && repeats(step, this.lastClick.step)) {
+      return { ask: sessionText(goal).stuck };
+    }
     const key = step.keys?.[0] ?? '', label = checks.at(-1);
     let checked = label?.shown ?? '';
     const submit = /RETURN$/.test(key) || (step.action === 'click' && this.drafts.has(windowKey(seen)));

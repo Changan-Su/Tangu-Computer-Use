@@ -467,7 +467,8 @@ export class SkyDiveRuntime {
         prompt: (frame, size, hint) => {
           this.target = frame;
           planningFrame = size;
-          return this.memory.fastAction(frame, size, hint);
+          const search = this.live?.voice && this.safety.searchHint(frame, this.asked);
+          return this.memory.fastAction(frame, size, search ? [hint, search].filter(Boolean).join(' ') : hint);
         },
         finishThinking: () => {
           finishFrames?.();
@@ -489,7 +490,7 @@ export class SkyDiveRuntime {
           return send;
         },
         blocked: () => this.uncertain || !this.asked.trim(),
-        confirm: (step, checks) => this.safety.review(this.target!, step, checks, this.asked),
+        confirm: (step, checks) => this.safety.review(this.target!, step, checks, this.asked, this.live?.voice),
         afterAction: (frame, signature) => {
           this.target = frame;
           this.memory.appendFrame(frame);
@@ -533,10 +534,10 @@ export class SkyDiveRuntime {
         continue;
       }
       if (problem) {
-        // One more look, also at a window that was replaced. Then the caller decides.
+        // A follow-up may omit the app. Recheck the same PID and window before falling back to discovery.
         this.memory.append('Note', 'The last attempt stopped: ' + this.safety.redact(problem).slice(0, 300));
         if (++trouble > 1) return void await this.askCaller(t.stuck);
-        app = this.app;
+        if (!this.live?.voice || !this.target) app = this.app;
         continue;
       }
       if (!run || 'result' in run) return t.blocked;
