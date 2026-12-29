@@ -9,6 +9,10 @@ const replace = /^(?:no[, ]+)?(?:to )?([^,;.!?]+?)\s+instead$|^(?:不对[, ]*|�
 const agrees = /^(?:yes|ok|okay|confirm|go ahead|do it|是的?|好[的啊]?|可以|确认|同意|对|嗯|发吧|快点?|继续)$/;
 const title = /^(?:名为|叫|好友|联系人|(?:名称|姓名|名字)(?:完全匹配|精确为|准确为|为|是))\s*/u;
 
+const instructionWords = (line: string) => clean(line).replace(/^(?:(?:actually|wait|sorry|oh|哦|等等|等一下)[, ]+)+/, '');
+// A continuation preserves the wording and list position. It grants no approval.
+export const continuesMessage = (line: string) => agrees.test(instructionWords(line));
+
 function request(to: string, body: string, previous?: Request): Request {
   const name = nameOf(to);
   const follow = pronoun.test(name);
@@ -66,7 +70,7 @@ function instruction(text: string, previous?: Request): Request | undefined {
 export function messageRequest(goal: string): Request | undefined {
   let current: Request | undefined;
   for (const line of goal.split('\nCorrection: ')) {
-    const words = clean(line).replace(/^(?:(?:actually|wait|sorry|oh|哦|等等|等一下)[, ]+)+/, '');
+    const words = instructionWords(line);
     const changed = /(?:^|[,。]\s*)(内容)?改成(.+)$/.exec(words);
     if (changed && current) {
       current = (!changed[1] && instruction(changed[2], current)) || { ...current, needsText: true };
@@ -94,6 +98,40 @@ export function asksToSend(goal: string, recipient?: string): boolean {
 
 export function sameRecipient(goal: string): boolean {
   return !!messageRequest(goal)?.follow;
+}
+
+// An explicit count and unambiguous separators establish the order, never
+// permission. An empty list means the count or the boundaries need clarification.
+export function orderedMessages(words: string): string[] | undefined {
+  // A speech recognizer can insert a pause before the verb or inside the count.
+  // Only tolerate it in the instruction. Do not rewrite the items to make them fit.
+  const list = /发(?:[，,。；;、\s]*送)?[，,。；;、\s]*([一两二三四五六七八九十\d０-９]+)[，,。；;、\s]*条(?:消息|短信|信息)?\s*(.*)$/u.exec(words);
+  if (!list) return;
+  const quantity = list[1].normalize('NFKC');
+  if (/^(?:一|1)$/.test(quantity)) return;
+  // A count inside explicitly dictated text belongs to the body, not the instruction.
+  if (/(?:^|[，,。；;]\s*)内容[，,\s]*(?:是|为|改成)/u.test(words.slice(0, list.index))) return;
+  const digits = '零一二三四五六七八九十';
+  const count = quantity === '两' ? 2 : /^\d+$/.test(quantity) ? Number(quantity)
+    : quantity.length === 1 ? digits.indexOf(quantity) : -1;
+  if (count < 2 || !/^[，,：:、；;]/u.test(list[2])) return [];
+  const items = list[2].slice(1).trim().replace(/[。.]$/u, '').split(/[，,；;、]/u);
+  if (items.length !== count || /^(?:消息|短信|信息)$/u.test(items[0].trim())) return [];
+  const plain = items.map(item => item.trim().replace(/^(?:"([^"]+)"|“([^“”]+)”|「([^「」]+)」)$/u, '$1$2$3'));
+  return plain.some(item => !item.trim() || /["“”「」]/u.test(item)) ? [] : plain;
+}
+
+// This can veto a plan, never authorize one. Keep case and internal spaces in dictated text.
+export function dictatedMessage(words: string, correction: boolean): string | undefined {
+  const replacement = correction && /(?:^|[，,。；;]\s*)改成[，,：:\s]*(.+)$/u.exec(words)?.[1];
+  const body = /(?:^|[，,。；;]\s*)(?:内容[，,\s]*(?:是|为|改成)|改成发(?:送)?一条(?:消息)?)[，,：:\s]*(.+)$/u.exec(words)?.[1]
+    ?? /(?:发(?:送)?[，,。；;\s]*[一1]\s*条(?:消息|信息|短信)?|说一句)\s*[，,：:]\s*([^，,；;]+)$/u.exec(words)?.[1]
+    ?? /\bsend (?:exactly|verbatim) (["“].+?["”])(?:\s+to\b|[.!]|$)/i.exec(words)?.[1]
+    ?? (replacement && !messageRequest(replacement) ? replacement : undefined);
+  if (!body) return;
+  const text = body.trim().replace(/[。.]$/u, '').trim();
+  const quoted = /^(?:"(.+)"|“(.+)”)$/u.exec(text);
+  return quoted ? quoted[1] ?? quoted[2] : text;
 }
 
 /** A request to type into a named conversation only restricts input. It grants no send permission. */
@@ -130,7 +168,10 @@ function deferredMessage(zh: string, en: string) {
 function waitsForCaller(zh: string, en: string) {
   const last = clean(en).split(/[,;。.!?]/u).at(-1)!.trim().replace(/^(?:(?:actually|sorry|please|but) +|但(?:是)?)/, '');
   if (stopWords(last) || /^(?:先?(?:别了?|不要了?|不用了?|不必了?|算了吧?|等会儿?|稍等(?:一下)?)|never mind|forget it|cancel (?:that|it)|not (?:now|yet))$/.test(last)) return true;
-  return /等(?:待|到)?我(?:再)?(?:说|看|检查|核对|确认|同意|允许|批准|点头|回复)|(?:确认|同意|批准)(?:了|完|好)?(?:之?后)?(?:再发|才)/u.test(zh)
+  // A pause can divide a condition without ending it. This copy is only a veto.
+  const joined = zh.replace(/[,。;:、…]+/gu, '');
+  return /等(?:待|到|等|一下|一等|会儿?)?我(?:先|再|要)?(?:说|看|检查|核对|确认|同意|允许|批准|点头|回复)/u.test(joined)
+    || /(?:确认|同意|批准|核对|我说(?:可以|好|行))(?:了|完|好)?(?:[以之]?后(?:发|再发|才)|完发|再发|才)/u.test(joined)
     || /先(?:问我|让我|跟我确认|向我确认|征得我)|发(?:送|出)?之?前.{0,8}(?:问|确认|同意|批准)|(?:等|待|稍后|晚点|过会)[^,。;!?]{0,16}再发/u.test(zh)
     || /\b(?:wait (?:for|until|till)|(?:after|once|when|until|if|unless|upon) (?:i|my|we|you)|ask me (?:first|before)|(?:before|prior to) (?:you )?send(?:ing)?)\b/i.test(en);
 }
@@ -141,6 +182,8 @@ export function holdSpokenMessage(goal: string): boolean {
   const request = messageRequest(goal);
   if (!request && (namedDraft(goal) || readDraft.test(goal))) return false;
   const lines = goal.split('\nCorrection: ');
+  // A count cannot identify a recipient the address parser did not recognize.
+  if (!request && orderedMessages(lines.at(-1)!) !== undefined) return true;
   const messaging = !!request || lines.some(line => instruction(clean(line)));
   for (const raw of lines.reverse()) {
     // Only omit a final quoted body with the same markers that dictatedMessage checks.
@@ -156,6 +199,8 @@ export function holdSpokenMessage(goal: string): boolean {
       .replace(/(?:不|不要|别)发(?:了|这条|那条|上一条)?(?=[,。;]改成发(?:送)?一条[,。;:]*[^,。;:])/u, '');
     if (/(?:禁止|停止|取消|别|不)(?!(?:要|用|许)?重复发)(?:(?:要|用|许)?给[^,。;!?]{1,24}|[^,。;!?]{0,10})发(?!现|生|来|票)/u.test(zh) ||
         /\b(?:do not|don['’]?t|never|stop|cancel|without|hold off on)\s+(?:\w+\s+){0,4}(?:send(?:ing)?|post(?:ing)?)\b(?!\s+(?:anything else|twice|again)\b)/i.test(line)) return true;
+    // A restriction on repetition alone does not supply the missing message.
+    if (/发(?:送)?[一1]条(?:消息|信息|短信)?[,。;:]不要重复发送?[。.!]*$/u.test(zh)) return true;
     // A time or condition can also precede the address, outside instruction()'s grammar.
     const directed = messaging || /(?:给|向)[^,。;!?]{1,32}发|(?:再|才|才能)发/u.test(zh) || /\bsend\b/i.test(line);
     if (directed && (waitsForCaller(zh, line) || deferredMessage(zh, line))) return true;

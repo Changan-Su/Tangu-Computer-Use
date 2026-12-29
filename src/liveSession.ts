@@ -5,7 +5,9 @@ import type { VoiceDecision } from './liveControl.ts';
 import type { VoiceScreen } from './voiceScreen.ts';
 import type { UiAction } from './vendor/bridge.ts';
 import { sessionText } from './i18n.ts';
-import { asksToSend, messageRequest, namedDraft, readDraft, sameRecipient } from './messageRequest.ts';
+import {
+  asksToSend, continuesMessage, dictatedMessage, messageRequest, namedDraft, orderedMessages, readDraft, sameRecipient,
+} from './messageRequest.ts';
 export { asksToSend, sameRecipient } from './messageRequest.ts';
 import { SkyDiveRuntime } from './skydive/runtime.ts';
 import { normalize } from './skydive/skydiveSession.ts';
@@ -75,32 +77,6 @@ function messageQuestion(text: string) {
 // Dictation can add punctuation to a message between attempts.
 const draftKey = (text: string) => normalize(text.replace(/[\u200b-\u200f\u2060\ufeff]/g, ''));
 
-// An explicit count and unambiguous separators establish the order, never
-// permission. An empty list means the count or the boundaries need clarification.
-function orderedMessages(words: string): string[] | undefined {
-  const list = /^[^，,。；;\n]{0,140}?发(?:送)?\s*([一两二三四五六七八九十\d]+)\s*条(?:消息|短信|信息)?\s*(.*)$/u.exec(words);
-  if (!list || /^(?:一|1)$/.test(list[1])) return;
-  const digits = '零一二三四五六七八九十';
-  const count = list[1] === '两' ? 2 : /^\d+$/.test(list[1]) ? Number(list[1])
-    : list[1].length === 1 ? digits.indexOf(list[1]) : -1;
-  if (count < 2 || !/^[，,：:、；;]/u.test(list[2])) return [];
-  const items = list[2].slice(1).trim().replace(/[。.]$/u, '').split(/[，,；;、]/u);
-  if (items.length !== count) return [];
-  const plain = items.map(item => item.trim().replace(/^(?:"([^"]+)"|“([^“”]+)”|「([^「」]+)」)$/u, '$1$2$3'));
-  return plain.some(item => !item.trim() || /["“”「」]/u.test(item)) ? [] : plain;
-}
-
-// This can veto a plan, never authorize one. Keep case and internal spaces in dictated text.
-function dictatedMessage(words: string): string | undefined {
-  const body = /(?:^|[，,。；;]\s*)(?:内容(?:是|为|改成)|改成发(?:送)?一条(?:消息)?)[，,：:\s]*(.+)$/u.exec(words)?.[1]
-    ?? /(?:发(?:送)?一条|说一句)\s*[，,：:]\s*([^，,；;]+)$/u.exec(words)?.[1]
-    ?? /\bsend (?:exactly|verbatim) (["“].+?["”])(?:\s+to\b|[.!]|$)/i.exec(words)?.[1];
-  if (!body) return;
-  const text = body.trim().replace(/[。.]$/u, '').trim();
-  const quoted = /^(?:"(.+)"|“(.+)”)$/u.exec(text);
-  return quoted ? quoted[1] ?? quoted[2] : text;
-}
-
 function repeats(step: UiAction, prior: UiAction) {
   if (step.action !== prior.action) return false;
   if (step.action === 'click') return Math.hypot(step.x! - prior.x!, step.y! - prior.y!) < 16;
@@ -151,7 +127,7 @@ export class SessionSafety {
     // Only typing acknowledged after these words can distinguish a replacement from a retry.
     for (const [key, lost] of this.unconfirmed) if (lost.drafts.size) this.typed.delete(key);
     const reply = normalize(words);
-    if (!continuing || !(yes.test(reply) || reply === '发吧')) this.acknowledgedMessages = 0;
+    if (!continuing || !continuesMessage(words)) this.acknowledgedMessages = 0;
     this.approved = yes.test(reply) || (reply === '发吧' && this.pending?.risk === 'send') ? this.pending : undefined;
     // A new spoken request does not adopt a previous unsent draft. Keep the field protected.
     if (spoken && !this.approved && !(continuing && (yes.test(reply) || reply === '发吧'))) {
@@ -427,10 +403,10 @@ export class SessionSafety {
     const lost = this.unconfirmed.get(windowKey(seen));
     if (lost?.inputs.some(prior => repeats(step, prior))) return { uncertain: true };
     const dictation = spoken && request?.needsText && recipient
-      ? goal.split('\nCorrection: ').findLast(line => !yes.test(normalize(line)) && normalize(line) !== '发吧') : undefined;
+      ? goal.split('\nCorrection: ').findLast(line => !continuesMessage(line)) : undefined;
     const list = dictation ? orderedMessages(dictation) : undefined;
     const expected = list?.[this.acknowledgedMessages];
-    const dictated = dictation && !list ? dictatedMessage(dictation) : undefined;
+    const dictated = dictation && !list ? dictatedMessage(dictation, goal.includes('\nCorrection: ')) : undefined;
     const mismatch = (): VoiceDecision => lost?.drafts.size
       ? { uncertain: true }
       : { withheld: 'draft', ask: sessionText(goal).wording };

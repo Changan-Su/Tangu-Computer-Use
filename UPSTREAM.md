@@ -464,7 +464,10 @@ For a counted Chinese message list, the spoken count and separators must agree. 
 must match one whole item in order. The input must still match when the plugin checks Send.
 Only a receipt for a submission advances the list. Searching for a name, an unanswered request
 and a missing receipt cannot advance it. A new request replaces the list. A confirmation
-continues at the current item. These comparisons cannot grant permission to send.
+continues at the current item. A pause before the verb or in the count does not discard the list.
+A short spoken replacement such as “改成我晚点到” must match the new wording. “继续” preserves
+the next item without approving a pending action. Pauses inside a wait for confirmation do
+not allow early input. These comparisons cannot grant permission to send.
 The helper registers its input watch and takes the window list before capture. It checks again before dispatch.
 A lost watch or unreadable list cannot grant input. Voice text keeps spaces after the command separator.
 Suspicious joined commands and citation marks require a literal match in the caller’s words.

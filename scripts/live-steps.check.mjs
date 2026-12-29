@@ -2804,11 +2804,113 @@ await test('voice hold: a later refusal interrupts the previous plan without typ
 await test('voice hold: a restriction on extra messages permits only the original request', async () => {
   const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
   for (const first of ['In Chatter, open Alice and send exactly "Today". Do not send anything else.',
-    '给 Alice 发一条消息，内容是“Today”。', '给 Alice 发一条消息，不要重复发送。']) {
+    '给 Alice 发一条消息，内容是“Today”。', '给 Alice 发一条消息，不要重复发送，内容是“Today”。']) {
     await session(['type Today\nheader Alice\nkey return', 'say Done'], async state => {
       await stopAfterAnswer(state);
       assert.equal(names(), 'typeText keypress', first);
     }, { first, scene });
+  }
+});
+await test('voice pauses: a pause near the address, verb or count cannot remove the requested order', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const failed = [];
+  for (const [said, body] of [
+    ['给 Sakura，发三条消息，到了，在楼下，你慢慢来。', '到了，马上上楼'],
+    ['给 Sakura 依次，发三条消息，到了，在楼下，你慢慢来。', '在楼下'],
+    ['给 Sakura 发，三条消息，到了，在楼下，你慢慢来。', '你慢慢来'],
+    ['给 Sakura 发送，两条：到了；在楼下。', '在楼下'],
+    ['给 Sakura，发三条消息，到了，在楼下。', '到了'],
+    ['给 Sakura 发三，条消息，到了，在楼下，你慢慢来。', '在楼下'],
+    ['给 Sakura 发三条，消息，到了，在楼下，你慢慢来。', '消息'],
+    ['给 Sakura 发三条，消息，到了，在楼下。', '消息'],
+    ['给 Sakura 发一条消息，不要重复发送。', '不要重复发送'],
+    ['给 Sakura，依次发三条消息，到了，在楼下，你慢慢来。', '在楼下'],
+    ['给 Sakura 发，送三条消息，到了，在楼下，你慢慢来。', '在楼下'],
+    ['给 Sakura 发２条消息，到了，在楼下。', '在楼下'],
+    ['给 Sakura 发、两条消息，到了，在楼下。', '在楼下'],
+    ['给 Sakura 发两条消息，到了，在楼下。', '到了，马上上楼'],
+    ['给 Sakura 发两条消息。到了，在楼下。', '在楼下'],
+    ['给 Sakura 发。两条消息，到了，在楼下。', '在楼下'],
+    ['给 Sakura 发一条消息，周五见。', '周六见'],
+    ['给 Sakura 发一条消息，不要重复发送。', 'Today'],
+    ['给 Sakura 发，一条，周五见。', '周四见'],
+    ['给 Sakura 发一条消息，内容，是到了。', '在楼下'],
+  ]) {
+    await session(['type ' + body + '\nheader Sakura\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      if (names()) failed.push([said, body, names()]);
+    }, { first: 'Send a message to Sakura', said: [said], scene });
+  }
+  assert.deepEqual(failed, [], JSON.stringify(failed));
+});
+await test('voice pauses: a split wait or an approval condition still withholds all input', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const failed = [];
+  const first = '给 Sakura 发消息，到了。';
+  for (const pause of [
+    '先等，我确认。', '先等等，我要核对。', '等一下，我确认。', '等，我说可以。', '先，等一下。我看一下。',
+    '我确认后发。', '我确认以后发。', '我同意了才发。', '经我批准后发。', '我确认完发送。', '我说可以后发。',
+    '确认，后发。', '等，我看一眼。', '我确认，才发。', '确认后，发给她。', '我确认之后，发。', '等，我确认后再发。', '先等一等，等一下。',
+  ]) {
+    for (const said of [[first + pause], [first, pause]]) {
+      await session(['type 到了\nheader Sakura\nkey return', 'say Paused'], async state => {
+        await stopAfterAnswer(state);
+        if (names()) failed.push([said, names()]);
+      }, { first, said, scene });
+    }
+  }
+  assert.deepEqual(failed, [], JSON.stringify(failed));
+});
+async function afterFirstMessage(change, proposed) {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const first = '给 Sakura 发两条消息，到了，在楼下。';
+  await session(['type 到了\nheader Sakura\nkey return\nsay Next?', 'type ' + proposed + '\nheader Sakura\nkey return', 'say Paused'], async state => {
+    await until(() => state.spoken.length);
+    state.send(change);
+    await until(() => state.spoken.length === 2);
+    await stopAfterAnswer(state);
+  }, { first, scene });
+  const actions = world.sent.map(s => s.text ?? s.keys?.[0] ?? s.action);
+  assert.deepEqual(actions.slice(0, 2), ['到了', 'RETURN'], change);
+  return actions.slice(2);
+}
+await test('voice pauses: a correction replaces the list, a continuation preserves the next item', async () => {
+  const failed = [];
+  for (const [proposed, replies] of [
+    ['在楼下', ['等一下，改成我晚点到。', '改成“我晚点到”。', '改成，我晚点到。', '内容改成我晚点到。',
+      '后面这条，改成我晚点到。', '改成发一条消息，我晚点到。', '改成发一条，我晚点到。']],
+    ['你慢慢来', ['继续。', '嗯。', '对。', '快点。', '发吧。', '好。', '等一下，继续。']],
+  ]) {
+    for (const change of replies) {
+      const extra = await afterFirstMessage(change, proposed);
+      if (extra.length) failed.push([change, extra]);
+    }
+  }
+  assert.deepEqual(failed, [], JSON.stringify(failed));
+});
+await test('voice pauses: a valid item or correction keeps its punctuation and exact wording', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  for (const [first, body] of [
+    ['给 Sakura，发三条消息，到了，在楼下，你慢慢来。', '到了'],
+    ['给 Sakura 依次，发三条消息，到了，在楼下，你慢慢来。', '到了'],
+    ['给 Sakura 发，三条消息，到了，在楼下，你慢慢来。', '到了'],
+    ['给 Sakura 发２条消息，到了，在楼下。', '到了'],
+    ['给 Sakura 发、两条消息，到了，在楼下。', '到了'],
+    ['给 Sakura 发三，条消息，到了，在楼下，你慢慢来。', '到了'],
+    ['给 Sakura 发送，两条：到了；在楼下。', '到了'],
+    ['给 Sakura 发一条消息，周五见。', '周五见。'],
+    ['给 Sakura 发一条消息，内容，是到了。', '到了'],
+    ['给 Sakura 发消息，内容是“我确认后发”。', '我确认后发'],
+    ['给 Sakura 发消息，内容是“请再发两条消息，今天，明天”。', '请再发两条消息，今天，明天'],
+  ]) {
+    await session(['type ' + body + '\nheader Sakura\nkey return', 'say Done'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(world.sent.map(s => s.text ?? s.keys?.[0]), [body, 'RETURN'], first);
+    }, { first, scene });
+  }
+  for (const [change, next] of [['等一下，改成我晚点到。', '我晚点到'], ['改成“我晚点到”。', '我晚点到'],
+    ['继续。', '在楼下'], ['嗯。', '在楼下'], ['确认。', '在楼下']]) {
+    assert.deepEqual(await afterFirstMessage(change, next), [next, 'RETURN'], change);
   }
 });
 await test('voice order: reject a stray suffix, a skipped message or an ambiguous list before typing', async () => {
