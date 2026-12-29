@@ -2000,14 +2000,21 @@ await test('live session: a name typed into a search field is a person, the word
     ['给 Sakura 依次发三条消息，到了，在楼下', '在楼下'], ['Send "here" to Sakura', 'here'], ['给 Sakura2 发到了', 'Sakura']])
     assert.equal(m.asRecipient(goal, name), false, goal);
   // Search, open the result, write, check the header, then check the button too.
-  await session(['click 500 640 Input\ntype Team', 'check 530 40 Team\nclick 530 40', 'click 500 640 Input\ntype 周五见\ncheck 530 40 Team\ncheck 500 640 周五见\nkey return', 'say 好了'],
+  await session(['click 180 60 Search\ntype Team', 'check 120 230 Team\nclick 120 230', 'click 500 640 Input\ntype 周五见\ncheck 530 40 Team\ncheck 500 640 周五见\nkey return', 'say 好了'],
     async ({ running, send, spoken }) => {
       await until(() => spoken.length);
       assert.deepEqual(spoken, ['好了']);
       assert.equal(names(), 'click typeText click click typeText keypress');
       send('end');
       await running;
-    }, { first: '给 Team 发一条，周五见。' });
+    }, { first: '给 Team 发一条，周五见。', scene: {
+      screen: new m.VoiceScreen(W, H, [{ text: 'Search', x: 180, y: 60, width: 90, height: 28 }]),
+      onSend(step, count) {
+        bubbles.onSend(step, count);
+        if (count === 2) world.screen = new m.VoiceScreen(W, H, [{ text: 'Team', x: 120, y: 230, width: 90, height: 28 }]);
+        if (count === 3) delete world.screen;
+      },
+    } });
   for (const first of ['打开 Team 的聊天', 'Open Team']) await session(['click 500 640 Input\ntype Team', 'check 530 40 Team\nclick 530 40', 'say 好了'], async ({ running, send, spoken }) => {
     await until(() => spoken.length);
     assert.deepEqual(spoken, ['好了']);
@@ -2804,6 +2811,102 @@ await test('voice hold: a restriction on extra messages permits only the origina
     }, { first, scene });
   }
 });
+await test('voice order: reject a stray suffix, a skipped message or an ambiguous list before typing', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const first = '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。';
+  const wrong = [];
+  for (const [said, body] of [
+    ['给好友“Sakura”发三条消息，到了，在楼下，你慢慢来。', '错了'],
+    ['给 Sakura 发送二三条消息，到了，在楼下。', '到了'],
+    ['给 Sakura 发消息，内容是“今天”。', '今天，啊'],
+    ['再给 Sakura 发一条，周五见。', '周五见，extra'],
+    ['跟 Sakura 说一句，记得带伞。', '不带伞'],
+    [first, '到了， afford?'], [first, '到了，在楼下'], [first, '在楼下'], [first, '你慢慢来'],
+    ['给 Sakura 分别发两条消息：收到、谢谢。', '马上到'], ['给 Sakura 发送 2 条消息：收到；谢谢。', '谢谢'],
+    ['给 Sakura 发三条消息，到了，在楼下。', '到了'], ['给 Sakura 发两条消息，到了，在楼下，你慢慢来。', '到了'],
+    ['给 Sakura 发两条消息，“到了，在楼下”，谢谢。', '到了'], ['给 Sakura 发两条消息，收到，，谢谢。', '收到'],
+  ]) {
+    await session(['type ' + body + '\nheader Sakura\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      if (names()) wrong.push([said, body, names()]);
+    }, { first: 'Send a message to Sakura', said: [said], scene });
+  }
+  assert.deepEqual(wrong, [], JSON.stringify(wrong));
+});
+await test('voice order: advance on the receipt, stop at the requested count and reject an early Return', async () => {
+  const first = '给 Sakura 依次发三条消息，到了，在楼下，你慢慢来。';
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const message = text => 'type ' + text + '\nheader Sakura\nkey return';
+  for (const [plans, expected] of [
+    [[message('到')], []],
+    [[message('到了。')], []],
+    [[message('到了'), message('你慢慢来')], ['到了', 'RETURN']],
+    [[message('到了'), message('在楼下'), message('你慢慢来'), message('别急')],
+      ['到了', 'RETURN', '在楼下', 'RETURN', '你慢慢来', 'RETURN']],
+  ]) {
+    await session([...plans, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(world.sent.map(s => s.text ?? s.keys?.[0] ?? s.action), expected);
+    }, { first, scene });
+  }
+});
+await test('voice order: quoted words and explicit separators stay intact', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  for (const [first, body] of [
+    ['给 Sakura 发两条消息，“到啦”，“在楼下”。', '到啦'],
+    ['给 Sakura 分别发两条消息：到啦、谢谢。', '到啦'],
+    ['给 Sakura 发送 2 条消息：到啦；在楼下。', '到啦'],
+    ['给 Sakura 发一条消息，内容是“请发两条消息，到了，在楼下”。', '请发两条消息，到了，在楼下'],
+  ]) {
+    await session(['type ' + body + '\nheader Sakura\nkey return', 'say Done'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(world.sent.map(s => s.text ?? s.keys?.[0]), [body, 'RETURN'], first);
+    }, { first, scene });
+  }
+});
+
+await test('voice order: the contact name cannot be typed in a message field as a search', async () => {
+  await session(['click 500 640 Input\ntype Team', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click');
+  }, { first: '给 Team 发一条，周五见。' });
+});
+await test('voice order: a paused request for a list cannot type and a search is not a receipt', async () => {
+  const first = '给 Sakura 依次发两条消息，到了，在楼下。';
+  const message = text => 'type ' + text + '\nheader Sakura\nkey return';
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  for (const said of ['给 Sakura 发消息，这部分别发。', '给 Sakura 依次发两条消息，到了，在楼下。先不要发送。']) {
+    await session([message('到了'), 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', said);
+    }, { first, said: [said], scene });
+  }
+  const search = new m.VoiceScreen(W, H, [ink('Q 搜索', 180, 60), ink('Sakura Lee', 120, 230)]);
+  await session(['click 180 60 Search\ntype Sakura', 'click 120 230 Sakura',
+    message('到了'), message('在楼下'), 'say Done'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(world.sent.map(s => s.text ?? s.keys?.[0] ?? s.action),
+      ['click', 'Sakura', 'click', '到了', 'RETURN', '在楼下', 'RETURN']);
+  }, { first, scene: { screen: search, onSend(step, count) {
+    bubbles.onSend(step, count);
+    if (count === 2) world.screen = new m.VoiceScreen(W, H, [ink('Sakura', 120, 230), ink('Sakura Lee', 120, 320)]);
+    if (count === 3) world.screen = scene.screen;
+  } } });
+});
+await test('voice order: a second list replaces the first and an acknowledgement does not restart it', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const first = '给 Sakura 发两条消息，到了，在楼下。';
+  for (const [change, next] of [['给 Sakura 发两条消息，周五见，记得带伞。', '周五见'], ['确认', '在楼下']]) {
+    await session(['type 到了\nheader Sakura\nkey return\nsay Next?', 'type ' + next + '\nheader Sakura\nkey return', 'say Done'], async state => {
+      await until(() => state.spoken.length);
+      state.send(change);
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.deepEqual(world.sent.map(s => s.text ?? s.keys?.[0]), ['到了', 'RETURN', next, 'RETURN'], change);
+    }, { first, scene });
+  }
+});
+
 await test('voice draft: explicit text is checked in the caller’s words, not the model’s paraphrase', async () => {
   const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
   const first = 'Send tomorrow to Alice';

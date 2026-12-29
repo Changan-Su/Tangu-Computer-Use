@@ -460,6 +460,11 @@ supply a recipient. An explicit confirmation can still finish its own request on
 A rejected title check does not allow typing the same text again on a new picture.
 For a single explicitly dictated message, recognized instructions such as “内容是” or “改成发一条” can veto
 different text. This comparison cannot grant permission to send. Free-form wording still relies on the model.
+For a counted Chinese message list, the spoken count and separators must agree. Each input
+must match one whole item in order. The input must still match when the plugin checks Send.
+Only a receipt for a submission advances the list. Searching for a name, an unanswered request
+and a missing receipt cannot advance it. A new request replaces the list. A confirmation
+continues at the current item. These comparisons cannot grant permission to send.
 The helper registers its input watch and takes the window list before capture. It checks again before dispatch.
 A lost watch or unreadable list cannot grant input. Voice text keeps spaces after the command separator.
 Suspicious joined commands and citation marks require a literal match in the caller’s words.

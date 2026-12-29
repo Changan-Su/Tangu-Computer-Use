@@ -150,7 +150,10 @@ export function holdSpokenMessage(goal: string): boolean {
       : raw;
     const line = words.normalize('NFKC').toLowerCase().replace(/[\u200b-\u200f\u2060\ufeff]/g, '').trim();
     // A replacement cancels the remaining messages, not the one explicitly dictated instead.
-    const zh = line.replace(/\s+/g, '').replace(/(?:不|不要|别)发(?:了|这条|那条|上一条)?(?=[,。;]改成发(?:送)?一条[,。;:]*[^,。;:])/u, '');
+    // Only the opening list instruction can mean “separately”. A later 别 still cancels.
+    const zh = line.replace(/\s+/g, '')
+      .replace(/^([^,。;!?发]{1,80})分别(?=发(?:送)?[两二三四五六七八九十\d]+条(?:消息|信息|短信)?[,;:、])/u, '$1依次')
+      .replace(/(?:不|不要|别)发(?:了|这条|那条|上一条)?(?=[,。;]改成发(?:送)?一条[,。;:]*[^,。;:])/u, '');
     if (/(?:禁止|停止|取消|别|不)(?!(?:要|用|许)?重复发)(?:(?:要|用|许)?给[^,。;!?]{1,24}|[^,。;!?]{0,10})发(?!现|生|来|票)/u.test(zh) ||
         /\b(?:do not|don['’]?t|never|stop|cancel|without|hold off on)\s+(?:\w+\s+){0,4}(?:send(?:ing)?|post(?:ing)?)\b(?!\s+(?:anything else|twice|again)\b)/i.test(line)) return true;
     // A time or condition can also precede the address, outside instruction()'s grammar.
