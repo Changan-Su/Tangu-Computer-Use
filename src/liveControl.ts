@@ -6,7 +6,7 @@
  * the user steps in, the window is replaced, an input may or may not have been sent, or it makes no progress.
  * The model sees one picture at a time, so `note` is its only memory of screens it has left.
  */
-import { asksToSend, messageRequest } from './messageRequest.ts';
+import { asksToSend, messageRequest, namedDraft } from './messageRequest.ts';
 import type { VoiceScreen } from './voiceScreen.ts';
 import { LineActionParser } from './skydive/parser.ts';
 import { appendFileSync } from 'node:fs';
@@ -222,6 +222,11 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (!used) { point = { x: kept.x, y: kept.y }; caretKept = true; }
     if (!used) note = 'The text field used last still has the caret. To write there, type without clicking it again.';
   }
+  // A visible caret cannot route background text. Tell the planner before it tries to write.
+  const newDraft = spoken && !request && !!namedDraft(goal);
+  if (spoken && !point && (request?.needsText || newDraft || /(?:输入(?!框|栏|法)|键入|打字|\btype\b)/i.test(goal.split('\nCorrection: ').at(-1)!))) {
+    note = 'No field target. If you need to type in the current window, click inside the intended empty field first, even if it shows a caret.';
+  }
   for (const s of ending) s.addEventListener('abort', () => wake(), { once: true, signal: over });
   const windows = (initial?: string): Promise<number[] | undefined> =>
     liveRuntime.windows({ pid: start.pid, windowId: start.windowId }, spoken ? initial ?? true : undefined).catch(() => undefined);
@@ -316,7 +321,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const requestSignal = AbortSignal.any([cut.signal, over, ...ending]);
     const requested = tracing ? now() : 0;
     let recheck: LiveFeed['recheck'], recognitionMs: number | undefined, mayRecheck = spoken;
-    const read = spoken ? liveRuntime.readVoiceScreen(seen, from, requestSignal, !!request?.needsText).catch(() => undefined).finally(() => {
+    const read = spoken ? liveRuntime.readVoiceScreen(seen, from, requestSignal, !!request?.needsText || newDraft).catch(() => undefined).finally(() => {
       if (tracing) recognitionMs = now() - requested;
     }) : undefined;
     void ask({

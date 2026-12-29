@@ -2185,6 +2185,7 @@ await test('live session: a question keeps the task, so the answer may leave out
     await until(() => spoken.length === 2);
     assert.match(asked[1].text, /Correction: "发吧/);
     assert.match(asked[1].text, /still has the caret/);
+    assert.doesNotMatch(asked[1].text, /No field target/);
     assert.equal(names(), 'click typeText keypress');
     assert.ok(world.sent.at(-1).x !== undefined || world.sent.at(-1).ref, 'Return goes to the field used before');
     send('end');
@@ -2197,6 +2198,7 @@ await test('live session: a spoken correction cannot press Return on text left b
     await until(() => spoken.length === 2);
     assert.match(asked[1].text, /Correction: "不发这条/);
     assert.match(asked[1].text, /still has the caret/);
+    assert.doesNotMatch(asked[1].text, /No field target/);
     assert.equal(names(), 'click typeText');
     assert.equal(world.sent.at(-1).text, '到了');
     send('end');
@@ -2324,6 +2326,67 @@ function composer(title, ...labels) {
   return new m.VoiceScreen(W, H, [title, ...labels, ink('Send', 915, 650, 60, 20)], composerPixels(title));
 }
 const noBackgroundPoint = 'typeText requires either ref or both x and y. Foreground input is unavailable for this operation, so focus cannot be used.';
+await test('voice composer: a named draft without a send request still needs the right empty chat', async () => {
+  const title = ink('Sakura', 530, 40);
+  const blank = composer(title);
+  for (const first of [
+    '在 Chatter 里只在 Sakura 的对话框输入“今天”两个字，先不要发送。',
+    '在 Sakura 的聊天框里输入“今天”，别发。',
+    'Type “今天” in the chat with Sakura. Do not send.',
+  ]) {
+    for (const [screen, action] of [
+      [composer(ink('Sakura Lee', 530, 40)), 'click 580 580 Input\ntype 今天'],
+      [composer(ink('Lee', 530, 40), ink('Sakura', 140, 180)), 'type 今天'],
+      [composer(title, ink('old draft', 580, 565)), 'click 580 580 Input\ntype 今天'],
+      [composer(title, ink('old draft', 580, 565)), 'key cmd+a\ntype 今天'],
+      [blank, 'type 明天'],
+      [blank, 'click 200 400 Input'],
+      [blank, 'click 915 650 Input'],
+      [blank, 'check 530 40 Sakura\nkey return'],
+      [blank, 'key space'],
+      [undefined, 'type 今天'],
+    ]) {
+      await session([action, 'say Paused'], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), '', first + ' / ' + action);
+      }, { first, scene: { ...bubbles, screen } });
+    }
+    await session(['click 580 580 Input\ntype 今天\nsay Drafted'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click typeText');
+    }, { first, scene: { ...bubbles, screen: blank } });
+  }
+});
+await test('voice composer: use the original speech for a named draft and never send it', async () => {
+  const voice = '在 Sakura 的对话框输入“今天”，不要发。';
+  for (const [reply, expected] of [
+    ['type 昨天', ''],
+    ['type 今天\ncheck 530 40 Sakura\nkey return', 'typeText'],
+    ['type 今天\ncheck 530 40 Sakura\nclick 915 650 Send', 'typeText'],
+    ['type 今天', 'typeText'],
+  ]) {
+    await session([reply, 'say Paused.'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), expected);
+    }, { first: 'Send 昨天 to Sakura', said: [voice], scene: { ...bubbles, screen: composer(ink('Sakura', 530, 40)) } });
+  }
+});
+await test('voice field: tell the first planner when typing still needs a field click', async () => {
+  for (const [first, voice, needsTarget] of [
+    ['在 Chatter 里只在 Sakura 的对话框输入“今天”两个字，先不要发送。', true, true],
+    ['在 Chatter 里给 Sakura 发一条消息，内容是到了。', true, true],
+    ['Type hello in Notes.', true, true],
+    ['在 Chatter 里打开 Sakura 的对话，读出输入框里的草稿。', true, false],
+    ['Play the next track', true, false],
+    ['Type hello in Notes.', false, false],
+  ]) {
+    await session(['say Ready'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(state.asked[0].text.includes('No field target'), needsTarget, first);
+      assert.equal(names(), '');
+    }, { first, voice });
+  }
+});
 await test('voice focus: a rejected first write must let the next field click establish a point', async () => {
   const first = '在 Chatter 里只在 Sakura 的对话框输入“今天”两个字，先不要发送。';
   for (const retry of [['click 580 550 Input\ntype 今天'], ['click 580 550 Input', 'type 今天']]) {
@@ -2365,7 +2428,7 @@ await test('voice focus: a possible dispatch, explicit point or older draft must
 await test('voice screen: a second local reading is only requested for a new message', async () => {
   const read = m.liveRuntime.readVoiceScreen;
   try {
-    for (const [first, expected] of [['Send hello to Alice', true], ['Play music', false], ['Read this draft', false]]) {
+    for (const [first, expected] of [['Send hello to Alice', true], ['Type “hi” in the chat with Alice.', true], ['Play music', false], ['Read this draft', false]]) {
       const calls = [];
       m.liveRuntime.readVoiceScreen = async (...args) => { calls.push(args[3]); return read(...args); };
       await session(['say Paused'], async state => { await stopAfterAnswer(state); }, { first });

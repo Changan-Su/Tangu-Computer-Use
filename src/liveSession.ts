@@ -5,7 +5,7 @@ import type { VoiceDecision } from './liveControl.ts';
 import type { VoiceScreen } from './voiceScreen.ts';
 import type { UiAction } from './vendor/bridge.ts';
 import { sessionText } from './i18n.ts';
-import { asksToSend, messageRequest, sameRecipient } from './messageRequest.ts';
+import { asksToSend, messageRequest, namedDraft, sameRecipient } from './messageRequest.ts';
 export { asksToSend, sameRecipient } from './messageRequest.ts';
 import { SkyDiveRuntime } from './skydive/runtime.ts';
 import { normalize } from './skydive/skydiveSession.ts';
@@ -270,6 +270,29 @@ export class SessionSafety {
     const adverb = /^(?:exactly|verbatim)$/i.test(recipient) && /\bsend (?:exactly|verbatim)\b/i.test(goal);
     if (spoken && (adverb || (request?.follow && !recipient))) {
       return { withheld: 'address', ask: sessionText(goal).blind };
+    }
+    const draftOnly = spoken && !request && namedDraft(goal);
+    if (draftOnly) {
+      const { name, literal } = draftOnly;
+      const words = sessionText(goal);
+      const click = step.action === 'click';
+      const point = click ? { x: step.x!, y: step.y! } : undefined;
+      if (key || typed || (click && (step.clickCount ?? 1) !== 1)) {
+        return { withheld: 'draft', note: 'Only a new draft was requested. Never press keys, retype or send it.' };
+      }
+      if (click || step.action === 'typeText') {
+        if (!screen?.hasRecipient(name)) {
+          if (!point || !label || !screen?.matches({ ...label, ...point }, false, name)) {
+            return { withheld: 'address', ask: words.blind };
+          }
+        } else if (this.priorDraft.has(windowKey(seen)) || screen.hasDraft(name, point) ||
+            (point && (!screen.fieldAt(point.x, point.y) || screen.searchAt(point.x, point.y)))) {
+          return { withheld: 'draft', ask: words.existing };
+        }
+        if (step.action === 'typeText' && literal && step.text !== literal) {
+          return { withheld: 'draft', ask: words.wording };
+        }
+      }
     }
     const reading = spoken && !request && readDraft.test(goal);
     if (reading && (step.action === 'typeText' || key)) {

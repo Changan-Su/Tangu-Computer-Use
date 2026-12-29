@@ -95,3 +95,15 @@ export function asksToSend(goal: string, recipient?: string): boolean {
 export function sameRecipient(goal: string): boolean {
   return !!messageRequest(goal)?.follow;
 }
+
+/** A request to type into a named conversation only restricts input. It grants no send permission. */
+export function namedDraft(goal: string) {
+  const line = goal.split('\nCorrection: ').at(-1)!.trim();
+  const zh = /^(?:请(?:帮我)?|帮我)?(?:在\s*[a-z][\w-]{1,47}\s*(?:里|中)\s*)?(?:只|仅|先)?(?:在|给|往|向|打开)?\s*(.{1,80}?)\s*的(?:对话|聊天)(?:框|窗口|界面)?(?:里|中|内)?[，, ]*(?:只|仅|先)?(?:输入(?!框)|键入|打字|写下)\s*(.+)$/iu.exec(line);
+  const en = /^(?:please )?(?:only )?(?:type|write|enter) (.+?) (?:in|into) (?:the )?(?:chat|conversation) with (.{1,80}?)(?=[,.;!?](?:\s|$)|$)/i.exec(line);
+  const name = (zh?.[1] ?? en?.[2])?.trim();
+  if (!name) return;
+  const body = zh?.[2] ?? en?.[1] ?? '';
+  const literal = /^["“「]([^"”」]+)["”」]/u.exec(body)?.[1];
+  return { name, literal };
+}

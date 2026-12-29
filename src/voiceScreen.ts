@@ -120,7 +120,7 @@ export class VoiceScreen {
     return !!this.toolbar(undefined, x, y);
   }
 
-  private emptyEditor(title: Label, send: Label): boolean {
+  private emptyEditor(title: Label, send: Label, point?: { x: number; y: number }): boolean {
     const { width, height } = this;
     const right = Math.floor(send.x - send.width / 2);
     const toolbar = this.toolbar(title, right, send.y - send.height);
@@ -133,6 +133,7 @@ export class VoiceScreen {
     if (before < left || after >= width || center >= height || marked(before, center) || marked(after, center)) return false;
     const margin = Math.floor(width * 0.008), top = rows.at(-1)!.y + margin;
     if (send.y - send.height - top < title.height) return false;
+    if (point && (point.x < left || point.x >= right || point.y < top || point.y >= send.y - send.height)) return false;
     // A full stop and a caret can fit in five columns. Inspect every row and accept
     // at most one continuous, narrow, vertical stroke at the start of the first line.
     let first = -1, last = -1, start = width, end = 0;
@@ -164,13 +165,13 @@ export class VoiceScreen {
       b.x >= left && b.x < right && /\S/u.test(b.text) && !icons(b));
   }
 
-  /** Treat an unverified composer in the intended conversation as a possible draft. */
-  hasDraft(recipient: string): boolean {
+  /** A write needs an empty composer in this chat. A proposed field click must fall inside that area. */
+  hasDraft(recipient: string, point?: { x: number; y: number }): boolean {
     const title = this.title(sameText(recipient));
     if (!title) return false;
     const buttons = this.labels.filter(b => b.x >= this.width * 0.55 && b.y >= this.height * 0.75 &&
       /^(?:send|发送)(?:\(s\))?$/.test(sameText(b.text).replace(/\s/g, '')));
-    return buttons.length !== 1 || !this.emptyEditor(title, buttons[0]);
+    return buttons.length !== 1 || !this.emptyEditor(title, buttons[0], point);
   }
 
   /** A matching row elsewhere (in particular in the conversation list) does not establish the active chat. */
