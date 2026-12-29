@@ -881,7 +881,7 @@ const until = async (condition, label = 'event') => {
 };
 const imageOf = page => 'data:image/jpeg;base64,' + picture(page);
 
-async function session(replies, exercise, { first = 'Read this window', said, app, review, ensure, say, scene = {} } = {}) {
+async function session(replies, exercise, { first = 'Read this window', said = [first], voice = true, updateSaid = true, app, review, ensure, say, scene = {} } = {}) {
   reset(scene);
   m.setLiveSteps(true);
   const originals = { ...m.liveRuntime }, timing = { ...m.sessionTiming };
@@ -941,7 +941,14 @@ async function session(replies, exercise, { first = 'Read this window', said, ap
     delivery.push([args[2].foregroundAllowed, args[2].livePace]);
     return originals.act(...args);
   };
-  const ctx = { signal: stop.signal, liveInput: { ...(said && { said }), open() { opened++; return input; } }, say: line => { spoken.push(line); return say?.(line); }, askModel };
+  const liveInput = { voice, said, open() { opened++; return input; } };
+  const next = input.next;
+  input.next = async signal => {
+    const words = await next(signal);
+    if (words.final && updateSaid) liveInput.said = [...liveInput.said, words.text].slice(-20);
+    return words;
+  };
+  const ctx = { signal: stop.signal, liveInput, say: line => { spoken.push(line); return say?.(line); }, askModel };
   const running = m.runLiveSession({ first, app }, ctx, { foregroundAllowed: true }, async (name, signal, preview) => {
     switches.push([name, !!preview]);
     return ensure ? ensure(name, signal, preview) : name === 'Notes' ? '- @r2 Notes' : '- @r1 App';
@@ -1083,6 +1090,281 @@ await test('voice speed: cancellation during setup prevents a stale opening comm
     signal: new AbortController().signal, askModel: count, say: count,
   }, {}, count), { name: 'AbortError' });
   assert.equal(calls, 0);
+});
+await test('first input: check installed names while querying the unique running window once', async () => {
+  if (process.platform !== 'darwin') return;
+  reset();
+  const owner = { appName: 'PaperDesktop', pid: 52, bundleId: 'org.example.paper' };
+  const window = { app: owner.appName, pid: owner.pid, bundleId: owner.bundleId, windowTitle: 'Paper', windowId: 11, windowRef: '@r3' };
+  let lists = 0, scans = 0, finds = 0, windows = [window], more = false, apps = [owner], installed = [];
+  let scanning = false, looking = false, overlap = false;
+  const discovery = {
+    listApps: async () => { lists++; return apps; },
+    identifiers: async (name, signal, includeAliases) => {
+      assert.equal(includeAliases, true);
+      scans++;
+      scanning = true;
+      await Promise.resolve();
+      overlap ||= looking;
+      scanning = false;
+      if (!installed) throw new Error('lookup failed');
+      return installed;
+    },
+    find: async (_, query) => {
+      finds++;
+      looking = true;
+      await Promise.resolve();
+      overlap ||= scanning;
+      looking = false;
+      assert.deepEqual(query, { pid: owner.pid });
+      return { details: { windows, hasMore: more }, content: [] };
+    },
+  };
+  const find = runningOnly => m.runEnsureApp({ app: 'Paper', mode: 'roots' }, {}, { foregroundAllowed: false }, discovery, { runningOnly });
+  assert.deepEqual(m.shownRoots(await find(true)), []);
+  assert.deepEqual([lists, scans, finds], [1, 0, 0]);
+  assert.deepEqual(m.shownRoots(await find(false)), ['@r3']);
+  assert.deepEqual([lists, scans, finds], [2, 1, 1]);
+  assert.equal(overlap, true);
+  installed = ['org.example.editor'];
+  assert.deepEqual(m.shownRoots(await find(false)), []);
+  installed = [owner.bundleId, 'org.example.editor'];
+  assert.deepEqual(m.shownRoots(await find(false)), []);
+  installed = undefined;
+  await assert.rejects(find(false), /lookup failed/);
+  installed = [owner.bundleId];
+  assert.deepEqual(m.shownRoots(await find(false)), ['@r3']);
+  const lookups = finds;
+  for (const other of [{ appName: 'PaperEditor', bundleId: 'org.example.editor' }, { appName: 'Editor', bundleId: 'com.other.paper' }]) {
+    apps = [owner, { pid: 53, ...other }];
+    assert.deepEqual(m.shownRoots(await find(false)), []);
+  }
+  assert.equal(finds, lookups);
+  apps = [owner];
+  for (const changed of [{ pid: 17 }, { app: 'Other' }, { bundleId: 'other' }, { windowTitle: 'Paper Inbox' }, { windowId: 0 }]) {
+    windows = [{ ...window, ...changed }];
+    assert.deepEqual(m.shownRoots(await find(false)), []);
+  }
+  windows = [window, window];
+  assert.deepEqual(m.shownRoots(await find(false)), []);
+  windows = [window]; more = true;
+  assert.deepEqual(m.shownRoots(await find(false)), []);
+  assert.equal(names(), '');
+});
+await test('first input: failed and empty window queries leave retries to the listening loop', async () => {
+  if (process.platform !== 'darwin') return;
+  reset();
+  let finds = 0;
+  const discovery = {
+    listApps: async () => [{ pid: 52, appName: 'Paper' }],
+    find: async () => {
+      if (++finds === 1) throw new Error('unavailable');
+      if (finds === 2) return { details: { windows: [] }, content: [] };
+      return { details: { windows: [{ pid: 52, windowId: 1, windowRef: '@r2' }] }, content: [] };
+    },
+  };
+  for (const attempt of [1, 2]) {
+    const found = await m.runEnsureApp({ app: 'Paper' }, {}, { foregroundAllowed: false }, discovery, { runningOnly: false });
+    assert.equal(finds, attempt);
+    assert.deepEqual(m.shownRoots(found), []);
+  }
+  assert.equal(names(), '');
+});
+await test('first input: the read deadline never cancels an input or outlives a stop', async () => {
+  const { timeout } = AbortSignal, reads = [], stop = new AbortController();
+  try {
+    AbortSignal.timeout = ms => {
+      const timer = new AbortController();
+      reads.push({ ms, timer });
+      return timer.signal;
+    };
+    const read = m.readSignal(stop.signal);
+    assert.equal(reads.length, 1);
+    assert.ok(reads[0].ms <= 2500);
+    reads[0].timer.abort();
+    assert.equal(read.aborted, true);
+    assert.equal(stop.signal.aborted, false);
+    const another = m.readSignal(stop.signal);
+    stop.abort();
+    assert.equal(another.aborted, true);
+  } finally { AbortSignal.timeout = timeout; }
+});
+await test('first input: unchanged samples and a matching preview reuse decoded pixels', async () => {
+  const full = picture(chat()), small = picture(chat([[900, 42, 2, 3, 0]]));
+  const { from } = Buffer;
+  let fullReads = 0, sampleReads = 0, samples = 0;
+  try {
+    Buffer.from = function (value, ...args) {
+      if (args[0] === 'base64') {
+        if (value === full) fullReads++;
+        if (value === small) sampleReads++;
+      }
+      return from(value, ...args);
+    };
+    // Some JPEGs also need the fallback decoder.
+    for (const data of [full, small]) m.toFrame({ data, mimeType: 'image/jpeg' });
+    const oneFull = fullReads, oneSample = sampleReads;
+    assert.ok(oneFull && oneSample);
+    fullReads = sampleReads = 0;
+    await session([async () => {
+      await until(() => samples >= 3);
+      return 'say Ready';
+    }, 'click 100 220\nsay Done'], async state => {
+      m.sessionTiming.thinkFrameMs = 5;
+      m.currentPlatformBackend.observe = async request => {
+        samples++;
+        return { window: request.target, image: { jpegBase64: small } };
+      };
+      await until(() => state.spoken.length);
+      assert.deepEqual([fullReads, sampleReads], [oneFull, oneSample]);
+      state.send('choose row', false);
+      await until(() => state.asked.length === 2);
+      assert.equal(names(), '');
+      assert.equal(fullReads, 2 * oneFull);
+      state.send('choose row.');
+      await until(() => state.spoken.length === 2);
+      assert.equal(fullReads, 2 * oneFull);
+      assert.equal(names(), 'click');
+      assert.ok(state.observations.length >= 4, 'the final and the executor still look again');
+      state.send('end');
+      await state.running;
+    });
+  } finally { Buffer.from = from; }
+});
+await test('spoken timing: a follow-up message uploads the current image once, with no early input', async () => {
+  for (const preview of [true, false]) {
+    await session(['say Ready', 'click 100 220\nsay Done'], async state => {
+      await until(() => state.spoken.length);
+      world.page = other;
+      if (preview) {
+        state.send('Send Bob hello', false);
+        await until(() => state.asked.length === 2);
+        assert.equal(names(), '');
+      }
+      state.send('Send Bob hello');
+      await until(() => state.spoken.length === 2);
+      assert.equal(state.asked.length, 2);
+      assert.equal(state.asked[1].images.length, 1);
+      assert.equal(state.asked[1].images[0], imageOf(other));
+      assert.equal(names(), 'click');
+      state.send('end');
+      await state.running;
+    }, { scene: bubbles });
+  }
+});
+await test('spoken timing: honor a rate limit once instead of probing during the wait', async () => {
+  const original = globalThis.setTimeout;
+  const waits = [];
+  try {
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms === 34000 || ms === 3100) {
+        waits.push(ms);
+        return original(fn, 1, ...args);
+      }
+      return original(fn, ms, ...args);
+    };
+    await session([() => { m.sessionTiming.busyMs = [3100]; throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 34000 }); },
+      'say Ready'], async state => {
+      await until(() => state.spoken.length === 2);
+      assert.deepEqual(waits, [34000]);
+      assert.equal(state.asked.length, 2);
+      assert.equal(names(), '');
+      state.send('end');
+      await state.running;
+    });
+  } finally { globalThis.setTimeout = original; }
+});
+await test('first input: a correction previews one image and never types or sends early', async () => {
+  let interrupt;
+  const change = 'Actually, send “later” to Bob';
+  await session(['type hello\ncheck 530 40 Bob\nkey return\ntype old', 'type later\ncheck 530 40 Bob\nkey return', 'say Done'], async state => {
+    interrupt = () => state.send(change, false);
+    await until(() => state.asked.length === 2);
+    assert.equal(names(), 'typeText keypress');
+    assert.deepEqual(state.asked.map(q => [q.thinking, q.images.length]), [['low', 1], ['low', 1]]);
+    assert.equal(state.asked[1].images[0], imageOf(world.page));
+    state.send(change + '.');
+    await until(() => state.spoken.length);
+    assert.equal(names(), 'typeText keypress typeText keypress');
+    assert.equal(state.asked.length, 3);
+    assert.equal(state.asked[2].thinking, 'low');
+    assert.equal(state.asked[2].images.length, 2);
+    state.send('end');
+    await state.running;
+  }, { first: 'Send Bob hello', scene: { onSend(a, k) { bubbles.onSend(a, k); if (k === 2) interrupt(); } } });
+});
+await test('first input: a typed task keeps low effort and no permission from a tool argument', async () => {
+  await session(['say Ready'], async state => {
+    await until(() => state.spoken.length);
+    assert.equal(state.asked[0].thinking, 'low');
+    state.send('end');
+    await state.running;
+  }, { voice: false });
+  await session(['type hello\ncheck 530 40 Bob\nkey return'], async state => {
+    await until(() => state.spoken.length);
+    assert.equal(names(), '');
+    state.send('end');
+    await state.running;
+  }, { first: 'Send Bob hello', said: [] });
+});
+await test('spoken safety: an old copy of the same final cannot authorize a second send', () =>
+  session(['type hello\ncheck 530 40 Bob\nkey return\nsay Sent', 'type hello\ncheck 530 40 Bob\nkey return\nsay Wrong'],
+    async state => {
+      await until(() => state.spoken.length);
+      state.send('Send Bob hello');
+      const result = await state.running;
+      assert.match(result, /input failed/);
+      assert.equal(state.asked.length, 1);
+      assert.equal(names(), 'typeText keypress');
+    }, { first: 'Send Bob hello', scene: bubbles, updateSaid: false }));
+await test('first input: a matching preview cannot supply a final missing from said', async () => {
+  await session(['say Ready', 'type hello\ncheck 530 40 Bob\nkey return'], async state => {
+    await until(() => state.spoken.length);
+    state.send('Send Bob hello', false);
+    await until(() => state.asked.length === 2);
+    assert.equal(names(), '');
+    state.send('Send Bob hello');
+    assert.match(await state.running, /input failed/);
+    assert.equal(names(), '');
+    assert.ok(state.asked[1].signal.aborted);
+  }, { updateSaid: false });
+});
+await test('first input: trace separates lookup, observation, first text and dispatch without logging previews', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cu-timing-')), file = path.join(dir, 'trace');
+  const was = process.env.PI_CU_LIVE_TRACE, { now } = m.liveRuntime;
+  let clock = 100;
+  try {
+    process.env.PI_CU_LIVE_TRACE = file;
+    m.liveRuntime.now = () => clock;
+    await session([q => {
+      clock += 31; q.onText('click');
+      clock += 14; q.onText(' 100 220\nsay Ready\n');
+    }, q => { clock += 4; q.onText('click 100 220\nsay Done\n'); }, 'say Discard'], async state => {
+      await until(() => state.spoken.length);
+      state.send('choose row', false);
+      await until(() => state.asked.length === 2);
+      assert.equal(names(), 'click');
+      clock += 20;
+      state.send('choose row.');
+      await until(() => state.spoken.length === 2);
+      state.send('unspoken draft', false);
+      await until(() => state.asked.length === 3);
+      state.send('stop');
+      await state.running;
+      const rows = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+      assert.equal(rows.length, 2);
+      const { finalAt, findMs, lookMs, requestAt, firstTextMs, textToDispatchMs, dispatchAt } = rows[0];
+      assert.deepEqual([finalAt, findMs, lookMs, requestAt, firstTextMs, textToDispatchMs, dispatchAt], [100, 10, 12, 122, 31, 26, 179]);
+      assert.equal(rows[1].preview, true);
+      assert.equal(rows[1].firstTextMs, 4);
+      assert.equal(rows[1].finalAt - rows[1].requestAt, 24);
+      assert.doesNotMatch(JSON.stringify(rows), /choose row|unspoken draft|Discard/);
+    }, { app: 'Paper', ensure: () => { clock += 10; return '- @r1'; }, scene: { onObserve() { clock += 12; } } });
+  } finally {
+    m.liveRuntime.now = now;
+    if (was === undefined) delete process.env.PI_CU_LIVE_TRACE; else process.env.PI_CU_LIVE_TRACE = was;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 await test('voice speed: a new utterance cannot replay a missing receipt even after a preview', async () => {
   for (const lost of ['receipt', 'throw']) {
@@ -1562,7 +1844,7 @@ await test('live session: cycles of one, two and three steps pause the fast loop
     await session([...steps, ...steps, 'click 300 220\nsay wrong'], async ({ running, send, spoken, asked }) => {
       await until(() => spoken.length);
       assert.equal(asked.length, 2 * n);
-      assert.equal(world.sent.length, 2 * n);
+      assert.equal(world.sent.length, n === 1 ? 1 : 2 * n);
       assert.notEqual(spoken[0], 'wrong');
       send('end');
       await running;
@@ -1898,6 +2180,87 @@ const stopAfterAnswer = async ({ running, send, spoken }) => {
   send('end');
   await running;
 };
+await test('voice regression: reject a repeated button before dispatch, even after a new picture', async () => {
+  const press = 'click 554 420';
+  await session([press, 'wait', press, press + '\nsay Done'], async state => {
+    await until(() => state.spoken.length);
+    assert.equal(names(), 'click');
+    assert.notEqual(state.spoken[0], 'Wrong');
+    state.send('Press Next again');
+    await until(() => state.spoken.length === 2);
+    assert.equal(names(), 'click click');
+    await stopAfterAnswer(state);
+  }, { first: '按底栏的下一首。', scene: bubbles });
+});
+await test('voice regression: a search retry stays on the observed window when the follow-up omits the app', async () => {
+  const unchecked = 'click 270 230';
+  await session(['say Ready', 'click 290 80\ntype Han', unchecked, unchecked, unchecked,
+    'check 270 230 Han\nclick 270 230', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],
+  async state => {
+    await until(() => state.spoken.length);
+    state.send('Send Han Friday');
+    const result = await Promise.race([state.running, until(() => state.spoken.length === 2)]);
+    assert.equal(result, undefined);
+    assert.deepEqual(state.switches, [['Chat', false]]);
+    assert.equal(names(), 'click typeText click typeText keypress');
+    assert.equal(state.spoken[1], 'Sent');
+    await stopAfterAnswer(state);
+  }, { app: 'Chat', first: 'Open Chat and read the title', scene: bubbles,
+    ensure: (_name, _signal, runningOnly) => runningOnly ? '' : '- @r1 Chat' });
+});
+await test('voice regression: show how to verify a search result before a click, never infer the label', async () => {
+  await session(['click 290 80\ntype Han', 'click 270 230', 'say Paused'], async state => {
+    await until(() => state.spoken.length);
+    assert.equal(names(), 'click typeText');
+    assert.match(state.asked[1].text, /search result.*check <x> <y> <name>.*click <x> <y>/i);
+    await stopAfterAnswer(state);
+  }, { first: 'Send Han Friday', scene: bubbles });
+});
+
+await test('spoken replay: the next picture cannot trigger the same message twice', async () => {
+  for (const replay of ['type 记得带伞', 'type 记得带伞。', 'type 记得\ntype 带伞']) {
+    const send = returnTo('Han');
+    await session(['type 周五见\n' + send + '\nsay Sent', 'type 记得带伞\n' + send,
+      replay + '\ncheck 530 40 Han\nclick 910 610', 'say Sent'], async state => {
+      await until(() => state.spoken.length);
+      state.send('再跟她说一句，记得带伞。');
+      await until(() => state.spoken.length === 2);
+      assert.deepEqual(world.sent.map(a => a.text ?? a.keys?.[0] ?? a.action),
+        ['周五见', 'RETURN', '记得带伞', 'RETURN', ...(replay.includes('\n') ? ['记得'] : [])]);
+      await stopAfterAnswer(state);
+    }, { first: '给 Han 发一条，周五见。', scene: bubbles });
+  }
+});
+await test('spoken safety: an edit cannot hide the first or a subsequent submission', async () => {
+  const submit = returnTo('Bob');
+  for (const [first, second] of [
+    ['type h\nkey cmd+a\ntype hello', 'type hello'],
+    ['type hello', 'type hell\nkey backspace\ntype lo'],
+  ]) {
+    await session([first + '\n' + submit, second + '\n' + submit, 'say Checked'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(world.sent.filter(a => a.keys?.[0] === 'RETURN').length, 1);
+      assert.equal(world.sent.filter(a => a.text === 'hello').length, 1);
+    }, { first: 'Send Bob hello', scene: bubbles });
+  }
+});
+await test('spoken replay: replacing a draft cannot hide a repeat after a receipt', async () => {
+  const submit = returnTo('Bob');
+  await session(['type hello\n' + submit, 'type h\nkey cmd+a\ntype hello\n' + submit, 'say Checked'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(world.sent.filter(a => a.text === 'hello').length, 1);
+    assert.equal(world.sent.filter(a => a.keys?.[0] === 'RETURN').length, 1);
+  }, { first: 'Send Bob hello', scene: bubbles });
+});
+await test('spoken replay: the next final starts a fresh task, distinct messages can still be sent', () =>
+  session(['type one\n' + returnTo('Bob'), 'type two\n' + returnTo('Bob') + '\nsay Sent',
+    'type one\n' + returnTo('Bob') + '\nsay Sent'], async state => {
+    await until(() => state.spoken.length);
+    state.send('Send Bob one');
+    await until(() => state.spoken.length === 2);
+    assert.equal(names(), 'typeText keypress typeText keypress typeText keypress');
+    await stopAfterAnswer(state);
+  }, { first: 'Send Bob one, then two', scene: bubbles }));
 await test('live session: a named follow-up and a pronoun each send without questions', () =>
   session(['type X\n' + returnTo('Sakura') + '\nsay Sent', 'type 周五见\n' + returnTo('韩梅梅') + '\nsay 好了',
     'type 记得带伞\n' + returnTo('韩梅梅') + '\nsay 已发'], async state => {
@@ -1931,8 +2294,10 @@ await test('voice recovery: an interrupted send needs different text typed after
     ['type 我晚点到\n' + submit, ['我晚点到', 'RETURN'], true],
     ['type 我晚点到\ncheck 664 55 Sakura\nclick 910 610', ['我晚点到', 'click']],
     ['type 到了\n' + submit, []],
+    ['type 到了。\n' + submit, []],
     ['type 到\ntype 了\n' + submit, ['到', '了']],
     ['type 我晚点到\nkey tab\n' + submit, ['我晚点到', 'TAB']],
+    ['type 到达\nkey backspace\ntype 了\n' + submit, ['到达', 'BACKSPACE', '了']],
     [submit, []],
     ['check 664 55 Sakura\nclick 910 610', []],
   ]) {

@@ -66,16 +66,20 @@ function messageQuestion(text: string) {
   return zh && normalize(zh[1]);
 }
 
+// Dictation can add punctuation to a message between attempts.
+const draftKey = (text: string) => normalize(text.replace(/[\u200b-\u200f\u2060\ufeff]/g, ''));
+
 function repeats(step: UiAction, prior: UiAction) {
   if (step.action !== prior.action) return false;
   if (step.action === 'click') return Math.hypot(step.x! - prior.x!, step.y! - prior.y!) < 16;
   if (step.action === 'scroll') return step.x === prior.x && step.y === prior.y && step.scrollY === prior.scrollY;
-  return step.action === 'typeText' ? step.text === prior.text : step.keys?.[0] === prior.keys?.[0];
+  return step.action === 'typeText' ? draftKey(step.text ?? '') === draftKey(prior.text ?? '') : step.keys?.[0] === prior.keys?.[0];
 }
 
 /** A spoken approval covers one matching action, target and window on the same picture. */
 export class SessionSafety {
   private drafts = new Set<string>();
+  private lastClick?: { window: string; step: UiAction };
   private offered?: Permission;
   private approved?: Permission;
   private pending?: Permission;
@@ -83,6 +87,8 @@ export class SessionSafety {
   private recipient = '';
   private sending?: { recipient: string; check?: CheckStep };
   private header?: { seen: Seen; check: CheckStep };
+  // A fresh picture can lead the model to type a message it already sent in this task.
+  private readonly submitted = new Map<string, Set<string>>();
   private readonly unconfirmed = new Map<string, { drafts: Set<string | undefined>; inputs: UiAction[] }>();
   private readonly privateText = new Set<string>();
 
@@ -92,11 +98,15 @@ export class SessionSafety {
   }
   /** What was typed since the last click or Return, by window. */
   private typed = new Map<string, string>();
+  // After an edit, text fragments no longer describe the field. A full replacement restores a known draft.
+  private edits = new Map<string, 'selected' | 'unknown'>();
   private noted = new Map<string, number>();
 
   get approvedQuestion() { return this.approved ? '\n' + this.approved.question : ''; }
 
-  begin(words: string) {
+  begin(words: string, continuing = false) {
+    if (!continuing) this.submitted.clear();
+    this.lastClick = undefined;
     this.sending = undefined;
     // Only typing acknowledged after these words can distinguish a replacement from a retry.
     for (const [key, lost] of this.unconfirmed) if (lost.drafts.size) this.typed.delete(key);
@@ -145,7 +155,8 @@ export class SessionSafety {
       lost.inputs.push(step);
       return false;
     }
-    lost.drafts.add(this.typed.get(key));
+    const draft = this.typed.get(key);
+    lost.drafts.add(draft === undefined ? undefined : draftKey(draft));
     this.typed.delete(key);
     this.recipient = '';
     this.sending = undefined;
@@ -154,29 +165,52 @@ export class SessionSafety {
 
   sent(seen: Seen, command: string, step: UiAction) {
     const key = windowKey(seen);
+    this.lastClick = step.action === 'click' ? { window: key, step } : undefined;
     const typing = step.action === 'typeText';
     const submit = /RETURN$/.test(step.keys?.[0] ?? '');
     if (this.sending && (step.action === 'click' || submit)) {
+      const draft = this.typed.get(key);
+      if (draft) {
+        const sent = this.submitted.get(key) ?? new Set<string>();
+        sent.add(draftKey(draft));
+        this.submitted.set(key, sent);
+      }
       this.recipient = this.sending.recipient;
       this.header = this.sending.check && { seen, check: this.sending.check };
       this.sending = undefined;
       this.drafts.delete(key);
     } else if (!typing) this.header = undefined;
     if (typing && this.protectedField?.window === key) return 'typeText [private]';
-    if (typing && step.text) this.typed.set(key, (this.typed.get(key) ?? '') + step.text);
-    else if (step.action === 'click' || submit || (step.action === 'keypress' && this.unconfirmed.get(key)?.drafts.size)) {
-      // An edit or focus change can leave different text in the field.
+    if (typing && step.text) {
+      if (this.edits.get(key) === 'selected') this.edits.delete(key);
+      this.typed.set(key, (this.typed.get(key) ?? '') + step.text);
+    } else if (step.action === 'click' || submit) {
       this.typed.delete(key);
+      this.edits.delete(key);
+    } else if (step.action === 'keypress' && (this.drafts.has(key) || /\+v$/i.test(step.keys?.[0] ?? ''))) {
+      this.typed.delete(key);
+      this.edits.set(key, step.keys?.[0] === 'cmd+a' ? 'selected' : 'unknown');
     }
     if (typing || /\+v$/i.test(step.keys?.[0] ?? '')) this.drafts.add(key);
     if (submit) this.drafts.delete(key);
     return this.redact(command);
   }
 
+  searchHint(seen: Seen, goal: string) {
+    const text = this.typed.get(windowKey(seen));
+    if (!text || !asksToSend(goal, text)) return '';
+    return 'To open a search result, verify its exact visible name. Write check <x> <y> <name> then click <x> <y> on separate lines. Click once. Wait for the chat header before typing the message.';
+  }
+
   /** `note` sends the model back to correct its own step. `ask` is a question for the user. */
-  review(seen: Seen, step: LiveStep, checks: CheckStep[], goal: string): { note?: string; ask?: string; uncertain?: boolean } | undefined {
+  review(seen: Seen, step: LiveStep, checks: CheckStep[], goal: string, spoken = false): { note?: string; ask?: string; uncertain?: boolean } | undefined {
     this.sending = undefined;
     if (isCheck(step)) return;
+    // A repaint or a wait cannot authorize a second press. A new final can.
+    if (spoken && step.action === 'click' && this.lastClick?.window === windowKey(seen) &&
+        (step.clickCount ?? 1) === (this.lastClick.step.clickCount ?? 1) && repeats(step, this.lastClick.step)) {
+      return { ask: sessionText(goal).stuck };
+    }
     const key = step.keys?.[0] ?? '', label = checks.at(-1);
     let checked = label?.shown ?? '';
     const submit = /RETURN$/.test(key) || (step.action === 'click' && this.drafts.has(windowKey(seen)));
@@ -188,6 +222,13 @@ export class SessionSafety {
     if (step.action === 'click') this.protectedField = field === 'secret' ? { window: windowKey(seen), label: checked } : undefined;
     const typing = step.action === 'typeText' || /\+v$/i.test(key);
     const typed = this.typed.get(windowKey(seen));
+    if (submit && this.edits.has(windowKey(seen))) return { uncertain: true };
+    const sent = this.submitted.get(windowKey(seen));
+    if (sent) {
+      if (step.action === 'typeText' && step.text &&
+          (sent.has(draftKey(step.text)) || sent.has(draftKey((typed ?? '') + step.text)))) return { uncertain: true };
+      if (submit && (!typed || sent.has(draftKey(typed)))) return { uncertain: true };
+    }
     const lost = this.unconfirmed.get(windowKey(seen));
     if (lost?.inputs.some(prior => repeats(step, prior))) return { uncertain: true };
     if (/BACKSPACE$/.test(key) && typed !== undefined) return;
@@ -195,8 +236,8 @@ export class SessionSafety {
       : typing && (field === 'secret' || this.protectedField?.window === windowKey(seen)) ? 'secret'
       : (step.action === 'click' || submit) && field !== 'secret' && field || (submit && checked ? 'send' : undefined);
     if (lost?.drafts.size) {
-      if (step.action === 'typeText' && lost.drafts.has(step.text)) return { uncertain: true };
-      if ((submit || risk === 'send') && (!typed || lost.drafts.has(undefined) || lost.drafts.has(typed))) {
+      if (step.action === 'typeText' && step.text && lost.drafts.has(draftKey(step.text))) return { uncertain: true };
+      if ((submit || risk === 'send') && (!typed || lost.drafts.has(undefined) || lost.drafts.has(draftKey(typed)))) {
         return { uncertain: true };
       }
     }
@@ -278,7 +319,7 @@ export async function runLiveSession(args: Args, ctx: SessionContext, pctx: Exte
   try { input = ctx.liveInput!.open(); }
   catch { return sessionText(args.first).input; }
   const runtime = new SkyDiveRuntime(input, ctx.askModel!, text => ctx.say!(text), ensure,
-    { ...pctx, foregroundAllowed: false }, new SessionSafety(), signal);
+    { ...pctx, foregroundAllowed: false }, new SessionSafety(), signal, ctx.liveInput);
   try { return await runtime.run(args.first.trim(), args.app?.trim(), args.root, said); }
   finally { input.close(); }
 }
