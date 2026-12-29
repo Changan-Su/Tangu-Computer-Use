@@ -110,6 +110,21 @@ export function namedDraft(goal: string) {
 
 export const readDraft = /\b(?:read|show|check)\b.*\bdrafts?\b|(?:读|念|查看|看看).*草稿|草稿.*(?:读|念|看)/i;
 
+// A preview or a future condition does not authorize input now. This session
+// cannot schedule a send. Ask for a fresh request when the caller is ready.
+function deferredMessage(zh: string, en: string) {
+  if (/(?:给我|让我|我先)(?:先)?(?:看|预览|过目|审阅|审核|确认)|先(?:预览|过目|核对|审阅)/u.test(zh)) return true;
+  if (/(?:等(?:待|到)?[我他她]|如果|假如|要是|除非|定时|预约)/u.test(zh)) return true;
+  if (/(?:到时候|等[^,。;!?]{0,12}再|明[天早晚]|后天|下[周个]|稍后|晚一?点|[点时分秒钟天周]之?后)[^,。;!?]{0,32}发/u.test(zh)) return true;
+  if (/(?:再|才(?:能)?)(?:给[^,。;!?]{1,24})?发(?:送|出)?(?:吧|啊)?(?:[,。;!?]|$)|[点时]半?发(?:送|出)?/u.test(zh)) return true;
+  if (/\b(?:show me|let me (?:see|read|review|check|approve)|for (?:my )?(?:review|approval)|preview (?:it|the message))\b/i.test(en)) return true;
+  if (/\b(?:only (?:after|when)|if|unless|until|once (?:he|she|they)|next (?:week|month)|schedul(?:e|ed))\b/i.test(en)) return true;
+  if (/\b(?:(?:after|in) \w+ (?:seconds?|minutes?|hours?|days?)|at \d{1,2}(?::\d\d)?(?: ?[ap]m)?)\b/i.test(en)) return true;
+  // In 'send “later” to Bob', the quoted word is the message. Keep any suffix.
+  const timing = en.replace(/\bsend (?:"[a-z]+"|“[a-z]+”) to /gi, 'send … to ');
+  return /\b(?:later|tomorrow|tonight)\b/i.test(timing);
+}
+
 // A pause can be a separate clause with no second send verb. Use only the last
 // clause for standalone stop words so “wait, send this instead” stays a correction.
 function waitsForCaller(zh: string, en: string) {
@@ -138,7 +153,9 @@ export function holdSpokenMessage(goal: string): boolean {
     const zh = line.replace(/\s+/g, '').replace(/(?:不|不要|别)发(?:了|这条|那条|上一条)?(?=[,。;]改成发(?:送)?一条[,。;:]*[^,。;:])/u, '');
     if (/(?:禁止|停止|取消|别|不)(?!(?:要|用|许)?重复发)(?:(?:要|用|许)?给[^,。;!?]{1,24}|[^,。;!?]{0,10})发(?!现|生|来|票)/u.test(zh) ||
         /\b(?:do not|don['’]?t|never|stop|cancel|without|hold off on)\s+(?:\w+\s+){0,4}(?:send(?:ing)?|post(?:ing)?)\b(?!\s+(?:anything else|twice|again)\b)/i.test(line)) return true;
-    if ((messaging || /(?:再|才|才能)发/u.test(zh)) && waitsForCaller(zh, line)) return true;
+    // A time or condition can also precede the address, outside instruction()'s grammar.
+    const directed = messaging || /(?:给|向)[^,。;!?]{1,32}发|(?:再|才|才能)发/u.test(zh) || /\bsend\b/i.test(line);
+    if (directed && (waitsForCaller(zh, line) || deferredMessage(zh, line))) return true;
     if (messaging && !request && cancel.test(clean(raw))) return true;
     const send = instruction(clean(raw));
     if (send && (/\?$|(?:吗|么|对不对|好不好|行不行)[。.!]*$/u.test(line))) return true;

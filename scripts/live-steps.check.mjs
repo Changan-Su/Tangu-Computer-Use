@@ -2698,9 +2698,49 @@ await test('voice hold: a trailing refusal or a question vetoes even a perfect t
   }
   assert.deepEqual(failed, [], JSON.stringify(failed));
 });
+await test('voice hold: a delayed message or a request for a preview cannot be sent immediately', async () => {
+  const first = 'Send Today to Alice';
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  const failed = [];
+  for (const said of [
+    ['给 Alice 发消息，明天再发。'], ['给 Alice 发消息，下周一再发。'], ['给 Alice 发消息，晚上八点才发。'],
+    ['给 Alice 发消息，十分钟后再发。'], ['给 Alice 发消息，明早八点发。'], ['给 Alice 发消息，到时候再发。'],
+    ['给 Alice 发消息，先给我看看。'], ['给 Alice 发消息，发之前给我看一下。'], ['给 Alice 发消息，先给我过目。'],
+    ['给 Alice 发消息，我确认以后再发。'], ['给 Alice 发消息，我说可以了再发。'], ['给 Alice 发消息，我看过了再发。'],
+    ['给 Alice 发消息，如果她同意就发。'], ['给 Alice 发消息，等她回复之后才发。'],
+    ['Send Alice Today, but send it later.'], ['Send Alice Today. Show me first.'], ['Send Alice Today only if she agrees.'],
+    ['Send Alice Today, but not now.'], ['Send Alice Today, in ten minutes.'], ['Send Alice Today. Let me see it first.'],
+    ['给 Alice 发消息，等我下班。'], ['给 Alice 发消息，晚一点再给她发一条。'],
+    ['给 Alice 发消息，先发给我看看。'], ['给 Alice 发消息，定时发给她。'], ['明天再给 Alice 发消息。'],
+    ['等我到了再给 Alice 发消息。'], ['给 Alice 发消息，分两条。先让我过目。'],
+    ['Tomorrow send Today to Alice.'], ['Send Today to Alice at 3 pm.'], ['Send Alice Today. Only after her approval.'],
+    ['Send Alice Today. Wait until she agrees.'], ['给 Alice 发消息，发之前给我确认一下。'],
+    ['给 Alice 发消息，内容是“Today”，下周一再发。'], ['Open Alice and send exactly "Today". Show me first.'],
+    [first, '明天再发吧。'], [first, '先给我看看。'], [first, 'Show me first.'], [first, 'Send it later.'],
+  ]) {
+    await session(['type Today\nheader Alice\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      if (names()) failed.push([said.at(-1), names()]);
+    }, { first, said, scene });
+  }
+  assert.deepEqual(failed, [], JSON.stringify(failed));
+});
 await test('voice hold: the quoted message can mention a time, but a following condition still wins', async () => {
   const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
   for (const [first, body, expected] of [
+    ['给 Alice 发一条消息，内容是“明天再发”。', '明天再发', true],
+    ['给 Alice 发一条消息，内容是“先给我看看”。', '先给我看看', true],
+    ['给 Alice 发一条消息，内容是“明天八点见”。', '明天八点见', true],
+    ['给 Alice 发一条消息，内容是明天见。', '明天见', true],
+    ['再给 Alice 发一条，周五见。', '周五见', true],
+    ['Open Alice and send exactly "Show me first".', 'Show me first', true],
+    ['Open Alice and send exactly "Send it later".', 'Send it later', true],
+    ['Send Today to Alice', 'Today', true],
+    ['Send “later” to Alice.', 'later', true],
+    ['Send "tomorrow" to Alice.', 'tomorrow', true],
+    ['Send "tomorrow" to Alice later.', 'tomorrow', false],
+    ['Send “later” to Alice, but only after her approval.', 'later', false],
+    ['Send Alice Today only once.', 'Today', true],
     ['给 Alice 发一条消息，内容是“等我看完给你答复”。', '等我看完给你答复', true],
     ['给 Alice 发一条消息，内容是“明天不发货”。', '明天不发货', true],
     ['给 Alice 发一条消息，内容是“明天不发货”。', '明天发货', false],

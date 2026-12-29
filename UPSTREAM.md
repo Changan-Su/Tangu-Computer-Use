@@ -444,8 +444,11 @@ and a final window check let the host report typing without claiming that the ap
 A refusal can come at the end of a spoken request or in a correction. If the final words put a send on hold,
 discard the pending plan before looking for a window. A later request must stand on its own.
 A final request to wait for permission or cancel the remaining messages can omit the send verb.
-Only an explicitly dictated, quoted body at the end of a single request can be set aside when
-checking for a pause. A condition following the quote still counts.
+A single request can end with an explicitly dictated, quoted message. Check for a pause
+outside that message. A condition following the quote still counts.
+A request to preview a message, send later or wait for another person's agreement can also
+interrupt a send. A pause does not create a scheduled task. A time word quoted as the message
+in a request such as `send “later” to Bob` is distinct from a time condition after the address.
 The veto recognizes common English and Chinese phrases. An explicit request to read or type a draft
 keeps its own restrictions. A request for one replacement still needs the recipient and the new wording.
 
