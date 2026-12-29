@@ -415,6 +415,9 @@ The first observation starts after the spoken request is final and the host has 
 starts streaming, the plugin can start the usual pre-input observation. The parser still needs a complete command.
 The ordinary time, pixel, window and user activity checks apply. The second Next Track press needs an explicit request
 for two presses, a receipt for the first single click and a stable target in the same window.
+Only single clicks on Next Track are eligible in that request. With both receipts, a changed picture and a final
+window check, the host can report the two presses. That does not establish which song is playing.
+A blocked repeated click by itself cannot prove either success or failure.
 
 After a single acknowledged voice scroll, equal distances can reveal new items. A visibly different
 picture of the same window must show a new view. A stationary list, an earlier view or a missing receipt
@@ -436,6 +439,10 @@ An older or concurrent draft stays protected. An identical error message cannot 
 The voice planner gets a field hint when writing needs a first click. For recognized requests to type in
 a named chat without sending, verify the exact title and an empty composer too. An explicit quoted body
 can veto a different draft. These checks never grant send permission.
+A refusal can come at the end of a spoken request or in a correction. If the final words put a send on hold,
+discard the pending plan before looking for a window. A later request must stand on its own.
+The veto recognizes common English and Chinese phrases. An explicit request to read or type a draft
+keeps its own restrictions. A request for one replacement still needs the recipient and the new wording.
 
 Reading a draft does not allow typing or keystrokes. A request to send an existing draft leaves its text alone.
 New text needs a verified empty composer. A previous unsent message, an unreadable Send control, an unfamiliar

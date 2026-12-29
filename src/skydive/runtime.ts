@@ -3,7 +3,7 @@ import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from '../pi-compat.ts';
 import { named, controlLimits, rateLimited, readSignal, runLiveControl, seeWindow, startRoot, type VoiceTiming, type VoiceTurn } from '../liveControl.ts';
 import type { Ensure, SessionSafety, Stream } from '../liveSession.ts';
-import { asksToSend } from '../messageRequest.ts';
+import { asksToSend, holdSpokenMessage } from '../messageRequest.ts';
 import { cellsChanged, liveRuntime, seenOf, toFrame, type Frame, type Seen } from '../liveSteps.ts';
 import { currentPlatformBackend } from '../vendor/platform/index.ts';
 import { sessionText } from '../i18n.ts';
@@ -347,6 +347,16 @@ export class SkyDiveRuntime {
         const prepared = this.preview;
         this.preview = undefined;
         try {
+          if (this.live?.voice && holdSpokenMessage(this.asked)) {
+            prepared?.cancel();
+            this.clearLook();
+            this.goal = '';
+            app = undefined;
+            const held = sessionText(this.asked).held;
+            await this.speak(held);
+            this.memory.append('Said', held);
+            continue;
+          }
           const result = await this.runGoal(turn.signal, firstAction, app, words.length === 1 ? prepared : undefined);
           if (result !== undefined) return result;
           if (this.requests >= 60) return sessionText(this.lastWords).allowance;
@@ -493,6 +503,7 @@ export class SkyDiveRuntime {
         blocked: () => this.uncertain || !this.asked.trim(),
         literal: raw => this.asked.split('\nCorrection: ').at(-1)!.includes(raw),
         titleCheck: (shown, screen) => this.safety.titleCheck(this.target!, shown, this.asked, screen),
+        confirmedPresses: frame => this.safety.confirmedPresses(frame, this.asked),
         retrySearch: (answer, screen) => this.safety.retrySearch(this.target!, answer, this.asked, screen),
         confirm: (step, checks, screen) => this.safety.review(this.target!, step, checks, this.asked, this.live?.voice, screen),
         afterAction: (frame, signature, advanced) => {

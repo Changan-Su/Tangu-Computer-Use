@@ -107,3 +107,22 @@ export function namedDraft(goal: string) {
   const literal = /^["“「]([^"”」]+)["”」]/u.exec(body)?.[1];
   return { name, literal };
 }
+
+export const readDraft = /\b(?:read|show|check)\b.*\bdrafts?\b|(?:读|念|查看|看看).*草稿|草稿.*(?:读|念|看)/i;
+
+/** A refusal can follow the send verb. A veto stops a stale plan before the first observation.
+ * Only the normal recipient, draft and approval checks can authorize input. */
+export function holdSpokenMessage(goal: string): boolean {
+  if (!messageRequest(goal) && (namedDraft(goal) || readDraft.test(goal))) return false;
+  for (const raw of goal.split('\nCorrection: ').reverse()) {
+    const line = raw.normalize('NFKC').toLowerCase().replace(/[\u200b-\u200f\u2060\ufeff]/g, '').trim();
+    // A replacement cancels the remaining messages, not the one explicitly dictated instead.
+    const zh = line.replace(/\s+/g, '').replace(/(?:不|不要|别)发(?:了|这条|那条|上一条)?(?=[,。;]改成发(?:送)?一条[,。;:]*[^,。;:])/u, '');
+    if (/(?:不要|不用|不许|禁止|停止|取消|别|不)(?:再|直接|马上|现在|点(?:击)?|按|给.{1,24}?)?发(?!现|生|来|票)|(?:等等|等一下|稍后|晚点|等我确认|等我同意)再发/u.test(zh) ||
+        /\b(?:do not|don['’]?t|never|stop|cancel|without|hold off on)\s+(?:(?:actually|click|press|hit)\s+)?(?:send(?:ing)?|post(?:ing)?)\b(?!\s+(?:anything else|twice|again)\b)/i.test(line)) return true;
+    const send = instruction(clean(line));
+    if (send && (/\?$|(?:吗|么|对不对|好不好|行不行)[。.!]*$|\b(?:after|once|when|until|if) i (?:confirm|approve)\b/u.test(line))) return true;
+    if (send?.recipient) return false;
+  }
+  return false;
+}

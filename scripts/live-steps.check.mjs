@@ -1763,13 +1763,16 @@ for (const [command, question] of [
     if (question.source === 'private information') assert.match(asked.at(-1).text, /Sent: "type \[private\]"/);
   }, { scene: bubbles }));
 await test('live session: an explicit message passes, negation and a similar recipient do not', async () => {
-  for (const [first, allow] of [['Send hi to Team', true], ['Do not send hi to Team', false], ['Send hi to Teams', false]]) {
+  for (const [first, sent, answer] of [
+    ['Send hi to Team', 'typeText keypress', /^Sent$/],
+    ['Do not send hi to Team', '', /paused/],
+    ['Send hi to Teams', 'typeText', /send.*Team/],
+  ]) {
     // A name that is close is refused once with a note to the model, then asked about.
     await session(['type hi\ncheck 530 40 Team\nkey return\nsay Sent', ...(/Teams/.test(first) ? ['check 530 40 Team\nkey return'] : [])], async ({ running, spoken, send }) => {
       await until(() => spoken.length);
-      assert.equal(names(), allow ? 'typeText keypress' : 'typeText');
-      if (allow) assert.equal(spoken[0], 'Sent');
-      else assert.match(spoken[0], /send.*Team/);
+      assert.equal(names(), sent);
+      assert.match(spoken[0], answer);
       send('end');
       await running;
     }, { first, scene: bubbles });
@@ -2661,6 +2664,72 @@ await test('voice draft: a stale plan cannot type a cancelled message after a re
     } } });
   }
 });
+await test('voice hold: a trailing refusal or a question vetoes even a perfect type and Return plan', async () => {
+  const first = 'Send Today to Alice';
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  const failed = [];
+  for (const said of [
+    ['给 Alice 发消息，先不要发送。'], ['给 Alice 发“今天”，等一下，先别发。'], ['给 Alice 发消息，暂时不发。'],
+    ['给 Alice 发消息，等我确认再发送。'], ['给 Alice 发消息，先别点发送。'], ['给 Alice 发消息，先别 发。'],
+    ['给 Alice 发消息，先不发。'], ['给 Alice 发消息不要发送'], ['给 Alice 发消息吗？'],
+    ['Send Alice Today after I confirm.'], ['Send Alice Today, but do not press Send.'],
+    ['Send Alice Today but don’t send it yet.'], ['Send Alice Today. Don\'t send.'],
+    [first, '内容改成“明天”，先不要发送。'], [first, '不发了，改成草稿。'],
+  ]) {
+    await session(['type Today\nheader Alice\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      if (names()) failed.push([said.at(-1), names()]);
+    }, { first, said, scene });
+  }
+  assert.deepEqual(failed, [], JSON.stringify(failed));
+});
+await test('voice hold: an actual near-match title cannot receive even the first keystroke', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Team', 530, 40)) };
+  await session(['type hi\ncheck 530 40 Team\nkey return', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+  }, { first: 'Send hi to Teams', scene });
+});
+await test('voice hold: refusal before the first observation discards the paraphrase and can be followed by fresh speech', async () => {
+  const plan = 'type Today\nheader Alice\nkey return';
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  await session([plan, 'say Done'], async state => {
+    await until(() => state.spoken.length);
+    assert.equal(names(), '');
+    assert.match(state.spoken[0], /先停下/);
+    assert.deepEqual([state.switches.length, state.observations.length, state.asked.length], [0, 0, 0]);
+    state.send('Send Today to Alice');
+    await until(() => state.spoken.length === 2);
+    assert.equal(names(), 'typeText keypress');
+    await stopAfterAnswer(state);
+  }, { first: 'Send Today to Alice', said: ['给 Alice 发消息，先不要发。'], app: 'Chatter', scene });
+});
+await test('voice hold: a later refusal interrupts the previous plan without typing or submitting', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  let resolve;
+  const wait = new Promise(r => { resolve = r; });
+  await session([() => wait, 'type Today\nheader Alice\nkey return', 'say Wrong'], async state => {
+    await until(() => state.asked.length);
+    state.send('Don’t send it yet.');
+    await until(() => state.spoken.length);
+    resolve('type Today\nheader Alice\nkey return');
+    await stopAfterAnswer(state);
+    assert.equal(state.asked.length, 1);
+    assert.equal(state.spoken.length, 1);
+    assert.match(state.spoken[0], /paused/);
+    assert.equal(names(), '');
+  }, { first: 'Send Today to Alice', scene });
+});
+await test('voice hold: a restriction on extra messages permits only the original request', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  for (const first of ['In Chatter, open Alice and send exactly "Today". Do not send anything else.',
+    '给 Alice 发一条消息，内容是“Today”。', '给 Alice 发一条消息，不要重复发送。']) {
+    await session(['type Today\nheader Alice\nkey return', 'say Done'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'typeText keypress', first);
+    }, { first, scene });
+  }
+});
 await test('voice draft: explicit text is checked in the caller’s words, not the model’s paraphrase', async () => {
   const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
   const first = 'Send tomorrow to Alice';
@@ -2908,6 +2977,58 @@ await test('voice guard: a stable sidebar name cannot authorize a message in ano
     await stopAfterAnswer(state);
     assert.equal(names(), 'typeText');
   }, { first: 'Send Alice hello', scene: bubbles });
+});
+await test('voice receipt: stop at two acknowledged Next clicks in one or two replies, without claiming playback', async () => {
+  const press = 'click 554 641 Next Track';
+  for (const [said, answer] of [['在 Melody 里连按两次下一首。', '已按了两次“下一首”。'], ['In Player, press Next Track twice.', 'I pressed Next Track twice.']]) {
+    for (const replies of [[press, press], [press + '\n' + press], [press + '\n' + press + '\n' + press]]) {
+      await session([...replies, press, 'say Wrong'], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), 'click click');
+        assert.deepEqual(state.spoken, [answer]);
+        assert.equal(state.asked.length, replies.length);
+      }, { first: 'Try again', said: [said], scene: bubbles });
+    }
+  }
+});
+await test('voice receipt: missing or unchanged pictures and new dialogs cannot confirm the two clicks', async () => {
+  const press = 'click 554 641 Next Track';
+  for (const failure of ['none', 'lost', 'dialog', 'still', 'similar', 'other target']) {
+    const scene = { onSend(a, k) {
+      if (failure !== 'still') bubbles.onSend(a, k);
+      if (k !== 2) return;
+      if (failure === 'none' || failure === 'lost') world.execution = { performed: { inputDispatch: failure === 'lost' ? 'unknown' : 'none' } };
+      if (failure === 'dialog') world.windows = [windowId, 9981];
+      if (failure === 'similar') world.execution = { frameChange: 'similar' };
+    } };
+    const second = failure === 'other target' ? 'click 610 641 Next Track' : press;
+    await session([press, second, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), failure === 'other target' ? 'click' : 'click click', failure);
+      assert.doesNotMatch(state.spoken.join(' '), /I pressed Next Track twice/, failure);
+    }, { first: 'Press Next Track twice.', scene });
+  }
+});
+await test('voice receipt: requesting two Next clicks excludes other input and a third action', async () => {
+  const press = 'click 554 641 Next Track';
+  for (const step of ['key space', 'type hello', 'scroll 610 210 180']) {
+    for (const plan of [step, press + '\n' + step, press + '\n' + press + '\n' + step]) {
+      await session([plan, 'say Paused'], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), plan.split('\n').slice(1).map(() => 'click').join(' '), plan);
+      }, { first: 'Press Next Track twice.', scene: bubbles });
+    }
+  }
+});
+await test('voice receipt: refusing a repeated click says what happened without claiming failure or success', async () => {
+  for (const [words, expected] of [['播放第 24 首', /没再点.*确认/], ['Play item 24', /did not click again.*check/i]]) {
+    const play = 'double 555 210 Song';
+    await session([play, play, 'say Wrong'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click');
+      assert.match(state.spoken[0], expected);
+    }, { first: words, scene: bubbles });
+  }
 });
 await test('voice guard: only two explicit, acknowledged Next Track clicks may repeat', async () => {
   const press = 'check 554 641 下一首\nclick 554 641';
@@ -3195,7 +3316,7 @@ await test('live session: only what the user said permits a send, not the main m
   }, { first: 'Send Alice hello', said: ['Send Bob hello'], scene: bubbles });
   await session(plan, async state => {
     await stopAfterAnswer(state);
-    assert.equal(names(), 'typeText');
+    assert.equal(names(), '');
   }, { first: 'Send Alice hello', said: ['Send Alice hello', 'No, don’t send it'], scene: bubbles });
 });
 await test('live session: in a task that deletes or pays, no click goes out before its label was read', async () => {

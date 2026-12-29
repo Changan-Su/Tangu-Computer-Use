@@ -5,7 +5,7 @@ import type { VoiceDecision } from './liveControl.ts';
 import type { VoiceScreen } from './voiceScreen.ts';
 import type { UiAction } from './vendor/bridge.ts';
 import { sessionText } from './i18n.ts';
-import { asksToSend, messageRequest, namedDraft, sameRecipient } from './messageRequest.ts';
+import { asksToSend, messageRequest, namedDraft, readDraft, sameRecipient } from './messageRequest.ts';
 export { asksToSend, sameRecipient } from './messageRequest.ts';
 import { SkyDiveRuntime } from './skydive/runtime.ts';
 import { normalize } from './skydive/skydiveSession.ts';
@@ -48,7 +48,6 @@ const yes = /^(yes|ok|okay|confirm|go ahead|do it|是的?|好[的啊]?|可以|�
 // A double click can mean a different action. Only two separate, acknowledged presses are allowed.
 const nextTrack = /^(?:下一首(?:歌)?|下一曲|next (?:track|song))$/i;
 const twice = /^(?:(?:请)?(?:帮我)?(?:在\s*[a-z][\w-]{1,47}\s*(?:里|中)\s*)?连按(?:两|2)次(?:底栏的)?下一首(?:歌)?|(?:please )?(?:in [a-z][\w-]{1,47},\s*)?(?:press|click) (?:the )?next (?:track|song)(?: button)? twice)[。.!！]*$/i;
-const readDraft = /\b(?:read|show|check)\b.*\bdrafts?\b|(?:读|念|查看|看看).*草稿|草稿.*(?:读|念|看)/i;
 const fieldLabel = /^(?:search(?: box| field)?|input(?: field)?|message(?: field| box)?|compose|搜索(?:框|栏)?|查找|(?:消息|聊天|文本)?输入(?:框|栏)?|编辑框)$/i;
 const windowKey = (seen: Seen) => seen.pid + ':' + seen.windowId;
 
@@ -242,6 +241,10 @@ export class SessionSafety {
     return screen.titleCheck(shown, recipient);
   }
 
+  confirmedPresses(seen: Seen, goal: string) {
+    if (this.nextPress?.count === 2 && this.nextPress.window === windowKey(seen)) return sessionText(goal).pressedTwice;
+  }
+
   retrySearch(seen: Seen, answer: string, goal: string, screen: VoiceScreen) {
     const request = messageRequest(goal), name = request?.recipient;
     if (!name || !request.needsText || this.noted.has('search') || this.drafts.has(windowKey(seen)) ||
@@ -294,6 +297,10 @@ export class SessionSafety {
         }
       }
     }
+    const last = goal.split('\nCorrection: ').at(-1)!.trim();
+    if (spoken && twice.test(last) && step.action !== 'click') {
+      return { note: 'Only single clicks on Next Track were requested. Do not type, press keys or scroll.' };
+    }
     const reading = spoken && !request && readDraft.test(goal);
     if (reading && (step.action === 'typeText' || key)) {
       return { withheld: 'draft', note: 'Read the draft without typing or pressing keys. If it is not visible, ask.' };
@@ -319,7 +326,6 @@ export class SessionSafety {
            (!field && /^(?:ok|yes|confirm|continue|done|确定|确认|继续|完成|是)$/i.test(label.shown)))) {
         return { note: 'Nothing was clicked. Verify the exact visible control and the action it confirms. If unclear, ask the caller.' };
       }
-      const last = goal.split('\nCorrection: ').at(-1)!.trim();
       const next = nextTrack.test(label.shown);
       if (next && ((step.clickCount ?? 1) !== 1 || negative.test(last) || /[?？]$/.test(last))) {
         return { note: 'Use one single click per requested Next Track press. Ask if the request is unclear.' };
@@ -327,9 +333,10 @@ export class SessionSafety {
       if (twice.test(last)) {
         const prior = this.nextPress;
         if (!next || field || this.drafts.has(windowKey(seen))) return { note: 'Only the Next Track button is requested. Name that icon and click once at a time.' };
-        if (prior && (prior.count >= 2 || prior.window !== windowKey(seen) || !repeats(step, prior.step) ||
+        if (prior && prior.count >= 2) return { withheld: 'repeat', ask: sessionText(goal).repeated };
+        if (prior && (prior.window !== windowKey(seen) || !repeats(step, prior.step) ||
           (prior.seen.image.data !== seen.image.data && pointChanged(toFrame(prior.seen.image), toFrame(seen.image), step.x!, step.y!)))) {
-          return { ask: sessionText(goal).stuck };
+          return { ask: sessionText(goal).windowChanged };
         }
         this.pressingNext = true;
       } else if (this.lastClick?.window === windowKey(seen) &&
@@ -339,7 +346,7 @@ export class SessionSafety {
           this.noted.set('focus', 1);
           return { note: 'Already clicked Search. Do not click it again. Check the focus, then type the full name only if Search has focus.' };
         }
-        return { ask: sessionText(goal).stuck };
+        return { withheld: 'repeat', ask: sessionText(goal).repeated };
       }
       // A blank patch beside a draft might be an icon, even if the model calls it an input.
       const isField = fieldLabel.test(label.shown);
