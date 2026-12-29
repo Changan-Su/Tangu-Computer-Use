@@ -98,8 +98,8 @@ export class SessionSafety {
   private protectedField?: { window: string; label: string };
   private recipient = '';
   private acknowledgedMessages = 0;
-  private sending?: { recipient: string; check?: CheckStep };
-  private header?: { seen: Seen; check: CheckStep };
+  private sending?: { recipient: string; check?: CheckStep; replacement?: boolean };
+  private header?: { seen: Seen; check: CheckStep; replacement?: UiAction };
   // A fresh picture can lead the model to type a message it already sent in this task.
   private readonly submitted = new Map<string, Set<string>>();
   private readonly unconfirmed = new Map<string, { drafts: Set<string | undefined>; inputs: UiAction[] }>();
@@ -204,7 +204,9 @@ export class SessionSafety {
       }
       this.acknowledgedMessages++;
       this.recipient = this.sending.recipient;
-      this.header = this.sending.check && { seen, check: this.sending.check };
+      this.header = this.sending.check && {
+        seen, check: this.sending.check, replacement: this.sending.replacement ? step : undefined,
+      };
       this.sending = undefined;
       this.drafts.delete(key);
       this.priorDraft.delete(key);
@@ -237,6 +239,12 @@ export class SessionSafety {
   confirmedAction(seen: Seen, goal: string, last?: LiveStep) {
     const key = windowKey(seen);
     if (this.nextPress?.count === 2 && this.nextPress.window === key) return sessionText(goal).pressedTwice;
+    // A new, acknowledged Send says nothing about a previous one interrupted by the caller.
+    if (last && this.header?.replacement === last && windowKey(this.header.seen) === key &&
+        !nameChanged(toFrame(this.header.seen.image), toFrame(seen.image), this.header.check)) {
+      const text = sessionText(goal);
+      return this.unconfirmed.get(key)?.drafts.size ? text.replacedAfterGap : text.replaced;
+    }
     if (last?.action !== 'typeText' || !last.text || last.text !== this.typed.get(key) || messageRequest(goal)) return;
     if (namedDraft(goal)?.literal === last.text) return sessionText(goal).drafted;
   }
@@ -265,6 +273,7 @@ export class SessionSafety {
     const request = messageRequest(goal);
     const typed = this.typed.get(windowKey(seen));
     const recipient = request?.recipient || (request?.follow ? this.recipient : '');
+    const existing = () => this.acknowledgedMessages ? sessionText(goal).afterSend : sessionText(goal).existing;
     const about = riskOf(goal);
     const adverb = /^(?:exactly|verbatim)$/i.test(recipient) && /\bsend (?:exactly|verbatim)\b/i.test(goal);
     if (spoken && (adverb || (request?.follow && !recipient))) {
@@ -342,6 +351,14 @@ export class SessionSafety {
           this.noted.set('focus', 1);
           return { note: 'Already clicked Search. Do not click it again. Check the focus, then type the full name only if Search has focus.' };
         }
+        const prior = this.lastClick.step;
+        if (request?.needsText && recipient && !typed && !this.noted.has('composer') && !this.lastClick.search &&
+            (prior.clickCount ?? 1) === 1 && fieldLabel.test(label.shown) && !this.priorDraft.has(windowKey(seen)) &&
+            screen.hasRecipient(recipient) && screen.fieldAt(prior.x!, prior.y!) && !screen.searchAt(prior.x!, prior.y!) &&
+            !screen.hasDraft(recipient, { x: prior.x!, y: prior.y! })) {
+          this.noted.set('composer', 1);
+          return { withheld: 'repeat', note: 'Already clicked the message field. Do not click again. Recheck the title and the empty field before typing.' };
+        }
         return { withheld: 'repeat', ask: sessionText(goal).repeated };
       }
       // A blank patch beside a draft might be an icon, even if the model calls it an input.
@@ -351,7 +368,7 @@ export class SessionSafety {
         return { withheld: 'draft', note: 'Leave the existing draft unchanged. Verify the chat header before sending.' };
       }
       if (isField && request?.needsText && recipient && !typed && (this.priorDraft.has(windowKey(seen)) || screen.hasDraft(recipient))) {
-        return { withheld: 'draft', ask: sessionText(goal).existing };
+        return { withheld: 'draft', ask: existing() };
       }
       if (recipient && !field && (isField
         ? !screen.fieldAt(step.x!, step.y!) || (!this.focusingSearch && !screen.hasRecipient(recipient))
@@ -391,7 +408,7 @@ export class SessionSafety {
     }
     if (spoken && !typed && request?.needsText && recipient && (typing || key === 'cmd+a' || key === 'SPACE') &&
         (this.priorDraft.has(windowKey(seen)) || screen?.hasDraft(recipient))) {
-      return { withheld: 'draft', ask: sessionText(goal).existing };
+      return { withheld: 'draft', ask: existing() };
     }
     if (submit && this.edits.has(windowKey(seen))) return { uncertain: true };
     const sent = this.submitted.get(windowKey(seen));
@@ -472,7 +489,10 @@ export class SessionSafety {
         ? `Nothing was sent. Do not type again. Read the chat title at ${point}. Use check ${point} <full name> before sending only if it matches.`
         : 'Nothing was sent. Check the full name at the top of the active conversation, not the sidebar. If it is unclear, ask.' };
     }
-    const target = { recipient: normalize(checked), check: header };
+    // Only finish a list when the last words explicitly replace it with one complete, matching message.
+    const replacement = !!dictated && typed === dictated && !!dictation?.includes('改成') &&
+      goal.endsWith('\nCorrection: ' + dictation) && !!orderedMessages(goal.split('\nCorrection: ')[0])?.length;
+    const target = { recipient: normalize(checked), check: header, replacement };
     if (match && !(spoken && (button || draft)) && this.approved?.seen.image.data === seen.image.data) {
       this.approved = undefined;
       if (risk === 'send') this.sending = target;

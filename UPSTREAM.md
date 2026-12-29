@@ -462,10 +462,16 @@ For a single explicitly dictated message, recognized instructions such as “内
 different text. This comparison cannot grant permission to send. Free-form wording still relies on the model.
 For a counted Chinese message list, the spoken count and separators must agree. Each input
 must match one whole item in order. The input must still match when the plugin checks Send.
-Only a receipt for a submission advances the list. Searching for a name, an unanswered request
+Only a receipt for a submission advances the list. After a voice submission, the previous picture cannot
+authorize another input. The next plan must use the returned picture to check the title and the empty composer.
+If the submission did not visibly change the picture, the model can report what it sees but cannot continue typing.
+Searching for a name, an unanswered request
 and a missing receipt cannot advance it. A new request replaces the list. A confirmation
 continues at the current item. A pause before the verb or in the count does not discard the list.
-A short spoken replacement such as “改成我晚点到” must match the new wording. “继续” preserves
+A short spoken replacement such as “改成我晚点到” must match the new wording.
+After the caller replaces a list with one explicit message, the host can report pressing Send
+for that text after an input receipt, a repaint and a stable title. A missing earlier receipt
+stays unresolved. This does not confirm delivery. “继续” preserves
 the next item without approving a pending action. Pauses inside a wait for confirmation do
 not allow early input. These comparisons cannot grant permission to send.
 The helper registers its input watch and takes the window list before capture. It checks again before dispatch.

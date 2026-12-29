@@ -496,8 +496,9 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       if ((submits(step) || sendClick) && (!captured || cellsChanged(picture, captured, REPAINTED) === 0)) unconfirmedSubmit = true;
       let next = steps.slice(index + 1).find((s) => !isCheck(s));
       if (!next && feed && !signal.aborted && captured && execution && execution.outcome !== 'didnt' && !execution.error && !execution.steps?.[0]?.error && !execution.rootDelta?.length) {
-        // A sent message can move the list of chats while the checked recipient stays in place.
-        if (cellsChanged(before, captured, NOISE) < PAGE_CHANGED || name && !nameChanged(before, captured, name)) {
+        // A voice reply uses the title and editor read before the send. Replan any further input on the returned picture.
+        if (feed.sameWindows && (submits(step) || sendClick)) await feed.tail();
+        else if (cellsChanged(before, captured, NOISE) < PAGE_CHANGED || name && !nameChanged(before, captured, name)) {
           for (let added = await feed.more(); added; added = await feed.more()) { steps.push(added); if (!isCheck(added)) { next = added; break; } }
         } else await feed.tail();
         // A repaint permits a handoff for verification. It cannot confirm delivery to the recipient.

@@ -2935,6 +2935,107 @@ await test('voice order: reject a stray suffix, a skipped message or an ambiguou
   }
   assert.deepEqual(wrong, [], JSON.stringify(wrong));
 });
+const orderedRequest = '在 Chatter 里给好友 Sakura 发，三条消息，到了，在楼下，你慢慢来。';
+const sentItems = () => world.sent.map(s => s.text ?? s.keys?.[0] ?? s.action);
+async function nextItem(after, split = false, button = false) {
+  const title = ink('Sakura', 530, 40);
+  const first = 'type 到了', rest = 'type 在楼下\nheader Sakura\nkey return';
+  const submit = 'check 530 40 Sakura\n' + (button ? 'click 915 650 Send' : 'key return');
+  const batch = submit + '\n' + rest;
+  const plans = split ? [first, batch] : [first + '\n' + batch];
+  const scene = { screen: composer(title), onSend(action, k) {
+    if (action.action === 'typeText') world.screen = composer(title, ink(action.text, 580, 565));
+    if (k !== 2 || after !== 'still') bubbles.onSend(action, k);
+    if (k === 2) {
+      world.screen = composer(title);
+      if (after === 'draft') world.screen = composer(title, ink('another draft', 580, 565));
+      if (after === 'name') world.screen = composer(ink('Sakura Lee', 530, 40));
+      if (after === 'unknown') world.screen = undefined;
+      if (after === 'no receipt') world.execution = { performed: { inputDispatch: 'unknown' } };
+      if (after === 'similar') world.execution = { frameChange: 'similar' };
+    }
+  } };
+  const retry = () => world.sent.length === 2 ? rest : 'say Paused';
+  let answer;
+  await session([...plans, retry, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    answer = state.spoken[0];
+  }, { first: orderedRequest, scene });
+  return { actions: sentItems(), answer };
+}
+await test('voice receipt: after a send, check the cleared field even if the previous picture had the first line', async () => {
+  for (const button of [false, true]) {
+    const { actions } = await nextItem('empty', true, button);
+    assert.deepEqual(actions, ['到了', button ? 'click' : 'RETURN', '在楼下', 'RETURN']);
+  }
+});
+await test('voice receipt: an empty composer before sending cannot authorize the next item', async () => {
+  const failures = [];
+  for (const button of [false, true]) {
+    for (const after of ['draft', 'name', 'unknown', 'still', 'similar', 'no receipt']) {
+      const { actions } = await nextItem(after, false, button);
+      if (actions.join() !== (button ? '到了,click' : '到了,RETURN')) failures.push([after, actions]);
+    }
+  }
+  assert.deepEqual(failures, [], JSON.stringify(failures));
+});
+await test('voice receipt: report a prior send action when a draft stops the next item', async () => {
+  const { actions, answer } = await nextItem('draft', true);
+  assert.deepEqual(actions, ['到了', 'RETURN']);
+  assert.match(answer, /按过发送.*草稿/);
+  assert.doesNotMatch(answer, /我没动|已送达/);
+});
+await test('voice receipt: a repeated click in the empty composer gets one new plan without a second click', async () => {
+  const title = ink('Sakura', 530, 40);
+  const field = 'click 580 580 Input', next = 'type 到了\nheader Sakura\nkey return';
+  for (const [retry, expected] of [[next, ['click', '到了', 'RETURN']], [field, ['click']]]) {
+    await session([field + '\n' + field + '\ntype 旧话', retry, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), expected);
+      assert.match(state.asked[1].text, /already clicked the message field/i);
+    }, { first: orderedRequest, scene: { ...bubbles, screen: composer(title) } });
+  }
+  for (const screen of [composer(title, ink('draft', 580, 565)), composer(ink('Sakura Lee', 530, 40))]) {
+    await session([field, field, next, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['click']);
+    }, { first: orderedRequest, scene: { screen: composer(title), onSend(a, k) { bubbles.onSend(a, k); world.screen = screen; } } });
+  }
+});
+await test('voice replacement: report the new Send only after its own receipt and repaint', async () => {
+  const plan = text => 'type ' + text + '\n' + returnTo('Sakura');
+  const problems = [];
+  for (const prior of ['worked', 'unknown']) {
+    for (const result of ['worked', 'still', 'similar', 'unknown', 'none', 'dialog', 'new title']) {
+      const attempts = result === 'worked' ? ['在楼下', '到了', '我晚点到', 'Return'] : ['我晚点到'];
+      for (const retry of attempts) {
+        let change;
+        await session([plan('到了'), plan('我晚点到'), retry === 'Return' ? returnTo('Sakura') : plan(retry), 'say Paused'], async state => {
+          change = () => state.send('等一下，改成我晚点到。');
+          await stopAfterAnswer(state);
+          assert.deepEqual(sentItems(), ['到了', 'RETURN', '我晚点到', 'RETURN']);
+          const answer = state.spoken[0];
+          const confirmed = /新内容.*按了发送/.test(answer);
+          if (confirmed !== (result === 'worked') || /已送达/.test(answer) ||
+              (confirmed && (state.asked.length !== 2 || /没收到回执/.test(answer) !== (prior === 'unknown')))) {
+            problems.push([prior, result, retry, state.asked.length, answer]);
+          }
+        }, { first: orderedRequest, scene: { screen: composer(ink('Sakura', 530, 40)), onSend(a, k) {
+          const status = k === 2 ? prior : k === 4 ? result : 'worked';
+          world.execution = undefined;
+          if (status === 'none') { world.execution = { outcome: 'didnt', performed: { inputDispatch: 'none' } }; return; }
+          if (status === 'unknown') world.execution = { performed: { inputDispatch: 'unknown' } };
+          if (status === 'dialog') world.windows = [windowId, 9981];
+          if (status === 'similar') world.execution = { frameChange: 'similar' };
+          if (status === 'new title') world.page = chat([], OTHER_NAME);
+          else if (status !== 'still') bubbles.onSend(a, k);
+          if (k === 2) change();
+        } } });
+      }
+    }
+  }
+  assert.deepEqual(problems, [], JSON.stringify(problems));
+});
 await test('voice order: advance on the receipt, stop at the requested count and reject an early Return', async () => {
   const first = '给 Sakura 依次发三条消息，到了，在楼下，你慢慢来。';
   const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
@@ -3090,6 +3191,7 @@ await test('voice search: only near matches and a blank search box warrant one f
     assert.equal(names(), '');
     assert.equal(state.asked.length, 2);
     assert.match(state.asked[1].text, /search.*empty.*full name/i);
+    assert.match(state.asked[1].text, /click (?:the )?(?:visible )?search (?:field|box).*type the full name.*wait for results/i);
     assert.doesNotMatch(state.asked[1].text, /Alice Liu|Alice_2/);
     assert.deepEqual(state.spoken, ['Please confirm the exact name.']);
   }, { first, scene: { screen } });
@@ -3532,7 +3634,7 @@ await test('live session: replacing the remaining messages keeps the addressee',
   await session(['type 到了\n' + returnTo('Sakura') + '\ntype 在楼下', 'type 我晚点到\n' + returnTo('Sakura') + '\nsay 好了'], async state => {
     interrupt = state.send;
     await stopAfterAnswer(state);
-    assert.deepEqual(state.spoken, ['好了']);
+    assert.match(state.spoken[0], /新内容.*按了发送/);
     assert.deepEqual(world.sent.map(a => a.text || a.keys[0]), ['到了', 'RETURN', '我晚点到', 'RETURN']);
   }, { first: '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。', scene: { onSend(a, k) {
     bubbles.onSend(a, k);
@@ -3568,8 +3670,9 @@ await test('voice recovery: an interrupted send needs different text typed after
       assert.match(state.asked[1].text, /previous message may have gone out[\s\S]*(?:Correction|Partial speech): "等一下/);
       assert.deepEqual(world.sent.map(a => a.text ?? a.keys?.[0] ?? a.action), ['到了', 'RETURN', ...expected], plan);
       const sent = ['RETURN', 'click'].includes(expected.at(-1));
-      assert.equal(state.asked.length, sent ? 3 : 2);
-      if (!sent) assert.match(state.spoken[0], /请勿重复/);
+      assert.equal(state.asked.length, 2);
+      if (sent) assert.match(state.spoken[0], /新内容.*按了发送.*之前.*没收到回执/);
+      else assert.match(state.spoken[0], /请勿重复/);
     }, { first, scene: { onSend(a, k) {
       bubbles.onSend(a, k);
       world.execution = k === 2 ? { performed: { inputDispatch: 'unknown' } } : undefined;

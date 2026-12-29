@@ -197,6 +197,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   left.delete(windowKey);
   let caretKept = false, wrote = false, draftText = '', protectedField = false;
   let correction: string | undefined;
+  let verifyOnly = false;
   const request = messageRequest(goal);
   const redact = (text: string) => voice ? voice.redact(text) : text;
   /** In a call a reply that is only a sentence is meant for the caller. After a command it stays unreadable. */
@@ -401,6 +402,10 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       if (!await look()) return back('stopped because this window no longer gives a screenshot.');
       continue;
     }
+    if (verifyOnly && first.action !== 'say' && first.action !== 'stop' && first.action !== 'bye') {
+      cut.abort();
+      return { action: 'uncertain', text: '' };
+    }
     if (pause && !exits(first)) { cut.abort(); return { action: pause, text: '' }; }
     if (voice && exits(first)) {
       // Give a premature choice of similar contacts one more look. Never synthesize a click or a send.
@@ -408,7 +413,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       cut.abort();
       if (screen && !turn?.aborted && !stop?.aborted && !voice.blocked() && voice.retrySearch?.(first.text, screen)) {
         trace({ firstMs: thought, ...times(), withheld: 'search' });
-        note = 'Search is still empty. These are similar names in the list. Search for the full name first. If no exact result, ask.';
+        note = 'Search is still empty. If only similar names remain, click the visible Search box once, type the full name and wait for results. Ask if Search is unavailable or the results have no unique exact match.';
         if (await look()) continue;
         return windowChanged();
       }
@@ -595,7 +600,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (turn?.aborted) continue;
     if (spoken && run.opened) return windowChanged();
     if (run.opened) return back('stopped because the last step opened another window. Call find_roots for this app and look at that window first.');
-    if (voice && terminal && (run.unconfirmedSubmit || (submitted && !run.canFinish))) {
+    if (voice && (spoken || terminal) && (run.unconfirmedSubmit || (submitted && !run.canFinish))) {
+      // Without a visible change, a new voice reply may report what it sees but cannot send another input.
+      verifyOnly = spoken;
       note = 'No visible change confirmed the submission. Inspect the latest picture and report only what it shows. Never repeat the input.';
       if (!await look()) return { action: 'uncertain', text: '' };
       continue;
