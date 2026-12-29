@@ -43,20 +43,23 @@ export class VoiceScreen {
     return title && `${Math.round(title.x)} ${Math.round(title.y)}`;
   }
 
+  private searchBox(b: Label) {
+    return b.y < this.height * 0.2 && b.x < this.width * 0.45 && searchField.test(sameText(b.text));
+  }
+
   /** The normal list may contain only longer names. An empty search field is not a list of search results. */
   unsearched(name: string): boolean {
     const wanted = sameText(name);
     if (!wanted || this.labels.some(b => this.entire(b, wanted))) return false;
-    const field = this.labels.find(b => b.y < this.height * 0.2 && b.x < this.width * 0.45 &&
-      searchField.test(sameText(b.text)));
+    const field = this.labels.find(b => this.searchBox(b));
     return !!field && this.labels.some(b => b.y > field.y && b.x < this.width * 0.45 &&
       sameText(b.text).startsWith(wanted) && sameText(b.text) !== wanted);
   }
 
   searchAt(x: number, y: number): boolean {
-    // The placeholder is left-aligned. Limit padding to its row and stop before a neighboring label.
-    return this.labels.some(b => searchField.test(sameText(b.text)) && Math.abs(y - b.y) <= b.height / 2 + 10 &&
-      x >= b.x - b.width / 2 - 16 && x <= b.x + b.width / 2 + this.width * 0.1 &&
+    // On a wide window the space beside a left-aligned placeholder can contain another button.
+    return this.labels.some(b => this.searchBox(b) && Math.abs(y - b.y) <= b.height * 0.6 &&
+      x >= b.x - b.width / 2 - b.height / 4 && x <= b.x + b.width / 2 + Math.min(this.width * 0.1, 5 * b.height) &&
       !this.labels.some(other => other !== b && Math.abs(other.y - b.y) < b.height / 2 &&
         other.x > b.x && other.x - other.width / 2 <= x));
   }
@@ -133,7 +136,10 @@ export class VoiceScreen {
     if (before < left || after >= width || center >= height || marked(before, center) || marked(after, center)) return false;
     const margin = Math.floor(width * 0.008), top = rows.at(-1)!.y + margin;
     if (send.y - send.height - top < title.height) return false;
-    if (point && (point.x < left || point.x >= right || point.y < top || point.y >= send.y - send.height)) return false;
+    // A small rounding error near either edge can put a click on the toolbar or Send.
+    const inset = Math.ceil(width * 0.005);
+    if (point && (point.x < left + inset || point.x >= right - inset ||
+        point.y < top + inset || point.y >= send.y - send.height - inset)) return false;
     // A full stop and a caret can fit in five columns. Inspect every row and accept
     // at most one continuous, narrow, vertical stroke at the start of the first line.
     let first = -1, last = -1, start = width, end = 0;

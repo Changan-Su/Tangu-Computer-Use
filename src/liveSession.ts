@@ -50,7 +50,8 @@ const yes = /^(yes|ok|okay|confirm|go ahead|do it|是的?|好[的啊]?|可以|�
 // A double click can mean a different action. Only two separate, acknowledged presses are allowed.
 const nextTrack = /^(?:下一首(?:歌)?|下一曲|next (?:track|song))$/i;
 const twice = /^(?:(?:请)?(?:帮我)?(?:在\s*[a-z][\w-]{1,47}\s*(?:里|中)\s*)?连按(?:两|2)次(?:底栏的)?下一首(?:歌)?|(?:please )?(?:in [a-z][\w-]{1,47},\s*)?(?:press|click) (?:the )?next (?:track|song)(?: button)? twice)[。.!！]*$/i;
-const fieldLabel = /^(?:search(?: box| field)?|input(?: field)?|message(?: field| box)?|compose|搜索(?:框|栏)?|查找|(?:消息|聊天|文本)?输入(?:框|栏)?|编辑框)$/i;
+const searchLabel = /^(?:search(?: box| field)?|搜索(?:框|栏)?|查找)$/i;
+const fieldLabel = /^(?:input(?: field)?|message(?: field| box)?|compose|(?:消息|聊天|文本)?输入(?:框|栏)?|编辑框)$/i;
 const windowKey = (seen: Seen) => seen.pid + ':' + seen.windowId;
 
 /** Does the request use this name for a person or chat, and not only as the words to send? A search types the name too. */
@@ -263,6 +264,32 @@ export class SessionSafety {
     return 'To open a search result, verify its exact visible name. Write check <x> <y> <name> then click <x> <y> on separate lines. Click once. Wait for the chat header before typing the message.';
   }
 
+  /** Only the current plan sees the item. A typing receipt does not advance the list. */
+  messageHint(seen: Seen, goal: string) {
+    const key = windowKey(seen);
+    if (this.unconfirmed.has(key) || this.priorDraft.has(key) || this.edits.has(key) ||
+        this.protectedField?.window === key || risks.secret.test(goal) || this.redact(goal) !== goal) return '';
+    const request = messageRequest(goal);
+    if (!request?.needsText || !request.recipient) return '';
+    const lines = goal.split('\nCorrection: ');
+    const current = lines.findLast(line => !continuesMessage(line));
+    if (!current) return '';
+    const list = orderedMessages(current);
+    const replacement = !list && lines.length > 1 && current.includes('改成') && orderedMessages(lines[0])?.length
+      ? dictatedMessage(current, true) : undefined;
+    if (!list?.length && !replacement) return '';
+    const index = this.acknowledgedMessages;
+    const item = list ? list[index] : index === 0 ? replacement : undefined;
+    if (!item) return 'All requested Send actions were recorded. Do not send again. Report only what the screen verifies.';
+    if (this.submitted.get(key)?.has(draftKey(item))) return '';
+    const typed = this.typed.get(key);
+    if (typed === item) return 'Already typed. Do not type again. Verify the exact chat title and draft before submitting once.';
+    if (typed || this.drafts.has(key)) return '';
+    const position = list ? `Message ${index + 1} of ${list.length}.` : 'This correction replaces all remaining messages. Never repeat earlier ones.';
+    return `${position} Recipient (normalized) ${JSON.stringify(request.recipient)}. Exact text ${JSON.stringify(item)}. `
+      + 'Verify the active chat title and empty field. Type only this item without adding punctuation. Submit once, then wait for the next picture.';
+  }
+
   /** `note` sends the model back to correct its own step. `ask` is a question for the user. */
   review(seen: Seen, step: LiveStep, checks: CheckStep[], goal: string, spoken = false, screen?: VoiceScreen): VoiceDecision | undefined {
     this.sending = undefined;
@@ -346,7 +373,7 @@ export class SessionSafety {
         this.pressingNext = true;
       } else if (this.lastClick?.window === windowKey(seen) &&
           (step.clickCount ?? 1) === (this.lastClick.step.clickCount ?? 1) && repeats(step, this.lastClick.step)) {
-        if (recipient && !typed && !this.noted.has('focus') && /^(?:search(?: box| field)?|搜索(?:框|栏)?|查找)$/i.test(label.shown) &&
+        if (recipient && !typed && !this.noted.has('focus') && searchLabel.test(label.shown) &&
             screen.searchAt(step.x!, step.y!)) {
           this.noted.set('focus', 1);
           return { note: 'Already clicked Search. Do not click it again. Check the focus, then type the full name only if Search has focus.' };
@@ -362,13 +389,24 @@ export class SessionSafety {
         return { withheld: 'repeat', ask: sessionText(goal).repeated };
       }
       // A blank patch beside a draft might be an icon, even if the model calls it an input.
-      const isField = fieldLabel.test(label.shown);
-      this.focusingSearch = !!recipient && isField && (step.clickCount ?? 1) === 1 && screen.searchAt(step.x!, step.y!);
+      const isSearch = searchLabel.test(label.shown);
+      const isField = isSearch || fieldLabel.test(label.shown);
+      this.focusingSearch = !!recipient && isSearch && (step.clickCount ?? 1) === 1 && screen.searchAt(step.x!, step.y!);
       if (isField && request && !request.needsText && !this.focusingSearch) {
         return { withheld: 'draft', note: 'Leave the existing draft unchanged. Verify the chat header before sending.' };
       }
-      if (isField && request?.needsText && recipient && !typed && (this.priorDraft.has(windowKey(seen)) || screen.hasDraft(recipient))) {
-        return { withheld: 'draft', ask: existing() };
+      if (isField && request?.needsText && recipient) {
+        // The right title does not turn a blank spot in the sidebar into a text field.
+        const point = this.focusingSearch ? undefined : { x: step.x!, y: step.y! };
+        const blocked = screen.hasDraft(recipient, point);
+        if ((!typed && this.priorDraft.has(windowKey(seen))) || (blocked && (!point || screen.hasDraft(recipient)))) {
+          return { withheld: 'draft', ask: existing() };
+        }
+        if (point && screen.hasRecipient(recipient) && (blocked || isSearch || (step.clickCount ?? 1) !== 1)) {
+          if (this.noted.has('field')) return { withheld: 'address', ask: sessionText(goal).noField };
+          this.noted.set('field', 1);
+          return { withheld: 'address', note: 'Nothing was clicked. Check the chat title. Click once inside the empty message field, or ask if unsure.' };
+        }
       }
       if (recipient && !field && (isField
         ? !screen.fieldAt(step.x!, step.y!) || (!this.focusingSearch && !screen.hasRecipient(recipient))

@@ -2937,6 +2937,98 @@ await test('voice order: reject a stray suffix, a skipped message or an ambiguou
 });
 const orderedRequest = '在 Chatter 里给好友 Sakura 发，三条消息，到了，在楼下，你慢慢来。';
 const sentItems = () => world.sent.map(s => s.text ?? s.keys?.[0] ?? s.action);
+const planHint = ({ text }) => JSON.parse(/^Hint: (.+)$/m.exec(text)?.[1] ?? '""');
+await test('voice message hint: show one exact item at a time, advancing only on Send', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const submit = 'header Sakura\nkey return';
+  await session(['type 到了', submit, 'type 在楼下\n' + submit, 'type 你慢慢来\n' + submit, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN', '在楼下', 'RETURN', '你慢慢来', 'RETURN']);
+    const hints = state.asked.map(planHint);
+    assert.equal(hints.length, 5);
+    assert.match(hints[0], /message 1 of 3.*sakura.*"到了"/i);
+    assert.doesNotMatch(hints[0], /在楼下|你慢慢来|Bob|错字/i);
+    assert.match(hints[1], /already typed.*do not type again/i);
+    assert.doesNotMatch(hints[1], /到了|在楼下|你慢慢来/);
+    assert.match(hints[2], /message 2 of 3.*"在楼下"/i);
+    assert.doesNotMatch(hints[2], /到了|你慢慢来/);
+    assert.match(hints[3], /message 3 of 3.*"你慢慢来"/i);
+    assert.doesNotMatch(hints[3], /到了|在楼下/);
+    assert.match(hints[4], /do not send again/i);
+    assert.doesNotMatch(hints[4], /到了|在楼下|你慢慢来/);
+  }, { first: '给 Bob 发两条消息，错字，错字。', said: [orderedRequest], scene });
+});
+await test('voice message hint: a correction replaces the list and a continuation keeps its position', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const plan = text => 'type ' + text + '\nheader Sakura\nkey return';
+  for (const [change, next] of [['等一下，改成我晚点到。', '我晚点到'], ['继续。', '在楼下']]) {
+    await session([plan('到了') + '\nsay Next?', plan(next), 'say Paused'], async state => {
+      await until(() => state.spoken.length);
+      state.send(change);
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['到了', 'RETURN', next, 'RETURN']);
+      const hint = planHint(state.asked[1]);
+      assert.ok(hint.includes(JSON.stringify(next)), hint);
+      assert.doesNotMatch(hint, /到了|你慢慢来/);
+      if (change.includes('改成')) {
+        assert.match(hint, /replace/i);
+        assert.doesNotMatch(hint, /在楼下/);
+      } else assert.match(hint, /message 2 of 3/i);
+    }, { first: orderedRequest, scene });
+  }
+});
+await test('voice message hint: no item from a paraphrase, unclear list, protected text or typed task', async () => {
+  for (const options of [{ said: [] }, { said: ['查看 Sakura 的消息。'] }, { said: ['给 Sakura 发三条消息，到了，在楼下。'] },
+    { said: ['给 Sakura 发两条消息，验证码，示例。'] }, { voice: false }]) {
+    await session(['say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '');
+      assert.doesNotMatch(planHint(state.asked[0]), /message \d+ of|到了|在楼下|验证码|示例/i);
+    }, { first: orderedRequest, ...options });
+  }
+});
+await test('voice message hint: a missing receipt or unchanged picture cannot advertise a second item', async () => {
+  for (const status of ['unknown', 'still']) {
+    await session(['type 到了\nheader Sakura\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+      assert.doesNotMatch(planHint(state.asked[1]), /message \d+ of|到了|在楼下|你慢慢来/i);
+    }, { first: orderedRequest, scene: { screen: composer(ink('Sakura', 530, 40)), onSend(a, k) {
+      if (k === 1) bubbles.onSend(a, k);
+      else if (status === 'unknown') world.execution = { performed: { inputDispatch: 'unknown' } };
+    } } });
+  }
+});
+await test('voice message hint: a preview has no item and an identical replacement cannot replay the first', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const plan = 'type 到了\nheader Sakura\nkey return';
+  await session([plan + '\nsay Next?', plan, plan], async state => {
+    await until(() => state.spoken.length);
+    state.send('等一下，改成我晚点到', false);
+    await until(() => state.asked.length === 2);
+    assert.match(state.asked[1].text, /Partial speech/);
+    assert.equal(planHint(state.asked[1]), '');
+    assert.match(state.asked[1].instructions, /replaces a list.*cancel.*remaining items/i);
+    assert.doesNotMatch(m.SYSTEM_PROMPT, /replaces a list/i);
+    state.send('改成到了。');
+    await until(() => state.spoken.length === 2);
+    await stopAfterAnswer(state);
+    assert.doesNotMatch(planHint(state.asked[2]), /到了|在楼下|你慢慢来|我晚点到/);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+  }, { first: orderedRequest, scene });
+});
+await test('voice message hint: keep the exact wording and refuse a near-match chat', async () => {
+  const first = '在 Chatter 里给好友 Sakura，发三条消息，“Take  care!”,在楼下，你慢慢来。';
+  const scene = { screen: composer(ink('Sakura Lee', 530, 40)) };
+  await session(['type Take  care!\nheader Sakura Lee\nkey return', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+    const hint = planHint(state.asked[0]);
+    assert.match(hint, /message 1 of 3.*"sakura".*"Take  care!"/i);
+    assert.doesNotMatch(hint, /Lee|在楼下|你慢慢来/);
+  }, { first, scene });
+});
 async function nextItem(after, split = false, button = false) {
   const title = ink('Sakura', 530, 40);
   const first = 'type 到了', rest = 'type 在楼下\nheader Sakura\nkey return';
@@ -2963,6 +3055,61 @@ async function nextItem(after, split = false, button = false) {
   }, { first: orderedRequest, scene });
   return { actions: sentItems(), answer };
 }
+await test('voice target: a chat title does not turn blank space into a message field', async () => {
+  const title = ink('Sakura', 530, 40);
+  const scene = { ...bubbles, screen: composer(title, ink('Q 搜索', 130, 60, 55, 17)) };
+  const first = '在 Chatter 里给好友 Sakura，发三条消息，到了，在楼下，你慢慢来。';
+  for (const point of ['176 19 Input', '855 45 输入框', '320 420 Message', '620 540 Compose', '580 580 Search']) {
+    const wrong = 'click ' + point;
+    await session([wrong + '\ntype 到了', wrong, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', point);
+      assert.equal(state.asked.length, 2, point);
+      assert.match(state.spoken[0], /输入框/);
+      assert.match(state.asked[1].text, /inside the empty message field/i);
+    }, { first, scene });
+  }
+  await session(['click 176 19 Input\ntype 旧内容', 'click 580 580 Input\ntype 到了', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', '到了']);
+    assert.deepEqual([world.sent[0].x, world.sent[0].y], [580, 580]);
+  }, { first, scene });
+});
+await test('voice target: keep field clicks clear of the toolbar and submit button', async () => {
+  const title = ink('Sakura', 530, 40);
+  const view = composer(title, ink('Search', 130, 60), ink('搜索', 665, 290));
+  for (const point of ['580 556 Input', '750 629 输入框', '150 60 Message', '665 290 Search']) {
+    await session(['click ' + point, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', point);
+    }, { first: orderedRequest, scene: { screen: view } });
+  }
+  assert.equal(view.searchAt(150, 60), true);
+  assert.equal(view.searchAt(665, 290), false);
+});
+await test('voice target: a search label cannot cover the adjacent button on a wide window', async () => {
+  const screen = new m.VoiceScreen(1600, 1000, [ink('Q 搜索', 108, 46.5, 44, 14)]);
+  assert.equal(screen.searchAt(174, 46), true);
+  assert.equal(screen.searchAt(285, 46), false);
+  const scaled = new m.VoiceScreen(1600, 900, [ink('Q 搜索', 89.5, 39.8, 39.5, 14.4)]);
+  assert.equal(scaled.searchAt(145, 38), true);
+  for (const [x, y] of [[238, 40], [61, 39], [89, 51]]) assert.equal(scaled.searchAt(x, y), false);
+});
+await test('voice target: verify Search separately and leave existing drafts untouched', async () => {
+  const title = ink('Sakura', 530, 40), search = ink('Search', 130, 60);
+  const first = 'Send hello to Sakura';
+  await session(['click 150 60 Search\ntype Sakura', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', 'Sakura']);
+  }, { first, scene: { ...bubbles, screen: composer(title, search) } });
+  for (const point of ['176 19 Input', '580 580 Message', '150 60 Search']) {
+    await session(['click ' + point, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', point);
+      assert.match(state.spoken[0], /draft/);
+    }, { first, scene: { screen: composer(title, search, ink('unfinished', 610, 582)) } });
+  }
+});
 await test('voice receipt: after a send, check the cleared field even if the previous picture had the first line', async () => {
   for (const button of [false, true]) {
     const { actions } = await nextItem('empty', true, button);
@@ -3531,9 +3678,9 @@ await test('voice search: a pronoun without a confirmed prior recipient cannot c
     }, { first, scene: { screen } });
   }
 });
-await test('voice search: look beyond visible neighbors and wait for the full chat title', async () => {
+function hanSearch() {
   const search = new m.VoiceScreen(W, H, [ink('Q 搜索', 180, 60), ink('Han Lee', 120, 230)]);
-  const scene = {
+  return {
     screen: search,
     onSend(step, count) {
       bubbles.onSend(step, count);
@@ -3541,17 +3688,19 @@ await test('voice search: look beyond visible neighbors and wait for the full ch
       if (count === 3) world.screen = composer(ink('Han', 530, 40));
     },
   };
+}
+await test('voice search: look beyond visible neighbors and wait for the full chat title', async () => {
   await session(['click 180 60 Search\ntype Han', 'click 120 230 Han', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],
     async state => {
       await stopAfterAnswer(state);
       assert.equal(names(), 'click typeText click typeText keypress');
       assert.match(state.asked[0].instructions, /search.*full name/i);
-    }, { first: 'Send Han Friday', scene });
+    }, { first: 'Send Han Friday', scene: hanSearch() });
 });
 await test('voice regression: a search retry stays on the observed window when the follow-up omits the app', async () => {
-  const unchecked = 'click 270 230';
-  await session(['say Ready', 'click 290 80 Search\ntype Han', unchecked, unchecked, unchecked,
-    'check 270 230 Han\nclick 270 230', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],
+  const unchecked = 'click 120 230';
+  await session(['say Ready', 'click 180 60 Search\ntype Han', unchecked, unchecked, unchecked,
+    'check 120 230 Han\nclick 120 230', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],
   async state => {
     await until(() => state.spoken.length);
     state.send('Send Han Friday');
@@ -3561,16 +3710,16 @@ await test('voice regression: a search retry stays on the observed window when t
     assert.equal(names(), 'click typeText click typeText keypress');
     assert.equal(state.spoken[1], 'Sent');
     await stopAfterAnswer(state);
-  }, { app: 'Chat', first: 'Open Chat and read the title', scene: bubbles,
+  }, { app: 'Chat', first: 'Open Chat and read the title', scene: hanSearch(),
     ensure: (_name, _signal, runningOnly) => runningOnly ? '' : '- @r1 Chat' });
 });
 await test('voice regression: show how to verify a search result before a click, never infer the label', async () => {
-  await session(['click 290 80 Search\ntype Han', 'click 270 230', 'say Paused'], async state => {
+  await session(['click 180 60 Search\ntype Han', 'click 120 230', 'say Paused'], async state => {
     await until(() => state.spoken.length);
     assert.equal(names(), 'click typeText');
     assert.match(state.asked[1].text, /search result.*check <x> <y> <name>.*click <x> <y>/i);
     await stopAfterAnswer(state);
-  }, { first: 'Send Han Friday', scene: bubbles });
+  }, { first: 'Send Han Friday', scene: hanSearch() });
 });
 
 await test('spoken replay: the next picture cannot trigger the same message twice', async () => {

@@ -430,7 +430,10 @@ spoken name and the same picture has exactly one matching chat title. The check 
 A changed title blocks Send even if the button did not move. The model may search for an exact match when only
 longer names are visible. Without the right title, typing the name requires an acknowledged click on a
 visible search box in that window. A pronoun needs a confirmed prior recipient. One retry can redirect the
-model to an empty search box.
+model to an empty search box. For new messages, the click must land inside the verified editor
+or on a visible search box above the list. Search padding scales with the text size. A matching
+chat title cannot authorize a click on blank space. A misplaced field click allows one new plan,
+never a substitute click.
 
 A first background write can lack a target. Only a local refusal marked in `src/vendor/actions.ts` can undo
 that write's provisional draft for a missing point. A new observation and a field click are still required.
@@ -465,8 +468,8 @@ must match one whole item in order. The input must still match when the plugin c
 Only a receipt for a submission advances the list. After a voice submission, the previous picture cannot
 authorize another input. The next plan must use the returned picture to check the title and the empty composer.
 If the submission did not visibly change the picture, the model can report what it sees but cannot continue typing.
-Searching for a name, an unanswered request
-and a missing receipt cannot advance it. A new request replaces the list. A confirmation
+An ephemeral hint can identify just the next item from the final spoken list. The preview never gets
+this hint. Typing alone, a name search and an unconfirmed Send cannot advance the list. A new request replaces the list. A confirmation
 continues at the current item. A pause before the verb or in the count does not discard the list.
 A short spoken replacement such as “改成我晚点到” must match the new wording.
 After the caller replaces a list with one explicit message, the host can report pressing Send

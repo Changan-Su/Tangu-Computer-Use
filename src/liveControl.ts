@@ -44,7 +44,7 @@ export interface VoiceTurn {
   header?: CheckStep;
   timing?: VoiceTiming;
   previewFrame?: Frame;
-  prompt(seen: Seen, frame: Frame, hint: string): Pick<Parameters<Ask>[0], 'instructions' | 'text' | 'images'>;
+  prompt(seen: Seen, frame: Frame, hint: string, verifyOnly: boolean): Pick<Parameters<Ask>[0], 'instructions' | 'text' | 'images'>;
   record(text: string, sent?: UiAction): string;
   redact(text: string): string;
   uncertain(step: UiAction): boolean;
@@ -311,7 +311,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     };
     const parser = new LineActionParser(parse, !!voice, CUT_OFF, () => {}, spoken);
     wrote = false;
-    const prompt = voice ? voice.prompt(seen, from, note) : {
+    const prompt = voice ? voice.prompt(seen, from, note, verifyOnly) : {
       instructions: CONTROL_INSTRUCTIONS,
       text: `Task: ${goal}${log.length ? `\n\nSent so far:\n${log.map((l, i) => `${i + 1}. ${l}`).join('\n')}` : ''}${notes.length ? `\n\nYour notes from earlier screens:\n${notes.join('\n')}` : ''}${note ? `\n\nHint: ${note}` : ''}\n\nScreenshot: ${width}x${height} pixels.`,
       images: [`data:${seen.image.mimeType ?? 'image/jpeg'};base64,${seen.image.data}`],

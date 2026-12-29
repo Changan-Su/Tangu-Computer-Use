@@ -475,11 +475,12 @@ export class SkyDiveRuntime {
       };
       const voice: VoiceTurn = {
         header, timing, previewFrame,
-        prompt: (frame, size, hint) => {
+        prompt: (frame, size, hint, verifyOnly) => {
           this.target = frame;
           planningFrame = size;
-          const search = this.live?.voice && this.safety.searchHint(frame, this.asked);
-          return this.memory.fastAction(frame, size, search ? [hint, search].filter(Boolean).join(' ') : hint);
+          const next = this.live?.voice && (this.safety.searchHint(frame, this.asked) ||
+            (!verifyOnly && !this.uncertain && this.safety.messageHint(frame, this.asked)));
+          return this.memory.fastAction(frame, size, next ? [hint, next].filter(Boolean).join(' ') : hint);
         },
         finishThinking: () => {
           finishFrames?.();
