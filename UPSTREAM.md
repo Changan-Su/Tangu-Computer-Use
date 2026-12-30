@@ -474,8 +474,12 @@ before typing. Once a query has been entered, that window stays blocked until a 
 both the query and a unique exact result and the helper acknowledges clicking that row. Neither the
 search text nor an open chat title can stand in for the result. Only inside the known field, local
 recognition can treat a trailing l as a caret if the pixels show a separate narrow colored stroke
-after a wider glyph and the query and result have similar widths. A result or chat title still
-requires a full, exact match. Unclear focus, missing text, ambiguous results and a changed window
+after a wider glyph. Compare the query width and final strokes with the independently read result.
+If Vision joins the magnifier to the text, the earlier search field must locate the same icon.
+Before excluding it from a wide query or reading a name with no space after the icon, check its
+outline, handle, spacing and the width of the remaining text on the same picture. Do not remove a
+second prefix. This cannot recover an arbitrary misreading. A result or chat title still requires
+a full, exact match. Unclear focus, missing text, ambiguous results and a changed window
 size can stop the task. The next plan still checks the new chat title and draft.
 The helper's input receipt cannot show whether a result list has finished loading.
 Only a receipt for a submission advances the list. After a voice submission, the previous picture cannot

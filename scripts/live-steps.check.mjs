@@ -4291,6 +4291,66 @@ await test('voice search: only a separate colored caret can account for a traili
     { numeral: true }, { query: 'Han', letter: true }, { rowWidth: 30 }, { rowWidth: 90 }, { query: 'Hani' }, { query: 'Han1' }, { query: 'Han Lee' }, { row: 'Hanl' }, { row: 'Han Lee' },
     { missing: true }, { duplicate: true }, { active: true }]) assert.equal(decide(bad), false, JSON.stringify(bad));
 });
+await test('voice search: verify the magnifier and the caret when Vision joins them to a wide query', () => {
+  const before = new m.VoiceScreen(W, H, [ink('Q Search', 131, 60, 78, 20)]);
+  const field = before.searchFieldAt(148, 60, 'han');
+  assert.ok(field);
+  const hit = { action: 'check', shown: 'Han', x: 151, y: 193 };
+  function matches({ label = 'Q Hanl', row = 'Han', rowWidth = 51, duplicate = false, missing = false,
+    icon = 'glass', move = 0, gap = 11, caret = true, extra = false, bg = 242, strokes = false, prefix = false } = {}) {
+    const pixels = new Uint8Array(4 * W * H).fill(bg);
+    const text = bg > 100 ? [26, 26, 26] : [240, 240, 240];
+    const paint = (x, y, w, h, color = text) => {
+      for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) pixels.set(color, 4 * (j * W + i));
+    };
+    if (icon !== 'none') {
+      paint(92 + move, 53, 12, 12);
+      if (icon !== 'solid') paint(94 + move, 55, 8, 8, [bg, bg, bg]);
+      if (icon !== 'circle') paint(102 + move, 63, 4, 4);
+    }
+    paint(106 + move + gap, 54, 7, 12);
+    if (prefix) paint(97 + move, 57, 6, 6);
+    paint(134 + move, 55, 9, 10);
+    paint(152 + move, 55, 8, 10);
+    if (extra) paint(162 + move, 53, 2, 15);
+    if (caret) paint(166 + move, 50, 2, 20, [30, 110, 221]);
+    if (strokes) for (const y of [188, 193, 198]) paint(169, y, 5, 2);
+    const labels = [ink(label, 131 + move, 60, 78, 20), ink(row, 151, 193, rowWidth)];
+    if (duplicate) labels.push(ink('Han', 151, 254));
+    return new m.VoiceScreen(W, H, labels, missing ? undefined : pixels).matches(hit, false, 'han', field);
+  }
+  assert.equal(matches(), true);
+  assert.equal(matches({ bg: 34 }), true);
+  // Vision also merges the magnifier directly with the first letter, without a space.
+  assert.equal(matches({ label: 'QHan' }), true);
+  assert.equal(matches({ label: 'QHan', caret: false }), true);
+  for (const bad of [{ icon: 'none' }, { missing: true }, { gap: 2 }, { prefix: true },
+    { row: 'QHan' }, { duplicate: true }, { rowWidth: 90 }, { move: 13 }]) {
+    assert.equal(matches({ ...bad, label: 'QHan' }), false, JSON.stringify(bad));
+  }
+  for (const bad of [
+    { missing: true }, { strokes: true }, { icon: 'none' }, { icon: 'solid' }, { icon: 'circle' }, { move: 13 },
+    { gap: 2 }, { caret: false }, { extra: true }, { duplicate: true }, { rowWidth: 27 }, { rowWidth: 90 },
+    { label: 'QHanl' }, { label: 'Q QHan' }, { label: 'OHan' }, { label: 'O Hanl' }, { label: 'Q Han1' }, { label: 'Q Hanll' }, { row: 'Hanl' }, { row: 'Han Lee' },
+  ]) assert.equal(matches(bad), false, JSON.stringify(bad));
+});
+await test('voice search: keep a literal initial Q on the query, the row and the chat title', () => {
+  const row = ink('QHan', 151, 193, 62, 22), title = ink('QHan', 500, 39);
+  const before = new m.VoiceScreen(W, H, [ink('Search', 130, 60, 77, 20)]);
+  const field = before.searchFieldAt(130, 60, 'QHan');
+  assert.ok(field);
+  const hit = { action: 'check', shown: 'QHan', x: row.x, y: row.y };
+  for (const query of ['QHan', 'Q QHan']) {
+    const view = new m.VoiceScreen(W, H, [ink(query, 130, 60, 78, 20), row, title]);
+    assert.equal(view.matches(hit, false, 'QHan', field), true);
+    assert.equal(view.matches(hit, false, 'Han', field), false);
+    assert.equal(view.hasRecipient('Han'), false);
+    assert.equal(view.hasRecipient('QHan'), true);
+  }
+  const name = ink('Han', 151, 193, 50, 20);
+  const labels = [ink('QHan', 130, 60, 78, 20), name];
+  assert.equal(new m.VoiceScreen(W, H, labels).matches({ ...hit, shown: 'Han' }, false, 'Han', field), false);
+});
 await test('voice search: explicit check and labeled click must refer to the same verified result', async () => {
   for (const [check, selected] of [
     ['check 120 230 Han', true], ['check 123 231 Han', true],

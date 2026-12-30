@@ -5,9 +5,30 @@ interface Label { text: string; x: number; y: number; width: number; height: num
 export interface SearchField {
   left: number; y: number; height: number; frameWidth: number; frameHeight: number;
   header?: { x: number; y: number };
+  magnifier?: boolean;
 }
 const searchField = /^(?:[qo.]?\s*(?:搜索|查找|search)(?:\.{3}|…)?)$/i;
 const sameText = (s: string) => s.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+
+function contrast(rgb: Uint8Array, i: number, bg: number): number {
+  return Math.max(Math.abs(rgb[i] - rgb[bg]), Math.abs(rgb[i + 1] - rgb[bg + 1]), Math.abs(rgb[i + 2] - rgb[bg + 2]));
+}
+
+// Count separate bands of ink seen in two adjacent columns. A single noisy pixel cannot add a stroke.
+function verticalStrokes(rgb: Uint8Array, width: number, left: number, right: number, y: number, half: number, background: number): number {
+  let previous = 0, peak = 0;
+  for (let x = left; x <= right; x++) {
+    let count = 0, filled = false;
+    for (let row = y - half; row <= y + half; row++) {
+      const ink = contrast(rgb, 4 * (row * width + x), 4 * (row * width + background)) >= 54;
+      if (ink && !filled) count++;
+      filled = ink;
+    }
+    peak = Math.max(peak, Math.min(count, previous));
+    previous = count;
+  }
+  return peak;
+}
 
 /** Local recognition on the exact JPEG the model used. Never put these labels into a prompt, trace or chat. */
 export class VoiceScreen {
@@ -75,6 +96,7 @@ export class VoiceScreen {
     return {
       left: box.x - box.width / 2, y: box.y, height: box.height, frameWidth: this.width, frameHeight: this.height,
       header: title && { x: title.x, y: title.y },
+      magnifier: sameText(box.text).startsWith('q'),
     };
   }
 
@@ -195,22 +217,28 @@ export class VoiceScreen {
   }
 
   // Vision can join the colored caret to the last glyph as an extra l. Only inspect the typed query.
-  private queryMatches(b: Label, text: string, name: string, result: Label): boolean {
-    const exact = text === name;
+  private queryMatches(b: Label, text: string, name: string, result: Label, field?: SearchField): boolean {
+    // Vision can put the magnifier and the first letter in one token. Require the icon in both frames.
+    const joined = text === 'q' + name && sameText(b.text) === text;
+    const exact = text === name || joined;
     // Only consider a single extra stroke on text close in width to the independently read row.
-    if (!exact && (text !== name + 'l' || Math.abs(b.width - result.width) >= b.height / 2)) return false;
+    if (!exact && text !== name + 'l') return false;
+    const wide = !exact && Math.abs(b.width - result.width) >= b.height / 2;
+    if (wide && sameText(b.text) !== 'q ' + text) return false;
+    const checkIcon = joined || wide;
     const { width, height, pixels } = this;
     const h = Math.round(b.height), end = Math.round(b.x + b.width / 2), mid = Math.round(b.y);
-    const left = end - h, right = end + Math.ceil(h / 5), half = Math.floor(h / 2);
+    const left = checkIcon ? Math.round(b.x - b.width / 2) : end - h, right = end + Math.ceil(h / 5), half = Math.floor(h / 2);
     if (!pixels || pixels.length !== width * height * 4 || h < 10 || h > height / 8 ||
-        left < 0 || right >= width || mid - half < 0 || mid + half >= height) return exact;
+        left < 0 || right >= width || mid - half < 0 || mid + half >= height) return exact && !joined;
+    if (checkIcon && (!field?.magnifier || b.width > width * 0.45 || Math.abs(left - field.left) > h / 3)) return false;
     const runs: { start: number; end: number; colored: number; top: number; bottom: number }[] = [];
     for (let x = left; x < right; x++) {
       let colored = 0, top = height, bottom = -1;
       for (let y = mid - half; y <= mid + half; y++) {
         const i = 4 * (y * width + x), bg = 4 * (y * width + right);
         const r = pixels[i], g = pixels[i + 1], blue = pixels[i + 2];
-        if (Math.max(Math.abs(r - pixels[bg]), Math.abs(g - pixels[bg + 1]), Math.abs(blue - pixels[bg + 2])) < 54) continue;
+        if (contrast(pixels, i, bg) < 54) continue;
         if (Math.max(r, g, blue) - Math.min(r, g, blue) >= 54) colored++;
         top = Math.min(top, y);
         bottom = y;
@@ -225,13 +253,34 @@ export class VoiceScreen {
         prior.bottom = Math.max(prior.bottom, bottom);
       }
     }
+    if (checkIcon) {
+      // A joined magnifier must have a hollow lens, a handle and a gap before the first glyph.
+      const [lens, first] = runs;
+      if (!first || lens.colored || lens.end - lens.start < h / 2 || lens.end - lens.start > h ||
+          Math.abs(lens.bottom - lens.top - (lens.end - lens.start)) > h / 5 ||
+          first.start - lens.end < h / 3 || first.start - lens.end > h ||
+          Math.abs(end - first.start - result.width) >= b.height / 2) return false;
+      const ink = (u: number, v: number) => {
+        const x = lens.start + Math.round((lens.end - lens.start) * u);
+        const y = lens.top + Math.round((lens.bottom - lens.top) * v);
+        const i = 4 * (y * width + x), bg = 4 * (y * width + right);
+        return contrast(pixels, i, bg) >= 54;
+      };
+      if (ink(0.4, 0.4) || !ink(0.05, 0.4) || !ink(0.75, 0.4) || !ink(0.4, 0.05) ||
+          !ink(0.4, 0.75) || !ink(0.9, 0.9)) return false;
+    }
     // A narrow letter followed by the actual caret is not a recognition error.
     const caret = runs.at(-1), glyph = runs.at(-2);
     if (!caret || !glyph || caret.start < end - h * 0.45 || caret.end > end ||
         caret.end - caret.start + 1 > h / 5 || caret.colored < h * 0.75) return exact;
     const w = glyph.end - glyph.start + 1, tall = glyph.bottom - glyph.top + 1;
     if (exact) return /[il1|]$/.test(name) || tall < h / 2 || w > tall / 4;
-    return w >= h / 4 && w >= tall * 0.7 && tall <= h * 0.65;
+    if (w < h / 4 || w < tall * 0.7 || tall > h * 0.65) return false;
+    const edge = Math.round(result.x + result.width / 2), cy = Math.round(result.y), ref = edge + Math.ceil(h / 5);
+    if (edge < half || ref >= width || cy < half || cy + half >= height) return false;
+    // A query missing strokes visible in the result is not evidence of a stray caret.
+    return verticalStrokes(pixels, width, glyph.start, glyph.end, mid, half, right) >=
+      verticalStrokes(pixels, width, edge - half, edge, cy, half, ref);
   }
 
   /** A matching row elsewhere (in particular in the conversation list) does not establish the active chat. */
@@ -257,7 +306,7 @@ export class VoiceScreen {
           Math.round(icon.x + icon.width / 2) > Math.round(value.x - value.width / 2)))) return false;
       const text = sameText(value.text);
       const query = icon || text === name ? text : text.replace(/^[qo.] /, '');
-      if (!this.entire(value, text, icon) || !this.queryMatches(value, query, name, hit)) return false;
+      if (!this.entire(value, text, icon) || !this.queryMatches(value, query, name, hit, icon ? undefined : search)) return false;
       // On narrow windows the title band and the sidebar overlap. Only ignore a known, stationary title.
       const title = search.header && this.title(name);
       const unchanged = title && search.header &&
