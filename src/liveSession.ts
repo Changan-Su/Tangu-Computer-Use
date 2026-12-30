@@ -535,22 +535,22 @@ export class SessionSafety {
         (this.priorDraft.has(windowKey(seen)) || screen?.hasDraft(recipient))) {
       return { withheld: 'draft', ask: existing() };
     }
-    if (submit && this.edits.has(windowKey(seen))) return { uncertain: true };
+    if (submit && this.edits.has(windowKey(seen))) return { uncertain: true, withheld: 'editedDraft' };
     const sent = this.submitted.get(windowKey(seen));
     if (sent) {
       if (step.action === 'typeText' && step.text &&
-          (sent.has(draftKey(step.text)) || sent.has(draftKey((typed ?? '') + step.text)))) return { uncertain: true };
-      if (submit && (!typed || sent.has(draftKey(typed)))) return { uncertain: true };
+          (sent.has(draftKey(step.text)) || sent.has(draftKey((typed ?? '') + step.text)))) return { uncertain: true, withheld: 'submitted' };
+      if (submit && (!typed || sent.has(draftKey(typed)))) return { uncertain: true, withheld: 'submitted' };
     }
     const lost = this.unconfirmed.get(windowKey(seen));
-    if (lost?.inputs.some(prior => repeats(step, prior))) return { uncertain: true };
+    if (lost?.inputs.some(prior => repeats(step, prior))) return { uncertain: true, withheld: 'repeatedInput' };
     const dictation = spoken && request?.needsText && recipient
       ? goal.split('\nCorrection: ').findLast(line => !continuesMessage(line)) : undefined;
     const list = dictation ? orderedMessages(dictation) : undefined;
     const expected = list?.[this.acknowledgedMessages];
     const dictated = dictation && !list ? dictatedMessage(dictation, goal.includes('\nCorrection: ')) : undefined;
     const mismatch = (): VoiceDecision => lost?.drafts.size
-      ? { uncertain: true }
+      ? { uncertain: true, withheld: 'replacementMismatch' }
       : { withheld: 'draft', ask: sessionText(goal).wording };
     // Require one complete item. A receipt for an earlier message cannot authorize
     // an extra item, a merged pair, or a suffix outside the caller's list.
@@ -564,9 +564,9 @@ export class SessionSafety {
       : typing && (field === 'secret' || this.protectedField?.window === windowKey(seen)) ? 'secret'
       : (step.action === 'click' || submit) && field !== 'secret' && field || (submit && checked ? 'send' : undefined);
     if (lost?.drafts.size) {
-      if (step.action === 'typeText' && step.text && lost.drafts.has(draftKey(step.text))) return { uncertain: true };
+      if (step.action === 'typeText' && step.text && lost.drafts.has(draftKey(step.text))) return { uncertain: true, withheld: 'unconfirmedSend' };
       if ((submit || risk === 'send') && (!typed || lost.drafts.has(undefined) || lost.drafts.has(draftKey(typed)))) {
-        return { uncertain: true };
+        return { uncertain: true, withheld: 'unconfirmedSend' };
       }
     }
     // The step itself gives no sign of what a click presses. In a task about deleting or paying, its label must be read first.

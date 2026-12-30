@@ -4657,6 +4657,88 @@ await test('voice recovery: an interrupted send needs different text typed after
     } } });
   }
 });
+await test('voice trace after interruption: an unconfirmed dispatch and a read-only follow-up do not leak proposed input', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cu-denied-')), was = process.env.PI_CU_LIVE_TRACE;
+  try {
+    for (const reason of ['blocked', 'verifyOnly']) {
+      const file = path.join(dir, reason);
+      process.env.PI_CU_LIVE_TRACE = file;
+      await session([listPlan('到了'), 'type PRIVATE_UNSENT', 'say Paused'], async state => {
+        await stopAfterAnswer(state);
+        assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+        const log = readFileSync(file, 'utf8');
+        assert.doesNotMatch(log, /PRIVATE_UNSENT|base64/);
+        const denied = log.trim().split('\n').map(JSON.parse).filter(row => row.refusedAction);
+        assert.deepEqual(denied.map(row => [row.withheld, row.refusedAction]), [[reason, 'type']]);
+        assert.equal(denied[0].dispatchAt, undefined);
+      }, { first: '给 Sakura 发一条消息，到了。', scene: { screen: searchableChat(), onSend(a, k) {
+        if (k !== 2 || reason === 'blocked') bubbles.onSend(a, k);
+        if (k === 2 && reason === 'blocked') world.execution = { performed: { inputDispatch: 'unknown' } };
+      } } });
+    }
+  } finally {
+    if (was === undefined) delete process.env.PI_CU_LIVE_TRACE; else process.env.PI_CU_LIVE_TRACE = was;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+// After an interrupted send, different refused plans can produce the same caller-facing warning.
+for (const [kind, plan, reason, action] of [
+  ['reopen field', 'click 580 580 Input', 'unconfirmedSend', 'click'],
+  ['old list item', 'type 在楼下', 'replacementMismatch', 'type'],
+  ['resend first', 'type 到了', 'replacementMismatch', 'type'],
+  ['bare return', returnTo('Sakura'), 'unconfirmedSend', 'return'],
+  ['new message', 'type 我晚点到\n' + returnTo('Sakura')],
+]) {
+  await test('voice trace after interruption: ' + kind, async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'cu-interrupted-')), file = path.join(dir, 'trace');
+    const was = process.env.PI_CU_LIVE_TRACE, priorText = process.env.PI_CU_LIVE_TRACE_TEXT;
+    const first = '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。';
+    const change = '等一下，改成我晚点到。';
+    const title = ink('Sakura', 530, 40);
+    let interrupt, release;
+    const scene = { screen: composer(title, ink('Sakura', 150, 220)), onSend(a, k) {
+      bubbles.onSend(a, k);
+      world.screen = a.text ? composer(title, ink(a.text, 580, 565)) : composer(title);
+      world.execution = k === 3 ? { performed: { inputDispatch: 'unknown' } } : undefined;
+      if (k === 3) interrupt();
+    } };
+    try {
+      process.env.PI_CU_LIVE_TRACE = file;
+      process.env.PI_CU_LIVE_TRACE_TEXT = '1';
+      await session(['click 150 220 Sakura', 'type 到了\n' + returnTo('Sakura'), async () => {
+        await new Promise(resolve => { release = resolve; });
+        return plan;
+      }], async state => {
+        interrupt = () => state.send(change.slice(0, -1), false);
+        await until(() => !!release, 'partial plan');
+        const sent = ['click', '到了', 'RETURN'];
+        assert.deepEqual(sentItems(), sent);
+        world.onAsk = () => { world.onAsk = undefined; setImmediate(release); };
+        state.send(change);
+        await stopAfterAnswer(state);
+        assert.equal(state.asked.length, 3);
+        assert.deepEqual(sentItems(), reason ? sent : [...sent, '我晚点到', 'RETURN']);
+        assert.match(state.spoken[0], reason ? /请勿重复/ : /新内容.*按了发送/);
+        const rows = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+        const denials = rows.filter(r => r.refusedAction);
+        assert.equal(denials.length, reason ? 1 : 0);
+        if (!reason) return;
+        const [row] = denials;
+        assert.equal(row.withheld, reason);
+        assert.equal(row.refusedAction, action);
+        assert.equal(row.preview, true);
+        assert.ok(Number.isFinite(row.requestAt));
+        assert.ok(!('dispatchAt' in row) && !('text' in row) && !('steps' in row));
+        assert.doesNotMatch(JSON.stringify(row), /Sakura|我晚点到|在楼下|到了|Input|base64/);
+      }, { first, app: 'Chatter', scene });
+    } finally {
+      if (was === undefined) delete process.env.PI_CU_LIVE_TRACE; else process.env.PI_CU_LIVE_TRACE = was;
+      if (priorText === undefined) delete process.env.PI_CU_LIVE_TRACE_TEXT; else process.env.PI_CU_LIVE_TRACE_TEXT = priorText;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 const discardRetry = ['user intervened', 'picture changed', 'popup', 'expired', 'look missing'];
 for (const scenario of ['no failure', 'busy', 'preview busy', 'preview success', 'rate limit', ...discardRetry, 'stale message']) {
   await test('voice correction retry: ' + scenario, async () => {

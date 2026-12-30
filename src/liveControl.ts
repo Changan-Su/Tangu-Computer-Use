@@ -38,7 +38,8 @@ export interface VoiceDecision {
   note?: string;
   ask?: string;
   uncertain?: boolean;
-  withheld?: 'address' | 'title' | 'draft' | 'repeat';
+  withheld?: 'address' | 'title' | 'draft' | 'repeat'
+    | 'editedDraft' | 'submitted' | 'repeatedInput' | 'replacementMismatch' | 'unconfirmedSend';
 }
 
 type Caret = { x: number; y: number; width: number; height: number; at: number; lookId: string };
@@ -130,10 +131,18 @@ const words = (s: LiveStep): string => isCheck(s) ? `check ${s.x} ${s.y} ${s.sho
 
 const GOAL_HELP = 'Live control sees only the window and goal. State the requested result briefly, preserving exact names, text and constraints. Omit procedure. It works in the background and checks recipients. Verify the report against the last screenshot, answer directly and never repeat sent or uncertain inputs. ';
 
+// Never copy a refused command's text, label, coordinates or key sequence.
+function refusal(command: Command, withheld: VoiceDecision['withheld'] | 'verifyOnly' | 'blocked') {
+  const refusedAction = command.action === 'typeText' ? 'type' : command.action === 'click' ? 'click'
+    : command.action === 'keypress' && submits(command) ? 'return' : 'other';
+  return { withheld, refusedAction } as const;
+}
+
 /** The optional text column contains only commands recorded after dispatch. */
 function trace(row: {
   firstMs: number; dispatchAt?: number; stepsMs?: number; totalMs?: number; steps?: string[];
-  withheld?: VoiceDecision['withheld'] | 'guard' | 'search' | 'focus' | 'point' | 'freshness' | 'dispatch';
+  withheld?: ReturnType<typeof refusal>['withheld'] | 'guard' | 'search' | 'focus' | 'point' | 'freshness' | 'dispatch';
+  refusedAction?: ReturnType<typeof refusal>['refusedAction'];
 }, sent?: string[]) {
   const file = process.env.PI_CU_LIVE_TRACE;
   if (!file) return;
@@ -425,6 +434,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     }
     if (verifyOnly && first.action !== 'say' && first.action !== 'stop' && first.action !== 'bye') {
       cut.abort();
+      if (spoken && tracing) trace({ firstMs: thought, ...times(), ...refusal(first, 'verifyOnly') });
       return { action: 'uncertain', text: '' };
     }
     if (pause && !exits(first)) { cut.abort(); return { action: pause, text: '' }; }
@@ -463,6 +473,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const steps: LiveStep[] = [];
     let checks: CheckStep[] = [];
     let withheld: VoiceDecision['withheld'];
+    let denied: ReturnType<typeof refusal> | undefined;
     let endReplyAt: number | undefined;
     const admit = (s: LiveStep): LiveStep | undefined => {
       if (outOfTime()) return;
@@ -470,7 +481,11 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         checks.push(s);
         return s;
       }
-      if (voice?.blocked()) { terminal = { action: 'uncertain', text: '' }; return; }
+      if (voice?.blocked()) {
+        if (spoken && tracing) denied = refusal(s, 'blocked');
+        terminal = { action: 'uncertain', text: '' };
+        return;
+      }
       const sendButton = spoken && s.action === 'click' && checks.length === 2 && checks[0] === voice?.header &&
         /^(?:send|发送)(?:\s*[（(]s[)）])?$/i.test(checks[1].shown);
       if (voice?.header && checks.includes(voice.header) && !sendButton && (checks.length !== 1 || !(submits(s) || s.action === 'click'))) {
@@ -510,7 +525,11 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       }
       const review = voice?.confirm(s, checks, screen);
       withheld = review?.withheld;
-      if (review?.uncertain) { terminal = { action: 'uncertain', text: '' }; return; }
+      if (review?.uncertain) {
+        if (spoken && tracing) denied = refusal(s, review.withheld ?? 'blocked');
+        terminal = { action: 'uncertain', text: '' };
+        return;
+      }
       if (review?.note) { held = review.note; return; }
       if (review?.ask) { terminal = { action: 'say', text: review.ask, host: true }; return; }
       if (spoken && review?.endReply) endReplyAt = steps.length;
@@ -527,7 +546,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     // A check sends nothing, so it waits for the step it covers.
     let step: LiveStep | undefined = admit(first as LiveStep);
     for (; step; step = await more()) { steps.push(step); if (!isCheck(step)) break; }
-    if (spoken && !step && (held || withheld)) trace({ firstMs: thought, ...times(), withheld: withheld ?? 'guard' });
+    if (spoken && !step && (held || withheld || denied)) {
+      trace({ firstMs: thought, ...times(), ...(denied ?? { withheld: withheld ?? 'guard' }) });
+    }
     if (!step && outOfTime()) { cut.abort(); return timeout(); }
     if (!voice && !step && terminal?.action === 'stop') { cut.abort(); return back('stopped. ' + terminal.text); }
     if (!step && correction) { cut.abort(); return back('stopped. ' + (held || correction)); }
@@ -594,7 +615,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       throw error;
     }
     cut.abort();
-    trace({ firstMs: thought, ...times(), stepsMs: now() - asked - thought, steps: steps.map(s => s.action) }, log.slice(sentFrom));
+    trace({ firstMs: thought, ...times(), ...denied, stepsMs: now() - asked - thought, steps: steps.map(s => s.action) }, log.slice(sentFrom));
     const key = steps.map(words).join('\n');
     same = key === previous ? same + 1 : 1; previous = key;
     const followed = follow(run.result, from);

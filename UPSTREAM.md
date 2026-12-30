@@ -418,7 +418,9 @@ final transcript (only outer spaces and trailing punctuation may differ), an ide
 
 The host supplies a single text field and up to four images per call. It exposes neither interleaved message history nor
 cache prefill. History stays in memory. `PI_CU_LIVE_TRACE` names an optional timing file. Set `PI_CU_LIVE_TRACE_TEXT=1`
-to include recorded commands. Protected entries are masked. Run the offline scenes with `npm run check:live-steps`.
+to include recorded commands. Protected entries are masked. For an uncertain action blocked before dispatch, the
+trace names the guard (`withheld`) and the action category (`refusedAction`). It omits the rejected command even
+when text tracing is enabled. Run the offline scenes with `npm run check:live-steps`.
 
 In a call, a short app name can match an installed app’s localized name. The macOS helper reads those names
 on each lookup, in parallel. An older helper can use the original lookup. A failed read cannot rule out a second match.
