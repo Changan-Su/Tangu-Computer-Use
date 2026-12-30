@@ -127,6 +127,8 @@ export class SessionSafety {
   // A fresh picture can lead the model to type a message it already sent in this task.
   private readonly submitted = new Map<string, Set<string>>();
   private readonly unconfirmed = new Map<string, { drafts: Set<string | undefined>; inputs: UiAction[] }>();
+  // Unlike the receipt guard, this evidence belongs only to the immediately following correction.
+  private interruptedSend?: { window: string; recipient: string; index: number; change?: string };
   private readonly privateText = new Set<string>();
 
   redact(text: string) {
@@ -142,6 +144,9 @@ export class SessionSafety {
   get approvedQuestion() { return this.approved ? '\n' + this.approved.question : ''; }
 
   begin(words: string, continuing = false, spoken = false) {
+    if (this.interruptedSend && !this.interruptedSend.change && continuing && spoken && words) {
+      this.interruptedSend.change = words;
+    } else this.interruptedSend = undefined;
     this.confirmedListItems = 0;
     if (!continuing) this.submitted.clear();
     this.lastClick = undefined;
@@ -195,6 +200,7 @@ export class SessionSafety {
   /** Returns true for a send. A different button or key could send the same draft again. */
   missingReceipt(seen: Seen, step: UiAction): boolean {
     const key = windowKey(seen);
+    this.interruptedSend = undefined;
     const lost = this.unconfirmed.get(key) ?? { drafts: new Set<string | undefined>(), inputs: [] };
     this.unconfirmed.set(key, lost);
     this.header = undefined;
@@ -205,6 +211,9 @@ export class SessionSafety {
       return false;
     }
     const draft = this.typed.get(key);
+    if (draft && this.sending.check && !lost.drafts.size && !lost.inputs.length) {
+      this.interruptedSend = { window: key, recipient: this.sending.recipient, index: this.acknowledgedMessages };
+    }
     lost.drafts.add(draft === undefined ? undefined : draftKey(draft));
     this.typed.delete(key);
     this.recipient = '';
@@ -213,6 +222,7 @@ export class SessionSafety {
   }
 
   sent(seen: Seen, command: string, step: UiAction) {
+    this.interruptedSend = undefined;
     const key = windowKey(seen);
     if (this.pressingNext && step.action === 'click') {
       this.nextPress = { window: key, step, seen, count: (this.nextPress?.count ?? 0) + 1 };
@@ -359,6 +369,28 @@ export class SessionSafety {
     const position = list ? `Message ${index + 1} of ${list.length}.` : 'This correction replaces all remaining messages. Never repeat earlier ones.';
     return `${position} Recipient (normalized) ${JSON.stringify(request.recipient)}. Exact text ${JSON.stringify(item)}. `
       + 'Verify the active chat title and empty field. Type only this item without adding punctuation. Submit once, then wait for the next picture.';
+  }
+
+  // This only constrains a new plan. No part of the refused proposal supplies text or permission.
+  private replacementAfterGap(seen: Seen, goal: string, checks: CheckStep[], screen?: VoiceScreen) {
+    const interrupted = this.interruptedSend, key = windowKey(seen);
+    if (!interrupted?.change || interrupted.window !== key || !screen || this.approved ||
+        this.protectedField?.window === key || this.priorDraft.has(key) || this.edits.has(key) || this.searches.has(key) ||
+        this.redact(goal) !== goal || risks.secret.test(goal) || risks.remove.test(goal) || risks.pay.test(goal)) return;
+    const [first, change, extra] = goal.split('\nCorrection: ');
+    if (extra !== undefined || change !== interrupted.change || !/(?:^|[，,。；;]\s*)改成/u.test(change) ||
+        continuesMessage(change) || orderedMessages(change)) return;
+    const { recipient, index } = interrupted;
+    const before = messageRequest(first), after = messageRequest(goal);
+    if (!recipient || !before?.needsText || !after?.needsText || before.recipient !== recipient || after.recipient !== recipient) return;
+    const list = orderedMessages(first), replacement = finalMessage(change, true);
+    const lost = this.unconfirmed.get(key);
+    if (!list?.[index] || !list[index + 1] || !replacement?.standalone || !lost || lost.inputs.length || lost.drafts.size !== 1 ||
+        !lost.drafts.has(draftKey(list[index]))) return;
+    const text = draftKey(replacement.body);
+    if (!text || lost.drafts.has(text) || this.submitted.get(key)?.has(text) || !screen.hasRecipient(recipient) ||
+        screen.hasDraft(recipient) || checks.some(check => !screen.matches(check, true, recipient))) return;
+    return replacement.body;
   }
 
   /** `note` sends the model back to correct its own step. `ask` is a question for the user. */
@@ -549,8 +581,15 @@ export class SessionSafety {
     const list = dictation ? orderedMessages(dictation) : undefined;
     const expected = list?.[this.acknowledgedMessages];
     const dictated = dictation && !list ? dictatedMessage(dictation, goal.includes('\nCorrection: ')) : undefined;
+    const refused = (withheld: 'replacementMismatch' | 'unconfirmedSend'): VoiceDecision => {
+      const premature = withheld === 'replacementMismatch'
+        ? step.action === 'typeText' && !!step.text
+        : step.action === 'keypress' && step.keys?.length === 1 && key === 'RETURN';
+      const replacement = spoken && !typed && premature ? this.replacementAfterGap(seen, goal, checks, screen) : undefined;
+      return { uncertain: true, withheld, replacement };
+    };
     const mismatch = (): VoiceDecision => lost?.drafts.size
-      ? { uncertain: true, withheld: 'replacementMismatch' }
+      ? refused('replacementMismatch')
       : { withheld: 'draft', ask: sessionText(goal).wording };
     // Require one complete item. A receipt for an earlier message cannot authorize
     // an extra item, a merged pair, or a suffix outside the caller's list.
@@ -566,7 +605,7 @@ export class SessionSafety {
     if (lost?.drafts.size) {
       if (step.action === 'typeText' && step.text && lost.drafts.has(draftKey(step.text))) return { uncertain: true, withheld: 'unconfirmedSend' };
       if ((submit || risk === 'send') && (!typed || lost.drafts.has(undefined) || lost.drafts.has(draftKey(typed)))) {
-        return { uncertain: true, withheld: 'unconfirmedSend' };
+        return refused('unconfirmedSend');
       }
     }
     // The step itself gives no sign of what a click presses. In a task about deleting or paying, its label must be read first.

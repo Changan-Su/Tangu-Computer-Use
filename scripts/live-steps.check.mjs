@@ -1372,19 +1372,164 @@ await test('spoken timing: a follow-up message uploads the current image once, w
 await test('spoken timing: honor a rate limit once instead of probing during the wait', async () => {
   const original = globalThis.setTimeout;
   const waits = [];
+  let clock = 1000;
   try {
     globalThis.setTimeout = (fn, ms, ...args) => {
       if (ms === 34000 || ms === 3100) {
+        clock += ms;
         waits.push(ms);
         return original(fn, 1, ...args);
       }
       return original(fn, ms, ...args);
     };
-    await session([() => { m.sessionTiming.busyMs = [3100]; throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 34000 }); },
+    await session([() => { m.liveRuntime.now = () => clock; m.sessionTiming.busyMs = [3100]; throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 34000 }); },
       'say Ready'], async state => {
       await until(() => state.spoken.length === 2);
       assert.deepEqual(waits, [34000]);
       assert.equal(state.asked.length, 2);
+      assert.equal(names(), '');
+      state.send('end');
+      await state.running;
+    });
+  } finally { globalThis.setTimeout = original; }
+});
+// A speculative call can finish with a 429 before the final words. Keep the deadline, never the picture.
+for (const mode of ['same', 'different', 'more speech', 'stop', 'correction', 'expired', 'long', 'other failure']) {
+  await test('voice preview limit: ' + mode, async () => {
+    const original = globalThis.setTimeout;
+    const waits = [];
+    let clock = 1000;
+    try {
+      globalThis.setTimeout = (fn, ms, ...args) => {
+        if (ms !== 5645 && ms !== 5000 && ms !== 6000) return original(fn, ms, ...args);
+        waits.push({ ms, release: fn });
+        return undefined;
+      };
+      const rejected = () => {
+        throw Object.assign(new Error('not available'), { status: mode === 'other failure' ? 503 : 429,
+          retryAfterMs: mode === 'long' ? 65000 : 6000 });
+      };
+      await session(['say Ready', rejected, 'say Latest'], async state => {
+        await until(() => state.spoken.length);
+        m.liveRuntime.now = () => clock;
+        state.send('show the list', false);
+        await until(() => state.asked[1]?.signal.aborted, 'preview failure');
+        assert.deepEqual(state.spoken, ['Ready']);
+        clock += mode === 'expired' ? 6100 : 355;
+        if (mode === 'more speech') {
+          state.send('show the list on the left', false);
+          await delay(45);
+          assert.equal(state.asked.length, 2);
+          assert.deepEqual(state.spoken, ['Ready']);
+        }
+        state.send(mode === 'different' ? 'read the title' : 'show the list.');
+        await until(() => state.asked.length > 2 || waits.length || state.spoken.length > 1);
+        if (mode === 'expired' || mode === 'other failure') {
+          await until(() => state.spoken.length === 2);
+          assert.deepEqual(state.spoken, ['Ready', 'Latest']);
+          assert.deepEqual(waits, []);
+        } else {
+          assert.equal(state.asked.length, 2, 'the final must not probe a known limit');
+          assert.match(state.spoken[1], /busy/i);
+          if (mode === 'long') {
+            await delay(25);
+            assert.equal(waits.length, 0);
+            assert.equal(state.asked.length, 2);
+          } else {
+            await until(() => waits.length);
+            assert.equal(waits[0].ms, 5645, 'wait only for the remainder');
+            if (mode === 'correction') {
+              clock += 645;
+              state.send('read the date instead');
+              await until(() => waits.length === 2);
+              assert.equal(waits[1].ms, 5000);
+              assert.equal(state.asked.length, 2);
+            }
+            if (mode !== 'stop') {
+              world.page = other;
+              clock = 7000;
+              waits.at(-1).release();
+              await until(() => state.spoken.length === 3);
+              assert.equal(state.asked.length, 3);
+              assert.equal(state.asked[2].images.at(-1), imageOf(other));
+              if (mode === 'different') assert.match(state.asked[2].text, /read the title/);
+              if (mode === 'correction') assert.match(state.asked[2].text, /read the date instead/);
+              assert.equal(state.spoken[2], 'Latest');
+            }
+          }
+        }
+        state.send('stop');
+        await state.running;
+        if (mode === 'stop') assert.equal(state.asked.length, 2);
+        assert.equal(names(), '');
+      });
+    } finally { globalThis.setTimeout = original; }
+  });
+}
+await test('voice preview limit: the deadline arrives during the final read', async () => {
+  let rejectPreview;
+  const original = globalThis.setTimeout;
+  let release, clock = 1000;
+  try {
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 32000) return original(fn, ms, ...args);
+      release = fn;
+    };
+    await session(['say Ready', () => new Promise((_, reject) => { rejectPreview = reject; }), 'say Latest'], async state => {
+      await until(() => state.spoken.length);
+      m.liveRuntime.now = () => clock;
+      state.send('read the month', false);
+      await until(() => rejectPreview);
+      const read = m.liveRuntime.observe;
+      m.liveRuntime.observe = async (...args) => {
+        m.liveRuntime.observe = read;
+        rejectPreview(Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 32000 }));
+        await new Promise(resolve => setImmediate(resolve));
+        return read(...args);
+      };
+      state.send('read the date');
+      await until(() => release || state.asked.length > 2);
+      assert.equal(state.asked.length, 2);
+      assert.match(state.spoken[1], /busy/i);
+      world.page = other;
+      clock += 32000;
+      release();
+      await until(() => state.spoken.length === 3);
+      assert.equal(state.asked.length, 3);
+      assert.equal(state.asked[2].images.at(-1), imageOf(other));
+      assert.match(state.asked[2].text, /read the date/);
+      assert.equal(names(), '');
+      state.send('end');
+      await state.running;
+    });
+  } finally { globalThis.setTimeout = original; }
+});
+await test('voice preview limit: the caller changes a task during a confirmed wait', async () => {
+  const original = globalThis.setTimeout, waits = [];
+  let clock = 1000;
+  try {
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 37000 && ms !== 21803) return original(fn, ms, ...args);
+      waits.push({ ms, release: fn });
+    };
+    await session([() => {
+      m.liveRuntime.now = () => clock;
+      throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 37000 });
+    }, 'say Updated'], async state => {
+      await until(() => waits.length);
+      clock += 15197;
+      state.send('read the date instead', false);
+      await delay(45);
+      assert.equal(state.asked.length, 1);
+      state.send('read the date instead.');
+      await until(() => waits.length === 2 || state.asked.length > 1);
+      assert.deepEqual(waits.map(w => w.ms), [37000, 21803]);
+      assert.equal(state.spoken.length, 1);
+      clock += 21803;
+      waits[1].release();
+      await until(() => state.spoken.length === 2);
+      assert.equal(state.asked.length, 2);
+      assert.match(state.asked[1].text, /read the date instead/);
       assert.equal(names(), '');
       state.send('end');
       await state.running;
@@ -4708,7 +4853,7 @@ for (const [kind, plan, reason, action] of [
       await session(['click 150 220 Sakura', 'type 到了\n' + returnTo('Sakura'), async () => {
         await new Promise(resolve => { release = resolve; });
         return plan;
-      }], async state => {
+      }, 'say I cannot verify the earlier send.'], async state => {
         interrupt = () => state.send(change.slice(0, -1), false);
         await until(() => !!release, 'partial plan');
         const sent = ['click', '到了', 'RETURN'];
@@ -4716,7 +4861,8 @@ for (const [kind, plan, reason, action] of [
         world.onAsk = () => { world.onAsk = undefined; setImmediate(release); };
         state.send(change);
         await stopAfterAnswer(state);
-        assert.equal(state.asked.length, 3);
+        const discarded = ['bare return', 'old list item', 'resend first'].includes(kind);
+        assert.equal(state.asked.length, discarded ? 4 : 3);
         assert.deepEqual(sentItems(), reason ? sent : [...sent, '我晚点到', 'RETURN']);
         assert.match(state.spoken[0], reason ? /请勿重复/ : /新内容.*按了发送/);
         const rows = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
@@ -4736,6 +4882,94 @@ for (const [kind, plan, reason, action] of [
       if (priorText === undefined) delete process.env.PI_CU_LIVE_TRACE_TEXT; else process.env.PI_CU_LIVE_TRACE_TEXT = priorText;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+}
+
+// Never execute a speculative submission or conflicting text after a send with no receipt.
+// 'plan' is the only permitted follow-up call. 'inputs' lists only the actions after the correction.
+function refusedPreviewCases() {
+  const enter = returnTo('Mei'), send = text => 'type ' + text + '\n' + enter;
+  const plan = send('我坐地铁'), inputs = ['我坐地铁', 'RETURN'], draft = ['我坐地铁'];
+  const short = '等一下，改成我坐地铁。', wrong = send('我坐公交');
+  const takeover = () => useWindow(), switchPage = () => { world.page = other; };
+  return {
+    'replacement': { plan, inputs },
+    'short correction': { change: short, plan, inputs },
+    'no check': { preview: 'key return', plan, inputs },
+    'second return': { plan: enter },
+    'changed text': { plan: 'type 我坐\ntype 地铁\n' + enter },
+    'wrong first action': { plan: 'key tab' },
+    'old text': { change: '等一下，改成到站了。' },
+    'ambiguous correction': { change: '等一下，改成发两条，别来，等我。' },
+    'new recipient': { change: '等一下，改成给 Leo 发一条，我坐地铁。' },
+    'other header': { header: 'Meilin' },
+    'draft': { existing: true },
+    'modifier': { preview: 'check 530 40 Mei\nkey cmd+return' },
+    'wrong preview title': { preview: returnTo('Meilin') },
+    'user intervened': { before: takeover },
+    'picture changed': { before: switchPage },
+    'popup': { before: () => { world.windows = [windowId, windowId + 1]; } },
+    'look missing': { before: () => observedAt.clear() },
+    'activity unknown': { before: () => { m.liveRuntime.userOnWindow = async () => ({ active: false }); } },
+    'takeover while planning': { plan: () => { takeover(); return plan; } },
+    'picture changes during planning': { plan: () => { world.page = chat([[780, 540, 40, 50, 190]]); return plan; } },
+    'new draft followed by Tab': { plan: 'type 我坐地铁\nkey tab\n' + enter, inputs: draft },
+    'new text without a recipient check': { plan: 'type 我坐地铁\nkey return', inputs: draft },
+    'wrong final title': { plan: 'type 我坐地铁\n' + returnTo('Meilin'), inputs: draft },
+    'new plan failed': { plan: () => { throw new Error('Service temporarily unavailable'); } },
+    'wrong preview text': { change: short, preview: wrong, plan, inputs },
+    'preview repeats old draft': { preview: send('到站了。'), plan, inputs },
+    'preview still follows the list': { preview: send('去等车'), plan, inputs },
+    'second text mismatch': { change: short, preview: wrong, plan: wrong },
+    'preview uses a different name': { preview: 'check 530 40 Meilin\n' + wrong },
+    'preview text on a user draft': { preview: wrong, existing: true },
+    'preview text after takeover': { preview: wrong, before: takeover },
+    'preview text on a changed picture': { preview: wrong, before: switchPage },
+    'edited replacement after mismatch': { preview: wrong, plan: send('我坐地铁。') },
+  };
+}
+for (const [scenario, spec] of Object.entries(refusedPreviewCases())) {
+  await test('voice replacement after a refused preview: ' + scenario, async () => {
+    const first = '在 Chatter 里给好友 Mei 依次发三条消息，到站了，去等车，别着急。';
+    const change = spec.change ?? '等一下，后面两条都不要发了，改成发一条，我坐地铁。';
+    const enter = returnTo('Mei'), title = ink('Mei', 530, 40);
+    let interrupt, release;
+    const scene = { screen: composer(title, ink('Mei', 150, 220)), onSend(a, k) {
+      bubbles.onSend(a, k);
+      world.screen = a.text ? composer(title, ink(a.text, 580, 565)) : composer(title);
+      world.execution = k === 3 ? { performed: { inputDispatch: 'unknown' } } : undefined;
+      if (k !== 3) return;
+      if (spec.header) world.screen = composer(ink(spec.header, 530, 40));
+      if (spec.existing) world.screen = composer(title, ink('到站了', 580, 565));
+      interrupt();
+    } };
+    const preview = async () => {
+      await new Promise(resolve => { release = resolve; });
+      spec.before?.();
+      return (spec.preview ?? enter) + '\ntype 别着急\n' + enter;
+    };
+    await session(['click 150 220 Mei', 'type 到站了\n' + enter, preview, spec.plan ?? 'say Paused', 'say Paused'], async state => {
+      // The final releases the partial explicitly. A slow JPEG encode must not simulate a speech gap.
+      m.sessionTiming.gapMs = 5_000;
+      interrupt = () => state.send(change.slice(0, -1), false);
+      await until(() => !!release, 'partial speech');
+      world.onAsk = () => { world.onAsk = undefined; setImmediate(release); };
+      state.send(change);
+      await stopAfterAnswer(state);
+      assert.equal(state.asked.length, spec.plan ? 4 : 3, JSON.stringify(state.asked.map(planHint)));
+      assert.match(state.asked[2].text, /Partial speech/);
+      assert.deepEqual(sentItems(), ['click', '到站了', 'RETURN', ...(spec.inputs ?? [])]);
+      if (spec.plan) {
+        assert.match(state.asked[3].text, /previous message may have gone out[\s\S]*Correction: "等一下/);
+        assert.doesNotMatch(state.asked[3].text, /我坐公交/);
+        assert.match(planHint(state.asked[3]), /still has the caret/);
+      }
+      if (spec.inputs?.at(-1) === 'RETURN') {
+        assert.deepEqual(at(3), at(1));
+        assert.deepEqual(at(4), at(1));
+        assert.match(state.spoken[0], /新内容.*按了发送.*之前.*没收到回执/);
+      }
+    }, { first, app: 'Chatter', scene });
   });
 }
 

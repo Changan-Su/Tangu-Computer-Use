@@ -284,6 +284,7 @@ export interface LiveFeed {
   sent: (index: number) => void;
   dispatch?: (at: number) => void;
   sameWindows?: () => Promise<boolean>;
+  requireSameStart?: boolean;
   recheck?: Promise<{ started: number; result: AgentToolResult } | undefined>;
   uncertain?: (index: number) => void;
   cancel: () => void;
@@ -322,6 +323,9 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   const take = (result: AgentToolResult, when: number): Frame | undefined => {
     const next = seenOf(result);
     if (!next || next.pid !== seen.pid || next.windowId !== seen.windowId) return undefined;
+    // A small new draft can be below the page-change threshold. A replacement needs the exact empty editor.
+    if (feed?.requireSameStart && !sent.length &&
+        (next.image.data !== seen.image.data || next.image.mimeType !== seen.image.mimeType)) return undefined;
     last = result; stateId = next.stateId; at = when;
     // A window that did not change gives the same file again. Decoding it a second time would only make it older.
     if (next.image.data !== decoded.data) decoded = next.image.data === seen.image.data ? { data: seen.image.data, frame: before } : { data: next.image.data, frame: decode(next.image) };
