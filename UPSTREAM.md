@@ -433,7 +433,8 @@ visible search box in that window. A pronoun needs a confirmed prior recipient. 
 model to an empty search box. For new messages, the click must land inside the verified editor
 or on a visible search box above the list. Search padding scales with the text size. A matching
 chat title cannot authorize a click on blank space. A misplaced field click allows one new plan,
-never a substitute click.
+never a substitute click. After a verified Search click, the planner must check focus before typing
+the name. A similar picture alone proves neither focus nor playback.
 
 A first background write can lack a target. Only a local refusal marked in `src/vendor/actions.ts` can undo
 that write's provisional draft for a missing point. A new observation and a field click are still required.

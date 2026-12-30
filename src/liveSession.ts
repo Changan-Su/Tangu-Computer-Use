@@ -259,7 +259,11 @@ export class SessionSafety {
   }
 
   searchHint(seen: Seen, goal: string) {
-    const text = this.typed.get(windowKey(seen));
+    const key = windowKey(seen), text = this.typed.get(key);
+    if (!text && this.lastClick?.window === key && this.lastClick.search && !this.noted.has('focus') &&
+        !this.drafts.has(key) && !this.unconfirmed.has(key) && messageRequest(goal)?.recipient) {
+      return 'Already clicked Search. If Search visibly has focus, type only the requested full name. Otherwise ask. Do not click again or press Return.';
+    }
     if (!text || !asksToSend(goal, text)) return '';
     return 'To open a search result, verify its exact visible name. Write check <x> <y> <name> then click <x> <y> on separate lines. Click once. Wait for the chat header before typing the message.';
   }

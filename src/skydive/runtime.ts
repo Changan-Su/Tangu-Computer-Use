@@ -478,8 +478,8 @@ export class SkyDiveRuntime {
         prompt: (frame, size, hint, verifyOnly) => {
           this.target = frame;
           planningFrame = size;
-          const next = this.live?.voice && (this.safety.searchHint(frame, this.asked) ||
-            (!verifyOnly && !this.uncertain && this.safety.messageHint(frame, this.asked)));
+          const next = this.live?.voice && !verifyOnly && !this.uncertain &&
+            (this.safety.searchHint(frame, this.asked) || this.safety.messageHint(frame, this.asked));
           return this.memory.fastAction(frame, size, next ? [hint, next].filter(Boolean).join(' ') : hint);
         },
         finishThinking: () => {

@@ -641,7 +641,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     else if (run.reason) note = `Stopped after these steps because ${run.reason}. Look at the new screenshot before going on.`;
     else {
       refused = 0;
-      if (acted.action === 'click' && changeOf(run.result) === 'similar') note = `Almost nothing changed after "${words(acted)}". If it was a text field, it has the caret now: type into it. If it was a row of songs or files, one click only selects it: use double. Do not send the same click again.`;
+      if (acted.action === 'click' && changeOf(run.result) === 'similar') note = spoken
+        ? `Little changed after "${words(acted)}". Verify the result on the new image. Do not repeat the click. Check focus before typing.`
+        : `Almost nothing changed after "${words(acted)}". If it was a text field, it has the caret now: type into it. If it was a row of songs or files, one click only selects it: use double. Do not send the same click again.`;
     }
   }
 }

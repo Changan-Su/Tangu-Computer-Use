@@ -2622,6 +2622,41 @@ await test('voice address: ask for the full name after repeated mismatches, with
     assert.match(state.spoken[0], /完整名字|完整姓名/);
   }, { first: '在 Chatter 里给韩梅美发一句，周五见。', scene: { screen } });
 });
+await test('voice feedback: a verified Search click calls for a focus check before another plan', async () => {
+  const box = new m.VoiceScreen(W, H, [ink('Search', 145, 45), ink('Alice Lee', 150, 220)]);
+  const press = 'click 145 45 Search';
+  for (const similar of [true, false]) {
+    await session([press, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click');
+      const hint = state.asked[1].text;
+      assert.match(hint, /already clicked Search.*focus.*full name.*ask/i);
+      assert.doesNotMatch(hint, /it has the caret now|use double/i);
+    }, { first: 'Send hello to Alice', scene: { screen: box, onSend(a, k) {
+      bubbles.onSend(a, k);
+      if (similar) world.execution = { frameChange: 'similar' };
+      world.screen = new m.VoiceScreen(W, H, [ink('Alice Lee', 150, 220)]);
+    } } });
+  }
+  await session([press, press, 'type Alice'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click');
+    assert.equal(state.asked.length, 2);
+  }, { first: 'Send hello to Alice', scene: { screen: box, onSend(a, k) {
+    bubbles.onSend(a, k);
+    world.screen = new m.VoiceScreen(W, H, [ink('Alice Lee', 150, 220)]);
+  } } });
+});
+await test('voice feedback: a small visual change cannot prove focus or justify another double click', async () => {
+  for (const [first, move] of [['Play track 24', 'double 520 490 Track'], ['Type hello in Notes.', 'click 100 220 Input']]) {
+    await session([move, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click');
+      assert.doesNotMatch(state.asked[1].text, /it has the caret now|use double|already clicked Search/i);
+      assert.match(state.asked[1].text, /verify.*do not repeat/i);
+    }, { first, scene: { execution: { frameChange: 'similar' } } });
+  }
+});
 await test('voice search: a second click on Search stays blocked while the model rechecks focus', async () => {
   const screen = new m.VoiceScreen(W, H, [ink('Search', 145, 45), ink('Alice Lee', 150, 220)]);
   const press = 'click 145 45 Search';
