@@ -11,7 +11,7 @@ import { resolveMacosHelperAppPath } from "./helper-path.mjs";
 
 const COMMAND_TIMEOUT_MS = 15_000;
 const RECEIPT_MS = 2_000;
-const HELPER_PROTOCOL_VERSION = 26;
+const HELPER_PROTOCOL_VERSION = 27;
 const HELPER_SETUP_TIMEOUT_MS = 60_000;
 
 export const HELPER_BUNDLE_ID = "com.forsion.tangu-computer-use";

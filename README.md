@@ -3,8 +3,9 @@
 Let a Forsion agent **observe and control desktop apps** on macOS, Windows and Linux — see the screen,
 click, type, scroll, and wait for UI changes — through the accessibility tree + OCR + screenshots.
 A **Forsion 捆绑包**: one directory that carries the engine plugin (12 tools), a companion skill, and a
-desktop view that shows the window being controlled. Forked from
-[pi-computer-use](https://github.com/injaneity/pi-computer-use) (MIT), synced at v0.5.0.
+desktop view that shows the window being controlled. [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) is the primary
+Computer Use upstream. The first migration covers macOS window reads, waits and single-window
+screenshots. See [UPSTREAM.md](UPSTREAM.md) for coverage, the pinned version and update commands.
 
 > macOS 14+ (Swift helper), Windows (Rust UIA helper), Linux (Rust AT-SPI2/X11 helper).
 > On macOS the helper needs Accessibility + Screen Recording; the other platforms need no system grant.
@@ -298,7 +299,9 @@ See `UPSTREAM.md` for the vendor strategy and how to re-sync upstream.
 
 ## License
 
-MIT (see `LICENSE`). Derived from pi-computer-use — upstream license in `LICENSE.upstream`.
+MIT (see `LICENSE`). Includes code from DeepSeek Harness and Cua Driver
+([`LICENSE`](native/macos/dsh/LICENSE), [`LICENSE.cua-driver`](native/macos/dsh/LICENSE.cua-driver))
+and pi-computer-use ([`LICENSE.upstream`](LICENSE.upstream)).
 
 ### Mini Panel foreground signal
 

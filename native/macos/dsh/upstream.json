@@ -1,0 +1,117 @@
+{
+  "repo": "https://github.com/deepseek-ai/deepseek-harness",
+  "sha": "c66d0951286d8351e85186dc50d660ae2703ba4c",
+  "tree": "17e480c5a581a5b3e9db128aa25b2b700b8875f0",
+  "version": "0.4.1-alpha.1",
+  "computerUse": {
+    "path": "packages/computer-use",
+    "tree": "73d057260cd37c1789f2c4dcc5fbf6254915d12a"
+  },
+  "packages": {
+    "computer-use": {
+      "version": "0.4.1-alpha.1",
+      "tree": "40b57da020a3059e50e6ec5e305cefe8e48747da"
+    },
+    "cua": {
+      "version": "0.4.1-alpha.1",
+      "tree": "f0dc4c2f578544bce8714d1713e650dd7f4b71fe"
+    },
+    "tool-cua": {
+      "version": "0.4.1-alpha.1",
+      "tree": "09ef34c75caedd4e03d9dc250dbe48ba4237e6c9"
+    },
+    "cua-macos": {
+      "version": "0.4.1-alpha.1",
+      "tree": "10b7317e9c1aef7e9092dd0594791c1be0663a92"
+    }
+  },
+  "cuaDriver": {
+    "repository": "https://github.com/trycua/cua",
+    "tag": "cua-driver-rs-v0.28.0",
+    "commit": "1b50c02e2d34734f64d2d22f54eb76cc97b4a663",
+    "license": "MIT"
+  },
+  "files": [
+    {
+      "path": "AXAccess.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/AXAccess.swift",
+      "sha256": "f4f4dad3e096430f1ac78adfe7625f834fe307159d3a559a827bf2bdda685fed"
+    },
+    {
+      "path": "AXObservedChildren.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/AXObservedChildren.swift",
+      "sha256": "479be45f2b7c65b47da7811e866e0a4f600c23869a2c3a4c1f125c1471ef179b"
+    },
+    {
+      "path": "AXTreeProjection.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/AXTreeProjection.swift",
+      "sha256": "0325b7e70f1f6cc3903842606b7f997607c3d140b0693e0ea264992db95fd14e"
+    },
+    {
+      "path": "AXTextFormatter.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/AXTextFormatter.swift",
+      "sha256": "f752f4633cbcb2782ee72983997fcf1e74f9bc79c23888491fa84af7534616e7"
+    },
+    {
+      "path": "AXTreeDifference.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/AXTreeDifference.swift",
+      "sha256": "2735f02d6de43df9699fe959809551383cdfefbe23b8c0eba19b925f415a7286"
+    },
+    {
+      "path": "Protocol.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/Protocol.swift",
+      "sha256": "2f618b8442062157f9d0eafeaf2f1dd0b1062fb6dbe41651810e73613b9f6c12"
+    },
+    {
+      "path": "Runtime.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/Runtime.swift",
+      "sha256": "752d9d4569fa779d18ff741e01f5742b9ad28b77747905fadaaaa1c4871b5fa6"
+    },
+    {
+      "path": "AXWorker.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/AXWorker.swift",
+      "sha256": "982477335f274b2b16be4ef806a0722218dca2e2320632f4e28be506eb34ea5a"
+    },
+    {
+      "path": "NativePlatform.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/NativePlatform.swift",
+      "sha256": "ebe83a523ef2a815de21d9db184a6d2a2bebddc401b5aa620191e73c9d3a75cf"
+    },
+    {
+      "path": "WindowCapture.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/WindowCapture.swift",
+      "sha256": "11f847176c06b65edfe2ae1017287d0910093c4878f8aa5458ba13d882cd25d4"
+    },
+    {
+      "path": "ScreenshotTrace.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/ScreenshotTrace.swift",
+      "sha256": "649f73f77374a62ab400e65e9a8ce9e226d2727a4debfbac23b3d85f6e410228"
+    },
+    {
+      "path": "WindowGeometry.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/WindowGeometry.swift",
+      "sha256": "2713a3fde47957848251716dfe5e8abd8208f7653d90f7bdfdcffef7097d7648"
+    },
+    {
+      "path": "WindowSpaces.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/WindowSpaces.swift",
+      "sha256": "6c4f2dbded1fe1c573c8f523cf58edb1a93871bd252fb73205401667ee0d3023"
+    },
+    {
+      "path": "cua-driver.json",
+      "source": "packages/computer-use/cua-macos/native/upstream.json",
+      "sha256": "bf2b784ab7847db54290258651c5d3e859faca954ae7dfb146b62a547f938197"
+    },
+    {
+      "path": "LICENSE",
+      "source": "LICENSE",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be"
+    },
+    {
+      "path": "LICENSE.cua-driver",
+      "source": "packages/computer-use/cua-macos/native/LICENSE.cua-driver",
+      "sha256": "c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9"
+    }
+  ],
+  "snapshotSha256": "4f43ba129d86d1c6b8b93fb0574b8006bd1086d5f0209230599f37ee34dc8460"
+}

@@ -9,6 +9,7 @@
 // 用法:npm run check:cursor [-- --out <目录>](PNG 缺省写到临时目录,路径打印出来)。非 macOS 直接跳过。
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { dshSources } from './dsh-native.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,6 +40,7 @@ for (const file of ['agent_overlay_model.swift', 'agent_overlay_paint.swift', 'a
 const swiftc = (args) => execFileSync('xcrun', ['swiftc', '-target', triple, '-module-cache-path', cache, ...args], { cwd: root, stdio: 'inherit' });
 
 try {
+  helperSources.push(...await dshSources(temp));
   swiftc(['-typecheck', ...['ApplicationServices', 'AppKit', 'ScreenCaptureKit', 'Foundation', 'SwiftUI'].flatMap((f) => ['-framework', f]), ...helperSources]);
   console.log(`helper sources typecheck (${helperSources.length} files)`);
 
@@ -56,6 +58,6 @@ try {
   execFileSync(lifecycle, [], { stdio: 'inherit' });
   console.log('agent cursor lifecycle tests passed');
 } finally {
-  for (const name of ['render', 'lifecycle']) fs.rmSync(path.join(temp, name), { force: true });
+  for (const name of ['render', 'lifecycle', 'DSHReadAccess.swift']) fs.rmSync(path.join(temp, name), { force: true });
   if (outFlag < 0) console.log(`(PNGs kept in ${out})`);
 }

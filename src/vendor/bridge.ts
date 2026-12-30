@@ -18,7 +18,7 @@ import { getComputerUseConfig, isBrowserUseEnabled, isHeadlessMode, loadComputer
 import { applyWheelFix, wheelFix } from "../wheel.ts"; // Forsion patch, see UPSTREAM.md
 import { noteContact, webContentWait } from "../webContent.ts"; // Forsion patch, see UPSTREAM.md
 import { noteAfterAct, noteFromLook, noteRegionKeyForRef, renderNote, type WindowNote } from "./note.ts";
-import { foldToBudget, graftScopedOutline, nodeByRef, outlineNodeLabel, outlineNodePath, rankedTextMatch, restoreOutline, searchOutline, searchOutlineRanked, serializeOutline, serializeOutlineNodeShallow, serializeOutlineSearchMatch, type LookResponse, type Outline, type OutlineChange, type OutlineNode, type OutlineRect, type PictureGrid, type OutlineSearchMatch, type SerializedOutline, type SerializedOutlineNode, type SerializedOutlineSearchMatch } from "./outline.ts";
+import { foldToBudget, graftScopedOutline, incompleteOutline, nodeByRef, outlineNodeLabel, outlineNodePath, rankedTextMatch, restoreOutline, searchOutline, searchOutlineRanked, serializeOutline, serializeOutlineNodeShallow, serializeOutlineSearchMatch, type LookResponse, type Outline, type OutlineChange, type OutlineNode, type OutlineRect, type PictureGrid, type OutlineSearchMatch, type SerializedOutline, type SerializedOutlineNode, type SerializedOutlineSearchMatch } from "./outline.ts";
 import { applyOutputEnvelope, boundToolError, clearStoredOutputs, isBrowserOutput, readStoredOutput, UI_TEXT_PAGE_CHARS } from "./output.ts";
 import { AGENT_TOOL_NAMES, type ActParams, type EvaluateBrowserParams, type ExpandUiParams, type ImageMode, type InspectUiParams, type LaunchBrowserParams, type FindParams, type NavigateBrowserParams, type ObserveParams, type ObserveTargetParams, type ReadTextParams, type RootSelector, type SearchUiParams, type UiAction, type WaitForParams } from "./contract.ts";
 import { toFiniteNumber } from "./platform/coerce.ts";
@@ -68,8 +68,8 @@ interface ExecutionTrace {
 	pageChanged?: boolean;
 	backgroundFirst?: boolean;
 	accessibilityPress?: boolean;
-	/** Forsion patch. This press showed no change in the page: "current_screenshot" after its window was brought forward, "no_screenshot" when it could not be. */
-	pressUnconfirmed?: "current_screenshot" | "no_screenshot";
+	/** The page showed no change, or the helper could not read enough of it to compare. */
+	pressUnconfirmed?: "current_screenshot" | "no_screenshot" | "incomplete";
 	/** Forsion patch. The page showed this press acting (more than focus moving onto the element), so pressing the element again is a new press and stays in the background. */
 	pressConfirmed?: boolean;
 	/** Forsion patch. Nothing was sent, once: this element's earlier press showed no change, and the window has moved since (the page's tree, or the picture around the element). */
@@ -78,7 +78,7 @@ interface ExecutionTrace {
 	escalationReason?: string;
 	backgroundAttempt?: { outcome: "foreground_required" | "didnt"; reason: string };
 	verification?: {
-		status: "verified" | "preexisting" | "failed";
+		status: "verified" | "preexisting" | "failed" | "unknown";
 		text?: string;
 		role?: string;
 		value?: string;
@@ -105,6 +105,7 @@ interface ActTimings {
 }
 
 interface ComputerUseDetails {
+	observation?: Outline["observation"];
 	pixelsOnly?: true;
 	root?: { ref: string };
 	tool: string;
@@ -262,6 +263,7 @@ interface VisualWaitPreviewDetails {
 }
 
 interface WaitForDetails {
+	observation?: Outline["observation"];
 	tool: "wait_for";
 	stateId: string;
 	baseStateId?: string;
@@ -281,6 +283,7 @@ interface WaitForDetails {
 }
 
 interface OutlineToolDetails {
+	observation?: Outline["observation"];
 	tool: "search_ui" | "expand_ui" | "inspect_ui";
 	stateId?: string;
 	lookId?: string;
@@ -338,7 +341,7 @@ const CURRENT_TARGET_GONE_ERROR =
 
 const COMMAND_TIMEOUT_MS = 15_000;
 const LOOK_TIMEOUT_MS = 33_000;
-// Screenshot-only work needs the tree only to notice a change the picture does not show yet. A long mail list takes over 30 s.
+// Older helpers still traverse accessibility for live screenshots. Bound that traversal.
 const PIXELS_OUTLINE_MS = 1_500;
 
 function webContentChanged(...args: Parameters<typeof compareWebContent>): boolean {
@@ -589,12 +592,22 @@ function wireRefForNode(node: OutlineNode): string {
 	return node.wireRef;
 }
 
+function incompleteNote(outline: Outline, withImage = false): string {
+	if (!incompleteOutline(outline)) return "";
+	const root = operationState().currentTarget?.windowRef;
+	const reason = outline.observation?.reason;
+	const next = withImage ? "Inspect the screenshot for this state. Use its coordinates for any new action."
+		: `Inspect the window with observe_ui(${JSON.stringify({ root, mode: "pixels" })}).`;
+	return `The accessibility outline is incomplete${reason ? ` (${reason})` : ""}. Missing elements cannot confirm a change. Do not repeat an input on this evidence or use element refs from this state. ${next}\n`;
+}
+
 function imageFallbackReason(
 	tool: string,
 	result: CaptureResult,
 	imageMode: ImageMode = "auto",
 ): { reason: NonNullable<ComputerUseDetails["imageReason"]>; message: string } | undefined {
 	if (imageMode === "never") return undefined;
+	if (incompleteOutline(result.outline)) return result.look.image?.jpegBase64 ? { reason: "weak_ax_targets", message: "" } : undefined;
 	if (imageMode === "always") return { reason: "fallback_recovery", message: "An image was requested explicitly for visual verification." };
 	const outline = result.outline;
 	const labeled = outline.nodes.filter((node) => outlineNodeLabel(node)).length;
@@ -1053,22 +1066,34 @@ function captureForLook(look: LookResponse): CurrentCapture {
 	};
 }
 
+function semanticMacState(state: OperationState): boolean {
+	return currentPlatformBackend.name === "macos" && state.currentImageMode === "never";
+}
+
+function screenshotOnly(target: CurrentTarget): boolean {
+	// For covered browser windows a changed web tree can warn about input that the image has yet to show.
+	return currentPlatformBackend.name === "macos" && (!!livePace.getStore() || !currentPlatformBackend.isBrowserApp(target.appName, target.bundleId));
+}
+
 async function performLook(target: ResolvedTarget, options: { readText: "auto" | "always" | "never"; baseLookId?: string; scopeRef?: string; maxDimension?: number; includeImage?: boolean }, signal?: AbortSignal): Promise<LookResponse> {
 	if ((!Number.isFinite(target.windowId) || target.windowId <= 0) && !target.nativeWindowRef) throw new Error(`Current platform requires a stable root id to observe '${target.windowTitle}'. Call find_roots and select a root with a stable id.`);
+	const state = operationState();
+	const semantic = semanticMacState(state);
 	const observe = () => currentPlatformBackend.observe({
 		target: nativeWindowRequest(target),
 		baseLookId: options.baseLookId,
-		readText: options.readText,
+		readText: semantic ? "never" : options.readText,
 		scopeRef: options.scopeRef,
 		maxDimension: options.maxDimension,
-		includeImage: options.includeImage,
-		...(livePace.getStore() && operationState().pixelsOnly ? { outlineMs: PIXELS_OUTLINE_MS } : {}),
+		includeImage: semantic ? false : options.includeImage,
+		...(state.pixelsOnly && options.includeImage && !options.scopeRef && options.readText === "never" && screenshotOnly(target) ? { screenshotOnly: true } : {}),
+		...(livePace.getStore() && state.pixelsOnly ? { outlineMs: PIXELS_OUTLINE_MS } : {}),
 		...(livePace.getStore() === "voice" ? { voiceSession: true } : {}),
 		...(webFlushEnabled() ? {} : { flushWeb: false as const }),
 	}, { signal, timeoutMs: LOOK_TIMEOUT_MS });
 	const look = await observe();
 	// Forsion patch, see UPSTREAM.md: the first read of a Chromium app comes back before its web content exists.
-	const wait = !operationState().pixelsOnly && currentPlatformBackend.name === "macos" ? await webContentWait(target.pid, look.outline) : 0;
+	const wait = !state.pixelsOnly && currentPlatformBackend.name === "macos" && !incompleteOutline(look.parsedOutline!) ? await webContentWait(target.pid, look.outline) : 0;
 	if (wait <= 0) return look;
 	await sleep(wait, signal);
 	return await observe();
@@ -1093,6 +1118,7 @@ async function captureCurrentTarget(signal?: AbortSignal, readText: "auto" | "al
 		maxDimension = EXPLICIT_IMAGE_MAX_DIMENSION;
 	}
 	const look = await performLook(target, state.pixelsOnly ? { maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION, readText: "never", includeImage: true } : { maxDimension, readText, includeImage }, signal);
+	if (semanticMacState(state)) delete look.image;
 	return adoptWindowCapture(target, look, previousTarget);
 }
 
@@ -1110,7 +1136,7 @@ function adoptWindowCapture(target: ResolvedTarget, look: LookResponse, baseTarg
 	state.currentStateTarget = { pid: target.pid, windowId: target.windowId, windowRef: target.windowRef };
 	state.currentLook = look;
 	state.currentOutline = outline;
-	state.currentNote = noteFromLook(state.currentNote, outline, noteWindowForTarget(target, look));
+	state.currentNote = incompleteOutline(outline) ? undefined : noteFromLook(state.currentNote, outline, noteWindowForTarget(target, look));
 	state.resourceKey = desktopResourceKey(target);
 	state.epoch ??= resourceScheduler.epoch(state.resourceKey);
 
@@ -1161,7 +1187,7 @@ async function buildToolResult(
 		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}.` + PIXEL_ACTION_GUIDANCE + typing + (inspection?.text ?? "") + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
 		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64},
 			...(inspection?.crop ? [{type:"image" as const, mimeType:"image/png", data:inspection.crop}] : [])],
-			details:{tool, pixelsOnly:true, root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, bundleId:result.target.bundleId, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
+			details:{tool, pixelsOnly:true, ...(result.outline.observation && { observation:result.outline.observation }), root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, bundleId:result.target.bundleId, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
 				capture:{...result.capture, coordinateSpace:"window-relative-screenshot-pixels"}, view:"full", activation:result.activation,
 				lookId:result.look.lookId, // Forsion patch, see UPSTREAM.md (Live steps)
 				execution, config:getComputerUseConfig()} };
@@ -1178,6 +1204,7 @@ async function buildToolResult(
 
 	const details: ComputerUseDetails = {
 		tool,
+		...(result.outline.observation && { observation: result.outline.observation }),
 		target: {
 			app: result.target.appName,
 			bundleId: result.target.bundleId,
@@ -1231,9 +1258,10 @@ async function buildToolResult(
 	const outlineText = useDiff
 		? `\n\nChanges (${transition!.changedNodeCount}, ${base!.stateId} → ${result.capture.stateId}):\n${renderedChanges || "(no element changes)"}\nUse stateId ${result.capture.stateId} for subsequent actions and queries.`
 		: `\n\nOutline (${folded.nodeCount} nodes, stateId ${result.capture.stateId}${transition?.reason ? `, full view: ${transition.reason}` : ""}${folded.truncated ? ", folded output truncated" : ""}):\n${folded.text}`;
-	const fallbackText = fallbackReason ? `\n\n${fallbackReason.message}` : "";
+	const fallbackText = fallbackReason?.message ? `\n\n${fallbackReason.message}` : "";
+	const coverage = incompleteNote(result.outline, !!fallbackReason && !!result.look.image?.jpegBase64);
 	const deltaText = rootDeltaLines(execution).join("\n");
-	const content: AgentToolResult<ComputerUseDetails>["content"] = [{ type: "text", text: `${summary}${deltaText ? `\n${deltaText}` : ""}${consoleText}${noteText}${outlineText}${fallbackText}` }];
+	const content: AgentToolResult<ComputerUseDetails>["content"] = [{ type: "text", text: `${coverage}${summary}${deltaText ? `\n${deltaText}` : ""}${consoleText}${noteText}${outlineText}${fallbackText}` }];
 	if (fallbackReason && result.look.image?.jpegBase64) {
 		content.push({ type: "image", data: result.look.image.jpegBase64, mimeType: result.look.image.mimeType ?? "image/jpeg" });
 		const inspection = screenshotClickInspection(result);
@@ -2155,7 +2183,7 @@ async function waitForWindowChange(params: WaitForParams, signal?: AbortSignal) 
 	const look = await abortableVisualRead(finalBudget, async () => {
 		const started = await scheduler.readAt(key, epoch, async () => {
 			throwIfAborted(finalBudget);
-			const read = currentPlatformBackend.observe({ ...request, preserveLiveTarget: true }, { signal: finalBudget, timeoutMs: captureMs });
+			const read = currentPlatformBackend.observe({ ...request, ...(screenshotOnly(exactTarget) ? { screenshotOnly: true } : {}), preserveLiveTarget: true }, { signal: finalBudget, timeoutMs: captureMs });
 			return { read };
 		});
 		return await started.value.read;
@@ -2214,6 +2242,7 @@ async function performWaitFor(params: WaitForParams, signal?: AbortSignal): Prom
 
 	const state = operationState();
 	const baseView = { stateId: state.currentCapture!.stateId, outline: state.currentOutline! };
+	if (incompleteOutline(baseView.outline)) throw new Error(incompleteNote(baseView.outline));
 	let target = await resolveCurrentTarget(signal);
 	target = await ensureTargetWindowId(target, signal);
 	const scopeNode = conditionScopeNode(state.currentOutline!, condition);
@@ -2234,14 +2263,17 @@ async function performWaitFor(params: WaitForParams, signal?: AbortSignal): Prom
 	const useDiff = !transition.useFullView;
 	const matches = searchOutline(refreshed.outline, text, role, undefined, 1);
 	const foundTarget = matches[0];
+	const incomplete = incompleteOutline(refreshed.outline);
+	const image = incomplete && refreshed.look.image?.jpegBase64 ? refreshed.look.image : undefined;
 	const details: WaitForDetails = {
 		tool: "wait_for",
+		...(refreshed.outline.observation && { observation: refreshed.outline.observation }),
 		stateId: refreshed.capture.stateId,
 		baseStateId: baseView.stateId,
 		view: useDiff ? "diff" : "full",
 		changes: useDiff ? transition.changes : undefined,
-		found: raw.found,
-		gone: raw.gone || undefined,
+		found: raw.found && !(incomplete && gone),
+		gone: !incomplete && raw.gone || undefined,
 		timedOut: raw.timedOut || undefined,
 		target: foundTarget ? serializeOutlineSearchMatch(foundTarget) : undefined,
 		nodeCount: Number.isFinite(raw.nodeCount) ? Number(raw.nodeCount) : refreshed.outline.nodes.length,
@@ -2252,9 +2284,11 @@ async function performWaitFor(params: WaitForParams, signal?: AbortSignal): Prom
 		outline: serializeOutline(refreshed.outline),
 		renderedOutline: foldToBudget(refreshed.outline).text,
 	};
-	const message = details.found ? (details.gone ? "Condition disappeared." : "Condition appeared.") : `Timed out after ${timeoutMs}ms waiting for condition.`;
+	const message = details.found ? (details.gone ? "Condition disappeared." : "Condition appeared.") :
+		incomplete ? "The condition could not be confirmed." : `Timed out after ${timeoutMs}ms waiting for condition.`;
 	const viewText = useDiff ? `${renderChanges(transition.changes) || "(no element changes)"}\nUse stateId ${refreshed.capture.stateId} for subsequent actions and queries.` : details.renderedOutline;
-	return { content: [{ type: "text", text: `${message}\n${viewText}` }], details };
+	return { content: [{ type: "text", text: `${incompleteNote(refreshed.outline, !!image)}${message}\n${viewText}` },
+		...(image ? [{ type: "image" as const, data: image.jpegBase64, mimeType: image.mimeType ?? "image/jpeg" }] : [])], details };
 }
 
 function sameRootIdentity(a: CurrentTarget, b: CurrentTarget): boolean {
@@ -2383,7 +2417,8 @@ async function performSearchUi(params: SearchUiParams, signal?: AbortSignal): Pr
 	let matches = ranked.matches;
 	let escalatedOCR = false;
 	const look = state.currentLook;
-	if (!state.browserSnapshot && shouldEscalateSearchOCR(matches, text) && look && look.readText?.requested !== "never" && !look.readText?.executed && state.lastSearchOcrEscalatedLookId !== look.lookId) {
+	if (!state.browserSnapshot && !incompleteOutline(outline) && !semanticMacState(state) && shouldEscalateSearchOCR(matches, text)
+		&& look && look.readText?.requested !== "never" && !look.readText?.executed && state.lastSearchOcrEscalatedLookId !== look.lookId) {
 		state.lastSearchOcrEscalatedLookId = look.lookId;
 		const currentTarget = await ensureTargetWindowId(await resolveCurrentTarget(signal), signal);
 		// captureCurrentTarget adopts the new look/outline/capture into
@@ -2398,13 +2433,13 @@ async function performSearchUi(params: SearchUiParams, signal?: AbortSignal): Pr
 		escalatedOCR = true;
 	}
 	const detailMatches = matches.map(serializeOutlineSearchMatch);
-	const details: OutlineToolDetails = { tool: "search_ui", stateId: state.currentCapture?.stateId, lookId: outline.lookId, matches: detailMatches, totalMatches: ranked.totalMatches, returned: matches.length, hasMore: ranked.totalMatches > matches.length, note: state.currentNote };
+	const details: OutlineToolDetails = { tool: "search_ui", ...(outline.observation && { observation: outline.observation }), stateId: state.currentCapture?.stateId, lookId: outline.lookId, matches: detailMatches, totalMatches: ranked.totalMatches, returned: matches.length, hasMore: ranked.totalMatches > matches.length, note: state.currentNote };
 	const lines = matches.map((match) => `${match.ref} ${match.role || "Unknown"} ${JSON.stringify(match.label || "(unlabeled)")} [${match.matchReason}${match.matchReason === "fuzzy" ? ` ${match.score?.toFixed(2)}` : ""}]\n  path: ${match.path}`);
 	const noteHeader = renderNote(state.currentNote);
 	const noteText = noteHeader ? `${noteHeader}\n\n` : "";
 	const escalationText = escalatedOCR ? " OCR text was escalated for this search after the cached outline had no matches." : "";
 	const moreText = ranked.totalMatches > matches.length ? ` Refine the query to inspect ${ranked.totalMatches - matches.length} additional matches.` : "";
-	return { content: [{ type: "text", text: `${noteText}Found ${ranked.totalMatches} outline match${ranked.totalMatches === 1 ? "" : "es"}; returned ${matches.length}.${moreText}${escalationText}\n${lines.join("\n")}` }], details };
+	return { content: [{ type: "text", text: `${incompleteNote(outline)}${noteText}Found ${ranked.totalMatches} outline match${ranked.totalMatches === 1 ? "" : "es"}; returned ${matches.length}.${moreText}${escalationText}\n${lines.join("\n")}` }], details };
 }
 
 /** Reads cached outline; truncated refs trigger a scoped look. */
@@ -2419,7 +2454,7 @@ async function performExpandUi(params: ExpandUiParams, signal?: AbortSignal): Pr
 	const depth = Math.max(1, Math.min(8, Math.trunc(toFiniteNumber(params.depth, 3))));
 	const regionKey = noteRegionKeyForRef(outline, ref);
 	const regionChanged = Boolean(regionKey && state.currentNote?.regions.some((region) => region.key === regionKey && region.status === "changed"));
-	if (!state.browserSnapshot && (target.truncated || regionChanged)) {
+	if (!state.browserSnapshot && !incompleteOutline(outline) && (target.truncated || regionChanged)) {
 		const currentTarget = await ensureTargetWindowId(await resolveCurrentTarget(signal), signal);
 		const targetWireRef = wireRefForNode(target);
 		if (!state.resourceKey || state.epoch === undefined) throw new Error("The observation has no live resource identity. Observe again.");
@@ -2430,6 +2465,7 @@ async function performExpandUi(params: ExpandUiParams, signal?: AbortSignal): Pr
 			maxDimension: 1,
 			includeImage: false,
 		}, signal))).value;
+		if (incompleteOutline(scoped.parsedOutline!)) throw new Error(incompleteNote(scoped.parsedOutline!));
 		target = graftScopedOutline(outline, target.ref, scoped.parsedOutline!);
 		outline.lookId = scoped.lookId;
 		state.currentOutline = outline;
@@ -2437,8 +2473,8 @@ async function performExpandUi(params: ExpandUiParams, signal?: AbortSignal): Pr
 		persistOperation(state);
 	}
 	const folded = foldToBudget(outline, { maxDepth: depth, maxNodes: 150 }, [target.ref]);
-	const details: OutlineToolDetails = { tool: "expand_ui", stateId: state.currentCapture?.stateId, lookId: outline.lookId, target: serializeOutlineNodeShallow(target), renderedOutline: folded.text, note: state.currentNote };
-	return { content: [{ type: "text", text: `${formatOutlineNodeLabel(target)}\npath: ${outlineNodePath(target)}\n\n${folded.text}` }], details };
+	const details: OutlineToolDetails = { tool: "expand_ui", ...(outline.observation && { observation: outline.observation }), stateId: state.currentCapture?.stateId, lookId: outline.lookId, target: serializeOutlineNodeShallow(target), renderedOutline: folded.text, note: state.currentNote };
+	return { content: [{ type: "text", text: `${formatOutlineNodeLabel(target)}\npath: ${outlineNodePath(target)}\n\n${incompleteNote(outline)}${folded.text}` }], details };
 }
 
 /** Pure cached-outline inspection. */
@@ -2449,7 +2485,7 @@ async function performInspectUi(params: InspectUiParams): Promise<AgentToolResul
 	if (!ref) throw new Error("inspect_ui.ref is required.");
 	const target = nodeByRef(outline, ref);
 	if (!target) throw new Error(`Outline ref '${ref}' is not available in the current outline.`);
-	const details: OutlineToolDetails = { tool: "inspect_ui", stateId: state.currentCapture?.stateId, lookId: outline.lookId, target: serializeOutlineNodeShallow(target), note: state.currentNote };
+	const details: OutlineToolDetails = { tool: "inspect_ui", ...(outline.observation && { observation: outline.observation }), stateId: state.currentCapture?.stateId, lookId: outline.lookId, target: serializeOutlineNodeShallow(target), note: state.currentNote };
 	const fields = [
 		formatOutlineNodeLabel(target),
 		`path: ${outlineNodePath(target)}`,
@@ -2471,7 +2507,7 @@ async function performInspectUi(params: InspectUiParams): Promise<AgentToolResul
 			target.scrollExtent ? `scrollable ${target.scrollExtent.seen}/${target.scrollExtent.total}` : undefined,
 		].filter(Boolean).join(",") || "none"}`,
 	];
-	return { content: [{ type: "text", text: fields.join("\n") }], details };
+	return { content: [{ type: "text", text: incompleteNote(outline) + fields.join("\n") }], details };
 }
 
 function prepareUiAction(action: UiAction, state: ActionState, look: LookResponse, headless: boolean): PreparedAction {
@@ -2767,6 +2803,7 @@ async function earlierPressTookEffect(
 	const state = operationState();
 	const held = { currentCapture: state.currentCapture, currentLook: state.currentLook, currentOutline: state.currentOutline, currentNote: state.currentNote, currentStateTarget: state.currentStateTarget };
 	const capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
+	if (incompleteOutline(capture.outline)) throw new Error("No input was sent. " + incompleteNote(capture.outline));
 	const moved = webContentChanged(pending.outline, capture.outline)
 		? "tree" as const
 		: pending.rect && pictureChangedNear(pending.picture, capture.look.image?.grid, pending.rect) ? "picture" as const : undefined;
@@ -2844,13 +2881,16 @@ function recordScreenshotFeedback(state: OperationState, before: LookResponse, a
 
 async function performDesktopTransaction(params: ActParams, actions: UiAction[], signal?: AbortSignal): Promise<AgentToolResult<ComputerUseDetails | TerminalDesktopActionDetails>> {
 	const state = operationState();
-	state.currentImageMode = state.pixelsOnly ? "always" : "auto";
+	if (!semanticMacState(state)) state.currentImageMode = state.pixelsOnly ? "always" : "auto";
 	if (state.pixelsOnly && actions.length !== 1) throw new Error("No input was sent. Keep this stateId and send only the first action in the array. Inspect the next screenshot before sending another action.");
 	if (state.pixelsOnly && (params.expect || actions.some(a => a.ref || a.action === "setText" || a.action === "press"))) throw new Error("Screenshot-only actions use image coordinates. No input was sent. Pass stateId at the top level and omit ref from the action. Verify on the returned image.");
 	validateStateId(params.stateId);
 	const look = currentLookOrThrow();
 	const baseView = { stateId: state.currentCapture!.stateId, outline: state.currentOutline! };
 	const condition = params.expect ? validateCondition(params.expect) : undefined;
+	if (!state.pixelsOnly && incompleteOutline(baseView.outline) && (condition || actions.some(action => action.ref) || !look.image?.jpegBase64)) {
+		throw new Error("No input was sent. " + incompleteNote(baseView.outline, !!look.image?.jpegBase64));
+	}
 	if (condition && expectCannotMatch(look.parsedOutline!, condition)) {
 		throw new Error("expect.text and expect.value are matched in the accessibility tree, and this window exposes nothing there but its own title (it is drawn as pixels), so they could never be met. Nothing was sent. Leave expect out and check the returned screenshot, or use jev_ui with an expect, which Jev checks on a screenshot. If this app builds its accessibility tree late, observe_ui again first.");
 	}
@@ -2947,15 +2987,16 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 					timeoutMs,
 					...(webFlushEnabled() ? {} : { flushWeb: false as const }),
 				}, { signal, timeoutMs: timeoutMs + 2_000 });
+				const status = verification.found ? (desiredWasPreexisting ? "preexisting" : "verified") : "failed";
 				execution.verification = {
-					status: verification.found ? (desiredWasPreexisting ? "preexisting" : "verified") : "failed",
+					status,
 					text: expectedText,
 					role: expectedRole,
 					value: expectedValue,
 					gone: gone || undefined,
 					timeoutMs,
 				};
-				execution.outcome = outcomeAfterCheck(execution.outcome ?? "unknown", execution.verification.status);
+				execution.outcome = outcomeAfterCheck(execution.outcome ?? "unknown", status);
 				if (!verification.found) {
 					execution.error = {
 						code: "postcondition_failed",
@@ -3001,6 +3042,13 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 			// the page before each read (webFlush), which gets the tree back without touching the window, so this read normally
 			// shows the change. On macOS leave an unconfirmed press for the caller to inspect; taking the foreground
 			// requires exact-window recovery. An unconfirmed press is remembered for earlierPressTookEffect().
+			const incomplete = incompleteOutline(capture.outline);
+			if (incomplete && execution.verification && (execution.verification.gone || execution.verification.status === "failed")) {
+				// AX may have stopped reading before the element. Neither absence nor a failed search proves delivery.
+				execution.verification.status = "unknown";
+				execution.outcome = "unknown";
+				if (execution.error?.code === "postcondition_failed") execution.error = undefined;
+			}
 			const pressedSteps = execution.steps?.length ? execution.steps : [execution];
 			const pressed = pressedSteps.filter((step) => step.accessibilityPress);
 			if (pressed.length > 0 && !execution.rootDelta?.length && (!execution.error || execution.error.code === "postcondition_failed") && !webContentChanged(baseView.outline, capture.outline)) {
@@ -3012,7 +3060,8 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 				const confirmed = Boolean(activated) && webContentChanged(baseView.outline, capture.outline);
 				for (const trace of [execution, ...pressed]) {
 					if (activated) Object.assign(trace, { escalatedToForeground: true, escalationReason: confirmed ? "page_not_reporting" : "press_unconfirmed" });
-					if (!confirmed) trace.pressUnconfirmed = activated ? "current_screenshot" : "no_screenshot";
+					if (!confirmed) trace.pressUnconfirmed = incomplete ? "incomplete" : activated ? "current_screenshot" : "no_screenshot";
+					if (incomplete) trace.recoveryHint = "The press was sent. Its effect is unverified. Inspect the window without pressing again.";
 				}
 				const ref = executedActions[pressedSteps.lastIndexOf(pressed[pressed.length - 1])]?.ref?.trim();
 				if (!confirmed && lastAccessibilityPress) {
@@ -3034,9 +3083,11 @@ async function performDesktopTransaction(params: ActParams, actions: UiAction[],
 				}
 				if ((acted || pressed.some((trace) => trace.pressUnconfirmed)) && pressBaseline?.key === ownPress) pressBaseline = undefined;
 			}
-			if (!execution.error) execution.outcome = outcomeAfterObservedValues(execution.outcome ?? "unknown", executedActions, (ref) => nodeByRef(capture.outline, ref)?.value);
-			for (const action of executedActions) {
-				state.currentNote = noteAfterAct(state.currentNote ?? noteBefore, action.ref, capture.outline, { window: noteWindowForTarget(capture.target, capture.look), rootDelta: execution.rootDelta });
+			if (!incomplete && !incompleteOutline(baseView.outline)) {
+				if (!execution.error) execution.outcome = outcomeAfterObservedValues(execution.outcome ?? "unknown", executedActions, (ref) => nodeByRef(capture.outline, ref)?.value);
+				for (const action of executedActions) {
+					state.currentNote = noteAfterAct(state.currentNote ?? noteBefore, action.ref, capture.outline, { window: noteWindowForTarget(capture.target, capture.look), rootDelta: execution.rootDelta });
+				}
 			}
 			timings.totalMs = elapsedSince(started);
 			const failure = execution.steps?.find((step) => step.error)?.error;

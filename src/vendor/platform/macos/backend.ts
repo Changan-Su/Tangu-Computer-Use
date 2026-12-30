@@ -120,15 +120,17 @@ export const macosBackend: Pick<ComputerUsePlatformBackend, "listApps" | "listRo
 		return parseLookResponse(await macosHelper.command("look", {
 			baseLookId: request.baseLookId,
 			windowId: request.target.windowId || undefined,
+			expectedPid: request.target.pid,
 			windowRef: request.target.windowRef ?? request.target.rootRef,
 			maxDimension: request.maxDimension,
 			readText: request.readText,
 			scopeRef: request.scopeRef,
 			includeImage: request.includeImage,
+			...(request.screenshotOnly && request.includeImage && !request.scopeRef && request.readText === "never" ? { screenshotOnly: true } : {}),
 			flushWeb: request.flushWeb,
 			outlineMs: request.outlineMs,
-			...(request.voiceSession ? { voiceSession: true, expectedPid: request.target.pid } : {}),
-			...(request.preserveLiveTarget ? { preserveLiveTarget: true, expectedPid: request.target.pid } : {}),
+			...(request.voiceSession ? { voiceSession: true } : {}),
+			...(request.preserveLiveTarget ? { preserveLiveTarget: true } : {}),
 		}, options));
 	},
 
