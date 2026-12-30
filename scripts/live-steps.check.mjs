@@ -2972,9 +2972,163 @@ await test('voice order: reject a stray suffix, a skipped message or an ambiguou
 });
 const orderedRequest = '在 Chatter 里给好友 Sakura 发，三条消息，到了，在楼下，你慢慢来。';
 const sentItems = () => world.sent.map(s => s.text ?? s.keys?.[0] ?? s.action);
+const listPlan = text => 'type ' + text + '\n' + returnTo('Sakura');
+const listItems = ['到了', '在楼下', '你慢慢来'];
+const listActions = listItems.flatMap(item => [item, 'RETURN']);
+await test('voice list receipt: report Send actions without guessing delivery or asking the model again', async () => {
+  await session([...listItems.map(listPlan), 'say Sakura 已收到三条消息。'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), listActions);
+    assert.doesNotMatch(state.spoken[0], /已收到|送达/);
+    assert.match(state.spoken[0], /逐条.*按了发送.*3条.*核对聊天记录/);
+    assert.equal(state.asked.length, 3);
+  }, { first: orderedRequest, scene: { ...bubbles, screen: composer(ink('Sakura', 530, 40)) } });
+});
+await test('voice list receipt: long and mixed-language items work with other list separators and the Send button', async () => {
+  const items = ['周四我们一起去图书馆找上次讨论过的书', 'See you at the west gate'];
+  const first = '给 Mira 发送２条短信：' + items.join('；') + '。';
+  await session(['type ' + items[0] + '\n' + returnTo('Mira'), 'type ' + items[1] + '\ncheck 530 40 Mira\nclick 915 650 Send', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), [items[0], 'RETURN', items[1], 'click']);
+    assert.match(state.spoken[0], /按了发送.*2条.*核对聊天记录/);
+    assert.equal(state.asked.length, 2);
+  }, { first, scene: { ...bubbles, screen: composer(ink('Mira', 530, 40)) } });
+});
+await test('voice list receipt: every send needs its own receipt, repaint and stable title, plus a final window check', async () => {
+  for (const at of [2, 4, 6]) {
+    for (const issue of ['unknown', 'still', 'similar', 'title', 'dialog']) {
+      const scene = { screen: composer(ink('Sakura', 530, 40)), onSend(a, k) {
+        // Even if OCR returns the same name, the changed title pixels rule out a list receipt.
+        if (issue === 'title' && k >= at) {
+          world.page = chat([[600, 100 + k * 30, 80, 20, 30]], OTHER_NAME);
+          return;
+        }
+        if (k !== at) return bubbles.onSend(a, k);
+        if (issue !== 'still') bubbles.onSend(a, k);
+        if (issue === 'dialog') world.windows = [windowId, 9981];
+        if (issue === 'similar') world.execution = { frameChange: 'similar' };
+        if (issue === 'unknown') world.execution = { performed: { inputDispatch: 'unknown' } };
+      } };
+      const plans = listItems.map(listPlan);
+      if (issue === 'unknown') plans.splice(at / 2, 0, plans[at / 2 - 1]);
+      if (issue === 'title') plans.push(listPlan('别急'));
+      await session([...plans, 'say Paused'], async state => {
+        await stopAfterAnswer(state);
+        assert.doesNotMatch(state.spoken[0], /逐条|已收到|送达/, issue + at);
+        assert.deepEqual(sentItems(), listActions.slice(0, issue === 'title' ? 6 : at), issue + at);
+        if (issue === 'dialog') assert.match(state.spoken[0], /窗口/);
+        if (issue === 'unknown') assert.match(state.spoken[0], /请勿重复/);
+      }, { first: orderedRequest, scene });
+    }
+  }
+});
+await test('voice list receipt: leave other tasks, corrections, partial lists and typed requests to the normal path', async () => {
+  const pair = '给 Sakura 发两条消息，到了，在楼下。';
+  for (const [first, items, options] of [
+    [orderedRequest, ['到了']], ['给 Sakura 发一条消息，到了。', ['到了']],
+    ['给 Sakura 发两条消息，到了，明天再见。', ['到了', '明天再见']],
+    [pair, listItems.slice(0, 2), { said: [orderedRequest, pair] }],
+    [pair, listItems.slice(0, 2), { voice: false }],
+    ['给 Sakura 发三条消息，到了，在楼下。', []],
+  ]) {
+    await session([...items.map(listPlan), 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), items.flatMap(item => [item, 'RETURN']), first);
+      assert.equal(state.spoken[0], 'Paused', first);
+      assert.equal(state.asked.length, items.length + 1, first);
+    }, { first, ...options, scene: { ...bubbles, screen: composer(ink('Sakura', 530, 40)) } });
+  }
+});
+await test('voice boundary: a following task cannot become part of a sent message', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const first = '给 Sakura 发一条消息，内容是到了。';
+  const leaked = [];
+  for (const [said, items] of [
+    [['给 Sakura 发两条消息，到了，在楼下。然后截图。'], ['到了', '在楼下。然后截图']],
+    [['给 Sakura 发两条消息，到了，在楼下然后截图。'], ['到了', '在楼下然后截图']],
+    [['给 Sakura 发两条消息，到了，在楼下。然后截图。'], ['到了', '在楼下']],
+    [['给 Sakura 发两条消息，到了，在楼下。截图给我看。'], ['到了', '在楼下。截图给我看']],
+    [['给 Sakura 发一条消息，内容是到了。接着打开相册。'], ['到了。接着打开相册']],
+    [['给 Sakura 发一条消息，内容是“到了”，再帮我看一下有没有回复。'], ['到了']],
+    [['给 Sakura 发一条消息，到了，发完截个图。'], ['到了']],
+    [['给 Sakura 发一条消息，到了发完以后再截张图。'], ['到了发完以后再截张图']],
+    [['给 Sakura 发两条消息，到了，在楼下然后给小林也发一句。'], ['到了', '在楼下然后给小林也发一句']],
+    [['跟 Sakura 说一句，路上小心。发完再切歌。'], ['路上小心。发完再切歌']],
+    [['给 Sakura 发一条，好了切歌。'], ['好了切歌']],
+    [['给 Sakura 发一条，到了。然后，帮我看下她的回复。'], ['到了。然后，帮我看下她的回复']],
+    [[first, '改成在楼下然后截图。'], ['在楼下然后截图']],
+    [['Send Sakura: Here. Then take a screenshot.'], ['Here. Then take a screenshot.']],
+    [['Send Sakura: Here and then open Notes.'], ['Here']],
+    [['Send Sakura: "Here". Check for a reply.'], ['Here']],
+    [['Send Sakura: Here. Once sent, skip to the next track.'], ['Here. Once sent, skip to the next track.']],
+    [['Send Sakura: Here and then send the same message to Leo.'], ['Here and then send the same message to Leo.']],
+  ]) {
+    await session([...items.map(listPlan), 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      if (state.asked.length || state.observations.length || sentItems().length) leaked.push([said.at(-1), sentItems()]);
+      else assert.match(state.spoken[0], /正文|停下|message/i);
+    }, { first, said, scene });
+  }
+  assert.deepEqual(leaked, []);
+});
+await test('voice boundary: allow literal instructions inside an explicit body and ordinary message text', async () => {
+  for (const [first, items] of [
+    ['给 Sakura 发两条消息，“到了”，“在楼下然后截图”。', ['到了', '在楼下然后截图']],
+    ['给 Sakura 发一条消息，内容是“到了。然后截图”。', ['到了。然后截图']],
+    ['给 Sakura 发一条消息，内容是我到楼下再给你打电话。', ['我到楼下再给你打电话']],
+    ['给 Sakura 发两条消息，到了，明天再见。', ['到了', '明天再见']],
+    ['给 Sakura 发一条消息，内容是收到截图了。', ['收到截图了']],
+    ['给 Sakura 发一条，打开日历。', ['打开日历']],
+    ['给 Sakura 发一条消息，截图收到了。', ['截图收到了']],
+    ['给 Sakura 发两条消息，到了，我去看看有没有回复。', ['到了', '我去看看有没有回复']],
+    ['给 Sakura 发一条，到了。然后我自己打开。', ['到了。然后我自己打开']],
+    ['Open Sakura and send exactly "Then take a screenshot".', ['Then take a screenshot']],
+    ['Send Sakura: I will check for a reply.', ['I will check for a reply.']],
+    ['Send Sakura "Open the calendar and check the new messages."', ['Open the calendar and check the new messages.']],
+  ]) {
+    await session([...items.map(listPlan), 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), items.flatMap(item => [item, 'RETURN']), first);
+    }, { first, scene: { ...bubbles, screen: composer(ink('Sakura', 530, 40)) } });
+  }
+});
+await test('voice boundary: after the first send, pause on a mixed correction and wait for a fresh request', async () => {
+  const first = '给 Sakura 发两条消息，到了，在楼下。';
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  await session([listPlan('到了') + '\nsay Next?', listPlan('我晚点到'), 'say Done'], async state => {
+    await until(() => state.spoken.length);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+    state.send('改成我晚点到。然后截图。');
+    await until(() => state.spoken.length === 2);
+    assert.match(state.spoken[1], /正文/);
+    assert.equal(state.asked.length, 1);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+    state.send('给 Sakura 发一条消息，内容是我晚点到。');
+    await until(() => state.spoken.length === 3);
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN', '我晚点到', 'RETURN']);
+  }, { first, scene });
+});
+await test('voice list receipt: a follow-up during the last send still gets a reply', async () => {
+  let followUp;
+  await session([...listItems.map(listPlan), 'say Checking'], async state => {
+    followUp = () => state.send('再看看有没有回复。');
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), listActions);
+    assert.deepEqual(state.spoken, ['Checking']);
+    assert.match(state.asked[3].text, /Correction: "再看看有没有回复。"/);
+  }, { first: orderedRequest, scene: { screen: composer(ink('Sakura', 530, 40)), onSend(a, k) {
+    bubbles.onSend(a, k);
+    if (k === 6) followUp();
+  } } });
+});
 const planHint = ({ text }) => JSON.parse(/^Hint: (.+)$/m.exec(text)?.[1] ?? '""');
 await test('voice message hint: show one exact item at a time, advancing only on Send', async () => {
-  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  // A changed title keeps the final plan so it can check the result without repeating a send.
+  const scene = { screen: composer(ink('Sakura', 530, 40)), onSend(a, k) {
+    if (k === 6) world.page = chat([], OTHER_NAME);
+    else bubbles.onSend(a, k);
+  } };
   const submit = 'header Sakura\nkey return';
   await session(['type 到了', submit, 'type 在楼下\n' + submit, 'type 你慢慢来\n' + submit, 'say Paused'], async state => {
     await stopAfterAnswer(state);

@@ -478,11 +478,20 @@ for that text after an input receipt, a repaint and a stable title. A missing ea
 stays unresolved. This does not confirm delivery. “继续” preserves
 the next item without approving a pending action. Pauses inside a wait for confirmation do
 not allow early input. These comparisons cannot grant permission to send.
+If an utterance appears to join a message and another action, such as taking a
+screenshot or sending to another person, the host pauses before planning. It asks
+for the recipient and message separately. It never guesses where to cut the text.
+Quoted message text is excluded only from this extra check. All other vetoes apply.
+For a single explicit list, the host can report the number of Send actions without
+another model call. Each item needs an input receipt, a repaint and the same chat
+title in the same window. The final window check still applies. This reports
+button presses, never receipt by the other person. A new utterance resets this count.
 The helper registers its input watch and takes the window list before capture. It checks again before dispatch.
 A lost watch or unreadable list cannot grant input. Voice text keeps spaces after the command separator.
 Suspicious joined commands and citation marks require a literal match in the caller’s words.
 
-**Known limits.** Text recognition can miss an icon, misread a short name or overlook a draft. The title and composer
+**Known limits.** Natural phrasing can hide a follow-up instruction or make a literal message sound like a command.
+Text recognition can miss an icon, misread a short name or overlook a draft. The title and composer
 checks assume a chat title near the top and to the right of the sidebar, and a bottom editor
 with a labeled Send button. Wide windows, icon-only buttons and unusual layouts can stop a valid message.
 The window list omits small panels, menus and dialogs owned by other processes. A window can change between

@@ -78,6 +78,14 @@ function messageQuestion(text: string) {
 // Dictation can add punctuation to a message between attempts.
 const draftKey = (text: string) => normalize(text.replace(/[\u200b-\u200f\u2060\ufeff]/g, ''));
 
+// A list can constrain typing even when a follow-up task still needs a model reply.
+function standaloneListSize(goal: string) {
+  if (/[\r\n。.!?！？]/u.test(goal.trim().replace(/[。.]$/u, ''))) return;
+  if (/然后|接着|接下来|再|并|顺便|另外|之后|发(?:送)?(?:完|后)|还要|还有|核实|核对|确认|检查|截.*图|告诉我/.test(goal) ||
+      /\b(?:then|also|afterwards?|when done|and (?:check|show|tell|open|read))\b/i.test(goal)) return;
+  return orderedMessages(goal)?.length;
+}
+
 function repeats(step: UiAction, prior: UiAction) {
   if (step.action !== prior.action) return false;
   if (step.action === 'click') return Math.hypot(step.x! - prior.x!, step.y! - prior.y!) < 16;
@@ -99,8 +107,9 @@ export class SessionSafety {
   private protectedField?: { window: string; label: string };
   private recipient = '';
   private acknowledgedMessages = 0;
+  private confirmedListItems = 0;
   private sending?: { recipient: string; check?: CheckStep; replacement?: boolean };
-  private header?: { seen: Seen; check: CheckStep; replacement?: UiAction };
+  private header?: { seen: Seen; check: CheckStep; step: UiAction; replacement?: boolean };
   // A fresh picture can lead the model to type a message it already sent in this task.
   private readonly submitted = new Map<string, Set<string>>();
   private readonly unconfirmed = new Map<string, { drafts: Set<string | undefined>; inputs: UiAction[] }>();
@@ -119,6 +128,7 @@ export class SessionSafety {
   get approvedQuestion() { return this.approved ? '\n' + this.approved.question : ''; }
 
   begin(words: string, continuing = false, spoken = false) {
+    this.confirmedListItems = 0;
     if (!continuing) this.submitted.clear();
     this.lastClick = undefined;
     this.focusingSearch = false;
@@ -206,7 +216,7 @@ export class SessionSafety {
       this.acknowledgedMessages++;
       this.recipient = this.sending.recipient;
       this.header = this.sending.check && {
-        seen, check: this.sending.check, replacement: this.sending.replacement ? step : undefined,
+        seen, check: this.sending.check, step, replacement: this.sending.replacement,
       };
       this.sending = undefined;
       this.drafts.delete(key);
@@ -241,10 +251,17 @@ export class SessionSafety {
     const key = windowKey(seen);
     if (this.nextPress?.count === 2 && this.nextPress.window === key) return sessionText(goal).pressedTwice;
     // A new, acknowledged Send says nothing about a previous one interrupted by the caller.
-    if (last && this.header?.replacement === last && windowKey(this.header.seen) === key &&
-        !nameChanged(toFrame(this.header.seen.image), toFrame(seen.image), this.header.check)) {
+    if (last && this.header?.step === last && windowKey(this.header.seen) === key) {
+      const size = standaloneListSize(goal);
+      if ((!size && !this.header.replacement) || nameChanged(toFrame(this.header.seen.image), toFrame(seen.image), this.header.check)) return;
       const text = sessionText(goal);
-      return this.unconfirmed.get(key)?.drafts.size ? text.replacedAfterGap : text.replaced;
+      if (this.header.replacement) return this.unconfirmed.get(key)?.drafts.size ? text.replacedAfterGap : text.replaced;
+      // Count only repainted sends in the same window. A later receipt cannot fill an earlier gap.
+      if (size && !this.unconfirmed.has(key) && asksToSend(goal, this.header.check.shown) &&
+          this.submitted.get(key)?.size === this.acknowledgedMessages && this.confirmedListItems + 1 === this.acknowledgedMessages) {
+        this.confirmedListItems++;
+        if (this.confirmedListItems === size) return text.sentList.replace('{count}', String(size));
+      }
     }
     if (last?.action !== 'typeText' || !last.text || last.text !== this.typed.get(key) || messageRequest(goal)) return;
     if (namedDraft(goal)?.literal === last.text) return sessionText(goal).drafted;

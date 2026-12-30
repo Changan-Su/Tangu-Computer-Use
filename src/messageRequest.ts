@@ -176,14 +176,41 @@ function waitsForCaller(zh: string, en: string) {
     || /\b(?:wait (?:for|until|till)|(?:after|once|when|until|if|unless|upon) (?:i|my|we|you)|ask me (?:first|before)|(?:before|prior to) (?:you )?send(?:ing)?)\b/i.test(en);
 }
 
+// Refuse an apparent second task instead of sending it or guessing a shorter
+// message. Omit quotes for this test alone. All other vetoes see the original.
+function trailingCommand(line: string) {
+  const outside = line.replace(/"[^"\n]+"|“[^“”\n]+”|「[^「」\n]+」/gu, '…');
+  const verb = /发(?!现|生|来|票)|说一句|回复|告诉|通知|改成|\b(?:send|post|reply|publish|text|tell|message)\b/iu.exec(outside);
+  if (!verb) return false;
+  const rest = outside.slice(verb.index);
+  // A comma alone can introduce the dictated text, including an imperative.
+  const english = /(?:[.!?;]|\b(?:then|and|also|after sending(?: it)?|once sent)\b)[,\s]*(?:please\s+)?/gi;
+  for (const start of rest.matchAll(english)) {
+    const task = rest.slice(start.index + start[0].length);
+    if (/^(?:take (?:a )?screenshot|screenshot|open|switch to|go back|close|play|skip|click|copy|paste|search|check|tell me|show me|send|forward)\b/i.test(task)) return true;
+  }
+
+  const compact = rest.replace(/[\s,、:]+/gu, '');
+  const transition = /然后|接着|接下来|随后|顺便|发(?:送)?(?:完(?:[之以]?后)?|[之以]?后)|再|了|[。.!?;]/gu;
+  for (const start of compact.matchAll(transition)) {
+    if (start[0] === '再' && /[我他她]/u.test(compact[start.index - 1] ?? '')) continue;
+    const task = compact.slice(start.index + start[0].length).replace(/^(?:请你?|帮我|给我|再|也|去){1,4}/u, '');
+    if (/^(?:截(?:个|张|一张|一下)?[图屏]|录屏|打开|切到|切回|回到|关闭|关掉|播放|切歌|(?:跳到|点|按)下一首)/u.test(task)) return true;
+    if (/^(?:点击|点开|复制|粘贴|转发|查找|查看|搜索|刷新|告诉我)/u.test(task)) return true;
+    if (/^(?:看|检查|读)[^。.!?;]{0,12}(?:回复|回没回|消息|有没有)/u.test(task)) return true;
+    if (/^(?:给|向|跟)[^。.!?;]{1,32}(?:发(?!现|生|票|来)|说一句|回复)|^发(?:送|给|一条)/u.test(task)) return true;
+  }
+  return false;
+}
+
 /** A refusal can follow the send verb. A veto stops a stale plan before the first observation.
  * Only the normal recipient, draft and approval checks can authorize input. */
-export function holdSpokenMessage(goal: string): boolean {
+export function spokenMessagePause(goal: string): 'held' | 'messageBoundary' | undefined {
   const request = messageRequest(goal);
-  if (!request && (namedDraft(goal) || readDraft.test(goal))) return false;
+  if (!request && (namedDraft(goal) || readDraft.test(goal))) return;
   const lines = goal.split('\nCorrection: ');
   // A count cannot identify a recipient the address parser did not recognize.
-  if (!request && orderedMessages(lines.at(-1)!) !== undefined) return true;
+  if (!request && orderedMessages(lines.at(-1)!) !== undefined) return 'held';
   const messaging = !!request || lines.some(line => instruction(clean(line)));
   for (const raw of lines.reverse()) {
     // Only omit a final quoted body with the same markers that dictatedMessage checks.
@@ -198,16 +225,16 @@ export function holdSpokenMessage(goal: string): boolean {
       .replace(/^([^,。;!?发]{1,80})分别(?=发(?:送)?[两二三四五六七八九十\d]+条(?:消息|信息|短信)?[,;:、])/u, '$1依次')
       .replace(/(?:不|不要|别)发(?:了|这条|那条|上一条)?(?=[,。;]改成发(?:送)?一条[,。;:]*[^,。;:])/u, '');
     if (/(?:禁止|停止|取消|别|不)(?!(?:要|用|许)?重复发)(?:(?:要|用|许)?给[^,。;!?]{1,24}|[^,。;!?]{0,10})发(?!现|生|来|票)/u.test(zh) ||
-        /\b(?:do not|don['’]?t|never|stop|cancel|without|hold off on)\s+(?:\w+\s+){0,4}(?:send(?:ing)?|post(?:ing)?)\b(?!\s+(?:anything else|twice|again)\b)/i.test(line)) return true;
+        /\b(?:do not|don['’]?t|never|stop|cancel|without|hold off on)\s+(?:\w+\s+){0,4}(?:send(?:ing)?|post(?:ing)?)\b(?!\s+(?:anything else|twice|again)\b)/i.test(line)) return 'held';
     // A restriction on repetition alone does not supply the missing message.
-    if (/发(?:送)?[一1]条(?:消息|信息|短信)?[,。;:]不要重复发送?[。.!]*$/u.test(zh)) return true;
+    if (/发(?:送)?[一1]条(?:消息|信息|短信)?[,。;:]不要重复发送?[。.!]*$/u.test(zh)) return 'held';
     // A time or condition can also precede the address, outside instruction()'s grammar.
     const directed = messaging || /(?:给|向)[^,。;!?]{1,32}发|(?:再|才|才能)发/u.test(zh) || /\bsend\b/i.test(line);
-    if (directed && (waitsForCaller(zh, line) || deferredMessage(zh, line))) return true;
-    if (messaging && !request && cancel.test(clean(raw))) return true;
+    if (directed && (waitsForCaller(zh, line) || deferredMessage(zh, line))) return 'held';
+    if (directed && trailingCommand(line)) return 'messageBoundary';
+    if (messaging && !request && cancel.test(clean(raw))) return 'held';
     const send = instruction(clean(raw));
-    if (send && (/\?$|(?:吗|么|对不对|好不好|行不行)[。.!]*$/u.test(line))) return true;
-    if (send?.recipient) return false;
+    if (send && (/\?$|(?:吗|么|对不对|好不好|行不行)[。.!]*$/u.test(line))) return 'held';
+    if (send?.recipient) return;
   }
-  return false;
 }

@@ -3,7 +3,7 @@ import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from '../pi-compat.ts';
 import { named, controlLimits, rateLimited, readSignal, runLiveControl, seeWindow, startRoot, type VoiceTiming, type VoiceTurn } from '../liveControl.ts';
 import type { Ensure, SessionSafety, Stream } from '../liveSession.ts';
-import { asksToSend, holdSpokenMessage } from '../messageRequest.ts';
+import { asksToSend, spokenMessagePause } from '../messageRequest.ts';
 import { cellsChanged, liveRuntime, seenOf, toFrame, type Frame, type Seen } from '../liveSteps.ts';
 import { currentPlatformBackend } from '../vendor/platform/index.ts';
 import { sessionText } from '../i18n.ts';
@@ -347,12 +347,13 @@ export class SkyDiveRuntime {
         const prepared = this.preview;
         this.preview = undefined;
         try {
-          if (this.live?.voice && holdSpokenMessage(this.asked)) {
+          const pauseMessage = this.live?.voice && spokenMessagePause(this.asked);
+          if (pauseMessage) {
             prepared?.cancel();
             this.clearLook();
             this.goal = '';
             app = undefined;
-            const held = sessionText(this.asked).held;
+            const held = sessionText(this.asked)[pauseMessage];
             await this.speak(held);
             this.memory.append('Said', held);
             continue;
