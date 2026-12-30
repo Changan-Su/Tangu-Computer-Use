@@ -30,6 +30,29 @@ observation. The original helper bundle ID and signing identity stay in use.
 
 ## Updating DeepSeek Harness
 
+Run `npm run dsh:status` to compare the lock with the official `master` branch. This read-only query
+checks the local files first and requests public GitHub metadata without credentials. It reads one
+reference when the commit matches. Otherwise it follows the Git trees to the imported files.
+Use `--silent` for a single JSON line, or supply a local checkout to work offline.
+
+```sh
+npm run --silent dsh:status
+npm run --silent dsh:status -- --source ../dsh-source --ref "$candidate"
+```
+
+The report includes the pinned and candidate commits, root trees, Computer Use trees and changed
+upstream paths in `selected`. `same-commit` means the revision matches. `same-tree` means only the
+commit changed. `other-changes` means the root tree changed outside Computer Use. A change inside
+Computer Use reports `computer-use-changed`. Changes to imported files take priority and report
+`selected-changed`. Check `computerUseChanged` when the root license changes.
+
+With both Git commits locally available, `verified-git` includes counts for shared, native and other
+changes in Computer Use, the root package and its license. `manifest-only` compares the recorded
+trees and imported files without a full path inventory. A missing path, incomplete response or network
+failure returns `unknown` and a nonzero exit code. Blob IDs help find changes. The import still checks
+the exact Git objects and SHA-256 digests. Only the explicit status query without `--source` uses the
+network. Status cannot be combined with `--update` or `--check`.
+
 Keep a separate clone with the pinned and candidate commits available locally. Run this from the
 plugin checkout. The first command verifies the lock offline. The comparison reads Git objects,
 including changes outside the imported files in Computer Use, and leaves the installed version alone.
