@@ -1,22 +1,74 @@
-# Upstream & vendor strategy
+# Computer Use upstreams
 
-Forked from **[injaneity/pi-computer-use](https://github.com/injaneity/pi-computer-use)**
-@ `4b8dbd7e` (v0.5.1, 2026-08-31), MIT. (Previously `c838d3a` = v0.5.0; resynced 2026-09-07.) Upstream license: `LICENSE.upstream`.
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/computer-use)
+is the primary upstream. [The lock file](native/macos/dsh/upstream.json) records the precise Git
+revision, package trees, file checksums and Cua Driver reference. The upstream Swift files and both
+MIT notices live in [native/macos/dsh](native/macos/dsh). Keep that directory byte-for-byte reproducible.
 
-> Repo shape: this repo **is a Forsion bundle** (`manifest.json` + `main.js` + `skills/` at the root,
-> engine plugin under `tangu-plugins/computer-use/`). See "Bundle layout" at the bottom.
+## What runs today
 
-## Vendor strategy — vendor is verbatim except a mechanical brand rename
+| Surface | Implementation |
+|---|---|
+| macOS window observations and accessibility waits | DSH batch reads, child recovery, bounded traversal and CFEqual identity. Forsion retains its reference format, focus, scroll, protected-field and webpage refresh rules. |
+| macOS window pictures | DSH WindowCapture, process verification and WindowGeometry. Text and click guards recheck each grid with the capture path that produced it. The helper composes same-app popups with its dedicated capture path. |
+| Input, verification and live preview | Existing Forsion and PI-derived paths retain window-bound keys, draft checks, approvals, stop, overlay alignment and receipt handling. |
+| Windows and Linux | Existing native backends behind the same platform interface. No change in system grants. |
 
-`src/vendor/` is the upstream `src/` copied verbatim **except one mechanical, greppable rename**
-(see "Brand rename" below — the helper's identity/path constants must match the branded native
-app or nothing connects), **one deliberate behavioural constant**: `HELPER_PROTOCOL_VERSION` in
-`platform/macos/helper.ts`, which we hold above upstream's (see "Helper protocol version" below),
-**and one small behavioural patch** to `actions.ts` / `bridge.ts` (see "Untargeted keyboard / scroll
-actions" below).
-Re-syncing must not blindly restore upstream's number — that silently disables every native feature
-we added. The entire *code* coupling to pi (`@earendil-works/pi-coding-agent`)
-is 5 files:
+The next replacement candidates are window discovery and action targeting. Compare them against
+the native alignment, wrong-recipient, draft, interruption and delivery tests before switching each
+path. Keep the voice loop, product permissions and UI independent of the driver. An update of
+the driver never changes the selected model.
+
+The build reads only local sources. [scripts/dsh-native.mjs](scripts/dsh-native.mjs) compiles whole
+modules where possible and selects named read-only declarations from the larger Swift files. It
+rejects missing or ambiguous declarations. It connects AXAccess to a deadline and an explicit list
+of non-value attributes. The adapter reads AXValue only after checking the field and never requests
+AXSelectedText in the batch. No DSH server, extra daemon or session screenshot directory is needed.
+The build adapter returns the checked CGImage from WindowCapture in memory, omitting its PNG transport.
+Forsion scales that frame once for both the JPEG and its comparison grid. Scaling failures stop the
+observation. The original helper bundle ID and signing identity stay in use.
+
+## Updating DeepSeek Harness
+
+Keep a separate clone with the pinned and candidate commits available locally. Run this from the
+plugin checkout. The first command verifies the lock offline. The comparison reads Git objects,
+including changes outside the imported files in Computer Use, and leaves the installed version alone.
+
+```sh
+npm run dsh:upstream
+git clone https://github.com/deepseek-ai/deepseek-harness.git ../dsh-source
+git -C ../dsh-source fetch origin master
+candidate=$(git -C ../dsh-source rev-parse FETCH_HEAD)
+npm run dsh:upstream -- --source ../dsh-source --ref "$candidate"
+```
+
+Review the diff, licenses, accessibility fields, cancellation and window identity behavior.
+Import a specific full SHA on a feature branch. The importer refuses local changes to pinned sources.
+
+```sh
+npm run dsh:upstream -- --source ../dsh-source --update "$candidate"
+npm run dsh:upstream -- --check --source ../dsh-source --ref "$candidate"
+npm run build
+npm run check
+node scripts/build-native.mjs --arch all
+```
+
+Use a separately signed and authorized test app in `PI_COMPUTER_USE_HELPER_APP_PATH` for
+`npm run check:slow-window`, `npm run check:window-alignment` and the same check with `-- --pixels`. Run
+`npm run check:dsh-typing` under the same lock. This types into a background fixture search field,
+checks the exact result and verifies that a stale grid blocks further input. The slow fixture uses private
+sockets, creates inactive windows and sends no input. Verify the fast button, slow tree, slow
+preflight, semantic privacy, fused fallback, and pixel-only path. Recheck live voice interruption
+and delivery against isolated fixtures. Roll back the plugin, matching helper and launcher together.
+Existing external sockets must receive a matching helper explicitly.
+
+## PI compatibility and Forsion additions
+
+The original fork is [injaneity/pi-computer-use](https://github.com/injaneity/pi-computer-use)
+v0.5.1 at `4b8dbd7e` (MIT, `LICENSE.upstream`). Its platform adapters now include local behavior.
+Keep the bundle layout, helper branding, wire version and the local code described below.
+Import individual fixes only after comparing them with the DSH and Forsion paths.
+The remaining PI imports resolve through the local compatibility layer.
 
 | upstream file | pi import | how it's satisfied |
 |---|---|---|
@@ -580,15 +632,22 @@ restores the original requirement and the existing grants light up again; no uni
 `tccutil reset`. (2026-07-28, cost a long debugging session.)
 
 ### Native
-`native/macos` (Swift), `native/windows` (Rust) and `native/linux` (Rust) are vendored with the same
-brand strings rewritten. **Never change the bundle id or signing identity across releases** — macOS ties
+`native/macos` (Swift), `native/windows` (Rust) and `native/linux` (Rust) retain the Forsion helper identity. **Never change the bundle id or signing identity across releases** — macOS ties
 Accessibility/Screen-Recording (TCC) grants to them.
 
 > ⚠️ v0.5.0 changed where the macOS helper installs: an existing **writable** `/Applications` install
 > stays put, everything else goes to `~/Applications` (no admin needed). Users whose `/Applications`
 > is not writable will be asked to re-grant TCC once, because the path moved.
 
-**macOS helper protocol.** The current client requests protocol 26. The daemon selects
+**macOS helper protocol.** The current client requests protocol 27. A picture-only look skips
+the outline for live control and ordinary non-browser pixel requests. A covered browser still
+gets its web refresh on ordinary observations. A semantic request with no image and no OCR
+cannot trigger a capture, including for a CG-only root. An incomplete tree reports its coverage.
+It cannot justify a missing element, a successful change, reusing a ref or retrying a press.
+The 1.5 second tree budget includes preflight. The five-second cooldown is scoped to process
+lifetime, window and requested subtree. Screenshot latency is measured separately.
+
+The daemon selects
 `MacosWireProtocol` for each request, including diagnostics. Protocol 23 clients send no
 version, and protocol 24 introduced exact window-bound keys. For protocol 25, background
 `typeText` bound to a screenshot window sends Unicode text at the existing caret. It
@@ -627,7 +686,7 @@ Keep `native/macos/wire_protocol.swift` and `HELPER_PROTOCOL_VERSION` in
 negotiated version differs, then restarts and verifies it before granting readiness.
 Clients using an external test socket report a mismatch without touching the installed bundle.
 
-**Tangu-only native additions (not upstream, replay them after every sync):**
+**Tangu native additions to preserve**
 - `native/macos/agent_highlight.swift` + `agent_highlight_tests.swift` — the glowing edge around the
   window being controlled. Listed in `helperSourcePaths` (setup-helper.mjs) and `macosSourcePaths`
   (build-native.mjs); forget either and the helper compiles without it.
@@ -799,33 +858,7 @@ shipped version is newer; never downgrade a user-installed copy). The plugin the
 button; `install.sh dev|prod` stays as the developer loop for iterating on the bundle alone. There is **no root `tangu-plugin.json` any more** — a stale
 `tangu install --link` symlink from v0.1 now points at a directory without one.
 
-## Re-syncing upstream
-1. `git clone https://github.com/injaneity/pi-computer-use` and `git diff <pinned>..HEAD` to see the scope.
-2. Copy its `src/` over `src/vendor/`, then re-run the brand rename over `src/vendor/**` (`.ts` + `.mjs`
-   + `.mts`; the two `perl -pe` subs plus the exact phrases in "Brand rename"). `grep -rn
-   "pi-computer-use\|injaneity" src/vendor` must come back empty. Import lines need no change — the alias
-   handles pi.
-3. Copy `scripts/{setup-helper,build-native,make-signing-cert}` over, rename, then re-apply our two
-   setup-helper patches (vendor path for `helper-path.mjs`, short signing CN) and the `build-native.mjs`
-   hooks listed under "Native" (macOS source list, Windows `+crt-static`).
-4. Copy `native/{macos,windows,linux}` over, rename — then **replay the Tangu native additions** listed
-   under "Native" (the highlight file and the three `bridge.swift` hooks). `grep -n
-   "noteControlledWindow\|liveView\|AgentHighlight" native/macos/bridge.swift` must find them.
-5. If `extensions/computer-use.ts` changed (new tools or schema), mirror it in `src/tools.ts` (`SPECS`),
-   and mirror new config keys in `src/settings.ts` + `syncSettings`.
-6. `npm run build && npm run check`, then **`node scripts/build-native.mjs --arch all`** — not just a compile
-   probe: the bundle ships `prebuilt/macos/{arm64,x64}/bridge`, and the desktop vendors this repo as a tarball
-   (`npm run vendor:cu` in `Forsion-Genesis/desktop`), so a stale prebuilt is what users get. ⚠️ Upstream's own
-   git-tracked `prebuilt/` is *not* rebuilt per release (v0.5.0↔v0.5.1 blobs were byte-identical while
-   `bridge.swift` changed) — never copy their binaries, always rebuild from `native/`. Bump the commit at the
-   top of this file and the protocol number whenever `native/` changed behaviour.
-7. Real-machine greens (need an installed, authorized helper — not runnable in CI, hence not in
-   `npm run check`): `npm run check:live` = `check:blindclick` (coordinate click goes AX, keeps the
-   foreground, **and the Calculator readout actually changes**) + `check:liveview` (frames come from
-   the stream, sub-100ms, actually differ, and every frame matches the window's aspect ratio).
-   For the view's layout, serve the repo and open `harness/harness.html`, then press 「量一量」 —
-   it walks every window shape and asserts canvas-aspect / fill / snug / no-overflow. The DOM shim in
-   `check.mjs` does no layout, so CSS regressions are only visible there.
+## Additional native regression checks
 
 - Computer History recorder (protocol 13, 0.6.0): `native/macos/activity_recorder.swift` + `activity_recorder_tests.swift` (`check:recorder-logic`), listed in `macosSourcePaths` before `bridge.swift`. Three `bridge.swift` hooks to replay after a resync: `processClient` hands a `recordSubscribe` line to `subscribeRecorder()` and, once subscribed, only waits for EOF and then calls `ActivityRecorder.shared.unsubscribe`; `handleRequest` wraps `act` / `actBatch` / `focusWindow` / `restoreUserFocus` in `agentEnter()` / `agentLeave()` (events become `origin:"agent"`) and rejects `recordSubscribe` on stdin; `diagnostics` reports `recorderSubscribers`. `grep -n "ActivityRecorder" native/macos/bridge.swift` must find them. The recorder never calls `ensureEnhancedAccessibility`.
 - Computer History recorder, **Windows** (recordSubscribe contract 13): `native/windows/bridge-rs/src/recorder.rs` (pipe server, hook thread, UIA thread — `#[cfg(windows)]`), `recorder_logic.rs` (platform-neutral, tests in `tests/recorder_logic_tests.rs`, run anywhere with `cargo test`) and `agent_marker.rs`. Replay after a resync: `lib.rs` declares the three modules; `main.rs` branches to `recorder-protocol` / `serve --pipe` **before** `window::start_root_event_journal()` (serve mode must not start the journal or the stdio loop) and wraps `act` / `actBatch` / `focusWindow` / `openBrowserLocation` in `agent_marker::enter()` (a session-local named mutex, held 750ms past the command; the serve process probes it to mark `origin:"agent"` — actor and recorder are different processes on Windows). `Cargo.toml` adds the `implement` feature + a direct `windows-core` dependency (the `#[implement]` macro expands to `windows_core::…`) and the Security / Pipes / IO / RemoteDesktop / StationsAndDesktops / LibraryLoader / Storage features. `grep -n "agent_marker\|serve_recorder" native/windows/bridge-rs/src/main.rs` must find them. The **stdio** protocol number (`protocol::PROTOCOL_VERSION`, vendor TS checks it with `!==`) is untouched; `RECORDER_PROTOCOL` is a separate constant. Desktop runs serve from its own hashed copy of the exe (never the `~/.pi/...` path setup-helper overwrites). Real-machine check: `.github/workflows/windows-recorder-probe.yml` (push `ci/windows-recorder*`) runs `scripts/probe-recorder-windows.mjs`.

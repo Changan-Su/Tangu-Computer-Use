@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { dshSources } from "./dsh-native.mjs";
 import { packageMacosApp } from "./package-macos-app.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -86,7 +87,7 @@ function moduleCachePath(arch) {
 	return path.join(os.tmpdir(), `tangu-computer-use-swift-module-cache-${arch}`);
 }
 
-function swiftArgsForArch(arch, outputPath) {
+function swiftArgsForArch(arch, outputPath, dsh) {
 	const args = [
 		"swiftc",
 		"-target",
@@ -96,7 +97,7 @@ function swiftArgsForArch(arch, outputPath) {
 		"-O",
 	];
 	for (const framework of frameworks) args.push("-framework", framework);
-	args.push(...macosSourcePaths, "-o", outputPath);
+	args.push(...macosSourcePaths, ...dsh, "-o", outputPath);
 	return args;
 }
 
@@ -133,7 +134,12 @@ async function packageApp(binary, arch) {
 async function buildForArch(arch, outputPath) {
 	await fs.mkdir(path.dirname(outputPath), { recursive: true });
 	console.log(`Building native helper for ${arch}...`);
-	await run("xcrun", swiftArgsForArch(arch, outputPath));
+	const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "tangu-dsh-"));
+	try {
+		await run("xcrun", swiftArgsForArch(arch, outputPath, await dshSources(scratch)));
+	} finally {
+		await fs.rm(scratch, { recursive: true, force: true });
+	}
 	await fs.chmod(outputPath, 0o755);
 	await signBinary(outputPath);
 	console.log(`Built helper at ${outputPath}`);

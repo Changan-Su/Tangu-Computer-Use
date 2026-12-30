@@ -17,6 +17,7 @@ const app = resolveMacosHelperAppPath()
 const dir = mkdtempSync('/tmp/cu-alignment-')
 const socket = dir + '/test.sock'
 const protocolVersion = runtimeProtocolVersion()
+const pixels = process.argv.includes('--pixels')
 let serial = 0
 function ask(cmd, args = {}) {
   return new Promise((resolve, reject) => {
@@ -67,14 +68,25 @@ try {
       return s
     } finally { clearTimeout(timer) }
   }
-  await delay(500)
-  const first = await state()
-  const pid = fixture.pid, windowId = first.id
+  // Wait only for this fixture's first on-screen frame. A cold launch can take longer than 500 ms.
+  const pid = fixture.pid
+  let first = await state()
+  const windowId = first.id
   const target = s => s.windows.find(w => w.pid === pid && w.id === windowId)
-  assert.ok(target(first))
+  for (let i = 0; i < 60 && !target(first); i++) {
+    await delay(50)
+    first = await state()
+    assert.equal(first.id, windowId)
+  }
+  assert.ok(target(first), 'The fixture did not appear in the window list')
   const look = async () => {
-    const shot = await ask('look', { pid, windowId, expectedPid: pid, includeImage: true, maxDimension: 1600, readText: 'never' })
+    const shot = await ask('look', { pid, windowId, expectedPid: pid, includeImage: true, maxDimension: 1600, readText: 'never', screenshotOnly: pixels })
     assert.equal(shot.window.windowId, windowId)
+    if (pixels) {
+      assert.deepEqual(shot.observation, {provider: 'deepseek-harness', outline: 'skipped', reason: 'pixels'})
+      assert.equal(shot.window.metadata?.pairing?.confidence, 'exact')
+      assert.ok(shot.image?.grid)
+    }
     return shot
   }
   async function click(shot) {

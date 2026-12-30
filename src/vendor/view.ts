@@ -1,4 +1,4 @@
-import { serializeOutlineNode, type Outline, type OutlineChange, type OutlineDiff, type OutlineNode, type PictureGrid, type SerializedOutlineNode } from "./outline.ts";
+import { incompleteOutline, serializeOutlineNode, type Outline, type OutlineChange, type OutlineDiff, type OutlineNode, type PictureGrid, type SerializedOutlineNode } from "./outline.ts";
 
 function numericRef(ref: string): number {
 	const match = /^@e(\d+)$/.exec(ref);
@@ -41,6 +41,13 @@ function structuralKey(node: OutlineNode): string {
 /** Preserve public refs only when native or structural identity is unambiguous. */
 export function stabilizeRefs(base: Outline | undefined, next: Outline): Outline {
 	if (!base) return next;
+	let nextIndex = Math.max(0, ...base.nodes.map((node) => numericRef(node.ref))) + 1;
+	if (incompleteOutline(base) || incompleteOutline(next)) {
+		// Missing siblings can shift both the helper's numbering and the structural match.
+		for (const node of next.nodes) node.ref = `@e${nextIndex++}`;
+		rebuildIndexes(next);
+		return next;
+	}
 	const reserved = new Set<string>();
 	const assigned = new Set<OutlineNode>();
 	const byWireRef = new Map(base.nodes.filter((node) => node.wireRef).map((node) => [node.wireRef!, node.ref]));
@@ -49,7 +56,6 @@ export function stabilizeRefs(base: Outline | undefined, next: Outline): Outline
 		const key = structuralKey(node);
 		structuralGroups.set(key, [...(structuralGroups.get(key) ?? []), node]);
 	}
-	let nextIndex = Math.max(0, ...base.nodes.map((node) => numericRef(node.ref))) + 1;
 	for (const node of next.nodes) {
 		const wireStable = node.wireRef ? byWireRef.get(node.wireRef) : undefined;
 		const structuralMatches = structuralGroups.get(structuralKey(node)) ?? [];
@@ -101,6 +107,9 @@ function refPath(node: OutlineNode): string[] {
 }
 
 export function changesBetween(base: Outline, next: Outline): OutlineDiff {
+	if (incompleteOutline(base) || incompleteOutline(next)) {
+		return { changes: [], changedNodeCount: 0, fullNodeCount: next.nodes.length, useFullView: true, reason: "identity_confidence_low" };
+	}
 	if (base.root.role !== next.root.role || base.root.subrole !== next.root.subrole) {
 		return { changes: [], changedNodeCount: next.nodes.length, fullNodeCount: next.nodes.length, useFullView: true, reason: "root_replaced" };
 	}
@@ -149,6 +158,7 @@ export function changesBetween(base: Outline, next: Outline): OutlineDiff {
  * A press whose only effect is to move things is therefore not seen; a scroller's `scrollExtent` and `offscreen` still are.
  */
 export function webContentChanged(base: Outline, next: Outline, options: { effectOnly?: boolean } = {}): boolean {
+	if (incompleteOutline(base) || incompleteOutline(next)) return false;
 	const before = webContentSignature(base, options.effectOnly === true);
 	const after = webContentSignature(next, options.effectOnly === true);
 	return before.length !== after.length || before.some((line, index) => line !== after[index]);

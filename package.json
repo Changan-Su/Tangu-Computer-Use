@@ -1,7 +1,7 @@
 {
   "name": "@forsion/tangu-computer-use",
   "version": "0.7.16",
-  "description": "Tangu engine plugin: let agents observe and control macOS, Windows, and Linux desktop apps. Fork of injaneity/pi-computer-use (MIT).",
+  "description": "Tangu engine plugin: let agents observe and control macOS, Windows, and Linux desktop apps. macOS observation follows DeepSeek Harness. Includes PI-derived adapters.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -56,6 +56,10 @@
     "check:draft-guard-replay": "node scripts/draft-guard-replay.check.mjs",
     "check:repeat-send": "node scripts/repeat-send-native.check.mjs",
     "check:protected-text": "node scripts/protected-ax-text.check.mjs",
+    "dsh:upstream": "node scripts/dsh-upstream.mjs",
+    "check:dsh": "node scripts/dsh-upstream.check.mjs && node scripts/dsh-native.check.mjs && node scripts/dsh-observe.check.mjs",
+    "check:dsh-typing": "node scripts/dsh-typing.check.mjs",
+    "check:slow-window": "node scripts/slow-window.check.mjs && node scripts/slow-window.check.mjs --preflight",
     "check:helper-protocol": "node scripts/helper-protocol.check.mjs",
     "check:foreground-policy": "node scripts/foreground-policy.check.mjs",
     "check:no-foreground": "node scripts/no-foreground.check.mjs",
@@ -78,7 +82,7 @@
     "check:web-covered": "node scripts/web-covered.check.mjs",
     "check:blindclick": "node scripts/blind-click.check.mjs",
     "check:liveview": "node scripts/live-view.check.mjs",
-    "check": "npm run check:live-steps && npm run check:platform && npm run check:actions && npm run check:web-content && npm run check:no-foreground && npm run check:page-change-notes && npm run check:foreground-policy && npm run check:mini-foreground && npm run check:desktop-delivery && npm run check:draft-guard-replay && npm run check:native-discovery && npm run check:helper-path && npm run check:helper-protocol && npm run check:protected-text && npm run check:highlight && npm run check:cursor && npm run check:overlay-routes && npm run check:capture-overlays && npm run check:window-catalog && npm run check:window-touches && npm run check:permissions && npm run check:plugin && npm run check:helper-refresh && npm run check:installer && npm run check:cli-exit && npm run check:recorder-logic && npm run check:hotkey-logic && npm run check:exit-listeners && npm run check:jev && npm run check:desk",
+    "check": "npm run check:dsh && npm run check:live-steps && npm run check:platform && npm run check:actions && npm run check:web-content && npm run check:no-foreground && npm run check:page-change-notes && npm run check:foreground-policy && npm run check:mini-foreground && npm run check:desktop-delivery && npm run check:draft-guard-replay && npm run check:native-discovery && npm run check:helper-path && npm run check:helper-protocol && npm run check:protected-text && npm run check:highlight && npm run check:cursor && npm run check:overlay-routes && npm run check:capture-overlays && npm run check:window-catalog && npm run check:window-touches && npm run check:permissions && npm run check:plugin && npm run check:helper-refresh && npm run check:installer && npm run check:cli-exit && npm run check:recorder-logic && npm run check:hotkey-logic && npm run check:exit-listeners && npm run check:jev && npm run check:desk",
     "build:native": "node scripts/build-native.mjs",
     "build:windows": "node scripts/build-native.mjs --platform windows",
     "build:linux": "node scripts/build-native.mjs --platform linux",

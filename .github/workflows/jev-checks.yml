@@ -1,7 +1,7 @@
 name: jev-checks
 on:
   pull_request:
-    paths: ['src/**', 'scripts/**', 'types/**', 'package*.json', '.github/workflows/jev-checks.yml']
+    paths: ['native/macos/**', 'src/**', 'scripts/**', 'types/**', 'package*.json', '.github/workflows/jev-checks.yml']
   push:
     branches: ['codex/jev-computer-use']
 permissions:
@@ -20,6 +20,10 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run build
       - run: npm run check:platform
+      - run: npm run check:dsh
+      - name: Compile the macOS helper with the pinned DeepSeek Harness sources
+        if: runner.os == 'macOS'
+        run: node scripts/build-native.mjs --arch arm64 --no-sign --output "$RUNNER_TEMP/bridge"
       - run: npm run check:jev
       - name: Exercise managed Chrome through the built plugin
         if: runner.os == 'Linux'

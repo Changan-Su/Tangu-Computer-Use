@@ -115,7 +115,13 @@ try {
   const otherContact = item => item.kind === 'contact' && item.label !== 'Sakura';
   await run('click', otherContact, { button: 'left', clickCount: 1 });
   await waitForState(chatPath, s => s.contact && s.contact !== 'Sakura');
-  await assert.rejects(blocked(firstLook.lookId), /text_screenshot_changed/);
+  if (protocolVersion >= 27) {
+    const refused = await blocked(firstLook.lookId);
+    assert.equal(refused.error?.code, 'text_screenshot_changed');
+    assert.equal(refused.performed?.inputDispatch, 'none');
+  } else {
+    await assert.rejects(blocked(firstLook.lookId), /text_screenshot_changed/);
+  }
   assert.equal(readState(chatPath).input, '');
   console.log('PASS wrong PID/window and stale screenshot after switching chats refused');
   await run('click', search, { button: 'left', clickCount: 1 });

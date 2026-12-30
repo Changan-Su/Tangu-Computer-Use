@@ -159,6 +159,7 @@ private struct LookRecord {
 	let hasImage: Bool
 	var parentWindowId: UInt32? = nil
 	var grid: WindowGrid? = nil
+	var dshCapture = false
 	var maxDimension: Int? = nil
 	var focusedElement: AXUIElement? = nil
 	var textSelection: CFRange? = nil
@@ -503,6 +504,9 @@ final class Bridge {
 	}
 	private func exactWindowID(_ element: AXUIElement) -> UInt32? {
 		var id: UInt32 = 0
+		let scope = DSHReadScope.current
+		if let scope, !scope.prepare(element) { return nil }
+		defer { if scope != nil { AXUIElementSetMessagingTimeout(element, 0) } }
 		guard Self.axWindowNumber?(element, &id) == 0, id != 0 else { return nil }
 		return id
 	}
@@ -748,6 +752,10 @@ final class Bridge {
 					"ok": true,
 					"result": result,
 				], to: responseSocket)
+			} catch let failure as NativeFailure {
+				send(["id": id, "ok": false, "error": [
+					"message": failure.message, "code": failure.code.lowercased(),
+				]], to: responseSocket)
 			} catch let failure as BridgeFailure {
 				send([
 					"id": id,
@@ -1008,7 +1016,7 @@ final class Bridge {
 		// 窗口缩在左上角、四周留白 —— 有画面总比没有强,但打上 legacy 标记别让人以为这是正常尺寸。
 		do {
 			let captured = try captureWindow(windowId: controlled.windowId)
-			let image = downscaledImage(captured.image, maxDimension: maxDimension) ?? captured.image
+			let image = try scaledImage(captured.image, maxDimension: maxDimension)
 			guard let jpeg = jpegData(image: image, quality: quality) else {
 				payload["error"] = "encode_failed"
 				return payload
@@ -1132,7 +1140,7 @@ final class Bridge {
 		case "setWindowFrame":
 			return try setWindowFrame(request)
 		case "look":
-			return try look(request, captureTextFocus: wireProtocol.literalWindowKeys, captureSelection: wireProtocol == .committedWindowText)
+			return try look(request, client: client, dsh: wireProtocol == .dshObservation, captureTextFocus: wireProtocol.literalWindowKeys, captureSelection: wireProtocol.supportsCommittedWindowText)
 		case "act":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
 			return try measured {
@@ -1150,11 +1158,11 @@ final class Bridge {
 		case "overlayTurn":
 			return try overlayTurn(request)
 		case "windowImage":
-			return try windowImage(request)
+			return try windowImage(request, client: client, dsh: wireProtocol == .dshObservation)
 		case "hitTest":
 			return try hitTest(request)
 		case "axWaitFor":
-			return try axWaitFor(request)
+			return try axWaitFor(request, client: client)
 		case "focusedElement":
 			return try focusedElement(request)
 		case "axReadText":
@@ -1894,8 +1902,12 @@ final class Bridge {
 		return ["roots": roots]
 	}
 
-	/// When a window's outline last ran out of its `outlineMs`.
-	private let slowOutlines = NSCache<NSNumber, NSDate>()
+	// A new process, window or scope must never inherit another read's cooldown.
+	private let slowOutlines: NSCache<NSString, NSNumber> = {
+		let cache = NSCache<NSString, NSNumber>()
+		cache.countLimit = 128
+		return cache
+	}()
 
 	/// AXWindows can omit windows on inactive Spaces. Keep their window-server identities
 	/// without raising the app or pairing them to an unrelated AX element by geometry.
@@ -2038,7 +2050,7 @@ final class Bridge {
 	/// Tangu 新增(协议 16):一扇窗口此刻的画面(JPEG),给 Forsion「引用窗口」时附截图用。只截图 —— 不碰 AX、不开
 	/// AXEnhancedUserInterface,窗口被挡住也截得到(ScreenCaptureKit 按窗口截)。没有屏幕录制授权时直接报
 	/// screen_recording_denied,**不去碰** ScreenCaptureKit:那会弹系统授权框,而这条命令是按快捷键时调的。
-	private func windowImage(_ request: [String: Any]) throws -> [String: Any] {
+	private func windowImage(_ request: [String: Any], client: Int32?, dsh: Bool) throws -> [String: Any] {
 		guard let windowId = optionalIntArg(request, "windowId"), windowId > 0, windowId <= Int(UInt32.max) else {
 			throw BridgeFailure(message: "windowImage needs a positive windowId", code: "invalid_args")
 		}
@@ -2046,19 +2058,19 @@ final class Bridge {
 			throw BridgeFailure(message: "The helper does not have the Screen Recording permission", code: "screen_recording_denied")
 		}
 		let maxDimension = max(64, optionalIntArg(request, "maxDimension") ?? 1600)
-		let capture = try captureWindow(windowId: UInt32(windowId))
+		let capture = try observationCapture(windowId: UInt32(windowId), expectedPid: optionalIntArg(request, "expectedPid"), client: client, dsh: dsh)
 		if let expectedPid = optionalIntArg(request, "expectedPid"),
 			(capture.ownerPID ?? pidForWindowId(UInt32(windowId))).map(Int.init) != expectedPid {
 			throw BridgeFailure(message: "The sampled window changed owner", code: "root_not_found")
 		}
-		let image = downscaledImage(capture.image, maxDimension: maxDimension) ?? capture.image
+		let image = try scaledImage(capture.image, maxDimension: maxDimension)
 		guard let jpeg = jpegData(image: image, quality: 0.8) else {
 			throw BridgeFailure(message: "Failed to encode the window image as JPEG", code: "encoding_failed")
 		}
 		return ["jpegBase64": jpeg.base64EncodedString(), "width": image.width, "height": image.height]
 	}
 
-	private func look(_ request: [String: Any], captureTextFocus: Bool = false, captureSelection: Bool = false) throws -> [String: Any] {
+	private func look(_ request: [String: Any], client: Int32?, dsh: Bool, captureTextFocus: Bool = false, captureSelection: Bool = false) throws -> [String: Any] {
 		let windowId = optionalIntArg(request, "windowId").map { UInt32($0) }
 		let windowRef = optionalStringArg(request, "windowRef")
 		let maxDimension = optionalIntArg(request, "maxDimension").map { max(1, $0) }
@@ -2071,7 +2083,11 @@ final class Bridge {
 		}
 
 		let requestedRoot = windowRef.flatMap { refStore.window(for: $0) }
-		let requestedRole = requestedRoot.flatMap { stringAttribute($0, attribute: kAXRoleAttribute as CFString) } ?? ""
+		let requestedRole = requestedRoot.flatMap { root in
+			AXUIElementSetMessagingTimeout(root, 0.08)
+			defer { AXUIElementSetMessagingTimeout(root, 0) }
+			return stringAttribute(root, attribute: kAXRoleAttribute as CFString)
+		} ?? ""
 		let isMenuRoot = requestedRole == "AXMenu" || (windowRef?.hasPrefix("cgmenu:") == true)
 		let voicePid = boolArg(request, "voiceSession") == true ? optionalIntArg(request, "expectedPid").flatMap(Int32.init(exactly:)) : nil
 		let observedAt = WindowTouches.shared.beginObservation(window: windowId ?? 0, pid: voicePid)
@@ -2080,8 +2096,13 @@ final class Bridge {
 			throw BridgeFailure(message: "Cannot verify the app's windows.", code: "window_list_unknown")
 		}
 		let captureStart = Date()
-		let shouldCapture = !isMenuRoot && (includeImage || readText == "always" || windowRef?.hasPrefix("cgwindow:") == true)
-		let capture = try shouldCapture ? windowId.map { try captureWindow(windowId: $0) } : nil
+		let visualRoot = windowRef?.hasPrefix("cgwindow:") == true
+		let screenshotOnly = dsh && boolArg(request, "screenshotOnly") == true && includeImage && readText == "never"
+			&& optionalStringArg(request, "scopeRef") == nil && windowId != nil && !isMenuRoot
+		let shouldCapture = !isMenuRoot && (includeImage || readText == "always")
+		let capture = try shouldCapture ? windowId.map {
+			try observationCapture(windowId: $0, expectedPid: optionalIntArg(request, "expectedPid"), client: client, dsh: dsh)
+		} : nil
 		let captureMs = capture.map { _ in elapsedMs(captureStart) } ?? 0
 
 		let pid: Int32
@@ -2111,7 +2132,7 @@ final class Bridge {
 			defer { AXUIElementSetMessagingTimeout(field, 0) }
 			return isProtectedTextElement(field) ? nil : selectedTextRange(field)
 		}
-		ensureEnhancedAccessibility(pid: pid)
+		if !screenshotOnly && !visualRoot { ensureEnhancedAccessibility(pid: pid) }
 		if let windowRef, windowRef.hasPrefix("cgmenu:"), refStore.window(for: windowRef) == nil {
 			let frame = windowId.flatMap { windowInfo(windowId: $0)?.bounds } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
 			let lookId = freshLookId()
@@ -2125,27 +2146,50 @@ final class Bridge {
 				"timings": ["captureMs": 0, "describeMs": 0, "readTextMs": 0],
 			]
 		}
-		if let ref = windowRef, ref.hasPrefix("cgwindow:") {
-			guard let capture, let windowId, ref == "cgwindow:\(pid):\(windowId)", capture.ownerPID == pid,
-				optionalStringArg(request, "scopeRef") == nil else {
+		if visualRoot || screenshotOnly {
+			guard let capture, let windowId, capture.ownerPID == pid, optionalStringArg(request, "scopeRef") == nil,
+				!visualRoot || windowRef == "cgwindow:\(pid):\(windowId)" else {
 				throw BridgeFailure(message: "This window requires a fresh visual or pixels observation.", code: "root_not_found")
 			}
-			observedVisualWindows.setObject(NSNumber(value: pid), forKey: NSNumber(value: windowId))
+			let exact: Bool
+			if visualRoot {
+				exact = true
+				observedVisualWindows.setObject(NSNumber(value: pid), forKey: NSNumber(value: windowId))
+			} else if let requestedRoot {
+				AXUIElementSetMessagingTimeout(requestedRoot, 0.08)
+				defer { AXUIElementSetMessagingTimeout(requestedRoot, 0) }
+				let resolved = exactWindowID(requestedRoot)
+				guard pidForElement(requestedRoot) == pid, resolved == nil || resolved == windowId else {
+					throw BridgeFailure(message: "The picture target has changed", code: "stale_look")
+				}
+				exact = resolved == windowId
+			} else {
+				exact = windowRef == nil && optionalIntArg(request, "expectedPid") == Int(pid)
+			}
+			let ref = windowRef ?? ""
 			let frame = capture.frame
-			let image = downscaledImage(capture.image, maxDimension: maxDimension) ?? capture.image
+			let image = try scaledImage(capture.image, maxDimension: maxDimension)
 			guard let jpeg = jpegData(image: image, quality: 0.8) else { throw BridgeFailure(message: "Window image unavailable", code: "encoding_failed") }
 			let width = image.width, height = image.height, lookId = freshLookId()
 			let grid = pictureGrid(image)
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection, observedAt: observedAt, voiceWindows: voiceWindows, overlays: capture.overlays), publishTarget: publishTarget)
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, dshCapture: dsh, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection, observedAt: observedAt, voiceWindows: voiceWindows, overlays: capture.overlays), publishTarget: publishTarget)
 			let outline = LookNode(element: nil, ref: ref, role: "AXWindow", subrole: "", identifier: "", title: "", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: width, height: height), pictureOnly: true)
+			outline.truncated = dsh
 			var picture: [String: Any] = ["jpegBase64": jpeg.base64EncodedString(), "width": width, "height": height]
 			if let grid { picture["grid"] = grid.payload }
 			if !capture.overlays.isEmpty { picture["overlays"] = capture.overlays.count }
-			return ["lookId": lookId, "capturedAt": captureStart.timeIntervalSince1970, "outline": outline.payload(), "image": picture,
+			var response: [String: Any] = ["lookId": lookId, "capturedAt": captureStart.timeIntervalSince1970, "outline": outline.payload(), "image": picture,
 				"window": ["windowId": Int(windowId), "rootRef": ref, "kind": "window", "role": "AXWindow", "isModal": false,
+					"metadata": ["pairing": ["confidence": exact ? "exact" : "low", "score": exact ? 100 : 0]],
 					"framePoints": ["x": frame.minX, "y": frame.minY, "w": frame.width, "h": frame.height], "scaleFactor": Double(width) / max(1, frame.width)],
 				"timings": ["captureMs": captureMs, "describeMs": 0, "readTextMs": 0]]
+			if dsh { response["observation"] = DSHObservation(reason: "pixels").status }
+			return response
 		}
+		let outlineMs = includeImage ? optionalIntArg(request, "outlineMs") : nil
+		let deadline = ContinuousClock.now + .milliseconds(max(0, min(1500, outlineMs ?? 1500)))
+		let readScope = DSHReadScope(until: deadline)
+		defer { readScope.end() }
 		guard let window = windowElement(pid: pid, windowId: windowId, windowRef: windowRef) else {
 			throw BridgeFailure(message: "Root is not available through Accessibility", code: "root_not_found")
 		}
@@ -2166,7 +2210,7 @@ final class Bridge {
 		var grid: WindowGrid?
 		let transform: (CGRect) -> CGRect
 		if let capture {
-			let outputImage = downscaledImage(capture.image, maxDimension: maxDimension) ?? capture.image
+			let outputImage = try scaledImage(capture.image, maxDimension: maxDimension)
 			imageWidth = outputImage.width
 			imageHeight = outputImage.height
 			transform = rectTransform(windowFrame: capture.frame, imageWidth: outputImage.width, imageHeight: outputImage.height)
@@ -2188,25 +2232,33 @@ final class Bridge {
 			imagePayload = nil
 			transform = rectTransform(windowFrame: rootFrame, imageWidth: imageWidth, imageHeight: imageHeight)
 		}
-		// A caller that works from the picture sets `outlineMs`: a window whose tree takes longer (a long mail list) is answered
-		// with the picture and the window node alone, and is not walked again for a minute.
-		let outlineMs = includeImage ? optionalIntArg(request, "outlineMs") : nil
-		let slowKey = windowId.map { NSNumber(value: $0) }
-		let skipOutline = outlineMs != nil && slowKey.flatMap { slowOutlines.object(forKey: $0) }.map { Date().timeIntervalSince($0 as Date) < 60 } == true
-		// 读之前先问页面一次(见 flushPendingWebUpdates)。`flushWeb: false` 只给探针的对照组和负对照用。
+		let slowKey = windowId.flatMap { id -> NSString? in
+			guard id > 0, let owner = try? NativePlatform.identity(pid) else { return nil }
+			return "\(pid):\(owner.startedSeconds).\(owner.startedMicroseconds):\(id):\(optionalStringArg(request, "scopeRef") ?? "")" as NSString
+		}
+		let skipOutline = slowKey.flatMap { slowOutlines.object(forKey: $0) }.map {
+			ProcessInfo.processInfo.systemUptime - $0.doubleValue < 5
+		} ?? false
+		let describeStart = Date()
 		let webFlush: [String: Any]? = !skipOutline && (boolArg(request, "flushWeb") ?? true)
 			? flushPendingWebUpdates(pid: pid, window: window, windowId: windowId)
 			: nil
-		let describeStart = Date()
-		let outline = buildLookOutline(root: rootElement, observedAt: observedAt, transform: transform, budget: skipOutline ? 0 : outlineMs.map { Double($0) / 1000 } ?? 20)
-		let outlineCut = outlineMs != nil && (skipOutline || Date().timeIntervalSince(describeStart) * 1000 >= Double(outlineMs!))
-		if outlineCut {
-			outline.children = []
-			outline.truncated = true
-			if !skipOutline, let slowKey { slowOutlines.setObject(NSDate(), forKey: slowKey) }
+		let observation = try skipOutline ? DSHObservation(reason: "slow") :
+			DSHObservation.read(rootElement, until: deadline, connected: { self.clientConnected(client) })
+		guard clientConnected(client) else { throw BridgeFailure(message: "Observation cancelled", code: "cancelled") }
+		if dsh, let capture, let windowId {
+			guard let current = windowInfo(windowId: windowId), current.pid == pid else {
+				throw BridgeFailure(message: "The window changed during observation", code: "stale_look")
+			}
+			try WindowGeometry.validate(before: WindowBounds(capture.frame), after: WindowBounds(current.bounds),
+				accessibility: WindowBounds(rootFrame))
+		}
+		let outline = observationOutline(observation, observedAt: observedAt, transform: transform, fallback: rootFrame)
+		if !skipOutline, observation.reason == "deadline" || observation.reason == "slow", let slowKey {
+			slowOutlines.setObject(NSNumber(value: ProcessInfo.processInfo.systemUptime), forKey: slowKey)
 		}
 		let describeMs = elapsedMs(describeStart)
-		if !outlineCut, let windowId, sameElement(rootElement, window) {
+		if observation.complete, let windowId, sameElement(rootElement, window) {
 			rememberWebAreas(in: outline, pid: pid, windowId: windowId)
 			markUniqueControls(in: outline)
 		}
@@ -2239,7 +2291,8 @@ final class Bridge {
 			imageWidth: baseRecord?.imageWidth ?? imageWidth,
 			imageHeight: baseRecord?.imageHeight ?? imageHeight,
 			hasImage: baseRecord?.hasImage ?? (capture != nil), parentWindowId: parentWindowId,
-			grid: grid ?? baseRecord?.grid, maxDimension: grid == nil ? baseRecord?.maxDimension : maxDimension,
+			grid: grid ?? baseRecord?.grid, dshCapture: grid == nil ? (baseRecord?.dshCapture ?? false) : dsh,
+			maxDimension: grid == nil ? baseRecord?.maxDimension : maxDimension,
 			focusedElement: grid == nil && baseRecord != nil ? baseRecord?.focusedElement : capturedFocus,
 			textSelection: grid == nil && baseRecord != nil ? baseRecord?.textSelection : capturedSelection,
 			observedAt: grid == nil ? baseRecord?.observedAt ?? observedAt : observedAt, voiceWindows: voiceWindows,
@@ -2247,9 +2300,11 @@ final class Bridge {
 		), publishTarget: publishTarget)
 		let scale = (capture?.frame.width ?? rootFrame.width) > 0 ? Double(imageWidth) / (capture?.frame.width ?? rootFrame.width) : displayScaleFactor(for: rootFrame)
 		let pairing = pairingForWindow(window, pid: pid)
-		let role = stringAttribute(window, attribute: kAXRoleAttribute as CFString) ?? ""
-		let subrole = stringAttribute(window, attribute: kAXSubroleAttribute as CFString) ?? ""
-		let sheetCount = sheetElements(of: window).count
+		let whole = sameElement(rootElement, window)
+		let role = whole ? outline.role : stringAttribute(window, attribute: kAXRoleAttribute as CFString) ?? ""
+		let subrole = whole ? outline.subrole : stringAttribute(window, attribute: kAXSubroleAttribute as CFString) ?? ""
+		let sheetCount = whole ? max(axElementArray(window, attribute: "AXSheets" as CFString).count,
+			outline.children.filter { $0.role == "AXSheet" }.count) : sheetElements(of: window).count
 		var response: [String: Any] = [
 			"lookId": lookId,
 			"capturedAt": captureStart.timeIntervalSince1970,
@@ -2268,6 +2323,7 @@ final class Bridge {
 			"timings": ["captureMs": captureMs, "describeMs": describeMs, "readTextMs": readTextMs],
 			"readText": ["requested": readText, "executed": readTextExecuted],
 		]
+		if dsh { response["observation"] = observation.status }
 		if let imagePayload { response["image"] = imagePayload }
 		if let webFlush { response["webFlush"] = webFlush }
 		return response
@@ -2319,13 +2375,24 @@ final class Bridge {
 		"look_\(UUID().uuidString)"
 	}
 
-	private func verifyTextScreenshot(_ record: LookRecord) throws {
-		let failure = BridgeFailure(message: "No text sent. The window no longer matches the screenshot. Observe the intended recipient or field and its caret before typing. If the view keeps changing, stop and report the blocked draft.", code: "text_screenshot_changed")
-		guard let before = record.grid, let shot = try? captureWindow(windowId: record.windowId),
-			shot.ownerPID == record.pid, shot.frame.size == record.windowFrame.size else { throw failure }
-		let image = downscaledImage(shot.image, maxDimension: record.maxDimension) ?? shot.image
-		guard image.width == record.imageWidth, image.height == record.imageHeight,
-			let after = pictureGrid(image), before.resembles(after) else { throw failure }
+	// Verify the grid with the same capture path that produced it. The two ScreenCaptureKit
+	// configurations can render different grids even when the window has not changed.
+	private func matchesPicture(_ record: LookRecord, client: Int32?, requireOrigin: Bool) -> Bool {
+		guard let before = record.grid,
+			let shot = try? observationCapture(windowId: record.windowId, expectedPid: Int(record.pid), client: client, dsh: record.dshCapture),
+			shot.ownerPID == record.pid, shot.frame.size == record.windowFrame.size,
+			!requireOrigin || shot.frame.origin == record.windowFrame.origin else { return false }
+		guard let image = try? scaledImage(shot.image, maxDimension: record.maxDimension),
+			image.width == record.imageWidth, image.height == record.imageHeight,
+			let after = pictureGrid(image) else { return false }
+		return before.resembles(after)
+	}
+
+	private func verifyTextScreenshot(_ record: LookRecord, client: Int32?, reportUnsent: Bool = false) throws {
+		guard matchesPicture(record, client: client, requireOrigin: false) else {
+			throw BridgeFailure(message: "No text sent. The window no longer matches the screenshot. Observe the intended recipient or field and its caret before typing. If the view keeps changing, stop and report the blocked draft.", code: "text_screenshot_changed",
+				inputDispatch: reportUnsent ? "none" : nil, delivery: "none")
+		}
 	}
 
 	private func lookRecord(for lookId: String) -> LookRecord? {
@@ -2356,44 +2423,36 @@ final class Bridge {
 		return CGRect(x: x1, y: y1, width: max(0, x2 - x1), height: max(0, y2 - y1))
 	}
 
-	private func buildLookOutline(root: AXUIElement, observedAt: TimeInterval, transform: @escaping (CGRect) -> CGRect, budget: TimeInterval = 20) -> LookNode {
-		let rootNode = lookNode(element: root, observedAt: observedAt, transform: transform, offscreen: false)
-		let nodeLimit = 2000
-		// Apps with slow AX servers (e.g. Outlook) can take >30s to describe; the
-		// client aborts at 33s, so stop walking well before that and return a
-		// truncated outline instead.
-		let deadline = Date().addingTimeInterval(budget)
-		var walked = 1
-		var seen = Set<ObjectIdentifier>([ObjectIdentifier(root)])
-		var queue: [(AXUIElement, LookNode)] = [(root, rootNode)]
-		var index = 0
-		while index < queue.count {
-			let (element, node) = queue[index]
-			index += 1
-			let children = axElementArray(element, attribute: kAXChildrenAttribute as CFString)
-			if children.isEmpty { continue }
-			if walked >= nodeLimit || Date() >= deadline {
-				node.truncated = true
-				continue
+	private func observationOutline(_ observation: DSHObservation, observedAt: TimeInterval, transform: (CGRect) -> CGRect, fallback: CGRect) -> LookNode {
+		var nodes: [LookNode] = []
+		for item in observation.nodes {
+			let t = item.text
+			let identifier = t.identifier ?? ""
+			let title = t.title ?? "", description = t.description ?? "", value = t.value ?? ""
+			let screenRect = item.rect
+			let snapshot = AXRefStore.Snapshot(role: t.role, identifier: identifier,
+				label: normalizedLabel([title, description, value].joined(separator: " ")), rect: screenRect, observedAt: observedAt)
+			let visible = item.parent.flatMap { observation.nodes[$0].visible[["AXRow", "AXColumn", "AXCell"].contains(t.role) ? t.role : "*"] }
+			let node = LookNode(element: item.element, ref: refStore.storeElement(item.element, snapshot: snapshot),
+				role: t.role, subrole: t.subrole ?? "", identifier: identifier, title: title, description: description, value: value,
+				actions: t.actions, canPress: t.actions.contains(kAXPressAction as String), canFocus: item.canFocus,
+				canSetValue: t.valueWritable == true,
+				canScroll: t.actions.contains { ["AXScrollDown", "AXScrollUp", "AXScrollLeft", "AXScrollRight"].contains($0) },
+				canIncrement: t.actions.contains(kAXIncrementAction as String), canDecrement: t.actions.contains(kAXDecrementAction as String),
+				isTextInput: ["AXTextField", "AXTextArea", "AXTextView", "AXSearchField", "AXComboBox", "AXEditableText", "AXSecureTextField"].contains(t.role),
+				rect: transform(screenRect), focused: t.focused == true,
+				offscreen: visible.map { list in !list.contains { sameElement($0, item.element) } } ?? false)
+			if let rows = item.rows, rows > 0, let seen = item.visible["AXRow"]?.count {
+				node.scrollExtent = ["seen": seen, "total": rows]
 			}
-			let visibleByKind = visibleChildrenByKind(element)
-			for child in children {
-				if walked >= nodeLimit || Date() >= deadline {
-					node.truncated = true
-					break
-				}
-				let identity = ObjectIdentifier(child)
-				if seen.contains(identity) { continue }
-				seen.insert(identity)
-				let role = stringAttribute(child, attribute: kAXRoleAttribute as CFString) ?? ""
-				let offscreen = childOffscreen(child, role: role, visibleByKind: visibleByKind)
-				let childNode = lookNode(element: child, observedAt: observedAt, transform: transform, offscreen: offscreen)
-				node.children.append(childNode)
-				queue.append((child, childNode))
-				walked += 1
-			}
+			if let parent = item.parent { nodes[parent].children.append(node) }
+			nodes.append(node)
 		}
-		return rootNode
+		let root = nodes.first ?? LookNode(element: nil, ref: "", role: "AXWindow", subrole: "", identifier: "", title: "",
+			description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false,
+			canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: transform(fallback))
+		root.truncated = !observation.complete
+		return root
 	}
 
 	private func lookNode(element: AXUIElement, observedAt: TimeInterval, transform: (CGRect) -> CGRect, offscreen: Bool) -> LookNode {
@@ -2444,21 +2503,6 @@ final class Bridge {
 			}
 		}
 		return node
-	}
-
-	private func visibleChildrenByKind(_ element: AXUIElement) -> [String: [AXUIElement]?] {
-		[
-			"AXRow": axElementArrayIfPresent(element, attribute: kAXVisibleRowsAttribute as CFString),
-			"AXColumn": axElementArrayIfPresent(element, attribute: kAXVisibleColumnsAttribute as CFString),
-			"AXCell": axElementArrayIfPresent(element, attribute: kAXVisibleCellsAttribute as CFString),
-			"*": axElementArrayIfPresent(element, attribute: kAXVisibleChildrenAttribute as CFString),
-		]
-	}
-
-	private func childOffscreen(_ child: AXUIElement, role: String, visibleByKind: [String: [AXUIElement]?]) -> Bool {
-		let key = role == "AXRow" || role == "AXColumn" || role == "AXCell" ? role : "*"
-		guard let visible = visibleByKind[key] ?? nil else { return false }
-		return !visible.contains { sameElement($0, child) }
 	}
 
 	private func recognizeText(in image: CGImage, outputWidth: Int, outputHeight: Int) throws -> [OCRBox] {
@@ -2774,9 +2818,13 @@ final class Bridge {
 				let current = openWindows(pid: record.pid, includeBackground: true),
 				current.contains(Int(record.windowId)), Set(current).isSubset(of: Set(windows)) else { throw outdated("The app's windows changed or could not be verified") }
 		}
-		if record.hasImage, target["x"] != nil, ["press", "click", "scroll", "drag", "moveMouse"].contains(action),
-			let now = windowInfo(windowId: record.windowId)?.bounds, !now.insetBy(dx: -1, dy: -1).contains(record.windowFrame) || !record.windowFrame.insetBy(dx: -1, dy: -1).contains(now) {
-			throw outdated("The window moved or changed size")
+		if record.hasImage, target["x"] != nil, ["press", "click", "scroll", "drag", "moveMouse"].contains(action) {
+			guard let now = windowInfo(windowId: record.windowId), now.pid == record.pid else {
+				throw outdated("The window owner could not be verified")
+			}
+			do { try WindowGeometry.validateObservedSize(observed: WindowBounds(record.windowFrame), current: WindowBounds(now.bounds)) }
+			catch { throw outdated("The window changed size") }
+			guard now.bounds.origin == record.windowFrame.origin else { throw outdated("The window moved") }
 		}
 		// Coordinates belong to the screenshot. A reference belongs to the look that returned it, which can be newer.
 		let ref = target["ref"] as? String
@@ -2884,7 +2932,7 @@ final class Bridge {
 				guard !clicks || record.grid != nil, ForegroundInputGap.waitUntilAvailable(delivery: delivery) else {
 					throw userActiveBeforeInput()
 				}
-				if clicks { try requireSamePicture(record) }
+				if clicks { try requireSamePicture(record, client: client) }
 			}
 			try requireInputGap(delivery, beforeKey: action == "keypress", beforeInput: true)
 		}
@@ -2972,10 +3020,10 @@ final class Bridge {
 			if cachedIsLive {
 				resolved = cached
 			} else {
-				if wireProtocol == .committedWindowText && ["press", "click", "keypress", "setText"].contains(action) {
+				if wireProtocol.supportsCommittedWindowText && ["press", "click", "keypress", "setText"].contains(action) {
 					throw BridgeFailure(message: "No input sent. The control is gone. Observe the window once to locate it again.", code: "stale_control")
 				}
-				if wireProtocol == .committedWindowText && action == "typeText" {
+				if wireProtocol.supportsCommittedWindowText && action == "typeText" {
 					throw BridgeFailure(message: "No text sent. The referenced control is stale. Observe the field again.", code: "stale_ref")
 				}
 				refound = true
@@ -3095,7 +3143,7 @@ final class Bridge {
 		let beforeFrontmostPid = deferRootDelta ? nil : NSWorkspace.shared.frontmostApplication?.processIdentifier
 		let beforeSheetCount = windowElement(pid: pid, windowId: record.windowId).map { sheetElements(of: $0).count } ?? 0
 		let beforeFocusedWindow = focusedWindowSummary(pid: pid)
-		let committedText = action == "typeText" && wireProtocol == .committedWindowText
+		let committedText = action == "typeText" && wireProtocol.supportsCommittedWindowText
 		let beforeValue = committedText ? nil : element.flatMap { stringAttribute($0, attribute: kAXValueAttribute as CFString) }
 		let beforeSelected = committedText ? nil : element.flatMap { stringAttribute($0, attribute: kAXSelectedTextAttribute as CFString) }
 		// The steps above can take most of a second.
@@ -3496,7 +3544,7 @@ final class Bridge {
 				if let element, focus.map({ sameElement($0, element) }) != true { throw changed }
 				if boolArg(request, "verifyTextScreenshot") == true {
 					if let previous = record.focusedElement, focus.map({ sameElement($0, previous) }) != true { throw changed }
-					try verifyTextScreenshot(record)
+					try verifyTextScreenshot(record, client: client, reportUnsent: wireProtocol == .dshObservation && delivery == "pid")
 				}
 				func verifyFocus() throws {
 					guard self.clientConnected(client) else { throw BridgeFailure(message: "Caller disconnected before text delivery.", code: "cancelled") }
@@ -3547,7 +3595,7 @@ final class Bridge {
 				if let previous = record.focusedElement, focus.map({ sameElement(previous, $0) }) != true {
 					throw BridgeFailure(message: "No text sent. The focused field changed since the screenshot. Observe the intended recipient or field and its caret before typing.", code: "keyboard_field_changed")
 				}
-				try verifyTextScreenshot(record)
+				try verifyTextScreenshot(record, client: client)
 			}
 			try postUnicodeText(text, pid: pid, delivery: delivery, windowId: delivery == "hid" ? inputWindowId : keyWindow, literal: literal) {
 				guard self.clientConnected(client) else {
@@ -3625,7 +3673,7 @@ final class Bridge {
 		if let element, action == "press" || action == "click" {
 			let afterValue = stringAttribute(element, attribute: kAXValueAttribute as CFString)
 			let afterSelected = stringAttribute(element, attribute: kAXSelectedTextAttribute as CFString)
-			if beforeValue != afterValue || beforeSelected != afterSelected || windowChanged {
+			if (beforeValue != nil && afterValue != nil && beforeValue != afterValue) || (beforeSelected != nil && afterSelected != nil && beforeSelected != afterSelected) || windowChanged {
 				outcome = "worked"
 			}
 		} else if windowChanged {
@@ -3696,7 +3744,8 @@ final class Bridge {
 		let outcome = outcomes.contains("didnt") ? "didnt" : (outcomes.contains("unknown") ? "unknown" : "worked")
 		var response: [String: Any] = ["outcome": outcome, "performed": ["transaction": true, "actionCount": steps.count], "steps": steps]
 		if let stoppedAt { response["stoppedAt"] = stoppedAt }
-		return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature)
+		let liveStep = actions.count == 1 && boolArg(actions[0], "livePace") == true
+		return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature, wait: liveStep ? 0.05 : 0.40)
 	}
 
 	private func rootIdentity(_ root: [String: Any]) -> String {
@@ -3798,7 +3847,7 @@ final class Bridge {
 		return names.map { String(describing: copyAttribute(element, attribute: $0) ?? "" as CFTypeRef) }.joined(separator: "|")
 	}
 
-	private func axWaitFor(_ request: [String: Any]) throws -> [String: Any] {
+	private func axWaitFor(_ request: [String: Any], client: Int32?) throws -> [String: Any] {
 		let pid = Int32(try intArg(request, "pid"))
 		ensureEnhancedAccessibility(pid: pid)
 		let windowId = optionalIntArg(request, "windowId").map { UInt32($0) }
@@ -3813,36 +3862,35 @@ final class Bridge {
 		guard role?.isEmpty == false || text?.isEmpty == false || expectedValue?.isEmpty == false else {
 			throw BridgeFailure(message: "axWaitFor requires role, text, or value", code: "invalid_args")
 		}
-		guard let window = windowElement(pid: pid, windowId: windowId, windowRef: windowRef) else {
-			return ["found": false, "reason": "window_not_found"]
-		}
-		let rootElement: AXUIElement
-		if let scopeRef = optionalStringArg(request, "scopeRef") {
-			guard let scoped = refStore.element(for: scopeRef), isElement(scoped, descendantOf: window) else {
-				throw BridgeFailure(message: "Condition scope ref is stale or outside the target root", code: "element_ref_invalid")
+		let overall = ContinuousClock.now + .milliseconds(timeoutMs)
+		let window: AXUIElement, rootElement: AXUIElement
+		do {
+			let discovery = DSHReadScope(until: min(overall, .now + .milliseconds(1500)))
+			defer { discovery.end() }
+			guard let found = windowElement(pid: pid, windowId: windowId, windowRef: windowRef) else {
+				return ["found": false, "reason": "window_not_found"]
 			}
-			rootElement = scoped
-		} else {
-			rootElement = window
+			window = found
+			if let scopeRef = optionalStringArg(request, "scopeRef") {
+				guard let scoped = refStore.element(for: scopeRef), isElement(scoped, descendantOf: window) else {
+					throw BridgeFailure(message: "Condition scope ref is stale or outside the target root", code: "element_ref_invalid")
+				}
+				rootElement = scoped
+			} else {
+				rootElement = window
+			}
 		}
 		_ = ensureRootObserver(pid: pid)
 
-		func matches(_ element: AXUIElement) -> Bool {
-			let candidateRole = self.stringAttribute(element, attribute: kAXRoleAttribute as CFString) ?? ""
-			if let role, !role.isEmpty, candidateRole != role { return false }
+		func matches(_ node: DSHNode) -> Bool {
+			let candidate = node.text
+			if let role, !role.isEmpty, candidate.role != role { return false }
 			if let text, !text.isEmpty {
-				let subrole = self.stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? ""
-				let haystack = [
-					self.stringAttribute(element, attribute: kAXTitleAttribute as CFString) ?? "",
-					self.stringAttribute(element, attribute: kAXDescriptionAttribute as CFString) ?? "",
-					self.displayValue(element, role: candidateRole, subrole: subrole),
-				].joined(separator: "\n").lowercased()
+				let haystack = [candidate.title, candidate.description, candidate.value].compactMap { $0 }.joined(separator: "\n").lowercased()
 				if !haystack.contains(text) { return false }
 			}
-			if let expectedValue, !expectedValue.isEmpty {
-				let subrole = self.stringAttribute(element, attribute: kAXSubroleAttribute as CFString) ?? ""
-				if self.displayValue(element, role: candidateRole, subrole: subrole).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != expectedValue { return false }
-			}
+			if let expectedValue, !expectedValue.isEmpty,
+				candidate.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != expectedValue { return false }
 			return true
 		}
 
@@ -3853,29 +3901,35 @@ final class Bridge {
 		repeat {
 			let changeGeneration = rootChangeGeneration(pid: pid)
 			if flushWeb, (flushPendingWebUpdates(pid: pid, window: window, windowId: windowId)["reason"] as? String) == "no_web_area" { flushWeb = false }
-			let collected = collectDescendantsWithContext(startingAt: rootElement, maxDepth: 12, maxNodes: 2000)
-			let descendants = scopeExact ? Array(collected.prefix(1)) : collected
-			lastCount = descendants.count
-			if let match = descendants.first(where: { matches($0.element) }) {
-				if waitForGone {
-					waitForRootChange(pid: pid, since: changeGeneration, until: deadline)
-					continue
+			let observed = try DSHObservation.read(rootElement, until: min(overall, .now + .milliseconds(1500)),
+				exact: scopeExact, connected: { self.clientConnected(client) })
+			lastCount = observed.nodes.count
+			let match = observed.nodes.first(where: matches)
+			if let match, !waitForGone {
+				let containsWeb = observed.nodes.contains { $0.text.role == "AXWebArea" }
+				let source = axSource(role: match.text.role, insideWebArea: match.insideWebArea,
+					isBrowser: isBrowser(pid: pid), containsWebArea: containsWeb)
+				let node = observationOutline(DSHObservation(nodes: [match.asRoot]), observedAt: ProcessInfo.processInfo.systemUptime,
+					transform: { $0 }, fallback: .zero)
+				var payload = node.payload()
+				payload["target"] = true
+				payload["elementRef"] = node.ref
+				payload["source"] = source
+				payload["axVisible"] = true
+				payload["x"] = node.rect.midX
+				payload["y"] = node.rect.midY
+				payload["frame"] = payload["rect"]
+				if let parent = match.parent {
+					let frame = observed.nodes[parent].rect
+					payload["parentFrame"] = ["x": frame.minX, "y": frame.minY, "w": frame.width, "h": frame.height]
 				}
-				let candidateRole = self.stringAttribute(match.element, attribute: kAXRoleAttribute as CFString) ?? ""
-				let isBrowser = isBrowser(pid: pid)
-				let containsWebArea = descendants.contains { self.stringAttribute($0.element, attribute: kAXRoleAttribute as CFString) == "AXWebArea" }
-				return [
-					"found": true,
-					"target": self.elementPayload(
-						element: match.element,
-						key: "target",
-						source: self.axSource(role: candidateRole, insideWebArea: match.insideWebArea, isBrowser: isBrowser, containsWebArea: containsWebArea)
-					),
-					"nodeCount": lastCount,
-				]
+				return ["found": true, "target": payload, "nodeCount": lastCount]
 			}
-			if waitForGone {
+			if waitForGone && observed.confirmedGone(matched: match != nil) {
 				return ["found": true, "gone": true, "nodeCount": lastCount]
+			}
+			if !observed.complete {
+				return ["found": false, "reason": "incomplete_observation", "nodeCount": lastCount, "observation": observed.status]
 			}
 			waitForRootChange(pid: pid, since: changeGeneration, until: deadline)
 		} while Date() < deadline
@@ -4014,10 +4068,11 @@ final class Bridge {
 		}
 		let candidates = cgWindowCandidates(pid: pid)
 		let pairings = windowPairings(windows: windows, candidates: candidates)
+		if let exact = windows.first(where: { pairings[ObjectIdentifier($0)]?.candidate?.windowId == windowId }) {
+			return exact
+		}
 		for window in windows {
-			if pairings[ObjectIdentifier(window)]?.candidate?.windowId == windowId {
-				return window
-			}
+			if DSHReadScope.current?.exhausted == true { return nil }
 			for sheet in sheetElements(of: window) {
 				if bestCandidate(for: sheet, candidates: candidates)?.windowId == windowId {
 					return sheet
@@ -4052,7 +4107,7 @@ final class Bridge {
 	private func firstWebArea(under window: AXUIElement, visits: inout Int, maxDepth: Int = 14, maxVisits: Int = 400) -> AXUIElement? {
 		var queue: [(AXUIElement, Int)] = axElementArray(window, attribute: kAXChildrenAttribute as CFString).map { ($0, 1) }
 		var index = 0
-		while index < queue.count && visits < maxVisits {
+		while index < queue.count && visits < maxVisits && DSHReadScope.current?.exhausted != true {
 			let (element, depth) = queue[index]
 			index += 1
 			visits += 1
@@ -4080,6 +4135,8 @@ final class Bridge {
 	/// 返回这次问的证据,调用方据此决定信不信随后读到的树:没问成时 `asked` 为 false 并带 `reason`;
 	/// `hitInWindow` 为 false = 同一个 App 的另一扇窗挡在这个点上,问到的不是这扇窗的页面。
 	private func flushPendingWebUpdates(pid: Int32, window: AXUIElement, windowId: UInt32?) -> [String: Any] {
+		let scope = DSHReadScope(until: .now + .milliseconds(250))
+		defer { scope.end() }
 		let start = Date()
 		let key = windowId.map { "\(pid):\($0)" }
 		webAreasLock.lock()
@@ -4093,19 +4150,20 @@ final class Bridge {
 		if areas.isEmpty {
 			// 没找到不记:有界查找可能没走到页面,这扇窗有没有网页由随后完整走的那一遍说了算。
 			guard let found = firstWebArea(under: window, visits: &visits) else {
-				return ["asked": false, "reason": "no_web_area", "visits": visits, "ms": elapsedMs(start)]
+				return ["asked": false, "reason": scope.exhausted ? "deadline" : "no_web_area", "visits": visits, "ms": elapsedMs(start)]
 			}
 			areas = [found]
 		}
 		let windowFrame = frameForWindow(window)
 		let app = AXUIElementCreateApplication(pid)
-		AXUIElementSetMessagingTimeout(app, 1.0)
+		AXUIElementSetMessagingTimeout(app, 0.12)
 		var asked = 0
 		var inWindow = 0
 		var inWebArea = 0
 		var hitRoles: [String] = []
 		var reason = "no_frame"
 		for area in areas {
+			if scope.exhausted { reason = "deadline"; break }
 			guard let frame = frameForElement(area) else { continue }
 			let overlap = frame.intersection(windowFrame)
 			let target = !overlap.isNull && overlap.width >= 1 && overlap.height >= 1 ? overlap : frame
@@ -4597,6 +4655,9 @@ final class Bridge {
 	}
 
 	private func copyAttribute(_ element: AXUIElement, attribute: CFString) -> AnyObject? {
+		let scope = DSHReadScope.current
+		if let scope, !scope.prepare(element) { return nil }
+		defer { if scope != nil { AXUIElementSetMessagingTimeout(element, 0) } }
 		var value: AnyObject?
 		let status = AXUIElementCopyAttributeValue(element, attribute, &value)
 		guard status == .success else { return nil }
@@ -4644,6 +4705,7 @@ final class Bridge {
 	private func sheetElements(of window: AXUIElement) -> [AXUIElement] {
 		var sheets = axElementArray(window, attribute: "AXSheets" as CFString)
 		for child in axElementArray(window, attribute: kAXChildrenAttribute as CFString) {
+			if DSHReadScope.current?.exhausted == true { break }
 			guard (stringAttribute(child, attribute: kAXRoleAttribute as CFString) ?? "") == "AXSheet" else { continue }
 			if !sheets.contains(where: { CFEqual($0, child) }) { sheets.append(child) }
 		}
@@ -4997,6 +5059,38 @@ final class Bridge {
 		return CapturedWindowImage(image: image, windowId: windowId, frame: window.frame, overlays: drawn, ownerPID: window.owningApplication?.processID)
 	}
 
+	// Single-window observation uses DSH. Existing multi-window composition keeps a popup and
+	// the eventual recipient in the same coordinate space. No identity error retries another window.
+	private func observationCapture(windowId: UInt32, expectedPid: Int?, client: Int32?, dsh: Bool) throws -> CapturedWindowImage {
+		guard dsh else { return try captureWindow(windowId: windowId) }
+		let windows = windowSnapshot().rows.map {
+			OverlayCandidate(id: $0.id, pid: $0.pid, layer: $0.layer, frame: $0.frame, onScreen: $0.onScreen)
+		}
+		guard let target = windows.first(where: { $0.id == windowId }), expectedPid.map({ $0 == Int(target.pid) }) != false else {
+			throw BridgeFailure(message: "The observed window changed owner", code: "root_not_found")
+		}
+		do {
+			if !overlayWindowIds(target: target, candidates: windows).isEmpty {
+				try NativePlatform.requireUnlocked(NativePlatform.sessionLocked())
+				try NativePlatform.requireScreenRecording()
+				let owner = try NativePlatform.identity(target.pid)
+				let composed = try captureWindow(windowId: windowId)
+				try NativePlatform.verify(owner)
+				try NativePlatform.requireUnlocked(NativePlatform.sessionLocked())
+				try NativePlatform.requireScreenRecording()
+				guard let current = windowInfo(windowId: windowId), current.pid == target.pid, current.bounds == target.frame,
+					composed.ownerPID == target.pid, composed.frame == target.frame else {
+					throw BridgeFailure(message: "The window moved during capture", code: "stale_look")
+				}
+				return composed
+			}
+			let image = try DSHCapture.shared.capture(windowId: windowId, pid: target.pid, frame: target.frame, connected: { self.clientConnected(client) })
+			return CapturedWindowImage(image: image, windowId: windowId, frame: target.frame, ownerPID: target.pid)
+		} catch let failure as NativeFailure {
+			throw BridgeFailure(message: failure.message, code: failure.code.lowercased())
+		}
+	}
+
 	private func captureWindow(windowId: UInt32) throws -> CapturedWindowImage {
 		if #available(macOS 14.0, *) {
 			let semaphore = DispatchSemaphore(value: 0)
@@ -5072,23 +5166,21 @@ final class Bridge {
 		return data as Data
 	}
 
-	private func downscaledImage(_ image: CGImage, maxDimension: Int?) -> CGImage? {
-		guard let maxDimension, max(image.width, image.height) > maxDimension else { return nil }
+	private func scaledImage(_ image: CGImage, maxDimension: Int?) throws -> CGImage {
+		guard let maxDimension, max(image.width, image.height) > maxDimension else { return image }
 		let scale = Double(maxDimension) / Double(max(image.width, image.height))
 		let width = max(1, Int(Double(image.width) * scale))
 		let height = max(1, Int(Double(image.height) * scale))
-		guard let context = CGContext(
-			data: nil,
-			width: width,
-			height: height,
-			bitsPerComponent: image.bitsPerComponent,
-			bytesPerRow: 0,
-			space: image.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
-			bitmapInfo: image.bitmapInfo.rawValue
-		) else { return nil }
+		// A decoded image can have an alpha layout that a bitmap context cannot draw into.
+		// Use a writable RGB format and never silently return coordinates on an oversized image.
+		let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
+		let failure = BridgeFailure(message: "Failed to scale the window image", code: "encoding_failed")
+		guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+			bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw failure }
 		context.interpolationQuality = .medium
 		context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-		return context.makeImage()
+		guard let output = context.makeImage() else { throw failure }
+		return output
 	}
 
 	private func cgWindowScreenshotFallback(windowId: UInt32) throws -> CapturedWindowImage? {
@@ -5274,13 +5366,8 @@ final class Bridge {
 		}
 	}
 
-	private func requireSamePicture(_ record: LookRecord) throws {
-		guard let before = record.grid else { return }
-		if let shot = try? captureWindow(windowId: record.windowId), shot.ownerPID == record.pid, shot.frame == record.windowFrame {
-			let image = downscaledImage(shot.image, maxDimension: record.maxDimension) ?? shot.image
-			if image.width == record.imageWidth, image.height == record.imageHeight,
-				let after = pictureGrid(image), before.resembles(after) { return }
-		}
+	private func requireSamePicture(_ record: LookRecord, client: Int32?) throws {
+		if matchesPicture(record, client: client, requireOrigin: true) { return }
 		throw BridgeFailure(message: "No input sent for this step. The window changed while the user was using this Mac. Observe it again, then continue.", code: "user_active", inputDispatch: "none")
 	}
 

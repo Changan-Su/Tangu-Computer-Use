@@ -44,12 +44,24 @@ export interface OutlineNode {
 	parent?: OutlineNode;
 }
 
+export interface NativeObservation {
+	provider: "deepseek-harness";
+	outline: "complete" | "partial" | "skipped";
+	reason?: "deadline" | "limit" | "unreadable" | "slow" | "pixels";
+}
+
 export interface Outline {
 	lookId: string;
+	observation?: NativeObservation;
 	root: OutlineNode;
 	nodes: OutlineNode[];
 	refToWireRef: Map<string, string>;
 	wireRefToRef: Map<string, string>;
+}
+
+/** Older helpers have no coverage report. A folded or lazily expandable node alone is not a failed read. */
+export function incompleteOutline(outline: Outline): boolean {
+	return !!outline.observation && outline.observation.outline !== "complete";
 }
 
 export interface LookImage {
@@ -97,6 +109,7 @@ export interface LookWindow {
 
 export interface LookResponse {
 	lookId: string;
+	observation?: NativeObservation;
 	capturedAt: number;
 	window: LookWindow;
 	image?: LookImage;
@@ -145,6 +158,7 @@ export type SerializedOutlineNode = Omit<OutlineNode, "parent" | "children"> & {
 
 export interface SerializedOutline {
 	lookId: string;
+	observation?: NativeObservation;
 	root: SerializedOutlineNode;
 }
 
@@ -241,10 +255,18 @@ export function parseLookResponse(raw: unknown): LookResponse {
 	const grid = image && isRecord(image.grid) ? image.grid : undefined;
 	const webFlush = isRecord(record.webFlush) ? record.webFlush : undefined;
 	const outline = buildOutline(toString(record.lookId), parseNode(record.outline));
+	if (isRecord(record.observation) && record.observation.provider === "deepseek-harness") {
+		const { outline: status, reason } = record.observation;
+		if (status !== "complete" && status !== "partial" && status !== "skipped") throw new Error("Invalid helper observation status.");
+		outline.observation = { provider: "deepseek-harness", outline: status };
+		if (reason === "deadline" || reason === "limit" || reason === "unreadable" || reason === "slow" || reason === "pixels") outline.observation.reason = reason;
+		if (incompleteOutline(outline)) outline.root.truncated = true;
+	}
 	const readText = isRecord(record.readText) ? record.readText : undefined;
 	const requestedReadText = readText?.requested === "auto" || readText?.requested === "always" || readText?.requested === "never" ? readText.requested : undefined;
 	const look: LookResponse = {
 		lookId: toString(record.lookId),
+		...(outline.observation && { observation: outline.observation }),
 		capturedAt: toNumber(record.capturedAt, Date.now() / 1000),
 		window: {
 			windowId: Math.trunc(toNumber(window.windowId)),
@@ -534,7 +556,7 @@ export function countOutlineNodes(root: OutlineNode): number {
 }
 
 export function serializeOutline(outline: Outline): SerializedOutline {
-	return { lookId: outline.lookId, root: serializeOutlineNode(outline.root) };
+	return { lookId: outline.lookId, root: serializeOutlineNode(outline.root), ...(outline.observation && { observation: { ...outline.observation } }) };
 }
 
 export function serializeOutlineNode(node: OutlineNode): SerializedOutlineNode {
@@ -562,7 +584,7 @@ export function restoreOutline(serialized: SerializedOutline): Outline {
 		return node;
 	};
 	const root = restoreNode(serialized.root);
-	return { lookId: serialized.lookId, root, nodes, refToWireRef, wireRefToRef };
+	return { lookId: serialized.lookId, root, nodes, refToWireRef, wireRefToRef, ...(serialized.observation && { observation: { ...serialized.observation } }) };
 }
 
 function outlineRefNumber(ref: string): number {
