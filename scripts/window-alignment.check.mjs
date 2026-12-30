@@ -97,6 +97,7 @@ try {
       target: {x: shot.image.width / 2, y: shot.image.height / 2}, params: {button: 'left', clickCount: 1, delivery: 'pid'}})
     if (result.error) throw Object.assign(new Error(result.error.message), result.error, {inputDispatch: result.performed?.inputDispatch})
     assert.equal(result.performed?.delivery, 'pid')
+    assert.equal(result.performed.inputProvider, 'deepseek-harness')
     return result
   }
   const live = async () => {

@@ -1,4 +1,4 @@
-// The helper owns references and input. DSH owns reads and traversal of the selected root.
+// The helper owns references. DSH reads and traverses the selected root.
 import ApplicationServices
 import Foundation
 

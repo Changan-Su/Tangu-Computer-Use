@@ -117,5 +117,12 @@ import ApplicationServices
         } catch let failure as NativeFailure { precondition(failure.code == "NATIVE_CANCELLED") }
         print("PASS DSH observation coverage, deduplication, protected fields, deadlines and cancellation")
         try runDSHCaptureTests()
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            do { try DSHInputTest.run() }
+            catch { fatalError("DSH input probe failed \(error)") }
+            done.signal()
+        }
+        precondition(done.wait(timeout: .now() + 6) == .success, "Input probe timed out")
     }
 }

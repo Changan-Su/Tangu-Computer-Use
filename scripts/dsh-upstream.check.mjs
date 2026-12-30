@@ -23,6 +23,8 @@ const files = [
   'AXAccess', 'AXObservedChildren', 'AXTreeProjection', 'AXTextFormatter', 'AXTreeDifference',
   'Protocol', 'Runtime', 'AXWorker', 'NativePlatform', 'WindowCapture', 'ScreenshotTrace',
   'WindowGeometry', 'WindowSpaces',
+  'DesktopInputActivity', 'HeldInputs', 'KeyChord', 'KeyboardInput', 'PIDEventPoster',
+  'PointerObstruction', 'RequestAdmission', 'SystemKeyboardInput', 'SystemPointerInput', 'WindowPointerInput',
 ].map(name => `${name}.swift`);
 
 function git(...args) {

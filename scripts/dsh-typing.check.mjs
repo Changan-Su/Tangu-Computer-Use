@@ -76,6 +76,7 @@ try {
   assert.deepEqual([sample.width, sample.height], [small.image.width, small.image.height])
   const click = await ask('act', action(await look(), 'click', {button: 'left', clickCount: 1}))
   assert.equal(click.performed?.delivery, 'pid', click.error?.code)
+  assert.equal(click.performed?.inputProvider, 'deepseek-harness')
   await waitForState(statePath, s => s.focus === 'search')
   await delay(200)
   assert.equal(current().search, '')
@@ -89,6 +90,8 @@ try {
   }
   const result = await type(before, 'Sakura')
   assert.ok(result.performed?.textMethod, result.error?.code)
+  assert.equal(result.performed.delivery, 'pid')
+  assert.equal(result.performed.inputProvider, 'deepseek-harness')
   await waitForState(statePath, s => s.search === 'Sakura')
   await delay(150)
   assert.equal(current().search, 'Sakura')

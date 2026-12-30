@@ -11,7 +11,7 @@ import { resolveMacosHelperAppPath } from "./helper-path.mjs";
 
 const COMMAND_TIMEOUT_MS = 15_000;
 const RECEIPT_MS = 2_000;
-const HELPER_PROTOCOL_VERSION = 27;
+const HELPER_PROTOCOL_VERSION = 28;
 const HELPER_SETUP_TIMEOUT_MS = 60_000;
 
 export const HELPER_BUNDLE_ID = "com.forsion.tangu-computer-use";
@@ -19,7 +19,7 @@ export const HELPER_APP_PATH = resolveMacosHelperAppPath();
 export const HELPER_APP_EXECUTABLE_PATH = path.join(HELPER_APP_PATH, "Contents", "MacOS", "bridge");
 const DEFAULT_HELPER_SOCKET_PATH = path.join(os.homedir(), "Library", "Caches", "tangu-computer-use", "bridge.sock");
 export const HELPER_SOCKET_PATH = process.env.PI_CU_SOCKET_PATH ?? DEFAULT_HELPER_SOCKET_PATH;
-const usingExternalHelperSocket = HELPER_SOCKET_PATH !== DEFAULT_HELPER_SOCKET_PATH;
+export const usingExternalHelperSocket = HELPER_SOCKET_PATH !== DEFAULT_HELPER_SOCKET_PATH;
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const SETUP_HELPER_SCRIPT = path.join(PACKAGE_ROOT, "scripts", "setup-helper.mjs");
@@ -225,20 +225,28 @@ export class MacosHelperClient {
 
 	async ensureDaemon(signal?: AbortSignal): Promise<boolean> {
 		if (this.daemonAvailable) return true;
-		try {
-			await this.daemonCommand("diagnostics", {}, 1_000, signal);
+		const probe = async () => {
+			let diagnostics: Pick<PlatformDiagnostics, "protocolVersion" | "executablePath">;
+			try {
+				diagnostics = await this.daemonCommand("diagnostics", {}, 1_000, signal);
+			} catch {
+				return false;
+			}
+			// Direct commands can precede ensureProtocol. An external daemon cannot be repaired here.
+			if (usingExternalHelperSocket && (diagnostics?.protocolVersion !== HELPER_PROTOCOL_VERSION ||
+				!(await isResolvedHelperExecutable(diagnostics.executablePath)))) {
+				throw new HelperTransportError(
+					`External helper socket ${HELPER_SOCKET_PATH} requires protocol ${HELPER_PROTOCOL_VERSION} and executable ${HELPER_APP_EXECUTABLE_PATH}. Got protocol ${diagnostics?.protocolVersion ?? "unknown"} and executable ${diagnostics?.executablePath ?? "unknown"}.`,
+				);
+			}
 			this.daemonAvailable = true;
 			return true;
-		} catch {}
-		await this.launchDaemon(signal).catch(() => undefined);
+		};
+		if (await probe()) return true;
+		if (!usingExternalHelperSocket) await this.launchDaemon(signal).catch(() => undefined);
 		for (let index = 0; index < 30; index += 1) {
-			try {
-				await this.daemonCommand("diagnostics", {}, 1_000, signal);
-				this.daemonAvailable = true;
-				return true;
-			} catch {
-				await sleep(100, signal);
-			}
+			if (await probe()) return true;
+			await sleep(100, signal);
 		}
 		return false;
 	}

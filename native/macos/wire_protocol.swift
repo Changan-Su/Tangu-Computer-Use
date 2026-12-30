@@ -8,6 +8,7 @@ enum MacosWireProtocol: Int {
 	case literalWindowText = 25
 	case committedWindowText = 26
 	case dshObservation = 27
+	case dshInput = 28
 
 	init(request: [String: Any]) {
 		self = (request["protocolVersion"] as? Int).flatMap(Self.init(rawValue:)) ?? .legacy
@@ -16,4 +17,6 @@ enum MacosWireProtocol: Int {
 	var windowBoundKeys: Bool { self != .legacy }
 	var literalWindowKeys: Bool { rawValue >= Self.literalWindowText.rawValue }
 	var supportsCommittedWindowText: Bool { rawValue >= Self.committedWindowText.rawValue }
+	var usesDSHObservation: Bool { self == .dshObservation || self == .dshInput }
+	var usesDSHInput: Bool { self == .dshInput }
 }

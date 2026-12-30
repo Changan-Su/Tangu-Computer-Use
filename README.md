@@ -4,8 +4,12 @@ Let a Forsion agent **observe and control desktop apps** on macOS, Windows and L
 click, type, scroll, and wait for UI changes — through the accessibility tree + OCR + screenshots.
 A **Forsion 捆绑包**: one directory that carries the engine plugin (12 tools), a companion skill, and a
 desktop view that shows the window being controlled. [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) is the primary
-Computer Use upstream. The first migration covers macOS window reads, waits and single-window
-screenshots. See [UPSTREAM.md](UPSTREAM.md) for coverage, the pinned version and update commands.
+Computer Use upstream. On macOS, this branch uses it to read and capture windows,
+click and drag in the background, scroll, type text and press keys. See
+[UPSTREAM.md](UPSTREAM.md) for the pinned version, local safeguards and update commands.
+
+这个分支在 macOS 上用 DeepSeek Harness 读取窗口、截图、后台点击、拖动、滚动、打字和按键。
+打字和回车分开处理。目标窗口、输入框或选区变化时，先重新观察。前台接管、语音喊停和发送确认仍由 Tangu 管理。
 
 > macOS 14+ (Swift helper), Windows (Rust UIA helper), Linux (Rust AT-SPI2/X11 helper).
 > On macOS the helper needs Accessibility + Screen Recording; the other platforms need no system grant.

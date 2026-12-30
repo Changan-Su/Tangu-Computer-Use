@@ -39,8 +39,10 @@ for (const file of ['agent_overlay_model.swift', 'agent_overlay_paint.swift', 'a
 
 const swiftc = (args) => execFileSync('xcrun', ['swiftc', '-target', triple, '-module-cache-path', cache, ...args], { cwd: root, stdio: 'inherit' });
 
+const generated = path.join(temp, 'sources');
 try {
-  helperSources.push(...await dshSources(temp));
+  fs.mkdirSync(generated);
+  helperSources.push(...await dshSources(generated));
   swiftc(['-typecheck', ...['ApplicationServices', 'AppKit', 'ScreenCaptureKit', 'Foundation', 'SwiftUI'].flatMap((f) => ['-framework', f]), ...helperSources]);
   console.log(`helper sources typecheck (${helperSources.length} files)`);
 
@@ -58,6 +60,7 @@ try {
   execFileSync(lifecycle, [], { stdio: 'inherit' });
   console.log('agent cursor lifecycle tests passed');
 } finally {
-  for (const name of ['render', 'lifecycle', 'DSHReadAccess.swift']) fs.rmSync(path.join(temp, name), { force: true });
+  fs.rmSync(generated, { recursive: true, force: true });
+  for (const name of ['render', 'lifecycle']) fs.rmSync(path.join(temp, name), { force: true });
   if (outFlag < 0) console.log(`(PNGs kept in ${out})`);
 }

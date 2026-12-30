@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { build } from 'esbuild'
+import { runtimeProtocolVersion } from './helper-protocol.mjs'
 
 const { values } = parseArgs({ options: {
   groups: { type: 'string', default: '256' }, 'delay-ms': { type: 'string', default: '160' },
@@ -26,7 +27,8 @@ const executable = realpathSync(app + '/Contents/MacOS/bridge')
 const dir = mkdtempSync('/tmp/cu-slow-')
 const socket = dir + '/test.sock'
 const bin = dir + '/SlowWindow'
-let protocolVersion = 27, serial = 0
+const protocolVersion = values['expect-timeout'] ? 26 : runtimeProtocolVersion()
+let serial = 0
 
 function request(cmd, args = {}, timeoutMs = 2000) {
   return new Promise((resolve, reject) => {
@@ -101,7 +103,7 @@ async function measure({ executeFind, executeObserve, backend, macosHelper }, mo
       assert.equal(args.windowId, windowId)
       assert.ok(!args.windowRef && fixture.exitCode === null && fixture.signalCode === null)
       assert.notEqual(args.flushWeb, false)
-      if (protocolVersion === 27 && !values['expect-timeout']) {
+      if (protocolVersion >= 27) {
         assert.equal(args.expectedPid, pid)
         assert.equal(!!args.screenshotOnly, mode === 'pixels')
       }
@@ -111,7 +113,7 @@ async function measure({ executeFind, executeObserve, backend, macosHelper }, mo
       assert.equal(look.window.windowId, windowId)
       const nodes = [look.outline]
       for (const node of nodes) nodes.push(...(node.children ?? []))
-      if (protocolVersion === 27 && mode === 'pixels') {
+      if (protocolVersion >= 27 && mode === 'pixels') {
         assert.equal(look.window.metadata?.pairing?.confidence, 'exact')
         assert.ok(look.image?.grid)
       }
@@ -153,7 +155,7 @@ async function measure({ executeFind, executeObserve, backend, macosHelper }, mo
     assert.equal(report.image, mode !== 'semantic')
     assert.equal(report.attached, mode !== 'semantic')
     assert.equal(report.truncated, slow)
-    if (protocolVersion === 27) {
+    if (protocolVersion >= 27) {
       assert.equal(report.observation.provider, 'deepseek-harness')
       assert.equal(report.observation.outline, mode === 'pixels' ? 'skipped' : slow ? 'partial' : 'complete')
       if (mode === 'pixels') {
@@ -165,7 +167,7 @@ async function measure({ executeFind, executeObserve, backend, macosHelper }, mo
         assert.ok(report.marker, 'Keep nodes read before the deadline')
       }
     }
-    if (protocolVersion === 27 && mode === 'semantic' && !values.preflight) {
+    if (protocolVersion >= 27 && mode === 'semantic' && !values.preflight) {
       const observed = { pid, windowId, expectedPid: pid, preserveLiveTarget: true }
       if (slow) {
         const again = performance.now()
@@ -206,11 +208,7 @@ try {
   execFileSync('xcrun', ['swiftc', 'scripts/fixtures/SlowWindow.swift', '-o', bin])
   execFileSync('open', ['-n', '-g', app, '--args', 'serve', '--socket', socket])
   for (let i = 0; i < 120 && !existsSync(socket); i++) await delay(50)
-  let diag = await request('diagnostics')
-  if (diag.protocolVersion !== protocolVersion) {
-    protocolVersion = 26
-    diag = await request('diagnostics')
-  }
+  const diag = await request('diagnostics')
   assert.equal(realpathSync(diag.executablePath), executable)
   assert.equal(diag.protocolVersion, protocolVersion)
   assert.ok(diag.accessibility && diag.screenRecording, 'The test helper must already have both permissions')
