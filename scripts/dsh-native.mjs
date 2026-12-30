@@ -30,7 +30,7 @@ function replaceOnce(text, key, value) {
 export function readAccess(source) {
   const part = (from, to) => section(source, from, to)
   let reader = part('enum AXTreeFrame', '/// Attribute-setting action names') +
-    part('final class AXAccess', '    private let framework:') + `
+    part('struct AXRootDiscovery {', '    private let framework:') + `
     let deadline: ContinuousClock.Instant
     init(deadline: ContinuousClock.Instant, timeout: Float, cancellation: CancellationLatch) {
         self.deadline = deadline
@@ -46,7 +46,9 @@ export function readAccess(source) {
   reader = replaceOnce(reader, 'let error = AXUIElementSetMessagingTimeout(element, limit ?? timeout)',
     'let error = AXUIElementSetMessagingTimeout(element, try remainingTimeout(limit ?? timeout))')
   const fields = part('        let names = ["AXRole", "AXTitle"', '        var output: CFArray?')
-  reader = replaceOnce(reader, fields, '        let names = Self.observationAttributes\n')
+  reader = replaceOnce(reader, 'private func metadata(_ element: AXUIElement)',
+    'private func metadata(_ element: AXUIElement, scope: DSHAttributeScope = .outline)')
+  reader = replaceOnce(reader, fields, '        let names = scope.names\n')
   for (const name of ['metadata(', 'bounds(position:', 'childValues(', 'readChildren(_ parent: AXUIElement, budget: inout AXChildRecoveryBudget,']) {
     reader = replaceOnce(reader, 'private func ' + name, 'func ' + name)
   }
@@ -78,5 +80,6 @@ export async function dshSources(dir) {
     section(worker, 'struct CaptureTarget:', 'struct ForegroundPlan:'),
     section(diff, 'struct AXTreeLine {', 'struct AXTreeReadOptions:'),
     readAccess(ax)].join('\n'), { flag: 'wx' })
-  return [...whole.map(name => join(upstream, name + '.swift')), adapted, frames, join(mac, 'dsh_observation.swift'), join(mac, 'dsh_capture.swift')]
+  return [...whole.map(name => join(upstream, name + '.swift')), adapted, frames,
+    join(mac, 'dsh_observation.swift'), join(mac, 'dsh_catalog.swift'), join(mac, 'dsh_capture.swift')]
 }

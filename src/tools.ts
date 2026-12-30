@@ -669,7 +669,10 @@ async function spec_executeFind(pctx: ExtensionContext, tcx: ToolContext, app: s
     const windows = (r.details as { windows?: DiscoveredWindow[] } | undefined)?.windows ?? [];
     // 不走 render:那边会在「没有 root」时附一句「去调 ensure_app」,而这里就是 ensure_app 自己。
     return { text: r.content.map((block) => block.type === 'text' ? block.text : '').join('\n') + selfWindowNote(r.details), windows };
-  } catch {
+  } catch (error) {
+    // A partial catalog cannot establish a unique window. Do not turn it into a launch wait.
+    const code = (error as { code?: string } | null)?.code;
+    if (code === 'read_failed' || code === 'screen_locked' || code === 'permission_denied') throw error;
     return undefined;
   }
 }

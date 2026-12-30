@@ -9,12 +9,21 @@ MIT notices live in [native/macos/dsh](native/macos/dsh). Keep that directory by
 
 | Surface | Implementation |
 |---|---|
+| macOS windows of one running process | DSH process identity, AXAccess batches and AXRootDiscovery for attached sheets. A request reads each window once and reuses that metadata for pairing and display. |
 | macOS window observations and accessibility waits | DSH batch reads, child recovery, bounded traversal and CFEqual identity. Forsion retains its reference format, focus, scroll, protected-field and webpage refresh rules. |
 | macOS window pictures | DSH WindowCapture, process verification and WindowGeometry. Text and click guards recheck each grid with the capture path that produced it. The helper composes same-app popups with its dedicated capture path. |
 | Input, verification and live preview | Existing Forsion and PI-derived paths retain window-bound keys, draft checks, approvals, stop, overlay alignment and receipt handling. |
 | Windows and Linux | Existing native backends behind the same platform interface. No change in system grants. |
 
-The next replacement candidates are window discovery and action targeting. Compare them against
+For protocol 27, an explicit process ID scopes `listWindows` and `listRoots`. The AX window list,
+its attributes and attached sheets share 1.5 seconds. The extra ScreenCaptureKit check for
+unlisted windows on other Spaces keeps its separate two-second limit. Browsing menu elements
+has a separate 500 ms budget. A locked session, changed process, failed supplemental listing
+or incomplete AX scan stops selection. The caller cannot infer a unique window from the
+remaining rows. Window lists never include text values or selections. Global discovery still
+uses the existing candidate filter, including accessory applications and localized names.
+
+The next replacement candidates are desktop-wide discovery and action targeting. Compare them against
 the native alignment, wrong-recipient, draft, interruption and delivery tests before switching each
 path. Keep the voice loop, product permissions and UI independent of the driver. An update of
 the driver never changes the selected model.
@@ -78,6 +87,9 @@ node scripts/build-native.mjs --arch all
 
 Use a separately signed and authorized test app in `PI_COMPUTER_USE_HELPER_APP_PATH` for
 `npm run check:slow-window`, `npm run check:window-alignment` and the same check with `-- --pixels`. Run
+`npm run check:dsh-catalog` on an unlocked Mac under the GUI lock. It lists only the test
+process, checks two identically titled windows and a sheet, delays one window and verifies that
+the helper withholds the incomplete list. The following read must recover all three entries. Run
 `npm run check:dsh-typing` under the same lock. This types into a background fixture search field,
 checks the exact result and verifies that a stale grid blocks further input. The slow fixture uses private
 sockets, creates inactive windows and sends no input. Verify the fast button, slow tree, slow
