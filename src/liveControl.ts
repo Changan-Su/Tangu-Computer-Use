@@ -41,7 +41,11 @@ export interface VoiceDecision {
   withheld?: 'address' | 'title' | 'draft' | 'repeat';
 }
 
+type Caret = { x: number; y: number; width: number; height: number; at: number; lookId: string };
+/** A model retry shares this slot only within the current spoken correction. */
+type RetryField = { windowKey: string; image: string; windows: Set<number>; caret: Caret };
 export interface VoiceTurn {
+  correction?: { retry?: RetryField };
   header?: CheckStep;
   timing?: VoiceTiming;
   previewFrame?: Frame;
@@ -165,7 +169,7 @@ const CUT_OFF = 1_200;
 /** Two pictures count as the same screen when fewer cells than this differ, as with a caret or a progress bar. */
 const SAME = { delta: 8, cells: 3 };
 /** Where the caret was when a new message from the user ended a run. The next run in that window goes on typing there. */
-const left = new Map<string, { x: number; y: number; width: number; height: number; at: number; lookId: string }>();
+const left = new Map<string, Caret>();
 const LEFT_MS = 120_000;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -194,7 +198,8 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   const outOfTime = () => expired.aborted || now() >= deadline;
   ctx = { ...ctx, livePace: true };
   let point: { x: number; y: number } | undefined;
-  const notes: string[] = [], windowKey = `${start.pid}:${start.windowId}`, kept = left.get(windowKey);
+  const notes: string[] = [], windowKey = `${start.pid}:${start.windowId}`;
+  let kept = left.get(windowKey);
   left.delete(windowKey);
   let caretKept = false, wrote = false, draftText = '', protectedField = false;
   let correction: string | undefined;
@@ -219,6 +224,16 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   /** Pictures since the last typed text. Coming back to one of them means that the loop goes back and forth. */
   let visited: Array<{ frame: Frame; times: number }> = [];
   let seen = start, note = '', last: AgentToolResult | undefined, same = 0, previous = '', waits = 0, refused = 0, wake = () => {};
+  const windows = (initial?: string): Promise<number[] | undefined> =>
+    liveRuntime.windows({ pid: start.pid, windowId: start.windowId }, spoken ? initial ?? true : undefined).catch(() => undefined);
+  // Never adopt a dialog that opened while the model was reading the first picture.
+  const known = windows(start.lookId).then((ids) => ids && new Set(ids));
+  const retry = voice?.correction?.retry;
+  if (voice?.correction) delete voice.correction.retry;
+  if (!kept && retry?.windowKey === windowKey && retry.image === start.image.data) {
+    const ids = await known;
+    if (ids && ids.size === retry.windows.size && [...ids].every(id => retry.windows.has(id))) kept = retry.caret;
+  }
   if (kept && now() - kept.at < LEFT_MS && kept.width === frameOf(start.image).width && kept.height === frameOf(start.image).height) {
     // Anyone who used the window in between may have moved the caret.
     const used = await liveRuntime.userOnWindow({ pid: start.pid, windowId: start.windowId }, kept.lookId).then((a) => a.active || a.used, () => true);
@@ -231,10 +246,6 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     note = 'No field target. If you need to type in the current window, click inside the intended empty field first, even if it shows a caret.';
   }
   for (const s of ending) s.addEventListener('abort', () => wake(), { once: true, signal: over });
-  const windows = (initial?: string): Promise<number[] | undefined> =>
-    liveRuntime.windows({ pid: start.pid, windowId: start.windowId }, spoken ? initial ?? true : undefined).catch(() => undefined);
-  // Never adopt a dialog that opened while the model was reading the first picture.
-  const known = windows(start.lookId).then((ids) => ids && new Set(ids));
   const windowChanged = (): Exit => ({ action: 'windowChanged', text: '' });
   const windowAdded = async () => {
     const initial = await known;
@@ -394,6 +405,11 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       cut.abort();
       if (correction) return back('stopped. ' + correction);
       trace({ firstMs: thought, ...times() });
+      // No command from this attempt was sent. Preserve only the original, expiring observation.
+      if (voice?.correction && !turns && (late || failure) && kept && caretKept) {
+        const ids = await known;
+        if (ids) voice.correction.retry = { windowKey, image: start.image.data, windows: ids, caret: kept };
+      }
       if (voice && rateLimited(failure)) {
         const retryAfterMs = (failure as { retryAfterMs?: unknown } | undefined)?.retryAfterMs;
         return { action: 'rateLimit', text: '', retryAfterMs: typeof retryAfterMs === 'number' ? retryAfterMs : undefined };

@@ -4657,6 +4657,74 @@ await test('voice recovery: an interrupted send needs different text typed after
     } } });
   }
 });
+const discardRetry = ['user intervened', 'picture changed', 'popup', 'expired', 'look missing'];
+for (const scenario of ['no failure', 'busy', 'preview busy', 'preview success', 'rate limit', ...discardRetry, 'stale message']) {
+  await test('voice correction retry: ' + scenario, async () => {
+    const first = '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。';
+    const change = '等一下，改成我晚点到。', plan = text => 'type ' + text + '\n' + returnTo('Sakura');
+    const preview = scenario.startsWith('preview'), busy = !['no failure', 'preview success'].includes(scenario);
+    let interrupt, release;
+    const proposal = q => scenario === 'stale message' ? plan('到了')
+      : /No field target/.test(planHint(q)) ? 'click 580 580 Input' : plan('我晚点到');
+    const correction = async q => {
+      if (preview) await new Promise(resolve => { release = resolve; });
+      if (!busy) return proposal(q);
+      q.onText?.('type ');
+      if (scenario === 'rate limit') limitSearch();
+      throw new Error('Service temporarily unavailable');
+    };
+    const title = ink('Sakura', 530, 40);
+    const scene = { screen: composer(title, ink('Sakura', 150, 220)), onSend(a, k) {
+      bubbles.onSend(a, k);
+      world.screen = a.text ? composer(title, ink(a.text, 580, 565)) : composer(title);
+      world.execution = k === 3 ? { performed: { inputDispatch: 'unknown' } } : undefined;
+      if (k === 3) interrupt();
+    }, beforeSend(a) {
+      if ((a.action === 'typeText' || a.action === 'keypress') && a.x === undefined) withoutField(a);
+    } };
+    await session(['click 150 220 Sakura', plan('到了'), correction, proposal, 'say Paused'], async state => {
+      m.sessionTiming.busyMs = [5];
+      interrupt = () => state.send(preview ? change.slice(0, -1) : change, !preview);
+      if (preview) {
+        await until(() => !!release, 'partial speech');
+        assert.deepEqual(sentItems(), ['click', '到了', 'RETURN']);
+        world.onAsk = () => { world.onAsk = undefined; setImmediate(release); };
+        state.send(change);
+      }
+      await until(() => state.spoken.length >= (busy ? 2 : 1), 'answer after correction');
+      await stopAfterAnswer(state);
+      const hints = state.asked.slice(2).map(planHint);
+      assert.match(state.asked[2].text, /previous message may have gone out/);
+      if (preview) assert.match(state.asked[2].text, /Partial speech/);
+      else assert.match(hints[0], /still has the caret/);
+      if (busy) assert.match(state.spoken[0], /忙/);
+      assert.equal(state.asked.length, busy ? 4 : 3);
+      assert.deepEqual(at(1), [150, 220]);
+      assert.deepEqual(at(2), at(1));
+      if (discardRetry.includes(scenario) || scenario === 'stale message') {
+        assert.deepEqual(sentItems(), ['click', '到了', 'RETURN']);
+        if (scenario !== 'stale message') assert.doesNotMatch(hints.at(-1), /still has the caret/);
+        return;
+      }
+      if (busy) assert.match(hints.at(-1), /still has the caret/);
+      assert.deepEqual(sentItems(), ['click', '到了', 'RETURN', '我晚点到', 'RETURN']);
+      assert.deepEqual(at(3), at(1));
+      assert.deepEqual(at(4), at(1));
+      assert.match(state.spoken.at(-1), /新内容.*按了发送.*之前.*没收到回执/);
+    }, { first, app: 'Chatter', scene, say(line) {
+      if (!/忙/.test(line)) return;
+      if (scenario === 'user intervened') useWindow();
+      if (scenario === 'picture changed') world.page = chat([[190, 310, 45, 50, 130]]);
+      if (scenario === 'popup') world.windows = [windowId, windowId + 1];
+      if (scenario === 'expired') {
+        const now = m.liveRuntime.now;
+        m.liveRuntime.now = () => now() + 120_001;
+      }
+      if (scenario === 'look missing') observedAt.clear();
+    } });
+  });
+}
+
 await test('voice recovery: a 429 keeps listening through the last wait and keeps the task', async () => {
   const waits = m.sessionTiming.busyMs;
   const limited = () => { throw new Error('askModel failed: 429 rate limit exceeded, retry in 60 seconds'); };

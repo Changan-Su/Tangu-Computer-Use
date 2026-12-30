@@ -406,6 +406,7 @@ export class SkyDiveRuntime {
     const signatures: string[] = [];
     let timing: VoiceTiming | undefined = process.env.PI_CU_LIVE_TRACE
       ? { finalAt: this.finalAt, findMs: 0, lookMs: 0, attempts: 0 } : undefined;
+    const correction: VoiceTurn['correction'] = this.live?.voice && this.asked.includes('\nCorrection: ') ? {} : undefined;
     let trouble = 0, busy = 0, unseen = 0;
     for (let switches = 0; switches < controlLimits.turns; switches++) {
       signal.throwIfAborted();
@@ -475,7 +476,7 @@ export class SkyDiveRuntime {
         return reply;
       };
       const voice: VoiceTurn = {
-        header, timing, previewFrame,
+        header, timing, previewFrame, correction,
         prompt: (frame, size, hint, verifyOnly) => {
           this.target = frame;
           planningFrame = size;
@@ -535,7 +536,7 @@ export class SkyDiveRuntime {
       if (run && 'result' in run) problem = run.note;
       else if (run?.action === 'busy' || run?.action === 'rateLimit') {
         const limited = run.action === 'rateLimit';
-        // A retry starts without the click coordinates. Never click Search again to recover them.
+        // Never repeat a Search click when a limit interrupts entry of the name.
         if (limited && this.live?.voice && !this.uncertain && this.target && this.safety.awaitingSearchName(this.target)) {
           return void await this.askCaller(t.searchLimited);
         }
