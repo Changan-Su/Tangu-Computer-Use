@@ -4853,7 +4853,7 @@ for (const [kind, plan, reason, action] of [
       await session(['click 150 220 Sakura', 'type 到了\n' + returnTo('Sakura'), async () => {
         await new Promise(resolve => { release = resolve; });
         return plan;
-      }], async state => {
+      }, 'say I cannot verify the earlier send.'], async state => {
         interrupt = () => state.send(change.slice(0, -1), false);
         await until(() => !!release, 'partial plan');
         const sent = ['click', '到了', 'RETURN'];
@@ -4861,7 +4861,7 @@ for (const [kind, plan, reason, action] of [
         world.onAsk = () => { world.onAsk = undefined; setImmediate(release); };
         state.send(change);
         await stopAfterAnswer(state);
-        assert.equal(state.asked.length, 3);
+        assert.equal(state.asked.length, kind === 'bare return' ? 4 : 3);
         assert.deepEqual(sentItems(), reason ? sent : [...sent, '我晚点到', 'RETURN']);
         assert.match(state.spoken[0], reason ? /请勿重复/ : /新内容.*按了发送/);
         const rows = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
@@ -4881,6 +4881,86 @@ for (const [kind, plan, reason, action] of [
       if (priorText === undefined) delete process.env.PI_CU_LIVE_TRACE_TEXT; else process.env.PI_CU_LIVE_TRACE_TEXT = priorText;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+}
+
+// Never execute a speculative Return after a send with no receipt. A distinct final message
+// may get one fresh plan, starting with the entire new text. Discard the rest of the preview.
+for (const scenario of [
+  'replacement', 'short correction', 'no check', 'second return', 'changed text', 'wrong first action',
+  'old text', 'ambiguous correction', 'other header', 'draft', 'modifier', 'wrong preview title',
+  'user intervened', 'picture changed', 'popup', 'look missing', 'activity unknown', 'takeover while planning',
+  'picture changes during planning', 'new draft followed by Tab', 'new text without a recipient check',
+  'wrong final title', 'new plan failed', 'new recipient',
+]) {
+  await test('voice replacement after a refused preview: ' + scenario, async () => {
+    const first = '在 Chatter 里给好友 Mei 依次发三条消息，到站了，去等车，别着急。';
+    const change = scenario === 'short correction' ? '等一下，改成我坐地铁。'
+      : scenario === 'old text' ? '等一下，改成到站了。'
+      : scenario === 'ambiguous correction' ? '等一下，改成发两条，别来，等我。'
+      : scenario === 'new recipient' ? '等一下，改成给 Leo 发一条，我坐地铁。'
+      : '等一下，后面两条都不要发了，改成发一条，我坐地铁。';
+    const enter = returnTo('Mei'), title = ink('Mei', 530, 40);
+    const accepted = ['replacement', 'short correction', 'no check'].includes(scenario);
+    const replanned = accepted || ['second return', 'changed text', 'wrong first action', 'takeover while planning',
+      'picture changes during planning', 'new draft followed by Tab', 'new text without a recipient check',
+      'wrong final title', 'new plan failed'].includes(scenario);
+    let interrupt, release;
+    const scene = { screen: composer(title, ink('Mei', 150, 220)), onSend(a, k) {
+      bubbles.onSend(a, k);
+      world.screen = a.text ? composer(title, ink(a.text, 580, 565)) : composer(title);
+      world.execution = k === 3 ? { performed: { inputDispatch: 'unknown' } } : undefined;
+      if (k !== 3) return;
+      if (scenario === 'other header') world.screen = composer(ink('Meilin', 530, 40));
+      if (scenario === 'draft') world.screen = composer(title, ink('到站了', 580, 565));
+      interrupt();
+    } };
+    const preview = async () => {
+      await new Promise(resolve => { release = resolve; });
+      if (scenario === 'user intervened') useWindow();
+      if (scenario === 'picture changed') world.page = other;
+      if (scenario === 'popup') world.windows = [windowId, windowId + 1];
+      if (scenario === 'look missing') observedAt.clear();
+      if (scenario === 'activity unknown') m.liveRuntime.userOnWindow = async () => ({ active: false });
+      if (scenario === 'modifier') return 'check 530 40 Mei\nkey cmd+return';
+      if (scenario === 'wrong preview title') return returnTo('Meilin');
+      return (scenario === 'no check' ? 'key return' : enter) + '\ntype 去等车\n' + enter;
+    };
+    const fresh = () => {
+      if (scenario === 'takeover while planning') useWindow();
+      if (scenario === 'picture changes during planning') world.page = chat([[780, 540, 40, 50, 190]]);
+      if (scenario === 'new draft followed by Tab') return 'type 我坐地铁\nkey tab\n' + enter;
+      if (scenario === 'wrong final title') return 'type 我坐地铁\n' + returnTo('Meilin');
+      if (scenario === 'new plan failed') throw new Error('Service temporarily unavailable');
+      if (scenario === 'new text without a recipient check') return 'type 我坐地铁\nkey return';
+      if (scenario === 'second return') return enter;
+      if (scenario === 'changed text') return 'type 我坐\ntype 地铁\n' + enter;
+      if (scenario === 'wrong first action') return 'key tab';
+      return 'type 我坐地铁\n' + enter;
+    };
+    await session(['click 150 220 Mei', 'type 到站了\n' + enter, preview, fresh, 'say Paused'], async state => {
+      // This test gates the partial on the final explicitly. A slow JPEG encode must not simulate a speech gap.
+      m.sessionTiming.gapMs = 5_000;
+      interrupt = () => state.send(change.slice(0, -1), false);
+      await until(() => !!release, 'partial speech');
+      world.onAsk = () => { world.onAsk = undefined; setImmediate(release); };
+      state.send(change);
+      await stopAfterAnswer(state);
+      assert.equal(state.asked.length, replanned ? 4 : 3, JSON.stringify(state.asked.map(planHint)));
+      assert.match(state.asked[2].text, /Partial speech/);
+      const typed = ['new draft followed by Tab', 'new text without a recipient check', 'wrong final title'].includes(scenario);
+      const extra = accepted ? ['我坐地铁', 'RETURN'] : typed ? ['我坐地铁'] : [];
+      assert.deepEqual(sentItems(), ['click', '到站了', 'RETURN', ...extra]);
+      if (replanned) {
+        assert.match(state.asked[3].text, /previous message may have gone out[\s\S]*Correction: "等一下/);
+        assert.match(planHint(state.asked[3]), /still has the caret/);
+      }
+      if (accepted) {
+        assert.deepEqual(at(3), at(1));
+        assert.deepEqual(at(4), at(1));
+        assert.match(state.spoken[0], /新内容.*按了发送.*之前.*没收到回执/);
+      }
+    }, { first, app: 'Chatter', scene });
   });
 }
 
