@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.7.15
+
+- 修复了 macOS 上窗口蓝框和点击位置偏移的问题。截图后如果点击位置换了窗口，或目标窗口的位置、大小发生变化，电脑操作会取消这次点击。
+- macOS 上的「实时操控」是实验功能，默认关闭。开启后，可以在通话里用语音操作应用。发送消息前会核对收件人，保留输入框里原有的草稿。中途改口时，如果无法确认上一条消息是否发出，不会重发原文。
+- On macOS, the blue outline and clicks now line up with the window. Computer Use cancels a click if a different window is under the pointer or the target window has moved or changed size since the screenshot.
+- Experimental Live control on macOS is off by default. Turn it on to control apps by voice during a call. It checks the recipient and protects existing drafts. If you change your request and it’s unclear whether a message went out, it won’t resend the original text.
+
 ## 0.7.14
 
 - 堵上只看截图的 macOS 窗口里两种会把旧消息再发一次的情况：新的字打进同一个输入框却没显示出来；输入框还空着时先点过一次「发送」，打字后又重复点「发送」。
