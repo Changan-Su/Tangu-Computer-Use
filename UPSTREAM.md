@@ -409,7 +409,11 @@ list and an identical picture. Check the original observation for activity again
 expiry. No command, draft text or permission to send is carried by this retry.
 A rate limit triggers one spoken notice. If it arrives after a verified Search click and before typing
 the name, voice control pauses for the caller. Never repeat the Search click to recover an input point.
-Otherwise the session honors a retry delay of up to a minute. Longer delays wait for the caller. Without a provider delay it waits 3, 6, 12, 20 and 30 seconds. Speech interrupts the wait.
+A positive retry delay applies to all requests in this tool call, including previews and reviews.
+A failed preview stays silent. After the caller finishes speaking, the session waits only for the
+remaining time, then observes the window again. Speech interrupts this wait without resetting the
+deadline. A stop ends the task immediately. Delays over a minute wait for the caller.
+Without a provider delay the action loop waits 3, 6, 12, 20 and 30 seconds.
 If the last retry is also rate limited, the task waits for the caller's next words.
 A host confirmation covers one matching action on the same picture. A model question can only confirm a send to the named recipient.
 A partial can select a unique

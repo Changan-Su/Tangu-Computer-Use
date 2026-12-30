@@ -1372,19 +1372,164 @@ await test('spoken timing: a follow-up message uploads the current image once, w
 await test('spoken timing: honor a rate limit once instead of probing during the wait', async () => {
   const original = globalThis.setTimeout;
   const waits = [];
+  let clock = 1000;
   try {
     globalThis.setTimeout = (fn, ms, ...args) => {
       if (ms === 34000 || ms === 3100) {
+        clock += ms;
         waits.push(ms);
         return original(fn, 1, ...args);
       }
       return original(fn, ms, ...args);
     };
-    await session([() => { m.sessionTiming.busyMs = [3100]; throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 34000 }); },
+    await session([() => { m.liveRuntime.now = () => clock; m.sessionTiming.busyMs = [3100]; throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 34000 }); },
       'say Ready'], async state => {
       await until(() => state.spoken.length === 2);
       assert.deepEqual(waits, [34000]);
       assert.equal(state.asked.length, 2);
+      assert.equal(names(), '');
+      state.send('end');
+      await state.running;
+    });
+  } finally { globalThis.setTimeout = original; }
+});
+// A speculative call can finish with a 429 before the final words. Keep the deadline, never the picture.
+for (const mode of ['same', 'different', 'more speech', 'stop', 'correction', 'expired', 'long', 'other failure']) {
+  await test('voice preview limit: ' + mode, async () => {
+    const original = globalThis.setTimeout;
+    const waits = [];
+    let clock = 1000;
+    try {
+      globalThis.setTimeout = (fn, ms, ...args) => {
+        if (ms !== 5645 && ms !== 5000 && ms !== 6000) return original(fn, ms, ...args);
+        waits.push({ ms, release: fn });
+        return undefined;
+      };
+      const rejected = () => {
+        throw Object.assign(new Error('not available'), { status: mode === 'other failure' ? 503 : 429,
+          retryAfterMs: mode === 'long' ? 65000 : 6000 });
+      };
+      await session(['say Ready', rejected, 'say Latest'], async state => {
+        await until(() => state.spoken.length);
+        m.liveRuntime.now = () => clock;
+        state.send('show the list', false);
+        await until(() => state.asked[1]?.signal.aborted, 'preview failure');
+        assert.deepEqual(state.spoken, ['Ready']);
+        clock += mode === 'expired' ? 6100 : 355;
+        if (mode === 'more speech') {
+          state.send('show the list on the left', false);
+          await delay(45);
+          assert.equal(state.asked.length, 2);
+          assert.deepEqual(state.spoken, ['Ready']);
+        }
+        state.send(mode === 'different' ? 'read the title' : 'show the list.');
+        await until(() => state.asked.length > 2 || waits.length || state.spoken.length > 1);
+        if (mode === 'expired' || mode === 'other failure') {
+          await until(() => state.spoken.length === 2);
+          assert.deepEqual(state.spoken, ['Ready', 'Latest']);
+          assert.deepEqual(waits, []);
+        } else {
+          assert.equal(state.asked.length, 2, 'the final must not probe a known limit');
+          assert.match(state.spoken[1], /busy/i);
+          if (mode === 'long') {
+            await delay(25);
+            assert.equal(waits.length, 0);
+            assert.equal(state.asked.length, 2);
+          } else {
+            await until(() => waits.length);
+            assert.equal(waits[0].ms, 5645, 'wait only for the remainder');
+            if (mode === 'correction') {
+              clock += 645;
+              state.send('read the date instead');
+              await until(() => waits.length === 2);
+              assert.equal(waits[1].ms, 5000);
+              assert.equal(state.asked.length, 2);
+            }
+            if (mode !== 'stop') {
+              world.page = other;
+              clock = 7000;
+              waits.at(-1).release();
+              await until(() => state.spoken.length === 3);
+              assert.equal(state.asked.length, 3);
+              assert.equal(state.asked[2].images.at(-1), imageOf(other));
+              if (mode === 'different') assert.match(state.asked[2].text, /read the title/);
+              if (mode === 'correction') assert.match(state.asked[2].text, /read the date instead/);
+              assert.equal(state.spoken[2], 'Latest');
+            }
+          }
+        }
+        state.send('stop');
+        await state.running;
+        if (mode === 'stop') assert.equal(state.asked.length, 2);
+        assert.equal(names(), '');
+      });
+    } finally { globalThis.setTimeout = original; }
+  });
+}
+await test('voice preview limit: the deadline arrives during the final read', async () => {
+  let rejectPreview;
+  const original = globalThis.setTimeout;
+  let release, clock = 1000;
+  try {
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 32000) return original(fn, ms, ...args);
+      release = fn;
+    };
+    await session(['say Ready', () => new Promise((_, reject) => { rejectPreview = reject; }), 'say Latest'], async state => {
+      await until(() => state.spoken.length);
+      m.liveRuntime.now = () => clock;
+      state.send('read the month', false);
+      await until(() => rejectPreview);
+      const read = m.liveRuntime.observe;
+      m.liveRuntime.observe = async (...args) => {
+        m.liveRuntime.observe = read;
+        rejectPreview(Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 32000 }));
+        await new Promise(resolve => setImmediate(resolve));
+        return read(...args);
+      };
+      state.send('read the date');
+      await until(() => release || state.asked.length > 2);
+      assert.equal(state.asked.length, 2);
+      assert.match(state.spoken[1], /busy/i);
+      world.page = other;
+      clock += 32000;
+      release();
+      await until(() => state.spoken.length === 3);
+      assert.equal(state.asked.length, 3);
+      assert.equal(state.asked[2].images.at(-1), imageOf(other));
+      assert.match(state.asked[2].text, /read the date/);
+      assert.equal(names(), '');
+      state.send('end');
+      await state.running;
+    });
+  } finally { globalThis.setTimeout = original; }
+});
+await test('voice preview limit: the caller changes a task during a confirmed wait', async () => {
+  const original = globalThis.setTimeout, waits = [];
+  let clock = 1000;
+  try {
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 37000 && ms !== 21803) return original(fn, ms, ...args);
+      waits.push({ ms, release: fn });
+    };
+    await session([() => {
+      m.liveRuntime.now = () => clock;
+      throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 37000 });
+    }, 'say Updated'], async state => {
+      await until(() => waits.length);
+      clock += 15197;
+      state.send('read the date instead', false);
+      await delay(45);
+      assert.equal(state.asked.length, 1);
+      state.send('read the date instead.');
+      await until(() => waits.length === 2 || state.asked.length > 1);
+      assert.deepEqual(waits.map(w => w.ms), [37000, 21803]);
+      assert.equal(state.spoken.length, 1);
+      clock += 21803;
+      waits[1].release();
+      await until(() => state.spoken.length === 2);
+      assert.equal(state.asked.length, 2);
+      assert.match(state.asked[1].text, /read the date instead/);
       assert.equal(names(), '');
       state.send('end');
       await state.running;
