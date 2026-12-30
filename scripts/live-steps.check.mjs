@@ -1271,10 +1271,16 @@ await test('first input: check installed names while querying the unique running
 await test('first input: failed and empty window queries leave retries to the listening loop', async () => {
   if (process.platform !== 'darwin') return;
   reset();
-  let finds = 0;
+  let finds = 0, probes = 0, readSignal;
   const discovery = {
     listApps: async () => [{ pid: 52, appName: 'Paper' }],
-    find: async () => {
+    screenLocked: async signal => {
+      probes++;
+      assert.ok(signal && signal === readSignal);
+      return false;
+    },
+    find: async (_id, _query, signal) => {
+      readSignal = signal;
       if (++finds === 1) throw new Error('unavailable');
       if (finds === 2) return { details: { windows: [] }, content: [] };
       return { details: { windows: [{ pid: 52, windowId: 1, windowRef: '@r2' }] }, content: [] };
@@ -1283,6 +1289,7 @@ await test('first input: failed and empty window queries leave retries to the li
   for (const attempt of [1, 2]) {
     const found = await m.runEnsureApp({ app: 'Paper' }, {}, { foregroundAllowed: false }, discovery, { runningOnly: false });
     assert.equal(finds, attempt);
+    assert.equal(probes, attempt - 1);
     assert.deepEqual(m.shownRoots(found), []);
   }
   assert.equal(names(), '');
@@ -2344,6 +2351,42 @@ await test('live session: unresolved and partial deliveries never repeat', async
       await running;
     }, { scene: { execution } });
   }
+});
+for (const [code, english, chinese] of [
+  ['read_failed', /verify the current window/i, /核对当前窗口/],
+  ['screen_locked', /unlock/i, /解锁/],
+  ['permission_denied', /permission/i, /权限/],
+]) {
+  await test('live session: stop on window read failure ' + code, async () => {
+    for (const [first, reply] of [['Open Notes', english], ['打开 Notes', chinese]]) {
+      let attempts = 0;
+      await session(['bye'], async ({ running, switches, observations, asked }) => {
+        const result = await running;
+        assert.equal(attempts, 1, 'Do not choose a window on the next read after a definite failure');
+        assert.equal(switches.length, 1);
+        assert.deepEqual([observations.length, asked.length, names()], [0, 0, '']);
+        assert.match(result, reply);
+        assert.doesNotMatch(result, /private detail/);
+      }, { first, app: 'Notes', ensure: () => {
+        if (++attempts === 1) throw new m.HelperCommandError('private detail', code);
+        return '- @r2 Notes';
+      } });
+    }
+    await session(['bye'], async ({ running, observations, asked }) => {
+      assert.match(await running, english);
+      assert.deepEqual([observations.length, asked.length, names()], [1, 0, '']);
+    }, { scene: { onObserve() { throw new m.HelperCommandError('private detail', code); } } });
+  });
+}
+await test('live session: stop beats a late window read failure', async () => {
+  await session([], async ({ running, send, switches, observations, asked }) => {
+    await until(() => switches.length === 1);
+    send('end');
+    assert.match(await running, /caller.s request/);
+    assert.deepEqual([switches.length, observations.length, asked.length, names()], [1, 0, 0, '']);
+  }, { app: 'Notes', ensure: (_app, signal) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(new m.HelperCommandError('private detail', 'read_failed')), { once: true });
+  }) });
 });
 await test('live session: a window that gives no picture at first is looked at again', async () => {
   let looks = 0;

@@ -24,6 +24,12 @@ export function readSignal(signal?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(2500);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
+
+// A new window may need another look. An explicit refusal must reach the caller on the first read.
+export function windowReadFailure(error: unknown) {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === 'read_failed' || code === 'screen_locked' || code === 'permission_denied') return code;
+}
 export interface VoiceTiming {
   finalAt: number;
   findMs: number;

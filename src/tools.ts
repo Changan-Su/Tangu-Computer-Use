@@ -35,7 +35,7 @@ import { runJev, parseJevArgs } from './jevRun.ts';
 import { supportsJev } from './jev.ts';
 import { inspectScreenshot } from './pixelInspection.ts';
 import { checkAction, isLiveCall, LIVE_RULES, STEPS_ONLY_RULES, liveWording, LIVE_SETTING, parseLiveSteps, refuseCheck, rememberShown, runLiveSteps, setLiveSteps, shownFor, supportsLiveSteps } from './liveSteps.ts';
-import { CONTROL_NOTE, CONTROL_RULES, CONTROL_SETTING, CONTROL_START, goalProperty, readSignal, runLiveControl, seeWindow, shownRoots, startRoot } from './liveControl.ts';
+import { CONTROL_NOTE, CONTROL_RULES, CONTROL_SETTING, CONTROL_START, goalProperty, readSignal, runLiveControl, seeWindow, shownRoots, startRoot, windowReadFailure } from './liveControl.ts';
 import { runLiveSession, SESSION_CAPABILITIES, SESSION_PROMPT, sessionProblem, spokenTask, type Ensure } from './liveSession.ts';
 import { sessionText } from './i18n.ts';
 import { reportLaunchForeground, watchRunAbort, withOverlayRun } from './overlayState.ts';
@@ -530,13 +530,17 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
   }
   const name = bundleId || app;
   const lockedMessage = `[screen_locked] macOS is locked and ${name} has no observable window. Stop this desktop task and tell the user to unlock their Mac. Wait for their reply before any further tool calls.`;
+  const locked = () => {
+    if (voice) throw Object.assign(new Error(lockedMessage), { code: 'screen_locked' });
+    return unavailable(lockedMessage);
+  };
   // -g:启动但不置前台。execFile 传 argv(非 shell),bundleId/app 作单参无注入。
   const openInBackground = () => execFileP('open', ['-g', ...(bundleId && !absolute ? ['-b', bundleId] : ['-a', app])], { timeout: 8000, signal: tcx.signal });
   const backgroundOnly = pctx.foregroundAllowed === false;
   // 查找已运行的 App 时不重复发送 open 事件，有的 App 收到它会自己跳到前台。
   if (foregroundRoot && (backgroundOnly || !wasRunning)) throw new Error('The requested window cannot be raised in this run.');
   if (!wasRunning) {
-    if (await discovery.screenLocked(tcx.signal)) return unavailable(lockedMessage);
+    if (await discovery.screenLocked(tcx.signal)) return locked();
     if (absolute && running.some(a => bundleId && a.bundleId === bundleId)) return 'Another installed copy is running. Open the requested copy manually and retry with its path.';
     if (backgroundOnly) return `${name} is not running. This operation can only observe running apps.`;
     try {
@@ -561,7 +565,11 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
     const found = !absolute || pathPids.length === 1
       ? await spec_executeFind(pctx, lookup, appName, bundleId, discovery.find, pathPids[0]) : undefined;
     // A running app gets another look from the listening loop. Only a cold start needs to wait here.
-    if (voice && (!found || (wasRunning && !found.windows.length))) return unavailable('No observable window yet.');
+    if (voice && (!found || (wasRunning && !found.windows.length))) {
+      // An older helper may report an empty list while locked. Share this read's deadline.
+      if (found && await discovery.screenLocked(lookup.signal)) return locked();
+      return unavailable('No observable window yet.');
+    }
     // 查找本身失败(helper 没应答)不说明窗口在哪,不据此升级到激活。
     if (found) {
       if (foregroundRoot) {
@@ -649,13 +657,13 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
         return `${how}\n${summary}\n${seen}${next}`;
       }
       if (wasRunning && Date.now() - started > 1500) {
-        if (await discovery.screenLocked(tcx.signal)) return unavailable(lockedMessage);
+        if (await discovery.screenLocked(tcx.signal)) return locked();
         return `${name} is running but has no observable window. Leave it in its Space. Ask the user to show a window and wait for their reply before trying again.`;
       }
     }
     await sleep(400);
   }
-  if (await discovery.screenLocked(tcx.signal)) return unavailable(lockedMessage);
+  if (await discovery.screenLocked(tcx.signal)) return locked();
   return unavailable(`${captureLost ? 'The window changed during capture' : 'No observable window yet'} for ${name}. Retry ensure_app with the same app identity.`);
 }
 
@@ -671,8 +679,7 @@ async function spec_executeFind(pctx: ExtensionContext, tcx: ToolContext, app: s
     return { text: r.content.map((block) => block.type === 'text' ? block.text : '').join('\n') + selfWindowNote(r.details), windows };
   } catch (error) {
     // A partial catalog cannot establish a unique window. Do not turn it into a launch wait.
-    const code = (error as { code?: string } | null)?.code;
-    if (code === 'read_failed' || code === 'screen_locked' || code === 'permission_denied') throw error;
+    if (windowReadFailure(error)) throw error;
     return undefined;
   }
 }

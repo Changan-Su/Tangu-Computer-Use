@@ -1,7 +1,7 @@
 // Ported from MiniSkydive (Apache-2.0), src/skydive_agent/agent/runtime.py@ea82529, changed for Forsion.
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from '../pi-compat.ts';
-import { named, controlLimits, rateLimited, readSignal, runLiveControl, seeWindow, startRoot, type VoiceTiming, type VoiceTurn } from '../liveControl.ts';
+import { named, controlLimits, rateLimited, readSignal, runLiveControl, seeWindow, startRoot, windowReadFailure, type VoiceTiming, type VoiceTurn } from '../liveControl.ts';
 import type { Ensure, SessionSafety, Stream } from '../liveSession.ts';
 import { asksToSend, spokenMessagePause } from '../messageRequest.ts';
 import { cellsChanged, liveRuntime, seenOf, toFrame, type Frame, type Seen } from '../liveSteps.ts';
@@ -455,7 +455,14 @@ export class SkyDiveRuntime {
           try { seen = await seeWindow(root, this.ctx, readSignal(signal)); }
           finally { if (timing) timing.lookMs += liveRuntime.now() - start!; }
         }
-      } catch { /* Looked at again below. */ }
+      } catch (error) {
+        signal.throwIfAborted();
+        switch (windowReadFailure(error)) {
+          case 'screen_locked': return t.locked;
+          case 'permission_denied': return t.permission;
+          case 'read_failed': return t.picture;
+        }
+      }
       signal.throwIfAborted();
       if (!seen || (!app && expected && !sameWindow(seen, expected))) {
         // A window that is still opening or was replaced gives no picture for a moment. No input depends on this look.

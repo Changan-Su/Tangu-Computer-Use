@@ -139,6 +139,8 @@ try {
     };
     const result = await runEnsureApp({ bundleId: 'test.local' }, {}, { cwd: dir }, backend);
     assert.match(result, /screen_locked.*test\.local.*unlock their Mac/);
+    await assert.rejects(runEnsureApp({ bundleId: 'test.local', mode: 'roots' },
+      {}, { cwd: dir }, backend, { runningOnly: false }), { code: 'screen_locked' });
   }
   console.log('PASS unavailable targets on a locked desktop end with a request to unlock');
   console.log('PASS fresh window and image delivery for both native capture errors');

@@ -20,7 +20,9 @@ its attributes and attached sheets share 1.5 seconds. The extra ScreenCaptureKit
 unlisted windows on other Spaces keeps its separate two-second limit. Browsing menu elements
 has a separate 500 ms budget. A locked session, changed process, failed supplemental listing
 or incomplete AX scan stops selection. The caller cannot infer a unique window from the
-remaining rows. Window lists never include text values or selections. Global discovery still
+remaining rows. A live session stops on an explicit read failure, a locked screen or a permission
+denial. A newly opening window with no picture can still be read again. The lock check for an
+empty window list shares the lookup deadline. Window lists never include text values or selections. Global discovery still
 uses the existing candidate filter, including accessory applications and localized names.
 
 The next replacement candidates are desktop-wide discovery and action targeting. Compare them against
