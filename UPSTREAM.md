@@ -178,12 +178,17 @@ unmet / pre-existing postcondition, `scrollNote` = wheel direction and distance 
 extends two vendor messages (`goneHint`, `noRootsHint` = a window
 that is not on the current desktop). If upstream starts printing any of these itself, drop ours.
 
-Two image sizes reach the model for the same window: 900 px on the long side for the automatic look image,
-1600 for an explicit `mode: "visual"` one, each with its own coordinate space. Do not unify or cap them on the
-theory that the model's provider rescales large images: measured 2026-10-11 with gpt-6-luna against the stand-in
-app (`harness-runs/2026-10-11/`), clicks read off the 1520x1144 capture landed on the centre of the target
-(64,382 / 64,384 for a centre at 64,384), same as off 1020x767 and 899x677. The `[image]` line stating the
-size is what makes that work. A short-side cap of 768 was tried and removed.
+On macOS, non-browser desktop windows use a 1600 px long-edge limit for automatic full pictures,
+explicit visual observations, magnification sources, and foreground recovery. A 1056×752 pt window on
+a 2× display used to switch from 900×640 to 1600×1139. Magnifying the previous centre (450,320) on
+the new picture missed the centre (800,570) entirely. A reused click could land at (297,211) pt.
+Keep the image size next to the picture. The automatic limit remains 900 px on other platforms and
+for browser windows. This change leaves image-free observations and dedicated thumbnails alone.
+
+The 2026-10-11 test with gpt-6-luna against the stand-in app (`harness-runs/2026-10-11/`) measured
+coordinates read from each picture separately. The 1520×1144 capture landed at (64,382) and (64,384)
+for a target at (64,384), matching 1020×767 and 899×677. There is no evidence here for applying a
+provider correction or bringing back the 768 px short-edge cap.
 
 ### Web content on macOS (vendor TS patch, after 0.7.2-jev.6)
 
@@ -624,6 +629,13 @@ Clients using an external test socket report a mismatch without touching the ins
   one is missing. `agent_cursor.swift` / `agent_cursor_motion.swift` are upstream files rewritten around this:
   the tick-driven spring is gone, idle hide fades out, and `agent_cursor_tests.swift` (never run before) now
   runs under `check:cursor`.
+- The macOS border and cursor windows disable AppKit's own window animation. A window-server
+  scale during show or hide moves a mark away from its target even when its local drawing is correct.
+  Keep the content fades. Discard old cues on target, popup, run or display changes. Live clicks place
+  the tip and ring together. Preview positions use the window frame at action time and disappear on resize.
+  In the isolated desktop harness run `PI_COMPUTER_USE_HELPER_APP_PATH=/path/to/test.app npm run check:window-alignment`
+  with an already authorized test helper. It uses a private socket, inactive fixture windows below normal
+  windows and process-directed mouse events. It checks the window-server bounds as well as received clicks.
 - `native/macos/live_stream.swift` — `LiveWindowStream`, a **persistent `SCStream`** for the controlled
   window plus a window-sized one-shot (`captureOnce`). Same two source lists as the highlight.
   Two things it exists to fix, both measured, both easy to undo by accident:
@@ -641,8 +653,12 @@ Clients using an external test socket report a mismatch without touching the ins
   (what `NSEvent.mouseEvent(…windowNumber:…).cgEvent` writes; the public fields 91 / 92 are ignored) and
   the location from the record's **window location**, which only the exported-but-undeclared
   `CGEventSetWindowLocation` writes (setting `location` resets it to (-1,-1), so set it last-but-one).
-  `pointerWindow()` picks the window: the topmost on-screen one of the target and the same-pid overlays the
-  screenshot draws (`pointerWindowId()` in `capture_overlays.swift`). After a coordinate click or a non-zero
+  For coordinate input, the look record keeps the same-process popups actually drawn in the picture.
+  `pictureRecipient()` in `capture_overlays.swift` checks which window owns that point and its bounds
+  again before delivery and before each click. If a popup appeared, moved or closed there, stop and
+  request another observation. A partial multi-click stays uncertain and must never be replayed.
+  A popup click must not invoke an accessibility action on the window underneath it.
+  After a coordinate click or a non-zero
   scroll posted that way, `act()` compares screenshots of the target window (`changedPixels()`, up to 1 s)
   and reports `worked` / `didnt` with `evidence.pixelsChanged`: two shots 150 ms apart before posting mark the
   cells that were already changing (playback progress, animation) and those are not counted; a change in the

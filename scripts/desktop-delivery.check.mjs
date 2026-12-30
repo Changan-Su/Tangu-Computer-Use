@@ -143,6 +143,61 @@ try {
   }
   const act = (stateId, actions) => executeAct('', { stateId, actions }, undefined, undefined, pctx);
 
+  const nativeScale = 'native window coordinates survive magnify, clicks and foreground recovery';
+  await check(nativeScale, async () => {
+    const { framePoints, scaleFactor, bundleId } = fixture.target, front = fixture.front;
+    const size = { x: 0, y: 0, w: 1056, h: 752 };
+    const center = ({width, height}) => ({ x: Math.round(width / 2), y: Math.round(height / 2) });
+    const marker = [32, 170, 84, 255];
+    Object.assign(fixture.target, { framePoints: size, scaleFactor: 2 });
+    fixture.outline = { role: 'AXWindow', pictureOnly: true };
+    fixture.trackObservation = ({ maxDimension, includeImage }) => {
+      fixture.hideImage = !includeImage;
+      const width = Math.min(size.w * 2, maxDimension), height = Math.floor(width * size.h / size.w);
+      if (!includeImage || fixture.waitImage?.width === width) return;
+      const image = new PNG({ width, height }), { x, y } = center(image);
+      image.data.fill(255);
+      image.data.set(marker, 4 * (y * width + x));
+      fixture.waitImage = { width, height, mimeType: 'image/png', jpegBase64: PNG.sync.write(image).toString('base64') };
+    };
+    try {
+      const roots = await executeFind('', { bundleId }, undefined, undefined, pctx);
+      const root = roots.details.windows[0].windowRef;
+      const see = mode => executeObserve('', { root, mode }, undefined, undefined, pctx);
+      const initial = await see(), point = center(initial.details.capture);
+      const images = [];
+      const tools = buildToolProvider({ getScopeSettings: () => ({}), isPluginEnabledSync: () => true }).tools();
+      const inspect = tools.find(tool => tool.name === 'observe_ui');
+      await inspect.execute({ root, magnify: point }, { ...tcx(nativeScale, image => images.push(image)), cwd: dir });
+      const detail = images.find(image => image.name === 'detail-2x.png');
+      const crop = PNG.sync.read(Buffer.from(detail.url.split(',')[1], 'base64'));
+      const offset = 4 * (crop.height / 2 * crop.width + crop.width / 2);
+      assert.deepEqual([...crop.data.subarray(offset, offset + 4)], marker, 'magnify lost the center of the default screenshot');
+      const sameSize = capture => assert.deepEqual([capture.width, capture.height], [1600, 1139]);
+      sameSize(initial.details.capture);
+      const actions = [{ action: 'click', ...point }];
+      const clicked = await act(initial.details.capture.stateId, actions);
+      sameSize(clicked.details.capture);
+      assert.equal(fixture.requests[0].lookId, initial.details.lookId);
+      await runEnsureApp({ bundleId, foregroundRoot: root }, tcx(nativeScale), pctx);
+      const recovered = clickReceipt(fixture.target).freshCapture;
+      sameSize(recovered);
+      await assert.rejects(act(clicked.details.capture.stateId, actions), /stale|stateId/i);
+      sameSize((await act(recovered.stateId, actions)).details.capture);
+      assert.deepEqual(fixture.requests.map(r => [r.params.delivery, r.target]), [['pid', point], ['hid', point]]);
+      sameSize((await see('visual')).details.capture);
+      assert.ok(!(await see('semantic')).content.some(block => block.type === 'image'));
+      assert.equal((await observe('com.google.Chrome', 'fused')).frame.details.capture.width, 900);
+    } finally {
+      Object.assign(fixture.target, { framePoints, scaleFactor, bundleId });
+      fixture.front = front;
+      delete fixture.outline;
+      delete fixture.trackObservation;
+      delete fixture.waitImage;
+      delete fixture.hideImage;
+    }
+  });
+
   await check('voice PID scrolling keeps its direction when a wheel utility reverses physical input', async () => {
     fixture.wheelFix = { sign: -1, gain: 3 };
     fixture.batchReply = { outcome: 'worked', steps: [{ outcome: 'worked', performed: { delivery: 'pid', verification: 'pixels' } }] };

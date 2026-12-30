@@ -90,6 +90,7 @@
     "check:key-guard": "node scripts/key-guard.check.mjs",
     "check:locked-typing": "node scripts/locked-typing.check.mjs",
     "check:overlay": "node scripts/overlay-visible.check.mjs",
+    "check:window-alignment": "node scripts/window-alignment.check.mjs",
     "check:mini-foreground": "node scripts/mini-foreground.check.mjs",
     "check:helper-refresh": "node scripts/helper-refresh.check.mjs",
     "check:helper-signal": "node scripts/helper-signal.check.mjs",

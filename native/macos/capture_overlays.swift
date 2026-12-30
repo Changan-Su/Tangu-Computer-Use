@@ -7,7 +7,7 @@ import Foundation
 // 点在这些像素上,点击落到的就是上面那扇窗口,所以截图要照屏幕上的样子画。
 
 /// 一扇窗口在截图这边的样子(从 SCWindow 抄过来,纯数据,方便离线测)。frame = 全局屏幕点、左上角原点。
-struct OverlayCandidate {
+struct OverlayCandidate: Equatable {
 	let id: UInt32
 	let pid: Int32
 	let layer: Int
@@ -70,6 +70,19 @@ func voiceComposerLabels(in image: CGImage, full: [OCRBox], read: (CGImage) thro
 func pointerWindowId(target: OverlayCandidate, candidates: [OverlayCandidate], at point: CGPoint) -> UInt32 {
 	let overlays = Set(overlayWindowIds(target: target, candidates: candidates))
 	return candidates.first { ($0.id == target.id || overlays.contains($0.id)) && $0.frame.contains(point) }?.id ?? target.id
+}
+
+/// A pixel belongs to the window drawn there, including its origin. A different popup under
+/// the same point has different local coordinates, even when the main window hasn't moved.
+func pictureRecipient(windowId: UInt32, pid: Int32, frame: CGRect, drawn: [OverlayCandidate], at point: CGPoint, in windows: [OverlayCandidate]) -> OverlayCandidate? {
+	guard let target = windows.first(where: { $0.id == windowId && $0.pid == pid && $0.onScreen }),
+		target.frame == frame, frame.contains(point) else { return nil }
+	let pictured = drawn.first { $0.frame.contains(point) } ?? target
+	// Include overlays beyond the capture limit. A window missing from the image must not receive a click.
+	let current = windows.first {
+		$0.pid == pid && $0.onScreen && $0.layer > target.layer && $0.frame.width >= 2 && $0.frame.height >= 2 && $0.frame.contains(point)
+	} ?? target
+	return current == pictured ? current : nil
 }
 
 /// 一块屏(全局点、左上角原点):visible = NSScreen.visibleFrame,让出了菜单栏和常驻的 Dock 条。

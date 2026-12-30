@@ -14,7 +14,7 @@ import type { ToolContext } from '@forsion/tangu-agent';
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import { finishLiveDetail, type UiAction } from './vendor/bridge.ts';
 import { isMissingBackgroundPoint } from './vendor/actions.ts';
-import { type CheckStep, cellsChanged, isCheck, liveRuntime, NO_FOCUS, WindowTouched, secretLabel, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type Frame, type LiveFeed, type LiveStep, type Seen } from './liveSteps.ts';
+import { type CheckStep, carriedPoint, cellsChanged, isCheck, liveRuntime, NO_FOCUS, WindowTouched, secretLabel, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type Frame, type LiveFeed, type LiveStep, type Seen } from './liveSteps.ts';
 
 export const CONTROL_SETTING = 'live_control';
 export const controlLimits = { turns: 24, ms: 95_000, replyMs: 40_000, steps: 10, same: 3, visits: 3, notes: 20, noteChars: 240, waitMs: 600 };
@@ -263,13 +263,17 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   const timeout = (): Exit | Promise<ControlRun> => voice ? { action: 'timeout', text: '' }
     : back('ran out of time and is not finished. Verify the last input before continuing.');
   /** Take over the picture that a result carries. false = it is not a screenshot of the same window. */
-  const follow = (result: AgentToolResult): boolean => {
+  const follow = (result: AgentToolResult, previous?: Frame): boolean => {
     last = result;
     const next = seenOf(result);
     if (!next || next.pid !== start.pid || next.windowId !== start.windowId) return false;
     rememberShown(result);
     const kept = shownFor(next.stateId);
     if (!kept) return false;
+    if (point) {
+      point = carriedPoint(point, previous ?? frameOf(seen.image), frameOf(kept.image));
+      if (!point) caretKept = false;
+    }
     seen = kept;
     return true;
   };
@@ -577,7 +581,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     trace({ firstMs: thought, ...times(), stepsMs: now() - asked - thought, steps: steps.map(s => s.action) }, log.slice(sentFrom));
     const key = steps.map(words).join('\n');
     same = key === previous ? same + 1 : 1; previous = key;
-    const followed = follow(run.result);
+    const followed = follow(run.result, from);
     if (run.touched || run.taken) {
       left.delete(windowKey);
       return voice ? { action: 'touched', text: '' } : back('stopped. ' + run.note);

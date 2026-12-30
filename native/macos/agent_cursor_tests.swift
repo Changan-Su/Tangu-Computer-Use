@@ -11,9 +11,85 @@ import SwiftUI
 struct AgentCursorTests {
     @MainActor
     static func main() {
-        testCanvasOrientation()
+        testCursorGeometry()
+        testInstantClick()
         testRendererLifecycle()
+        if CommandLine.arguments.contains("--geometry-only") {
+            print("agent cursor geometry and click timing checks passed")
+            return
+        }
+        testCanvasOrientation()
         testOverlayLifecycle()
+    }
+
+    @MainActor
+    private static func testCursorGeometry() {
+        let main = CGRect(x: 100, y: 100, width: 1000, height: 600)
+        let menu = CGRect(x: 650, y: 460, width: 200, height: 60)
+        let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let right = display.offsetBy(dx: 1440, dy: 0)
+        func geometry(_ frame: CGRect?, target: UInt32 = 1, anchor: UInt32 = 2, popup: CGRect? = menu,
+                      run: String = "one", screens: [CGRect] = [display, right]) -> CursorGeometry {
+            CursorGeometry(runId: run, screens: screens, targetId: target, targetFrame: frame,
+                           anchorId: anchor, anchorFrame: anchor == target ? frame : popup)
+        }
+        let first = geometry(main)
+        expect(first.matches(geometry(main)), "a stationary target and popup retain the cursor")
+        expect(first.matches(geometry(main.offsetBy(dx: 0.2, dy: 0))), "subpixel jitter matches the highlight tolerance")
+        expect(!first.matches(geometry(main.offsetBy(dx: 120, dy: 0))), "a moved target invalidates the popup cue")
+        expect(!first.matches(geometry(main.insetBy(dx: 0, dy: 10))), "a resize invalidates the previous cue")
+        expect(!first.matches(geometry(nil)), "a hidden target cannot keep the popup cue alive")
+        expect(!first.matches(geometry(main, target: 3)), "a different window at the same coordinates starts fresh")
+        expect(!first.matches(geometry(main, anchor: 1)), "a popup cue must not be pinned to the parent")
+        expect(!first.matches(geometry(main, popup: nil)), "a dismissed popup clears the old ring")
+        expect(!first.matches(geometry(main, popup: menu.offsetBy(dx: 0, dy: 15))), "a moved popup invalidates the cue")
+        expect(!first.matches(geometry(main, run: "two")), "a new turn cannot inherit pending rings")
+        expect(!first.matches(geometry(main, screens: [display])), "removing a display invalidates the old canvas")
+        let plain = geometry(main, anchor: 1)
+        expect(!plain.matches(geometry(main.offsetBy(dx: 120, dy: 0), anchor: 1)), "the ring cannot stay 120 points behind")
+
+        let renderer = AgentCursorRenderer()
+        let cursor = AgentCursor(schedule: ManualScheduler().schedule, renderer: renderer)
+        expect(cursor.prepare(first, targetFrame: main, anchorFrame: menu), "a fresh cue can be drawn")
+        renderer.update(now: 0) { scene in
+            scene.place(.resting(atTip: .zero))
+            scene.show(at: 0)
+            scene.indicateClick(at: CGPoint(x: 700, y: 500), count: 1, now: 0, instant: false)
+            scene.field(menu, at: 0)
+        }
+        cursor.discardIfMoved(first)
+        expect(renderer.scene.placed && !renderer.scene.rings.isEmpty, "re-pinning a stable popup preserves its pending click")
+        let moved = main.offsetBy(dx: 120, dy: 0)
+        cursor.discardIfMoved(geometry(moved))
+        expect(!renderer.isAnimating && !renderer.scene.placed && renderer.scene.segments.isEmpty, "moving the window ends the flight")
+        expect(!cursor.prepare(geometry(moved), targetFrame: main, anchorFrame: menu), "drop cues queued before the move")
+        expect(!cursor.prepare(geometry(main, popup: nil), targetFrame: main, anchorFrame: menu), "drop cues queued before the popup closed")
+        expect(cursor.prepare(plain, targetFrame: main, anchorFrame: main), "the window can return to its original position")
+        renderer.update(now: 0.2) { $0.show(at: 0.2) }
+        expect(renderer.scene.rings.isEmpty && renderer.scene.fields.isEmpty && renderer.scene.presses.isEmpty,
+               "showing the cursor again must not revive old rings, fields or pending presses")
+    }
+
+    private static func testInstantClick() {
+        let tip = CGPoint(x: 700, y: 500)
+        var regular = CursorScene()
+        regular.place(.resting(atTip: CGPoint(x: 560, y: 360)))
+        regular.show(at: 0)
+        regular.indicateClick(at: tip, count: 1, now: 0, instant: false)
+        expect(regular.rings.first?.start == 0.18, "ordinary clicks still animate the approach")
+        for reduced in [false, true] {
+            var live = CursorScene()
+            live.reduceMotion = reduced
+            live.place(.resting(atTip: .zero))
+            live.show(at: 0)
+            live.fly(toTip: CGPoint(x: 300, y: 300), at: 0)
+            live.indicateClick(at: tip, count: 2, now: 0.09, instant: true)
+            expect(live.segments.isEmpty && live.pose(at: 0.09) == .resting(atTip: tip), "an immediate click interrupts the old flight")
+            expect(live.rings.first?.center == tip && live.rings.first?.start == 0.09, "the ring begins at dispatch")
+            expect(live.rings.count == 2 && live.rings.last?.reduceMotion == reduced, "retain double click and motion preferences")
+            live.fly(toTip: .zero, at: 0.3)
+            expect(live.segments.isEmpty == reduced, "the next move retains its normal animation")
+        }
     }
 
     /// 屏上的 Canvas 经 `withCGContext` 把 CGContext 交给画法;画法按「左上原点、y 向下」写(离屏测试也是这么翻的)。
