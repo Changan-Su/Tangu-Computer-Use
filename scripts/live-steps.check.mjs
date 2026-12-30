@@ -3937,6 +3937,240 @@ function hanSearch() {
     },
   };
 }
+const searchClick = 'click 180 60 Search', searchHan = searchClick + '\ntype Han';
+function searchWithSmallChange(row, active = false, changed = false) {
+  const before = [ink('Search', 180, 60), ink(row, 120, 230)];
+  return {
+    screen: active ? composer(ink('Han', 530, 40), ...before) : new m.VoiceScreen(W, H, before),
+    onSend(_step, count) {
+      if (count !== 2) return;
+      const query = [150, 54, 45, 12, 40];
+      world.page = chat(changed ? [query, [150, 218, 45, 18, 20]] : [query]);
+      const after = [ink('Han', 180, 60), ink(changed ? 'Han Lee' : row, 120, 230)];
+      world.screen = active ? composer(ink('Han', 530, 40), ...after) : new m.VoiceScreen(W, H, after);
+      world.execution = { frameChange: 'similar' };
+    },
+  };
+}
+for (const split of [false, true]) {
+  await test('voice search: discard an old question after entering the full name ' + (split ? 'on a later picture' : 'with the click'), async () => {
+    const plans = split ? [searchClick, 'type Han'] : [searchHan];
+    plans[plans.length - 1] += '\nsay Which Han, Han Lee or Han_2?';
+    await session([...plans, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['click', 'Han']);
+      assert.equal(state.spoken[0], 'Paused');
+      assert.equal(state.asked.length, plans.length + 1);
+      assert.equal(state.asked.at(-1).images.at(-1), imageOf(world.page));
+      assert.match(state.asked.at(-1).text, /verify its exact visible name/i);
+    }, { first: 'Send Han Friday', scene: hanSearch() });
+  });
+}
+for (const [name, tail, scene] of [
+  ['clicking the unchanged old row', 'click 120 230 Han', searchWithSmallChange('Han')],
+  ['pressing Tab in Search', 'key tab', searchWithSmallChange('Han Lee')],
+  ['appending message text in Search', 'type Friday', searchWithSmallChange('Han Lee', true)],
+  ['pressing Return with the old chat title', returnTo('Han'), searchWithSmallChange('Han Lee', true)],
+]) {
+  await test('voice search: wait for results before ' + name, async () => {
+    await session([searchHan + '\n' + tail, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), 'click Han');
+      assert.equal(state.spoken[0], 'Paused');
+      assert.equal(state.asked.length, 2);
+    }, { first: 'Send Han Friday', scene });
+  });
+}
+await test('voice search: reject similar or changed rows and unchecked Return', async () => {
+  for (const [scene, tail] of [
+    [searchWithSmallChange('Han Lee'), 'click 120 230 Han'],
+    [searchWithSmallChange('Han', false, true), 'click 120 230 Han'],
+    [searchWithSmallChange('Han Lee'), 'type Friday'],
+    [searchWithSmallChange('Han Lee'), 'key return'],
+    [searchWithSmallChange('Han Lee'), returnTo('Han')],
+  ]) {
+    await session([searchHan + '\n' + tail, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['click', 'Han'], tail);
+    }, { first: 'Send Han Friday', scene });
+  }
+});
+await test('voice search: keep same-name message bodies and non-voice plans intact', async () => {
+  await session(['click 580 580 Input\ntype Han\n' + returnTo('Han') + '\nsay Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', 'Han', 'RETURN']);
+    assert.equal(state.asked.length, 1);
+  }, { first: 'Send Han Han', scene: { ...bubbles, screen: composer(ink('Han', 530, 40)) } });
+  await session(['check 180 60 Search\nclick 180 60\ntype Han\nsay Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', 'Han']);
+    assert.equal(state.asked.length, 1);
+  }, { first: 'Send Han Friday', voice: false, scene: hanSearch() });
+});
+for (const [name, plan] of [
+  ['message text', 'type Friday'], ['Return', returnTo('Han')], ['Tab', 'key tab'],
+  ['line deletion', 'key cmd+delete'], ['composer', 'click 580 580 Input'],
+  ['Send button', 'check 530 40 Han\nclick 915 650 Send'],
+  ['existing title', 'click 530 40 Han'], ['search text', 'click 180 60 Han'],
+  ['similar result', 'click 120 230 Han'],
+]) {
+  await test('voice search: a pending query blocks ' + name + ' even with the matching chat open', async () => {
+    await session([searchHan, plan, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), 'click Han');
+    }, { first: 'Send Han Friday', scene: searchWithSmallChange('Han Lee', true) });
+  });
+}
+for (const [what, plan] of [
+  ['the new body', 'type Monday'], ['Tab', 'key tab'], ['Return', returnTo('Han')],
+]) {
+  await test('voice search: a correction after a search click cannot put ' + what + ' into the empty field', async () => {
+    await session([searchClick + '\nsay Continue?', plan, 'say Paused'], async state => {
+      await until(() => state.spoken.length);
+      state.send('Send Han Monday');
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['click']);
+    }, { first: 'Send Han Friday', scene: searchWithSmallChange('Han Lee', true) });
+  });
+}
+await test('voice search: an uncertain click cannot grant permission to type after a correction', () => {
+  const safety = new m.SessionSafety(), goal = 'Send Han Friday';
+  const win = { pid: 5, windowId: 7 }, other = { pid: 5, windowId: 8 };
+  const screen = composer(ink('Han', 530, 40), ink('Search', 180, 60));
+  const search = { action: 'click', x: 180, y: 60 };
+  safety.begin(goal, false, true);
+  assert.equal(safety.review(win, search, [{ ...search, action: 'check', shown: 'Search' }], goal, true, screen), undefined);
+  safety.missingReceipt(win, search);
+  safety.begin('Send Han Monday', true, true);
+  const body = { action: 'typeText', text: 'Monday' };
+  assert.equal(safety.review(other, body, [], 'Send Han Monday', true, screen), undefined);
+  assert.ok(safety.review(win, body, [], 'Send Han Monday', true, screen)?.ask);
+});
+await test('voice search: a new verified composer click after an empty search allows the corrected message', async () => {
+  await session([searchClick + '\nsay Continue?', 'click 580 580 Input\ntype Monday', 'say Paused'], async state => {
+    await until(() => state.spoken.length);
+    state.send('Send Han Monday');
+    await until(() => state.spoken.length === 2);
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', 'click', 'Monday']);
+  }, { first: 'Send Han Friday', scene: searchWithSmallChange('Han Lee', true) });
+});
+await test('voice search: neither approval nor a new request can submit or edit the old query', async () => {
+  for (const [change, plan] of [
+    ['yes', returnTo('Han')], ['Send Han Monday', 'key tab'], ['Send Ann Friday', 'click 120 230 Han'],
+    ['Send Han Monday', 'click 580 580 Input\ntype Monday'], ['Send the draft to Han', returnTo('Han')],
+  ]) {
+    await session([searchHan, 'say Should I send Han?', plan, 'say Paused'], async state => {
+      await until(() => state.spoken.length);
+      state.send(change);
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), 'click Han', change);
+    }, { first: 'Send Han Friday', scene: searchWithSmallChange('Han', true) });
+  }
+});
+await test('voice search: after a correction only the exact result can lead to a new message', async () => {
+  await session([searchHan, 'say Continue?', 'click 120 230 Han', 'type Monday\n' + returnTo('Han'), 'say Paused'], async state => {
+    await until(() => state.spoken.length);
+    state.send('Send Han Monday');
+    await until(() => state.spoken.length === 2);
+    await stopAfterAnswer(state);
+    assert.equal(sentItems().join(' '), 'click Han click Monday RETURN');
+  }, { first: 'Send Han Friday', scene: hanSearch() });
+});
+await test('voice search: distinguish an aligned search query from results only with a unique field and row', async () => {
+  const row = ink('Han', 180, 230), query = ink('Han', 180, 60);
+  for (const [labels, selected] of [
+    [[query, row], true], [[row], true], [[query, row, ink('Han', 180, 320)], false],
+    [[query, row, ink('Han', 320, 320)], false], [[query, row, ink('Han', 185, 63)], false],
+    [[query, row, ink('Han', 300, 27)], false], [[ink('Han', 180, 125), row], false], [[ink('Ann', 180, 60), row], false],
+  ]) {
+    const scene = hanSearch();
+    const send = scene.onSend;
+    scene.onSend = (a, k) => {
+      send(a, k);
+      if (k === 2) world.screen = composer(ink('Han', 530, 40), ...labels);
+    };
+    await session([searchHan, 'click 180 230 Han', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), selected ? 'click Han click' : 'click Han', JSON.stringify(labels));
+    }, { first: 'Send Han Friday', scene });
+  }
+});
+await test('voice search: a magnifier in the query or an unchanged chat title is not a second result', () => {
+  const row = ink('Han', 150, 190), title = ink('Han', 370, 36), box = ink('Q Search', 126, 52, 80, 16);
+  const query = ink('Han', 127, 52, 42, 16), icon = ink('Q', 92, 52, 12, 14);
+  const before = new m.VoiceScreen(W, H, [box, title]);
+  const focus = before.searchFieldAt(144, 52, 'han');
+  assert.ok(focus);
+  const click = b => ({ action: 'check', shown: 'Han', x: b.x, y: b.y });
+  for (const [labels, ok] of [
+    [[query, row, title], true], [[icon, query, row, title], true],
+    [[ink('Q Han', 118, 52, 64, 16), row, title], true],
+    [[icon, query, row, title, ink('Han', 150, 320)], false],
+    [[icon, query, row, title, ink('Han', 380, 220)], false],
+    [[ink('Q Han Lee', 118, 52, 64, 16), row, title], false],
+    [[icon, query, ink('Lee', 166, 52, 30, 16), row, title], false],
+    [[query, row, ink('Han', 290, 36)], false], [[query, title], false],
+    [[query, ink('Q Han', 150, 190), title], false],
+  ]) {
+    const next = new m.VoiceScreen(W, H, labels);
+    assert.equal(next.matches(click(row), false, 'han', focus), ok, JSON.stringify(labels));
+    assert.equal(next.matches(click(title), false, 'han', focus), false);
+    assert.equal(next.matches(click(query), false, 'han', focus), false);
+  }
+  const changed = new m.VoiceScreen(W + 1, H, [query, row]);
+  assert.equal(changed.matches(click(row), false, 'han', focus), false);
+});
+await test('voice search: explicit check and labeled click must refer to the same verified result', async () => {
+  for (const [check, selected] of [
+    ['check 120 230 Han', true], ['check 123 231 Han', true],
+    ['check 120 320 Han Lee', false], ['check 120 320 Han', false],
+    ['check 120 230 Send', false], ['check 120 230 Delete', false],
+    ['check 120 230 Han\ncheck 120 230 Han', false],
+  ]) {
+    await session([searchHan, check + '\nclick 120 230 Han', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), selected ? 'click Han click' : 'click Han', check);
+    }, { first: 'Send Han Friday', scene: hanSearch() });
+  }
+});
+await test('voice search: an unacknowledged result click cannot release a query, even after new words', async () => {
+  for (const receipt of ['none', 'unknown']) {
+    const scene = searchWithSmallChange('Han', true);
+    const send = scene.onSend;
+    scene.onSend = (a, k) => {
+      send(a, k);
+      if (k === 3) world.execution = { performed: { inputDispatch: receipt } };
+    };
+    await session([searchHan, 'click 120 230 Han', 'say Continue?', 'key tab', 'say Paused'], async state => {
+      await until(() => state.spoken.length);
+      state.send('Send Han Monday');
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), 'click Han click', receipt);
+    }, { first: 'Send Han Friday', scene });
+  }
+});
+await test('voice search: a pending selection belongs to its window and survives interruption before dispatch', () => {
+  const safety = new m.SessionSafety(), goal = 'Send Han Friday';
+  const window = { pid: 5, windowId: 7 }, other = { pid: 5, windowId: 8 };
+  const view = composer(ink('Han', 530, 40), ink('Search', 180, 60));
+  const hit = { action: 'click', x: 180, y: 60 }, type = { action: 'typeText', text: 'Han' };
+  safety.begin(goal, false, true);
+  assert.equal(safety.review(window, hit, [{ ...hit, action: 'check', shown: 'Search' }], goal, true, view), undefined);
+  safety.sent(window, 'click', hit);
+  safety.review(window, type, [], goal, true, view);
+  safety.sent(window, 'type Han', type);
+  const row = { action: 'click', x: 180, y: 230 };
+  const results = composer(ink('Han', 530, 40), ink('Han', 180, 60), ink('Han', 180, 230));
+  assert.ok(safety.review(window, row, [{ ...row, action: 'check', shown: 'Han' }], goal, true, results)?.endReply);
+  safety.begin('yes', true, true);
+  const body = { action: 'typeText', text: 'Friday' };
+  assert.equal(safety.review(other, body, [], goal, true, results), undefined);
+  assert.equal(safety.review(window, body, [], goal, true, results)?.withheld, 'address');
+});
 await test('voice search: look beyond visible neighbors and wait for the full chat title', async () => {
   await session(['click 180 60 Search\ntype Han', 'click 120 230 Han', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],
     async state => {

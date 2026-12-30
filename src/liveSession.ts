@@ -2,7 +2,7 @@ import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from './pi-compat.ts';
 import { isCheck, liveRuntime, nameChanged, pointChanged, secretLabel, toFrame, type CheckStep, type LiveStep, type Seen } from './liveSteps.ts';
 import type { VoiceDecision } from './liveControl.ts';
-import type { VoiceScreen } from './voiceScreen.ts';
+import type { SearchField, VoiceScreen } from './voiceScreen.ts';
 import type { UiAction } from './vendor/bridge.ts';
 import { sessionText } from './i18n.ts';
 import {
@@ -97,8 +97,10 @@ function repeats(step: UiAction, prior: UiAction) {
 export class SessionSafety {
   private drafts = new Set<string>();
   private priorDraft = new Set<string>();
-  private lastClick?: { window: string; step: UiAction; search: boolean };
-  private focusingSearch = false;
+  private lastClick?: { window: string; step: UiAction; search?: SearchField };
+  private focusingSearch?: SearchField;
+  // A correction can change the request without moving focus away from Search.
+  private readonly searches = new Map<string, { name?: string; field: SearchField }>();
   private nextPress?: { window: string; step: UiAction; seen: Seen; count: number };
   private pressingNext = false;
   private offered?: Permission;
@@ -131,7 +133,7 @@ export class SessionSafety {
     this.confirmedListItems = 0;
     if (!continuing) this.submitted.clear();
     this.lastClick = undefined;
-    this.focusingSearch = false;
+    this.focusingSearch = undefined;
     this.nextPress = undefined;
     this.pressingNext = false;
     this.sending = undefined;
@@ -185,6 +187,8 @@ export class SessionSafety {
     this.unconfirmed.set(key, lost);
     this.header = undefined;
     if (!this.sending) {
+      // A lost click might have moved the caret even though it did not establish focus.
+      if (step.action === 'click' && this.focusingSearch) this.searches.set(key, { field: this.focusingSearch });
       lost.inputs.push(step);
       return false;
     }
@@ -202,8 +206,11 @@ export class SessionSafety {
       this.nextPress = { window: key, step, seen, count: (this.nextPress?.count ?? 0) + 1 };
     }
     this.pressingNext = false;
+    const search = this.lastClick?.window === key ? this.lastClick.search : undefined;
     this.lastClick = step.action === 'click' ? { window: key, step, search: this.focusingSearch } : undefined;
-    this.focusingSearch = false;
+    if (this.focusingSearch && step.action === 'click') this.searches.set(key, { field: this.focusingSearch });
+    else if (step.action === 'click') this.searches.delete(key);
+    this.focusingSearch = undefined;
     const typing = step.action === 'typeText';
     const submit = /RETURN$/.test(step.keys?.[0] ?? '');
     if (this.sending && (step.action === 'click' || submit)) {
@@ -223,6 +230,10 @@ export class SessionSafety {
       this.priorDraft.delete(key);
     } else if (!typing) this.header = undefined;
     if (typing && this.protectedField?.window === key) return 'typeText [private]';
+    if (typing && step.text && search) {
+      this.searches.set(key, { name: normalize(step.text), field: search });
+      return this.redact(command);
+    }
     if (typing && step.text) {
       if (this.edits.get(key) === 'selected') this.edits.delete(key);
       this.typed.set(key, (this.typed.get(key) ?? '') + step.text);
@@ -269,19 +280,25 @@ export class SessionSafety {
 
   retrySearch(seen: Seen, answer: string, goal: string, screen: VoiceScreen) {
     const request = messageRequest(goal), name = request?.recipient;
-    if (!name || !request.needsText || this.noted.has('search') || this.drafts.has(windowKey(seen)) ||
+    if (!name || !request.needsText || this.noted.has('search') || this.drafts.has(windowKey(seen)) || this.searches.has(windowKey(seen)) ||
         !/[?？]/.test(answer) || !normalize(answer).includes(name) || !screen.unsearched(name)) return false;
     this.noted.set('search', 1);
     return true;
   }
 
   searchHint(seen: Seen, goal: string) {
-    const key = windowKey(seen), text = this.typed.get(key);
-    if (!text && this.lastClick?.window === key && this.lastClick.search && !this.noted.has('focus') &&
+    const key = windowKey(seen), query = this.searches.get(key);
+    if (!query) return '';
+    if (!query.name && this.lastClick?.window === key && this.lastClick.search &&
         !this.drafts.has(key) && !this.unconfirmed.has(key) && messageRequest(goal)?.recipient) {
+      if (this.noted.has('focus')) return '';
       return 'Already clicked Search. If Search visibly has focus, type only the requested full name. Otherwise ask. Do not click again or press Return.';
     }
-    if (!text || !asksToSend(goal, text)) return '';
+    if (!query.name) return 'Search may still have focus. Do not type or press keys until you have verified and clicked the intended field.';
+    const request = messageRequest(goal);
+    if ((request?.recipient || (request?.follow && this.recipient)) !== query.name) {
+      return 'Search still has a previous query. Do not click, type or submit. Ask the caller.';
+    }
     return 'To open a search result, verify its exact visible name. Write check <x> <y> <name> then click <x> <y> on separate lines. Click once. Wait for the chat header before typing the message.';
   }
 
@@ -316,7 +333,7 @@ export class SessionSafety {
     this.sending = undefined;
     if (isCheck(step)) return;
     this.pressingNext = false;
-    this.focusingSearch = false;
+    this.focusingSearch = undefined;
     const key = step.keys?.[0] ?? '', label = checks.at(-1);
     const request = messageRequest(goal);
     const typed = this.typed.get(windowKey(seen));
@@ -325,6 +342,22 @@ export class SessionSafety {
     const about = riskOf(goal);
     const adverb = /^(?:exactly|verbatim)$/i.test(recipient) && /\bsend (?:exactly|verbatim)\b/i.test(goal);
     if (spoken && (adverb || (request?.follow && !recipient))) {
+      return { withheld: 'address', ask: sessionText(goal).blind };
+    }
+    // A name alone is not proof that the caret is in Search, especially in another conversation.
+    const searching = this.lastClick?.search && this.lastClick.window === windowKey(seen);
+    const searchName = searching && !typed && step.action === 'typeText' && step.text && normalize(step.text) === recipient;
+    const search = spoken ? this.searches.get(windowKey(seen)) : undefined;
+    // The click survives as a reason to block input, never as permission to type after a correction.
+    if (search && (this.unconfirmed.has(windowKey(seen)) || (!search.name && !searchName &&
+        (step.action !== 'click' || !recipient || checks.some(c => riskOf(c.shown)))))) {
+      return { withheld: 'address', ask: sessionText(goal).blind };
+    }
+    const query = search?.name ? search : undefined;
+    // A labeled click already carries a check. An explicit check must identify the very same result.
+    if (query && (recipient !== query.name || step.action !== 'click' || (step.clickCount ?? 1) !== 1 ||
+        checks.length > 2 || checks.some(c => riskOf(c.shown) || fieldLabel.test(c.shown) || searchLabel.test(c.shown)) ||
+        (checks.length === 2 && !checks.every(c => screen?.matches(c, false, recipient, query.field))))) {
       return { withheld: 'address', ask: sessionText(goal).blind };
     }
     const draftOnly = spoken && !request && namedDraft(goal);
@@ -413,7 +446,8 @@ export class SessionSafety {
       // A blank patch beside a draft might be an icon, even if the model calls it an input.
       const isSearch = searchLabel.test(label.shown);
       const isField = isSearch || fieldLabel.test(label.shown);
-      this.focusingSearch = !!recipient && isSearch && (step.clickCount ?? 1) === 1 && screen.searchAt(step.x!, step.y!);
+      this.focusingSearch = recipient && isSearch && (step.clickCount ?? 1) === 1
+        ? screen.searchFieldAt?.(step.x!, step.y!, recipient) : undefined;
       if (isField && request && !request.needsText && !this.focusingSearch) {
         return { withheld: 'draft', note: 'Leave the existing draft unchanged. Verify the chat header before sending.' };
       }
@@ -432,13 +466,13 @@ export class SessionSafety {
       }
       if (recipient && !field && (isField
         ? !screen.fieldAt(step.x!, step.y!) || (!this.focusingSearch && !screen.hasRecipient(recipient))
-        : !screen.matches({ ...label, x: step.x!, y: step.y! }, false, recipient))) {
+        : !screen.matches({ ...label, x: step.x!, y: step.y! }, false, recipient, query ? query.field : undefined))) {
         const misses = this.noted.get('address') ?? 0;
         if (misses >= 2) return { ask: sessionText(goal).blind };
         this.noted.set('address', misses + 1);
         return { withheld: 'address', note: 'Nothing was clicked. Search for the exact full name. Click the matching text only. If no exact result, ask.' };
       }
-      if (recipient && !field && !isField) contact = { opensChat: true };
+      if (recipient && !field && !isField) contact = { endReply: true };
     }
     let checked = label?.shown ?? '';
     const submit = /RETURN$/.test(key) || (step.action === 'click' && (this.drafts.has(windowKey(seen)) || (spoken && risks.send.test(checked))));
@@ -453,9 +487,6 @@ export class SessionSafety {
       if (step.text) this.privateText.add(step.text);
       return { note: 'Nothing was typed. Check the exact protected field first. Never repeat private text in a reply.' };
     }
-    // A name alone is not proof that the caret is in Search, especially in another conversation.
-    const searching = this.lastClick?.search && this.lastClick.window === windowKey(seen);
-    const searchName = searching && !typed && step.action === 'typeText' && step.text && normalize(step.text) === recipient;
     if (spoken && request && !request.needsText && !searchName &&
         (typing || key === 'cmd+a' || key === 'SPACE' || /BACKSPACE$/.test(key))) {
       return { withheld: 'draft', note: 'No edits were requested. Check the chat header and leave the existing draft unchanged.' };
@@ -509,7 +540,7 @@ export class SessionSafety {
     if (!risk && step.action === 'click' && !label && (about === 'pay' || about === 'remove')) {
       return { note: 'Nothing was clicked. This task deletes or pays, so write a check with the text on the control before every click.' };
     }
-    if (!risk) return contact;
+    if (!risk) return spoken && searchName ? { endReply: true } : contact;
     if (risk === 'secret') {
       if (field === 'secret') this.protectedField = { window: windowKey(seen), label: checked };
       else checked = this.protectedField?.label ?? '';

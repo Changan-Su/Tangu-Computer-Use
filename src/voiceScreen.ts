@@ -2,6 +2,10 @@ import type { CheckStep, Frame, Seen } from './liveSteps.ts';
 import { macosHelper } from './vendor/platform/macos/helper.ts';
 
 interface Label { text: string; x: number; y: number; width: number; height: number }
+export interface SearchField {
+  left: number; y: number; height: number; frameWidth: number; frameHeight: number;
+  header?: { x: number; y: number };
+}
 const searchField = /^(?:[qo.]?\s*(?:搜索|查找|search)(?:\.{3}|…)?)$/i;
 const sameText = (s: string) => s.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
 
@@ -16,8 +20,8 @@ export class VoiceScreen {
   }
 
   // Vision can split "Sakura Lee" into two observations. Neither half proves a full name.
-  private entire(b: Label, name: string): boolean {
-    return sameText(b.text) === name && !this.labels.some(other => other !== b &&
+  private entire(b: Label, name: string, icon?: Label): boolean {
+    return sameText(b.text) === name && !this.labels.some(other => other !== b && other !== icon &&
       Math.abs(other.y - b.y) < b.height / 2 && Math.abs(other.x - b.x) < (b.width + other.width) / 2 + b.height * 0.75);
   }
 
@@ -57,11 +61,21 @@ export class VoiceScreen {
   }
 
   searchAt(x: number, y: number): boolean {
+    return !!this.searchFieldAt(x, y);
+  }
+
+  searchFieldAt(x: number, y: number, recipient?: string): SearchField | undefined {
     // On a wide window the space beside a left-aligned placeholder can contain another button.
-    return this.labels.some(b => this.searchBox(b) && Math.abs(y - b.y) <= b.height * 0.6 &&
+    const hits = this.labels.filter(b => this.searchBox(b) && Math.abs(y - b.y) <= b.height * 0.6 &&
       x >= b.x - b.width / 2 - b.height / 4 && x <= b.x + b.width / 2 + Math.min(this.width * 0.1, 5 * b.height) &&
       !this.labels.some(other => other !== b && Math.abs(other.y - b.y) < b.height / 2 &&
         other.x > b.x && other.x - other.width / 2 <= x));
+    if (hits.length !== 1) return;
+    const box = hits[0], title = recipient ? this.title(sameText(recipient)) : undefined;
+    return {
+      left: box.x - box.width / 2, y: box.y, height: box.height, frameWidth: this.width, frameHeight: this.height,
+      header: title && { x: title.x, y: title.y },
+    };
   }
 
   /** A field label cannot turn a name or an unrelated button into a search box. */
@@ -181,7 +195,7 @@ export class VoiceScreen {
   }
 
   /** A matching row elsewhere (in particular in the conversation list) does not establish the active chat. */
-  matches(point: CheckStep, header = false, expected?: string): boolean {
+  matches(point: CheckStep, header = false, expected?: string, search?: SearchField): boolean {
     const name = sameText(point.shown);
     if (expected && name !== sameText(expected)) return false;
     if (!name || (header && (point.x < this.width * 0.25 || point.y > this.height * 0.12))) return false;
@@ -191,6 +205,29 @@ export class VoiceScreen {
     if (!hit) return false;
     // Even two exact, vertically aligned search results need disambiguation.
     if (header) return this.title(name) === hit;
+    if (search) {
+      if (search.frameWidth !== this.width || search.frameHeight !== this.height) return false;
+      // The query can be directly above an identical result. Exclude it only at the verified field.
+      const sidebar = this.labels.filter(b => b.x < this.width * 0.45);
+      const field = sidebar.filter(b => Math.abs(b.y - search.y) <= search.height * 0.6 &&
+        Math.abs(b.x - b.width / 2 - search.left) <= search.height * 1.6).sort((a, b) => a.x - b.x);
+      // Vision can read the magnifier separately or join it to the query. Never strip it from a result.
+      const value = field.at(-1);
+      if (value) {
+        const icon = field.length === 2 ? field[0] : undefined;
+        if (field.length > 2 || (icon && (!/^[qo.]$/i.test(sameText(icon.text)) ||
+            icon.x + icon.width / 2 > value.x - value.width / 2))) return false;
+        const text = sameText(value.text);
+        if ((text !== name && (icon || text.replace(/^[qo.] /, '') !== name)) || !this.entire(value, text, icon)) return false;
+      }
+      // On narrow windows the title band and the sidebar overlap. Only ignore a known, stationary title.
+      const title = search.header && this.title(name);
+      const unchanged = title && search.header &&
+        Math.hypot(title.x - search.header.x, title.y - search.header.y) <= title.height / 2;
+      const rows = sidebar.filter(b => b !== value && !(unchanged && b === title) && this.entire(b, name));
+      return rows.length === 1 && rows[0] === hit && hit.y - hit.height / 2 > search.y + search.height / 2 &&
+        !(hit.x >= this.width * 0.25 && hit.y <= this.height * 0.12);
+    }
     return !expected || !this.labels.some(b => b !== hit &&
       Math.abs(b.x - hit.x) < hit.height * 2 && this.entire(b, name));
   }
