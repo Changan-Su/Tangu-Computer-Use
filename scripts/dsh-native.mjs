@@ -7,7 +7,7 @@ import { join } from 'node:path'
 const mac = fileURLToPath(new URL('../native/macos/', import.meta.url))
 const upstream = join(mac, 'dsh')
 const whole = ['AXObservedChildren', 'AXTextFormatter', 'AXTreeProjection', 'NativePlatform', 'Protocol',
-  'ScreenshotTrace', 'WindowCapture', 'WindowGeometry', 'WindowSpaces']
+  'ScreenshotTrace', 'WindowGeometry', 'WindowSpaces']
 
 // A renamed, ambiguous or reordered declaration needs an explicit adapter update.
 function offset(text, key) {
@@ -53,15 +53,30 @@ export function readAccess(source) {
   return reader
 }
 
+// Forsion builds its grid and JPEG from the same CGImage. Keep DSH's window selection,
+// geometry checks, cancellation and single-flight callback. Skip the PNG transport step.
+export function frameCapture(source) {
+  const encoder = section(source, '    private static func encode(_ image: CGImage)', '    private static func captureFailure(')
+  let code = replaceOnce(source, encoder, '')
+  code = replaceOnce(code, 'struct CapturedPNG: Sendable { let bytes: Data; let width: Int; let height: Int }', '')
+  code = replaceOnce(code, '                        let png = try autoreleasepool { try Self.encode(image) }\n', '')
+  code = replaceOnce(code, 'finish(.success(png))', 'finish(.success(image))')
+  code = replaceOnce(code, 'private static let encoder = DispatchQueue(label: "dsh.cua.png")', 'private static let handoff = DispatchQueue(label: "dsh.cua.frame")')
+  code = replaceOnce(code, 'encoder.async {', 'handoff.async {')
+  return code.replaceAll('CapturedPNG', 'CGImage').replaceAll('png-encode.', 'frame-handoff.')
+}
+
 export async function dshSources(dir) {
   execFileSync(process.execPath, [fileURLToPath(new URL('./dsh-upstream.mjs', import.meta.url))], { stdio: 'inherit' })
-  const [runtime, worker, diff, ax] = await Promise.all(['Runtime', 'AXWorker', 'AXTreeDifference', 'AXAccess']
+  const [runtime, worker, diff, ax, capture] = await Promise.all(['Runtime', 'AXWorker', 'AXTreeDifference', 'AXAccess', 'WindowCapture']
     .map(name => readFile(join(upstream, name + '.swift'), 'utf8')))
+  const frames = join(dir, 'DSHWindowCapture.swift')
+  await writeFile(frames, frameCapture(capture), { flag: 'wx' })
   const adapted = join(dir, 'DSHReadAccess.swift')
   await writeFile(adapted, ['import Foundation\nimport ApplicationServices\nimport Darwin',
     section(runtime, 'final class CancellationLatch', 'struct InputGap:'),
     section(worker, 'struct CaptureTarget:', 'struct ForegroundPlan:'),
     section(diff, 'struct AXTreeLine {', 'struct AXTreeReadOptions:'),
     readAccess(ax)].join('\n'), { flag: 'wx' })
-  return [...whole.map(name => join(upstream, name + '.swift')), adapted, join(mac, 'dsh_observation.swift'), join(mac, 'dsh_capture.swift')]
+  return [...whole.map(name => join(upstream, name + '.swift')), adapted, frames, join(mac, 'dsh_observation.swift'), join(mac, 'dsh_capture.swift')]
 }

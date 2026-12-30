@@ -19,12 +19,13 @@ private final class CaptureMarker: @unchecked Sendable {
 private func captureTestsOnWorker() throws {
 	let owner = ProcessIdentity(pid: 71, startedSeconds: 3, startedMicroseconds: 8)
 	let frame = CGRect(x: -70, y: 100, width: 1, height: 1)
-	let png = CapturedPNG(bytes: Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!, width: 1, height: 1)
+	let pixels = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
+		space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
 	func fixture(_ source: WindowCapture? = nil, timeout: DispatchTimeInterval = .seconds(1), fault: CaptureFault? = nil) -> DSHCapture {
 		let marker = CaptureMarker()
 		let source = source ?? WindowCapture { _, _, _, _, finish in
 			marker.mark()
-			finish(.success(png))
+			finish(.success(pixels))
 		}
 		return DSHCapture(source: source, timeout: timeout, checkAccess: {
 			if fault == .denied || (fault == .revoked && marker.completed) {
@@ -57,7 +58,7 @@ private func captureTestsOnWorker() throws {
 		try fixture().capture(windowId: 22, pid: owner.pid, frame: frame, connected: { false })
 	}
 	let image = try take(fixture())
-	precondition(image.width == 1 && image.height == 1)
+	precondition(image === pixels && image.width == 1 && image.height == 1)
 
 	for code in ["WINDOW_CHANGED", "WINDOW_UNAVAILABLE", "PERMISSION_DENIED", "NATIVE_CANCELLED"] {
 		let source = WindowCapture { _, _, _, _, finish in finish(.failure(NativeFailure(code: code, message: "Fixture"))) }
@@ -71,7 +72,7 @@ private func captureTestsOnWorker() throws {
 			DispatchQueue.global().async {
 				_ = release.wait(timeout: .now() + 3)
 				precondition(isCancelled(), "The outstanding system callback must see cancellation")
-				finish(.success(png))
+				finish(.success(pixels))
 				finished.signal()
 			}
 		}

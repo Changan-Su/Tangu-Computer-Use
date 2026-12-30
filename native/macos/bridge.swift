@@ -1016,7 +1016,7 @@ final class Bridge {
 		// 窗口缩在左上角、四周留白 —— 有画面总比没有强,但打上 legacy 标记别让人以为这是正常尺寸。
 		do {
 			let captured = try captureWindow(windowId: controlled.windowId)
-			let image = downscaledImage(captured.image, maxDimension: maxDimension) ?? captured.image
+			let image = try scaledImage(captured.image, maxDimension: maxDimension)
 			guard let jpeg = jpegData(image: image, quality: quality) else {
 				payload["error"] = "encode_failed"
 				return payload
@@ -2063,7 +2063,7 @@ final class Bridge {
 			(capture.ownerPID ?? pidForWindowId(UInt32(windowId))).map(Int.init) != expectedPid {
 			throw BridgeFailure(message: "The sampled window changed owner", code: "root_not_found")
 		}
-		let image = downscaledImage(capture.image, maxDimension: maxDimension) ?? capture.image
+		let image = try scaledImage(capture.image, maxDimension: maxDimension)
 		guard let jpeg = jpegData(image: image, quality: 0.8) else {
 			throw BridgeFailure(message: "Failed to encode the window image as JPEG", code: "encoding_failed")
 		}
@@ -2168,7 +2168,7 @@ final class Bridge {
 			}
 			let ref = windowRef ?? ""
 			let frame = capture.frame
-			let image = downscaledImage(capture.image, maxDimension: maxDimension) ?? capture.image
+			let image = try scaledImage(capture.image, maxDimension: maxDimension)
 			guard let jpeg = jpegData(image: image, quality: 0.8) else { throw BridgeFailure(message: "Window image unavailable", code: "encoding_failed") }
 			let width = image.width, height = image.height, lookId = freshLookId()
 			let grid = pictureGrid(image)
@@ -2210,7 +2210,7 @@ final class Bridge {
 		var grid: WindowGrid?
 		let transform: (CGRect) -> CGRect
 		if let capture {
-			let outputImage = downscaledImage(capture.image, maxDimension: maxDimension) ?? capture.image
+			let outputImage = try scaledImage(capture.image, maxDimension: maxDimension)
 			imageWidth = outputImage.width
 			imageHeight = outputImage.height
 			transform = rectTransform(windowFrame: capture.frame, imageWidth: outputImage.width, imageHeight: outputImage.height)
@@ -2382,8 +2382,8 @@ final class Bridge {
 			let shot = try? observationCapture(windowId: record.windowId, expectedPid: Int(record.pid), client: client, dsh: record.dshCapture),
 			shot.ownerPID == record.pid, shot.frame.size == record.windowFrame.size,
 			!requireOrigin || shot.frame.origin == record.windowFrame.origin else { return false }
-		let image = downscaledImage(shot.image, maxDimension: record.maxDimension) ?? shot.image
-		guard image.width == record.imageWidth, image.height == record.imageHeight,
+		guard let image = try? scaledImage(shot.image, maxDimension: record.maxDimension),
+			image.width == record.imageWidth, image.height == record.imageHeight,
 			let after = pictureGrid(image) else { return false }
 		return before.resembles(after)
 	}
@@ -5166,23 +5166,21 @@ final class Bridge {
 		return data as Data
 	}
 
-	private func downscaledImage(_ image: CGImage, maxDimension: Int?) -> CGImage? {
-		guard let maxDimension, max(image.width, image.height) > maxDimension else { return nil }
+	private func scaledImage(_ image: CGImage, maxDimension: Int?) throws -> CGImage {
+		guard let maxDimension, max(image.width, image.height) > maxDimension else { return image }
 		let scale = Double(maxDimension) / Double(max(image.width, image.height))
 		let width = max(1, Int(Double(image.width) * scale))
 		let height = max(1, Int(Double(image.height) * scale))
-		guard let context = CGContext(
-			data: nil,
-			width: width,
-			height: height,
-			bitsPerComponent: image.bitsPerComponent,
-			bytesPerRow: 0,
-			space: image.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
-			bitmapInfo: image.bitmapInfo.rawValue
-		) else { return nil }
+		// A decoded image can have an alpha layout that a bitmap context cannot draw into.
+		// Use a writable RGB format and never silently return coordinates on an oversized image.
+		let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
+		let failure = BridgeFailure(message: "Failed to scale the window image", code: "encoding_failed")
+		guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+			bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw failure }
 		context.interpolationQuality = .medium
 		context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-		return context.makeImage()
+		guard let output = context.makeImage() else { throw failure }
+		return output
 	}
 
 	private func cgWindowScreenshotFallback(windowId: UInt32) throws -> CapturedWindowImage? {

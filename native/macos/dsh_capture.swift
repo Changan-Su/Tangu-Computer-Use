@@ -1,6 +1,5 @@
 import Foundation
 import CoreGraphics
-import ImageIO
 
 /// Only the socket worker waits. ScreenCaptureKit keeps its own slot until its callback arrives.
 struct DSHCapture: Sendable {
@@ -83,23 +82,10 @@ struct DSHCapture: Sendable {
 			appHandle: String(pid), process: owner, window: try checkedWindow(),
 			recovery: AXChildRecoveryBudget(maxElements: 0, timeout: 0)
 		)
-		let png = try await source.capture(target, cancellation: cancellation)
-		try cancellation.check()
-		let image = try Self.decode(png)
+		let image = try await source.capture(target, cancellation: cancellation)
 		try cancellation.check()
 		try checkAccess()
 		_ = try checkedWindow()
-		return image
-	}
-
-	private static func decode(_ png: CapturedPNG) throws -> CGImage {
-		guard let data = CGImageSourceCreateWithData(png.bytes as CFData, nil),
-			  let image = CGImageSourceCreateImageAtIndex(data, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
-			throw NativeFailure(code: "NATIVE_ERROR", message: "Could not decode the captured PNG")
-		}
-		guard image.width == png.width, image.height == png.height else {
-			throw NativeFailure(code: "WINDOW_CHANGED", message: "Decoded image dimensions differ from the captured surface")
-		}
 		return image
 	}
 }

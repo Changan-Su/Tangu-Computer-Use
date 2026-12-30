@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
+import jpeg from 'jpeg-js'
 import { buildFixture, launchFixture, quitFixture, readState, waitForState } from './vision-fixtures.mjs'
 import { runtimeProtocolVersion } from './helper-protocol.mjs'
 
@@ -43,14 +44,20 @@ try {
     assert.deepEqual(s.sent, [])
     return s
   }
-  async function look() {
+  async function look(maxDimension = 1600) {
     current()
-    const shot = await ask('look', { pid, expectedPid: pid, windowId, maxDimension: 1600,
+    const shot = await ask('look', { pid, expectedPid: pid, windowId, maxDimension,
       voiceSession: true, screenshotOnly: true, readText: 'never', includeImage: true })
     assert.equal(shot.window.windowId, windowId)
     assert.equal(shot.window.metadata?.pairing?.confidence, 'exact')
     assert.equal(shot.observation.provider, 'deepseek-harness')
     assert.ok(shot.image.grid)
+    const bytes = Buffer.from(shot.image.jpegBase64, 'base64')
+    const { width, height } = jpeg.decode(bytes)
+    console.log(JSON.stringify({ maxDimension, width, height, bytes: bytes.length, captureMs: shot.timings.captureMs }))
+    assert.deepEqual([shot.image.width, shot.image.height], [width, height])
+    assert.ok(Math.max(width, height) <= maxDimension, 'The captured image exceeds the requested size')
+    assert.ok(Math.abs(height - width * fixture.window.h / fixture.window.w) < 1)
     return shot
   }
   function action(shot, name, params) {
@@ -62,6 +69,11 @@ try {
       cursorOverlay: false, clickAfterArrival: false, livePace: true, runId: 'typing-fixture',
       target: {x, y}, params: { ...params, delivery: 'pid' } }
   }
+  // A second limit below the fixture width exercises scaling on standard-density displays too.
+  const small = await look(720)
+  assert.equal(small.image.width, 720)
+  const sample = await ask('windowImage', { windowId, expectedPid: pid, maxDimension: 720 })
+  assert.deepEqual([sample.width, sample.height], [small.image.width, small.image.height])
   const click = await ask('act', action(await look(), 'click', {button: 'left', clickCount: 1}))
   assert.equal(click.performed?.delivery, 'pid', click.error?.code)
   await waitForState(statePath, s => s.focus === 'search')

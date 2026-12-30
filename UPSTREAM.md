@@ -24,7 +24,9 @@ modules where possible and selects named read-only declarations from the larger 
 rejects missing or ambiguous declarations. It connects AXAccess to a deadline and an explicit list
 of non-value attributes. The adapter reads AXValue only after checking the field and never requests
 AXSelectedText in the batch. No DSH server, extra daemon or session screenshot directory is needed.
-The original helper bundle ID and signing identity stay in use.
+The build adapter returns the checked CGImage from WindowCapture in memory, omitting its PNG transport.
+Forsion scales that frame once for both the JPEG and its comparison grid. Scaling failures stop the
+observation. The original helper bundle ID and signing identity stay in use.
 
 ## Updating DeepSeek Harness
 
