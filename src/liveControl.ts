@@ -549,7 +549,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       withheld = review?.withheld;
       if (review?.uncertain) {
         if (spoken && !turns && voice.previewFrame && voice.correction && !taken && !log.length && !noted &&
-            !verifyOnly && review.withheld === 'unconfirmedSend') replan = review.replacement;
+            !verifyOnly && (review.withheld === 'unconfirmedSend' || review.withheld === 'replacementMismatch')) {
+          replan = review.replacement;
+        }
         if (spoken && tracing) denied = refusal(s, review.withheld ?? 'blocked');
         terminal = { action: 'uncertain', text: '' };
         return;
@@ -579,8 +581,8 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (mismatch) correction = held;
     if (voice && !step && terminal) {
       cut.abort();
-      // A preview can mistake the interrupted submission for a pending Return. Throw out the
-      // entire reply. Only a fresh plan for the caller's different, final wording can proceed.
+      // Discard the entire premature reply, including queued text, checks and keys.
+      // Only a fresh plan for the caller's different, final wording can proceed.
       if (replan && terminal.action === 'uncertain' && kept && caretKept && !turn?.aborted && !stop?.aborted &&
           await look().catch(() => false) && seen.image.data === start.image.data &&
           seen.image.mimeType === start.image.mimeType && await sameField() && !voice.blocked()) {

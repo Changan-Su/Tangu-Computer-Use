@@ -407,8 +407,8 @@ If the first request for a spoken correction fails before any command, the next 
 correction may reuse the previous field position. It needs the same PID and window, the same window
 list and an identical picture. Check the original observation for activity again and keep its original
 expiry. No command, draft text or permission to send is carried by this retry.
-If an adopted preview starts with a plain Return after a list item lost its receipt, the Return
-stays blocked. Discard that reply and consider one fresh plan only when the caller explicitly
+If an adopted preview starts with a plain Return or conflicting text after a list item lost its
+receipt, that input stays blocked. Discard the entire reply. Consider one fresh plan only when the caller explicitly
 replaced the remaining list with one different message for the same recipient. Require the original
 caret, no takeover, the exact title and the same empty editor through the first input. The plan
 must start with the entire replacement and can submit only once after checking the recipient again.

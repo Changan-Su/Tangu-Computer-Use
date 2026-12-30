@@ -371,7 +371,7 @@ export class SessionSafety {
       + 'Verify the active chat title and empty field. Type only this item without adding punctuation. Submit once, then wait for the next picture.';
   }
 
-  // This only constrains a new plan. The refused Return and its checks are never reused.
+  // This only constrains a new plan. No part of the refused proposal supplies text or permission.
   private replacementAfterGap(seen: Seen, goal: string, checks: CheckStep[], screen?: VoiceScreen) {
     const interrupted = this.interruptedSend, key = windowKey(seen);
     if (!interrupted?.change || interrupted.window !== key || !screen || this.approved ||
@@ -581,8 +581,15 @@ export class SessionSafety {
     const list = dictation ? orderedMessages(dictation) : undefined;
     const expected = list?.[this.acknowledgedMessages];
     const dictated = dictation && !list ? dictatedMessage(dictation, goal.includes('\nCorrection: ')) : undefined;
+    const refused = (withheld: 'replacementMismatch' | 'unconfirmedSend'): VoiceDecision => {
+      const premature = withheld === 'replacementMismatch'
+        ? step.action === 'typeText' && !!step.text
+        : step.action === 'keypress' && step.keys?.length === 1 && key === 'RETURN';
+      const replacement = spoken && !typed && premature ? this.replacementAfterGap(seen, goal, checks, screen) : undefined;
+      return { uncertain: true, withheld, replacement };
+    };
     const mismatch = (): VoiceDecision => lost?.drafts.size
-      ? { uncertain: true, withheld: 'replacementMismatch' }
+      ? refused('replacementMismatch')
       : { withheld: 'draft', ask: sessionText(goal).wording };
     // Require one complete item. A receipt for an earlier message cannot authorize
     // an extra item, a merged pair, or a suffix outside the caller's list.
@@ -598,9 +605,7 @@ export class SessionSafety {
     if (lost?.drafts.size) {
       if (step.action === 'typeText' && step.text && lost.drafts.has(draftKey(step.text))) return { uncertain: true, withheld: 'unconfirmedSend' };
       if ((submit || risk === 'send') && (!typed || lost.drafts.has(undefined) || lost.drafts.has(draftKey(typed)))) {
-        const replacement = spoken && !typed && step.action === 'keypress' && step.keys?.length === 1 && key === 'RETURN'
-          ? this.replacementAfterGap(seen, goal, checks, screen) : undefined;
-        return { uncertain: true, withheld: 'unconfirmedSend', replacement };
+        return refused('unconfirmedSend');
       }
     }
     // The step itself gives no sign of what a click presses. In a task about deleting or paying, its label must be read first.

@@ -4861,7 +4861,8 @@ for (const [kind, plan, reason, action] of [
         world.onAsk = () => { world.onAsk = undefined; setImmediate(release); };
         state.send(change);
         await stopAfterAnswer(state);
-        assert.equal(state.asked.length, kind === 'bare return' ? 4 : 3);
+        const discarded = ['bare return', 'old list item', 'resend first'].includes(kind);
+        assert.equal(state.asked.length, discarded ? 4 : 3);
         assert.deepEqual(sentItems(), reason ? sent : [...sent, '我晚点到', 'RETURN']);
         assert.match(state.spoken[0], reason ? /请勿重复/ : /新内容.*按了发送/);
         const rows = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
@@ -4884,78 +4885,86 @@ for (const [kind, plan, reason, action] of [
   });
 }
 
-// Never execute a speculative Return after a send with no receipt. A distinct final message
-// may get one fresh plan, starting with the entire new text. Discard the rest of the preview.
-for (const scenario of [
-  'replacement', 'short correction', 'no check', 'second return', 'changed text', 'wrong first action',
-  'old text', 'ambiguous correction', 'other header', 'draft', 'modifier', 'wrong preview title',
-  'user intervened', 'picture changed', 'popup', 'look missing', 'activity unknown', 'takeover while planning',
-  'picture changes during planning', 'new draft followed by Tab', 'new text without a recipient check',
-  'wrong final title', 'new plan failed', 'new recipient',
-]) {
+// Never execute a speculative submission or conflicting text after a send with no receipt.
+// 'plan' is the only permitted follow-up call. 'inputs' lists only the actions after the correction.
+function refusedPreviewCases() {
+  const enter = returnTo('Mei'), send = text => 'type ' + text + '\n' + enter;
+  const plan = send('我坐地铁'), inputs = ['我坐地铁', 'RETURN'], draft = ['我坐地铁'];
+  const short = '等一下，改成我坐地铁。', wrong = send('我坐公交');
+  const takeover = () => useWindow(), switchPage = () => { world.page = other; };
+  return {
+    'replacement': { plan, inputs },
+    'short correction': { change: short, plan, inputs },
+    'no check': { preview: 'key return', plan, inputs },
+    'second return': { plan: enter },
+    'changed text': { plan: 'type 我坐\ntype 地铁\n' + enter },
+    'wrong first action': { plan: 'key tab' },
+    'old text': { change: '等一下，改成到站了。' },
+    'ambiguous correction': { change: '等一下，改成发两条，别来，等我。' },
+    'new recipient': { change: '等一下，改成给 Leo 发一条，我坐地铁。' },
+    'other header': { header: 'Meilin' },
+    'draft': { existing: true },
+    'modifier': { preview: 'check 530 40 Mei\nkey cmd+return' },
+    'wrong preview title': { preview: returnTo('Meilin') },
+    'user intervened': { before: takeover },
+    'picture changed': { before: switchPage },
+    'popup': { before: () => { world.windows = [windowId, windowId + 1]; } },
+    'look missing': { before: () => observedAt.clear() },
+    'activity unknown': { before: () => { m.liveRuntime.userOnWindow = async () => ({ active: false }); } },
+    'takeover while planning': { plan: () => { takeover(); return plan; } },
+    'picture changes during planning': { plan: () => { world.page = chat([[780, 540, 40, 50, 190]]); return plan; } },
+    'new draft followed by Tab': { plan: 'type 我坐地铁\nkey tab\n' + enter, inputs: draft },
+    'new text without a recipient check': { plan: 'type 我坐地铁\nkey return', inputs: draft },
+    'wrong final title': { plan: 'type 我坐地铁\n' + returnTo('Meilin'), inputs: draft },
+    'new plan failed': { plan: () => { throw new Error('Service temporarily unavailable'); } },
+    'wrong preview text': { change: short, preview: wrong, plan, inputs },
+    'preview repeats old draft': { preview: send('到站了。'), plan, inputs },
+    'preview still follows the list': { preview: send('去等车'), plan, inputs },
+    'second text mismatch': { change: short, preview: wrong, plan: wrong },
+    'preview uses a different name': { preview: 'check 530 40 Meilin\n' + wrong },
+    'preview text on a user draft': { preview: wrong, existing: true },
+    'preview text after takeover': { preview: wrong, before: takeover },
+    'preview text on a changed picture': { preview: wrong, before: switchPage },
+    'edited replacement after mismatch': { preview: wrong, plan: send('我坐地铁。') },
+  };
+}
+for (const [scenario, spec] of Object.entries(refusedPreviewCases())) {
   await test('voice replacement after a refused preview: ' + scenario, async () => {
     const first = '在 Chatter 里给好友 Mei 依次发三条消息，到站了，去等车，别着急。';
-    const change = scenario === 'short correction' ? '等一下，改成我坐地铁。'
-      : scenario === 'old text' ? '等一下，改成到站了。'
-      : scenario === 'ambiguous correction' ? '等一下，改成发两条，别来，等我。'
-      : scenario === 'new recipient' ? '等一下，改成给 Leo 发一条，我坐地铁。'
-      : '等一下，后面两条都不要发了，改成发一条，我坐地铁。';
+    const change = spec.change ?? '等一下，后面两条都不要发了，改成发一条，我坐地铁。';
     const enter = returnTo('Mei'), title = ink('Mei', 530, 40);
-    const accepted = ['replacement', 'short correction', 'no check'].includes(scenario);
-    const replanned = accepted || ['second return', 'changed text', 'wrong first action', 'takeover while planning',
-      'picture changes during planning', 'new draft followed by Tab', 'new text without a recipient check',
-      'wrong final title', 'new plan failed'].includes(scenario);
     let interrupt, release;
     const scene = { screen: composer(title, ink('Mei', 150, 220)), onSend(a, k) {
       bubbles.onSend(a, k);
       world.screen = a.text ? composer(title, ink(a.text, 580, 565)) : composer(title);
       world.execution = k === 3 ? { performed: { inputDispatch: 'unknown' } } : undefined;
       if (k !== 3) return;
-      if (scenario === 'other header') world.screen = composer(ink('Meilin', 530, 40));
-      if (scenario === 'draft') world.screen = composer(title, ink('到站了', 580, 565));
+      if (spec.header) world.screen = composer(ink(spec.header, 530, 40));
+      if (spec.existing) world.screen = composer(title, ink('到站了', 580, 565));
       interrupt();
     } };
     const preview = async () => {
       await new Promise(resolve => { release = resolve; });
-      if (scenario === 'user intervened') useWindow();
-      if (scenario === 'picture changed') world.page = other;
-      if (scenario === 'popup') world.windows = [windowId, windowId + 1];
-      if (scenario === 'look missing') observedAt.clear();
-      if (scenario === 'activity unknown') m.liveRuntime.userOnWindow = async () => ({ active: false });
-      if (scenario === 'modifier') return 'check 530 40 Mei\nkey cmd+return';
-      if (scenario === 'wrong preview title') return returnTo('Meilin');
-      return (scenario === 'no check' ? 'key return' : enter) + '\ntype 去等车\n' + enter;
+      spec.before?.();
+      return (spec.preview ?? enter) + '\ntype 别着急\n' + enter;
     };
-    const fresh = () => {
-      if (scenario === 'takeover while planning') useWindow();
-      if (scenario === 'picture changes during planning') world.page = chat([[780, 540, 40, 50, 190]]);
-      if (scenario === 'new draft followed by Tab') return 'type 我坐地铁\nkey tab\n' + enter;
-      if (scenario === 'wrong final title') return 'type 我坐地铁\n' + returnTo('Meilin');
-      if (scenario === 'new plan failed') throw new Error('Service temporarily unavailable');
-      if (scenario === 'new text without a recipient check') return 'type 我坐地铁\nkey return';
-      if (scenario === 'second return') return enter;
-      if (scenario === 'changed text') return 'type 我坐\ntype 地铁\n' + enter;
-      if (scenario === 'wrong first action') return 'key tab';
-      return 'type 我坐地铁\n' + enter;
-    };
-    await session(['click 150 220 Mei', 'type 到站了\n' + enter, preview, fresh, 'say Paused'], async state => {
-      // This test gates the partial on the final explicitly. A slow JPEG encode must not simulate a speech gap.
+    await session(['click 150 220 Mei', 'type 到站了\n' + enter, preview, spec.plan ?? 'say Paused', 'say Paused'], async state => {
+      // The final releases the partial explicitly. A slow JPEG encode must not simulate a speech gap.
       m.sessionTiming.gapMs = 5_000;
       interrupt = () => state.send(change.slice(0, -1), false);
       await until(() => !!release, 'partial speech');
       world.onAsk = () => { world.onAsk = undefined; setImmediate(release); };
       state.send(change);
       await stopAfterAnswer(state);
-      assert.equal(state.asked.length, replanned ? 4 : 3, JSON.stringify(state.asked.map(planHint)));
+      assert.equal(state.asked.length, spec.plan ? 4 : 3, JSON.stringify(state.asked.map(planHint)));
       assert.match(state.asked[2].text, /Partial speech/);
-      const typed = ['new draft followed by Tab', 'new text without a recipient check', 'wrong final title'].includes(scenario);
-      const extra = accepted ? ['我坐地铁', 'RETURN'] : typed ? ['我坐地铁'] : [];
-      assert.deepEqual(sentItems(), ['click', '到站了', 'RETURN', ...extra]);
-      if (replanned) {
+      assert.deepEqual(sentItems(), ['click', '到站了', 'RETURN', ...(spec.inputs ?? [])]);
+      if (spec.plan) {
         assert.match(state.asked[3].text, /previous message may have gone out[\s\S]*Correction: "等一下/);
+        assert.doesNotMatch(state.asked[3].text, /我坐公交/);
         assert.match(planHint(state.asked[3]), /still has the caret/);
       }
-      if (accepted) {
+      if (spec.inputs?.at(-1) === 'RETURN') {
         assert.deepEqual(at(3), at(1));
         assert.deepEqual(at(4), at(1));
         assert.match(state.spoken[0], /新内容.*按了发送.*之前.*没收到回执/);
