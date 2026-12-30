@@ -47,6 +47,25 @@ try {
       assert.equal(result.includes('Screenshot unavailable for @r2'), !deliver);
     }
   }
+  // An unreadable second window cannot make a first one unique. Avoid the launch retry
+  // loop when the helper has already identified a locked session or incomplete listing.
+  for (const code of ['read_failed', 'screen_locked', 'permission_denied']) {
+    for (const voice of [undefined, { runningOnly: true }, { runningOnly: false }]) {
+      let finds = 0;
+      const discovery = {
+        listApps: async () => [{ pid: 19, bundleId: 'test.local', appName: 'Fixture' }],
+        async find() {
+          if (++finds === 1) throw Object.assign(new Error('Incomplete window list'), { code });
+          return { content: [], details: { windows: [{ pid: 19, windowRef: '@r2', windowId: 1 }] } };
+        },
+        async observe() { assert.fail('An incomplete listing must stop before observation') },
+        async activate() { assert.fail('An incomplete listing must not raise a window') },
+      };
+      await assert.rejects(runEnsureApp({ bundleId: 'test.local', mode: 'roots' }, {}, { cwd: dir }, discovery, voice),
+        error => error.code === code);
+      assert.equal(finds, 1);
+    }
+  }
   const raised = [];
   const window = { pid: 19, windowId: 572, windowRef: '@r2', isOnscreen: true };
   const backend = {
@@ -120,6 +139,8 @@ try {
     };
     const result = await runEnsureApp({ bundleId: 'test.local' }, {}, { cwd: dir }, backend);
     assert.match(result, /screen_locked.*test\.local.*unlock their Mac/);
+    await assert.rejects(runEnsureApp({ bundleId: 'test.local', mode: 'roots' },
+      {}, { cwd: dir }, backend, { runningOnly: false }), { code: 'screen_locked' });
   }
   console.log('PASS unavailable targets on a locked desktop end with a request to unlock');
   console.log('PASS fresh window and image delivery for both native capture errors');

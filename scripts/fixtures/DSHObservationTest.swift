@@ -31,6 +31,39 @@ import ApplicationServices
         let child = AXUIElementCreateSystemWide()
         precondition(CFEqual(owner, same) && !CFEqual(owner, child))
         let access = AXAccess(deadline: .now + .seconds(5), timeout: 0.2, cancellation: CancellationLatch())
+        for scope in [DSHAttributeScope.sheet, .window] {
+            let attrs = scope.names
+            precondition(Set(attrs).count == attrs.count)
+            precondition(Set(attrs).isDisjoint(with: ["AXValue", "AXSelectedText", "AXSelectedTextRange", "AXDescription"]))
+        }
+        let declared = AXUIElementCreateApplication(100)
+        let sibling = AXUIElementCreateApplication(101)
+        var verified = 0
+        let sheets = try DSHWindowCatalog.attached(to: owner, declared: [declared],
+            children: [declared, sibling, child, child], verifyOwner: { verified += 1 }) { element in
+            CFEqual(element, sibling) ? "AXGroup" : "AXSheet"
+        }
+        precondition(verified == 1 && sheets.count == 2 && CFEqual(sheets[0], declared) && CFEqual(sheets[1], child))
+        for error in [AXError.invalidUIElement, .cannotComplete] {
+            do {
+                _ = try DSHWindowCatalog.attached(to: owner, declared: [declared], children: [child], verifyOwner: {}) { _ in
+                    throw access.failure(error, "missing sheet")
+                }
+                preconditionFailure("An incomplete child list cannot prove the number of windows")
+            } catch let failure as NativeFailure { precondition(failure.accessibilityError == error.rawValue) }
+        }
+        do {
+            _ = try DSHWindowCatalog.attached(to: owner, declared: [], children: [], verifyOwner: {
+                throw NativeFailure(code: "STALE_APP", message: "")
+            }, role: { _ in nil })
+            preconditionFailure("A changed process must invalidate the catalog")
+        } catch let failure as NativeFailure { precondition(failure.code == "STALE_APP") }
+        let catalog = DSHWindowCatalog(owner: try NativePlatform.identity(getpid()), connected: { false })
+        do {
+            _ = try catalog.read(owner)
+            preconditionFailure("Cancelled requests must stop before listing windows")
+        } catch let failure as NativeFailure { precondition(failure.code == "NATIVE_CANCELLED") }
+        print("PASS DSH window fields, sheet identity, failed discovery, process replacement and cancellation")
         let attributed = try access.nodeObservation(attributes: ["AXRole": "AXWebArea" as CFString]) { _ in
             preconditionFailure("A valid batch must not call the fallback")
         }

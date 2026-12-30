@@ -13,9 +13,11 @@ try {
   const original = readFileSync(join(root, 'native/macos/dsh/AXAccess.swift'), 'utf8')
   const adapter = readAccess(original)
   assert.match(adapter, /AXUIElementCopyMultipleAttributeValues\(element, names as CFArray/)
-  assert.match(adapter, /let names = Self.observationAttributes/)
+  assert.match(adapter, /let names = scope.names/)
+  assert.match(adapter, /struct AXRootDiscovery \{/)
   assert.doesNotMatch(adapter, /AXUIElementSetAttributeValue|AXUIElementPerformAction|dlopen\(/)
-  for (const changed of [original.replace('func metadata(', 'func renamed('), original + '\n    func children(']) {
+  for (const changed of [original.replace('func metadata(', 'func renamed('), original + '\n    func children(',
+    original.replace('struct AXRootDiscovery {', 'struct RenamedDiscovery {')]) {
     assert.throws(() => readAccess(changed), /Check DSH declaration/)
   }
   const window = readFileSync(join(root, 'native/macos/dsh/WindowCapture.swift'), 'utf8')

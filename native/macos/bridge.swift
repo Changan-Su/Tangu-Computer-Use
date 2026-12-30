@@ -1086,9 +1086,15 @@ final class Bridge {
 		case "listApps":
 			return listApps()
 		case "listWindows":
-			return try listWindows(pid: Int32(try intArg(request, "pid")))
+			let pid = Int32(try intArg(request, "pid"))
+			return try withWindowCatalog(pid: pid, wire: wireProtocol, client: client) {
+				try listWindows(pid: pid, catalog: $0)
+			}
 		case "listRoots":
-			return try listRoots(pid: optionalIntArg(request, "pid").map { Int32($0) }, title: optionalStringArg(request, "title"))
+			let pid = optionalIntArg(request, "pid").map { Int32($0) }
+			return try withWindowCatalog(pid: pid, wire: wireProtocol, client: client) {
+				try listRoots(pid: pid, title: optionalStringArg(request, "title"), catalog: $0)
+			}
 		case "getFrontmost":
 			if boolArg(request, "pidOnly") == true { return ["pid": NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0] }
 			return try getFrontmost(requireExactWindow: wireProtocol.windowBoundKeys && boolArg(request, "requireExactWindow") == true)
@@ -1833,7 +1839,33 @@ final class Bridge {
 		}
 	}
 
-	private func listRoots(pid: Int32?, title: String? = nil) throws -> [String: Any] {
+	// Only a complete, single-process listing may establish that an app has exactly one window.
+	// Desktop-wide discovery and internal focus checks keep their existing selection policies.
+	private func withWindowCatalog<T>(pid: Int32?, wire: MacosWireProtocol, client: Int32?,
+		read: (DSHWindowCatalog?) throws -> T) throws -> T {
+		guard wire == .dshObservation else { return try read(nil) }
+		func verifyConsole() throws {
+			let locked = NativePlatform.sessionLocked()
+			if locked == true {
+				throw BridgeFailure(message: "The Mac is locked. Stop and wait for the user to unlock it before listing windows.", code: "screen_locked")
+			}
+			try NativePlatform.requireUnlocked(locked)
+		}
+		do {
+			try verifyConsole()
+			guard let pid else { return try read(nil) }
+			let catalog = DSHWindowCatalog(owner: try NativePlatform.identity(pid), connected: { self.clientConnected(client) })
+			let result = try read(catalog)
+			try verifyConsole()
+			try NativePlatform.verify(catalog.owner)
+			return result
+		} catch let failure as NativeFailure {
+			if failure.code == "NATIVE_CANCELLED" || failure.code == "PERMISSION_DENIED" { throw failure }
+			throw DSHWindowCatalog.unavailable()
+		}
+	}
+
+	private func listRoots(pid: Int32?, title: String? = nil, catalog: DSHWindowCatalog? = nil) throws -> [String: Any] {
 		let requestedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 		let entries = allCGWindowEntries()
 		let isBroadDiscovery = pid == nil && requestedTitle.isEmpty
@@ -1859,7 +1891,7 @@ final class Bridge {
 			let appPid = Int32(rawPid)
 			let appName = app["appName"] as? String ?? processName(pid: appPid) ?? "Unknown App"
 			let bundleId = app["bundleId"] as? String
-			for var root in (try? listWindows(pid: appPid, cgEntries: entries, messagingTimeout: isBroadDiscovery ? 0.25 : 1.0)) ?? [] {
+			for var root in try listWindows(pid: appPid, cgEntries: entries, messagingTimeout: isBroadDiscovery ? 0.25 : 1.0, catalog: catalog) {
 				root["pid"] = rawPid
 				root["appName"] = appName
 				if let bundleId { root["bundleId"] = bundleId }
@@ -1867,9 +1899,11 @@ final class Bridge {
 			}
 			if pid != nil && CGPreflightScreenCaptureAccess() && NSRunningApplication(processIdentifier: appPid)?.isHidden == false {
 				let known = Set(roots.compactMap { ($0["windowId"] as? NSNumber)?.uint32Value })
-				roots.append(contentsOf: visualWindowRoots(pid: appPid, excluding: known, entries: entries))
+				roots.append(contentsOf: try visualWindowRoots(pid: appPid, excluding: known, entries: entries, requireComplete: catalog != nil))
 			}
 			let popupCandidates = cgPopupMenuCandidates(pid: appPid, entries: entries)
+			let menuScope = catalog != nil && !popupCandidates.isEmpty ? DSHReadScope(until: .now + .milliseconds(500)) : nil
+			defer { menuScope?.end() }
 			let menuElements = popupCandidates.isEmpty ? [] : openMenuElements(pid: appPid, messagingTimeout: isBroadDiscovery ? 0.25 : 1.0)
 			for (index, candidate) in popupCandidates.enumerated() {
 				let menuElement = index < menuElements.count ? menuElements[index] : nil
@@ -1897,6 +1931,7 @@ final class Bridge {
 				if let bundleId { menu["bundleId"] = bundleId }
 				roots.append(menu)
 			}
+			if menuScope?.exhausted == true { throw DSHWindowCatalog.unavailable() }
 		}
 		roots.sort { (($0["zOrder"] as? Int) ?? Int.max) < (($1["zOrder"] as? Int) ?? Int.max) }
 		return ["roots": roots]
@@ -1917,7 +1952,7 @@ final class Bridge {
 		return cache
 	}()
 
-	private func visualWindowRoots(pid: Int32, excluding known: Set<UInt32>, entries: [[String: Any]]) -> [[String: Any]] {
+	private func visualWindowRoots(pid: Int32, excluding known: Set<UInt32>, entries: [[String: Any]], requireComplete: Bool) throws -> [[String: Any]] {
 		guard #available(macOS 14.0, *) else { return [] }
 		let observed = { (id: UInt32) in self.observedVisualWindows.object(forKey: NSNumber(value: id))?.int32Value == pid }
 		let snapshot = windowSnapshot(entries: entries)
@@ -1935,7 +1970,10 @@ final class Bridge {
 			}
 			let listed = ready.wait(timeout: .now() + 2) == .success
 			WindowListingMeter.add(count: 1, milliseconds: Date().timeIntervalSince(started) * 1_000)
-			guard listed, let content = found.value else { return [] }
+			guard listed, let content = found.value else {
+				if requireComplete { throw DSHWindowCatalog.unavailable() }
+				return []
+			}
 			shareableCatalog.store(content, snapshot: snapshot, listedAt: started)
 			windows = content.windows
 		}
@@ -1963,33 +2001,47 @@ final class Bridge {
 		return WindowSnapshot(rows: (entries ?? allCGWindowEntries()).compactMap(WindowRow.init), displays: listed ? ids.prefix(Int(count)).map(CGDisplayBounds) : [])
 	}
 
-	private func listWindows(pid: Int32, cgEntries: [[String: Any]]? = nil, messagingTimeout: Float = 1.0) throws -> [[String: Any]] {
+	private func listWindows(pid: Int32, cgEntries: [[String: Any]]? = nil, messagingTimeout: Float = 1.0,
+		catalog: DSHWindowCatalog? = nil) throws -> [[String: Any]] {
+		let scope = catalog.map { DSHReadScope(until: $0.access.deadline) }
+		defer { scope?.end() }
 		ensureEnhancedAccessibility(pid: pid)
 		let appElement = AXUIElementCreateApplication(pid)
-		AXUIElementSetMessagingTimeout(appElement, messagingTimeout)
-		let windows = Array(axElementArray(appElement, attribute: kAXWindowsAttribute as CFString).prefix(128))
+		let windows: [AXUIElement]
+		let fields: [AXUIElement: DSHWindowFields]
+		if let catalog {
+			(windows, fields) = try catalog.read(appElement)
+		} else {
+			AXUIElementSetMessagingTimeout(appElement, messagingTimeout)
+			windows = Array(axElementArray(appElement, attribute: kAXWindowsAttribute as CFString).prefix(128))
+			fields = [:]
+		}
 		let candidates = cgWindowCandidates(pid: pid, entries: cgEntries)
-		let pairings = windowPairings(windows: windows, candidates: candidates)
+		let pairings = windowPairings(windows: windows, candidates: candidates, fields: fields)
 
 		var output: [[String: Any]] = []
 		for (zIndex, window) in windows.enumerated() {
-			let axTitle = stringAttribute(window, attribute: kAXTitleAttribute as CFString) ?? ""
-			let axRole = stringAttribute(window, attribute: kAXRoleAttribute as CFString) ?? ""
-			let axSubrole = stringAttribute(window, attribute: kAXSubroleAttribute as CFString) ?? ""
-			let axFrame = frameForWindow(window)
+			try catalog?.check()
+			let info = fields[window]
+			let axTitle = info.map { $0.title ?? "" } ?? stringAttribute(window, attribute: kAXTitleAttribute as CFString) ?? ""
+			let axRole = info?.role ?? stringAttribute(window, attribute: kAXRoleAttribute as CFString) ?? ""
+			let axSubrole = info?.subrole ?? stringAttribute(window, attribute: kAXSubroleAttribute as CFString) ?? ""
+			let axFrame = info?.frame ?? frameForWindow(window)
 			let pairing = pairings[ObjectIdentifier(window)] ?? WindowPairing(candidate: nil, score: -Double.greatestFiniteMagnitude, confidence: "low")
 			let candidate = pairing.candidate
 
 			let effectiveFrame = axFrame.width > 1 && axFrame.height > 1 ? axFrame : (candidate?.bounds ?? axFrame)
+			if catalog != nil && (effectiveFrame.width <= 0 || effectiveFrame.height <= 0) { throw DSHWindowCatalog.unavailable() }
 			if effectiveFrame.width < 100 || effectiveFrame.height < 80 { continue }
 			let hasUsableAXFrame = axFrame.width > 1 && axFrame.height > 1
 			let title = hasUsableAXFrame && !axTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? axTitle : (candidate?.title.isEmpty == false ? candidate!.title : axTitle)
 			let windowRef = refStore.storeWindow(window)
-			let isMinimized = boolAttribute(window, attribute: kAXMinimizedAttribute as CFString) ?? false
-			let isMain = boolAttribute(window, attribute: kAXMainAttribute as CFString) ?? false
-			let isFocused = boolAttribute(window, attribute: kAXFocusedAttribute as CFString) ?? false
-			let sheetCount = sheetElements(of: window).count
-			let isModal = (boolAttribute(window, attribute: "AXModal" as CFString) ?? false) || sheetCount > 0 || isDialogLikeRoot(role: axRole, subrole: axSubrole)
+			let isMinimized = info?.minimized ?? boolAttribute(window, attribute: kAXMinimizedAttribute as CFString) ?? false
+			let isMain = info?.main ?? boolAttribute(window, attribute: kAXMainAttribute as CFString) ?? false
+			let isFocused = info?.focused ?? boolAttribute(window, attribute: kAXFocusedAttribute as CFString) ?? false
+			let sheets = info?.sheets ?? sheetElements(of: window)
+			let sheetCount = sheets.count
+			let isModal = (info?.modal ?? boolAttribute(window, attribute: "AXModal" as CFString) ?? false) || sheetCount > 0 || isDialogLikeRoot(role: axRole, subrole: axSubrole)
 			let scale = displayScaleFactor(for: effectiveFrame)
 
 			var item: [String: Any] = [
@@ -2019,18 +2071,20 @@ final class Bridge {
 			}
 			output.append(item)
 
-			for sheet in sheetElements(of: window) {
+			for sheet in sheets {
 				let sheetRef = refStore.storeWindow(sheet)
-				let sheetFrame = frameForWindow(sheet)
-				let sheetCandidate = bestCandidate(for: sheet, candidates: candidates)
+				let sheetInfo = fields[sheet]
+				let sheetTitle = sheetInfo == nil ? stringAttribute(sheet, attribute: kAXTitleAttribute as CFString) : sheetInfo?.title
+				let sheetFrame = sheetInfo?.frame ?? frameForWindow(sheet)
+				let sheetCandidate = bestCandidate(frame: sheetFrame, title: sheetTitle ?? "", candidates: candidates)
 				var sheetItem: [String: Any] = [
 					"kind": "sheet",
 					"rootRef": sheetRef,
 					"windowRef": sheetRef,
 					"zOrder": sheetCandidate?.zOrder ?? candidate?.zOrder ?? zIndex,
-					"title": stringAttribute(sheet, attribute: kAXTitleAttribute as CFString) ?? title,
-					"role": stringAttribute(sheet, attribute: kAXRoleAttribute as CFString) ?? "AXSheet",
-					"subrole": stringAttribute(sheet, attribute: kAXSubroleAttribute as CFString) ?? "",
+					"title": sheetTitle ?? title,
+					"role": sheetInfo?.role ?? stringAttribute(sheet, attribute: kAXRoleAttribute as CFString) ?? "AXSheet",
+					"subrole": sheetInfo?.subrole ?? stringAttribute(sheet, attribute: kAXSubroleAttribute as CFString) ?? "",
 					"isModal": true,
 					"framePoints": ["x": sheetFrame.origin.x, "y": sheetFrame.origin.y, "w": sheetFrame.width, "h": sheetFrame.height],
 					"scaleFactor": displayScaleFactor(for: sheetFrame),
@@ -2044,6 +2098,7 @@ final class Bridge {
 				output.append(sheetItem)
 			}
 		}
+		try catalog?.check()
 		return output
 	}
 
@@ -4904,7 +4959,10 @@ final class Bridge {
 
 	private func bestCandidate(for element: AXUIElement, candidates: [CGWindowCandidate]) -> CGWindowCandidate? {
 		let title = stringAttribute(element, attribute: kAXTitleAttribute as CFString) ?? ""
-		let frame = frameForWindow(element)
+		return bestCandidate(frame: frameForWindow(element), title: title, candidates: candidates)
+	}
+
+	private func bestCandidate(frame: CGRect, title: String, candidates: [CGWindowCandidate]) -> CGWindowCandidate? {
 		return candidates.max { left, right in
 			windowPairScore(frame: frame, title: title, candidate: left) < windowPairScore(frame: frame, title: title, candidate: right)
 		}
@@ -4914,7 +4972,13 @@ final class Bridge {
 		windowPairings(windows: [window], candidates: cgWindowCandidates(pid: pid))[ObjectIdentifier(window)] ?? WindowPairing(candidate: nil, score: -Double.greatestFiniteMagnitude, confidence: "low")
 	}
 
-	private func windowPairings(windows: [AXUIElement], candidates: [CGWindowCandidate]) -> [ObjectIdentifier: WindowPairing] {
+	private func windowPairings(windows: [AXUIElement], candidates: [CGWindowCandidate],
+		fields: [AXUIElement: DSHWindowFields] = [:]) -> [ObjectIdentifier: WindowPairing] {
+		func titleFor(_ element: AXUIElement) -> String {
+			if let info = fields[element] { return info.title ?? "" }
+			return stringAttribute(element, attribute: kAXTitleAttribute as CFString) ?? ""
+		}
+		func frameFor(_ element: AXUIElement) -> CGRect { fields[element]?.frame ?? frameForWindow(element) }
 		var output: [ObjectIdentifier: WindowPairing] = [:]
 		var usedCandidateIds = Set<UInt32>()
 		var unmatched: [AXUIElement] = []
@@ -4924,14 +4988,14 @@ final class Bridge {
 			knownAXWindows.setObject(window, forKey: NSNumber(value: id))
 			// Only reuse this window's id. AX can report it before CG publishes its bounds again.
 			let candidate = candidates.first { $0.windowId == id } ?? CGWindowCandidate(windowId: id,
-				title: "", bounds: frameForWindow(window), isOnscreen: false, layer: 0, zOrder: 9999)
+				title: "", bounds: frameFor(window), isOnscreen: false, layer: 0, zOrder: 9999)
 			output[ObjectIdentifier(window)] = WindowPairing(candidate: candidate, score: 100, confidence: "exact")
 			usedCandidateIds.insert(id)
 		}
 		var pairs: [(window: AXUIElement, candidate: CGWindowCandidate, score: Double)] = []
 		for window in unmatched {
-			let title = stringAttribute(window, attribute: kAXTitleAttribute as CFString) ?? ""
-			let frame = frameForWindow(window)
+			let title = titleFor(window)
+			let frame = frameFor(window)
 			for candidate in candidates {
 				pairs.append((window, candidate, windowPairScore(frame: frame, title: title, candidate: candidate)))
 			}
@@ -4943,8 +5007,8 @@ final class Bridge {
 			if usedWindows.contains(key) || usedCandidateIds.contains(pair.candidate.windowId) { continue }
 			usedWindows.insert(key)
 			usedCandidateIds.insert(pair.candidate.windowId)
-			let frame = frameForWindow(pair.window)
-			let title = stringAttribute(pair.window, attribute: kAXTitleAttribute as CFString) ?? ""
+			let frame = frameFor(pair.window)
+			let title = titleFor(pair.window)
 			output[key] = WindowPairing(candidate: pair.score >= 0 ? pair.candidate : nil, score: pair.score, confidence: pairingConfidence(frame: frame, title: title, candidate: pair.candidate, score: pair.score))
 		}
 		for window in windows {
