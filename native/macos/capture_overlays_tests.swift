@@ -31,6 +31,29 @@ import Vision
 		check(pointerWindowId(target: main, candidates: [popup] + recorded, at: CGPoint(x: 800, y: 600)) == 994, "a click outside the popup goes to the target window")
 		check(pointerWindowId(target: main, candidates: [win(5, 3, true, 0, 0, 1512, 982, pid: 99), main], at: CGPoint(x: 100, y: 100)) == 994, "another app's window covering the point is never picked")
 
+		let hit = CGPoint(x: 100, y: 100)
+		func recipient(_ drawn: [OverlayCandidate], _ now: [OverlayCandidate], at point: CGPoint = hit) -> UInt32? {
+			pictureRecipient(windowId: main.id, pid: main.pid, frame: main.frame, drawn: drawn, at: point, in: now)?.id
+		}
+		let short = win(2, 3, true, 48, 79, 240, 60)
+		let shifted = win(2, 3, true, 60, 79, 240, 60)
+		let resized = win(2, 3, true, 48, 79, 245, 60)
+		let replacement = win(3, 3, true, 48, 79, 240, 60)
+		check(recipient([], [main]) == main.id, "bare point belongs to the main window")
+		check(recipient([short], [short, main]) == short.id, "unchanged popup gets the click")
+		check(recipient([], [short, main]) == nil, "small popup appearing after capture blocks the click")
+		check(recipient([short], [main]) == nil, "closing a pictured popup does not transfer the click to the main window")
+		for other in [shifted, resized, replacement] {
+			check(recipient([short], [other, main]) == nil, "the pictured window must keep its identity and frame")
+		}
+		check(recipient([short, popup], [popup, short, main]) == nil, "overlapping popups exchanged order")
+		check(recipient([], [short, main], at: CGPoint(x: 800, y: 600)) == main.id, "a change away from the point is irrelevant")
+		check(recipient([], [win(4, 3, true, 48, 79, 240, 60, pid: 17), main]) == main.id, "an unrelated app cannot receive PID input")
+		check(recipient([], [popup, main]) == nil, "a popup omitted from a cross-display picture cannot receive the click")
+		check(recipient([], []) == nil, "missing owner prevents delivery")
+		check(recipient([], [win(main.id, 0, true, 12, 33, 1512, 949)]) == nil, "target moved")
+		check(recipient([], [main], at: CGPoint(x: 1512, y: 600)) == nil, "the far edge is outside the picture")
+
 		let flat = render(["Play all (30)"]), same = render(["Play all (30)"]), other = render(["Paused"])
 		check(changedPixels(flat, same) == 0, "the same picture changes no pixels")
 		check(changedPixels(flat, other) > 12, "different text changes more pixels than the verdict threshold")

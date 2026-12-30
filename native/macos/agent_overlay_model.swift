@@ -643,6 +643,8 @@ struct LiveActionRecord: Equatable {
     var label: String?
     /// 这个动作是哪条 act 做的(从那条 act 自己的参数取,不读共享状态)。
     var owner: LiveFrameOwner
+    /// 点击时的窗口原点用于换算预览坐标。窗口改变大小后，内容可能已经重新布局。
+    var windowFrame: CGRect
 }
 
 /// liveView 回包的五个新字段(协议 20,契约 §1.4):cursor / lastAction / actionCount / runId / turnActive。
@@ -694,13 +696,14 @@ enum LiveViewExtras {
         if let runId { out["runId"] = runId }
         guard let last, frame.owns(last.owner) else { return out }
         var action: [String: Any] = ["kind": last.kind, "seq": last.seq, "ageMs": max(0, Int(((now - last.at) * 1000).rounded()))]
-        if let point = last.point, let bounds = windowBounds, let f = fraction(point, in: bounds) {
+        let sameSize = windowBounds?.size == last.windowFrame.size
+        if sameSize, let point = last.point, let f = fraction(point, in: last.windowFrame) {
             action["x"] = f.x
             action["y"] = f.y
         }
         if let label = last.label { action["label"] = label }
         out["lastAction"] = action
-        if let cursor = last.cursor ?? last.point, let bounds = windowBounds, let f = fraction(cursor, in: bounds) {
+        if sameSize, let cursor = last.cursor ?? last.point, let f = fraction(cursor, in: last.windowFrame) {
             out["cursor"] = ["x": f.x, "y": f.y]
         }
         return out

@@ -57,10 +57,11 @@ const drawn = new Map();
 const picture = (page) => {
   const key = JSON.stringify(page);
   if (drawn.has(key)) return drawn.get(key);
-  const data = Buffer.alloc(W * H * 4, blind ? 200 : page.shade);
-  for (const [x, y, w, h, v] of blind ? [] : page.boxes) for (let r = y; r < y + h; r++) data.fill(v, (r * W + x) * 4, (r * W + x + w) * 4);
+  const { width = W, height = H } = page;
+  const data = Buffer.alloc(width * height * 4, blind ? 200 : page.shade);
+  for (const [x, y, w, h, v] of blind ? [] : page.boxes) for (let r = y; r < y + h; r++) data.fill(v, (r * width + x) * 4, (r * width + x + w) * 4);
   for (let i = 3; i < data.length; i += 4) data[i] = 255;
-  drawn.set(key, encode({ data, width: W, height: H }, 90).data.toString('base64'));
+  drawn.set(key, encode({ data, width, height }, 90).data.toString('base64'));
   return drawn.get(key);
 };
 const NAME = [500, 30, 60, 20, 0], OTHER_NAME = [500, 30, 52, 20, 0];
@@ -78,7 +79,7 @@ const result = (execution) => {
   observedAt.set(`look-${stateId}`, tick());
   if (observedAt.size > 8) observedAt.delete(observedAt.keys().next().value);
   return { content: [{ type: 'text', text: '' }, { type: 'image', data: picture(world.page), mimeType: 'image/jpeg' }],
-    details: { pixelsOnly: true, tool: 'act_ui', root: { ref: '@r1' }, target: { app: 'Chatter', pid: 5, windowId }, capture: { stateId, width: W, height: H, timestamp: Date.now() }, lookId: `look-${stateId}`, execution } };
+    details: { pixelsOnly: true, tool: 'act_ui', root: { ref: '@r1' }, target: { app: 'Chatter', pid: 5, windowId }, capture: { stateId, width: world.page.width ?? W, height: world.page.height ?? H, timestamp: Date.now() }, lookId: `look-${stateId}`, execution } };
 };
 const realRuntime = { ...m.liveRuntime };
 // A busy machine must not decide the result. How old a picture may be is tested with its own clock below.
@@ -119,7 +120,7 @@ const failures = [];
 /** --only=<text> or --skip=<text> picks scenes by name, so that two halves can run at the same time. */
 const arg = (key) => process.argv.find((v) => v.startsWith(`--${key}=`))?.slice(key.length + 3);
 const picked = (name) => (!arg('only') || name.includes(arg('only'))) && (!arg('skip') || !name.includes(arg('skip')));
-const test = async (name, fn) => { if (!picked(name)) return; try { await fn(); console.log('PASS', name); } catch (e) { failures.push(name); console.log('FAIL', name, '\n ', e.message.split('\n').slice(0, 6).join('\n  ')); } };
+const test = async (name, fn) => { if (!picked(name)) return; try { await fn(); console.log('PASS', name); } catch (e) { failures.push(name); console.log('FAIL live-steps.check.mjs >', name, '\n ', e.message.split('\n').slice(0, 6).join('\n  ')); } };
 
 await test('a whole sequence goes out in order, keys at the last click', async () => {
   reset(bubbles);
@@ -216,6 +217,61 @@ await test('a first step on a blank point is still stopped when the page changed
   reset(); const seen = see(); world.page = { shade: 240, boxes: [[0, 300, 1000, 300, 20]] };
   await m.runLiveSteps(seen, m.parseLiveSteps([{ action: 'click', x: 900, y: 150 }]), {});
   assert.equal(names(), '');
+});
+const pageAt = (width, height, boxes = []) => ({ width, height, shade: 240, boxes });
+async function resizeBeforeInput(before, after, steps, early = false) {
+  reset({ page: before });
+  const seen = see();
+  world.page = after;
+  const feed = early ? {
+    voice: true, frameOf: m.toFrame, sameWindows: async () => true,
+    recheck: Promise.resolve({ started: Date.now(), result: result() }),
+    more: async () => undefined, tail: async () => {}, sent() {}, cancel() {},
+  } : undefined;
+  return m.runLiveSteps(seen, m.parseLiveSteps(steps), {}, undefined, undefined, feed);
+}
+for (const early of [false, true]) await test(`frame size: layout changed before ${early ? 'voice recheck' : 'ordinary recheck'}`, async () => {
+  const step = { ...click, x: 800, y: 950 };
+  for (const after of [pageAt(1600, 1009), pageAt(1600, 991), pageAt(1280, 807)]) {
+    const outcome = await resizeBeforeInput(pageAt(1600, 1000), after, [step], early);
+    assert.equal(names(), '');
+    assert.match(outcome.reason, /changed size/);
+  }
+});
+await test('frame size: a moved control with unchanged cell brightness blocks a rescaled click', async () => {
+  const before = pageAt(1600, 1000, [[810, 946, 10, 8, 0]]);
+  const after = pageAt(1280, 800, [[648, 766, 8, 6, 0]]);
+  const frame = page => m.toFrame({ data: picture(page), mimeType: 'image/jpeg' });
+  assert.equal(m.cellsChanged(frame(before), frame(after), 8), 0);
+  await resizeBeforeInput(before, after, [{ ...click, x: 815, y: 950 }]);
+  assert.equal(names(), '');
+});
+await test('frame size: proportional captures use both axes for positions and scroll distances', async () => {
+  const step = { action: 'scroll', x: 800, y: 1110, scrollX: 1110, scrollY: -1110 };
+  const before = pageAt(1600, 1137), after = pageAt(900, 640);
+  await resizeBeforeInput(before, after, [step]);
+  assert.deepEqual(world.sent, [{ action: 'scroll', x: 450, y: 625, scrollX: 624, scrollY: -625 }]);
+  await resizeBeforeInput(before, pageAt(640, 455), [{ ...click, x: 1599, y: 1136 }]);
+  assert.deepEqual(world.sent, [{ ...click, x: 639, y: 454 }]);
+  await assert.rejects(resizeBeforeInput(before, after, [{ ...click, x: 1600, y: 1137 }]), /outside/);
+  assert.equal(names(), '');
+  await resizeBeforeInput(before, after, [check, click], true);
+  assert.equal(names(), '', 'a name check requires an exact pixel comparison');
+});
+await test('frame size: a small target stays clickable in a proportional capture', async () => {
+  const before = pageAt(1600, 1137, [[795, 1107, 11, 7, 0]]);
+  const after = pageAt(900, 640, [[447, 623, 7, 5, 0]]);
+  await resizeBeforeInput(before, after, [{ ...click, x: 800, y: 1110 }]);
+  assert.deepEqual(world.sent, [{ ...click, x: 450, y: 625 }]);
+});
+await test('frame size: a saved caret follows proportional captures but never crosses a layout change', async () => {
+  for (const [page, expected] of [[pageAt(900, 640), [450, 625]], [pageAt(1600, 1146), [undefined, undefined]]]) {
+    reset({ page: pageAt(1600, 1137), onSend: () => { world.page = page; } });
+    const first = await run([{ ...click, x: 800, y: 1110 }]);
+    m.rememberShown(first.result);
+    await m.runLiveSteps(m.shownFor(first.result.details.capture.stateId), [type], {});
+    assert.deepEqual([world.sent[1].x, world.sent[1].y], expected);
+  }
 });
 await test('Return needs a check, and a click cancels it', async () => {
   for (const steps of [[type, enter], [check, click, enter], [{ action: 'typeText', text: 'hi\n' }], [click, type, check, enter, type, enter]]) {
@@ -848,6 +904,21 @@ await test('live control: done in the same reply as the last step ends without a
 await test('live control: no shortcut hides, leaves or quits the app', async () => {
   for (const key of ['cmd+h', 'cmd+tab', 'cmd+q', 'cmd+m', 'cmd+space', 'alt+cmd+h', 'cmd+w', 'alt+cmd+w', 'ctrl+left', 'ctrl+right', 'ctrl+up', 'ctrl+down']) assert.equal(m.parseCommand(`key ${key}`, { width: 900, height: 600 }), undefined, key);
   assert.ok(m.parseCommand('key cmd+a', { width: 900, height: 600 })); assert.ok(m.parseCommand('key tab', { width: 900, height: 600 }));
+});
+await test('frame size: a later model reply never types at the previous resolution', async () => {
+  const runAfter = async (width, height) => {
+    reset({ page: pageAt(1600, 1137), onSend: a => { if (a.action === 'click') world.page = pageAt(width, height); } });
+    await control([['click 800 1110\n'], ['type hi\n'], ['done\n']], { goal: 'Type hi' });
+    assert.equal(world.sent[0].action, 'click');
+    return world.sent.find(a => a.action === 'typeText');
+  };
+  const same = await runAfter(1600, 1137);
+  assert.deepEqual([same.x, same.y], [800, 1110]);
+  const smaller = await runAfter(900, 640);
+  assert.deepEqual([smaller?.x, smaller?.y], [450, 625]);
+  const resized = await runAfter(1600, 1146);
+  assert.equal(resized?.x, undefined);
+  assert.equal(resized?.y, undefined);
 });
 await test('live control: after a new message the next run types where the caret was, unless someone used the window', async () => {
   const first = async (over = {}) => { const turn = new AbortController(); reset({ onSend: (a, k) => { bubbles.onSend(a, k); if (a.action === 'keypress') turn.abort(); }, ...over }); await control([[...SEND, 'type two\n']], { turn: turn.signal }); world.onSend = bubbles.onSend; world.sent.length = 0; };

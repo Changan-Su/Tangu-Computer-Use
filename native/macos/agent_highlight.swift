@@ -24,6 +24,10 @@ private let highlightFollowInterval: TimeInterval = 0.125
 /// 覆盖层几何(光效与示意光标共用)。抽成顶层纯函数是为了可单测 —— 算错了不会报错,
 /// 只会"光标/光效画在看不见的地方",而那种错误只在特定的多屏摆位下出现,人工点验抓不住。
 enum OverlayGeometry {
+    static func primaryHeight(of frames: [CGRect]) -> CGFloat {
+        (frames.first { $0.origin == .zero } ?? frames.first)?.height ?? 0
+    }
+
     /// 所有屏幕的并集(AppKit 坐标,主屏左下为原点)。覆盖层必须按它开,否则副屏上的点画在窗口之外。
     static func union(of screenFrames: [CGRect]) -> CGRect {
         screenFrames.reduce(CGRect.null) { $0.union($1) }
@@ -49,6 +53,8 @@ final class AgentHighlight {
     private var generation: UInt = 0
     private(set) var currentWindowId: UInt32 = 0
     private var currentFrame: CGRect = .zero
+    /// 光标沿用边框每次跟随时拿到的窗口位置，窗口消失时传 nil。
+    var onTargetFrame: ((UInt32, CGRect?) -> Void)?
 
     /// 光效外扩多少点(辉光要向外晕开,覆盖层比目标窗口大一圈)。
     private static let pad: CGFloat = 12
@@ -60,10 +66,10 @@ final class AgentHighlight {
     /// turn = true(整轮模式):不按 linger 熄,亮度由 AgentOverlayTurn 按「动手 / 在想 / 结束」来定。
     /// turn = false(旧调用方,没有 runId):亮起 0.2 s,最后一次动作后 linger 秒淡出 0.4 s(以前是硬切)。
     func show(windowId: UInt32, turn: Bool = false, linger: TimeInterval = highlightLingerSeconds, now: Double = OverlayClock.now()) {
-        guard let cgFrame = cgWindowBounds(windowId: windowId) else {
+        guard let cgFrame = observe(windowId) else {
             // 新目标定位不到(窗口刚关、或是没有 CG 窗口的菜单根)。**不能默默返回** ——
             // 那会把光效留在上一个窗口上直到它自己的 linger 到期,等于指着错的窗口说"正在操作这里"。
-            if currentWindowId != 0 && currentWindowId != windowId { hide() }
+            if currentWindowId != 0 { hide() }
             return
         }
         place(windowId: windowId, cgFrame: cgFrame)
@@ -129,9 +135,17 @@ final class AgentHighlight {
         if currentWindowId != windowId || !AgentHighlight.nearlyEqual(currentFrame, appKitFrame) {
             currentWindowId = windowId
             currentFrame = appKitFrame
-            window.setFrame(appKitFrame, display: true)
+            window.setFrame(appKitFrame, display: true, animate: false)
+            // 拖动期间更快采样，几何一旦稳定就恢复原来的低频跟随。
+            followTimer?.fireDate = Date(timeIntervalSinceNow: 1.0 / 30.0)
         }
         pinOverlay(window, above: windowId)
+    }
+
+    private func observe(_ id: UInt32) -> CGRect? {
+        let frame = cgWindowBounds(windowId: id)
+        onTargetFrame?(id, frame)
+        return frame
     }
 
     private func startFollowing() {
@@ -152,7 +166,7 @@ final class AgentHighlight {
             followTimer = nil
             return
         }
-        guard let cgFrame = cgWindowBounds(windowId: id) else {
+        guard let cgFrame = observe(id) else {
             hide() // 窗口关了/最小化了,别把光效留在原地
             return
         }
@@ -175,14 +189,14 @@ final class AgentHighlight {
     }
 
     /// CG 全局坐标(左上原点)→ AppKit 全局坐标(主屏左下原点)。
-    /// 主屏 = NSScreen.screens.first,**不是** NSScreen.main(后者是"当前有键盘焦点的屏")。
+    /// 和光标一样，用原点在 (0,0) 的屏幕换算。
     /// 拆出纯函数版是为了可测:算错就是整块光效系统性偏移一个屏高,肉眼在单屏下还未必看得出来。
     nonisolated static func toAppKit(_ rect: CGRect, primaryHeight: CGFloat) -> CGRect {
         CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
     }
 
     static func toAppKit(_ rect: CGRect) -> CGRect {
-        toAppKit(rect, primaryHeight: NSScreen.screens.first?.frame.height ?? 0)
+        toAppKit(rect, primaryHeight: OverlayGeometry.primaryHeight(of: NSScreen.screens.map(\.frame)))
     }
 
     nonisolated static func nearlyEqual(_ a: CGRect, _ b: CGRect) -> Bool {
@@ -244,6 +258,8 @@ private final class HighlightOverlayWindow: NSWindow {
 
     override init(contentRect: NSRect, styleMask: NSWindow.StyleMask, backing: NSWindow.BackingStoreType, defer flag: Bool) {
         super.init(contentRect: contentRect, styleMask: styleMask, backing: backing, defer: flag)
+        // AppKit 会在显示和收起时缩放整扇窗口。只在画布里做动画，保持屏幕坐标不变。
+        animationBehavior = .none
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false

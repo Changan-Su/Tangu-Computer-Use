@@ -24,6 +24,9 @@ struct AgentHighlightTests {
         // 副屏在主屏**右侧**:x 不变,y 也不变(并集顶边仍是主屏顶边)
         let right = CGRect(x: 1600, y: 0, width: 1920, height: 1080)
         let unionRight = OverlayGeometry.union(of: [primary, right])
+        expect(OverlayGeometry.primaryHeight(of: [right, primary]) == primary.height,
+               "边框和光标都从原点所在屏幕换算，屏幕顺序不影响高度")
+        expect(OverlayGeometry.primaryHeight(of: []) == 0, "显示器断开时不沿用之前的主屏高度")
         expect(unionRight == CGRect(x: 0, y: 0, width: 3520, height: 1080), "并集应横向扩到两屏,高度取更高的那块")
         // 副屏更高 → 并集顶边比主屏顶边高 80,全局 CG 的 y(从主屏顶边算)必须相应下移
         expect(

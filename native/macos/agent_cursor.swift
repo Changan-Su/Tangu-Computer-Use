@@ -2,6 +2,38 @@ import AppKit
 import Observation
 import SwiftUI
 
+/// 画布记的是屏幕上的点。换轮、换窗口或窗口挪动后，旧点就不能再用。
+struct CursorGeometry {
+    let runId: String?
+    let screens: [CGRect]
+    let targetId: UInt32
+    let targetFrame: CGRect?
+    let anchorId: UInt32
+    let anchorFrame: CGRect?
+
+    func matches(_ other: CursorGeometry) -> Bool {
+        func same(_ id: UInt32, _ before: CGRect?, _ after: CGRect?) -> Bool {
+            if id == 0 { return true }
+            guard let before, let after else { return false }
+            return AgentHighlight.nearlyEqual(before, after)
+        }
+        return runId == other.runId && screens == other.screens
+            && targetId == other.targetId && anchorId == other.anchorId
+            && same(targetId, targetFrame, other.targetFrame)
+            && same(anchorId, anchorFrame, other.anchorFrame)
+    }
+}
+
+extension CursorScene {
+    mutating func indicateClick(at tip: CGPoint, count: Int, now: Double, instant: Bool) {
+        // 实时点击已经投递，点击环和箭尖要同时出现在落点。
+        let jump = instant && !reduceMotion
+        if jump { place(.resting(atTip: tip)) }
+        let arrival = jump ? now : fly(toTip: tip, at: now)
+        click(at: tip, count: count, time: arrival, withCursor: true)
+    }
+}
+
 /// Visual-only cursor; native action delivery remains authoritative.
 ///
 /// Tangu(协议 20):光标、点击环、拖动线、滚动箭头、输入框描边都画在这一张全屏画布上;画法是
@@ -32,7 +64,13 @@ final class AgentCursor {
         }
     }
 
-    static let shared = AgentCursor(schedule: scheduleDefault)
+    static let shared: AgentCursor = {
+        let cursor = AgentCursor(schedule: scheduleDefault)
+        AgentHighlight.shared.onTargetFrame = { [weak cursor] id, frame in
+            cursor?.follow(target: id, frame: frame)
+        }
+        return cursor
+    }()
     /// 光标空闲多久收起(旧调用方、以及没有窗口可贴的光标;10-17 定的:不整轮盖着用户的窗口)。
     static let idleHideSeconds: TimeInterval = 8
 
@@ -43,7 +81,7 @@ final class AgentCursor {
     private var teardownGeneration: UInt = 0
     /// 光标钉着的那扇窗口(可能是目标弹出的下拉 / 菜单)和目标窗口本身;跟随 timer 用。
     private var anchorId: UInt32 = 0
-    private var targetId: UInt32 = 0
+    private var geometry: CursorGeometry?
     private var repinTimer: Timer?
     private let schedule: Scheduler
     /// 叠层时钟(缺省 OverlayClock;测试注入假时钟)。
@@ -84,33 +122,37 @@ final class AgentCursor {
     /// above:点下去那一点上接住事件的窗口(目标本身,或它弹出的下拉 / 菜单),layer 是它的 window level。
     /// 光标钉在它正上方一层(pinOverlay):盖着它的窗口照样盖住光标,目标被挡住的地方用户看不到光标(10-17 用户定)。
     /// above = 0(没有锚点)才退回老办法:popUpMenu+1 压在一切之上。
-    func perform(_ cue: Cue, at point: CGPoint, above windowId: UInt32, layer: Int? = nil, target: UInt32 = 0, reduceMotion: Bool = false, now explicitNow: Double? = nil) {
+    func perform(_ cue: Cue, at point: CGPoint, above windowId: UInt32, layer: Int? = nil, target: UInt32 = 0,
+                 reduceMotion: Bool = false, now explicitNow: Double? = nil,
+                 targetFrame: CGRect? = nil, anchorFrame: CGRect? = nil, instantClick: Bool = false) {
         let now = explicitNow ?? clock()
+        let targetId = target != 0 ? target : windowId
+        let frame = targetId == 0 ? nil : cgWindowBounds(windowId: targetId)
+        let current = Self.captureGeometry(target: targetId, frame: frame, anchor: windowId)
+        guard prepare(current, targetFrame: targetFrame, anchorFrame: anchorFrame) else { return }
         teardownGeneration &+= 1
         teardownTask?.cancel()
         teardownTask = nil
 
         wasOnScreenBeforePerform = overlay?.isVisible == true
-        let window = ensureWindow()
         // Tangu 补丁:覆盖层必须横跨**所有**屏幕,并且每次都重新对齐 —— 显示器可能中途插拔/改摆位。
         // 上游只开主屏那么大(见 ensureWindow),于是副屏上的点击把光标画到了覆盖层之外 = 用户看不见,
         // 报上来就是"辅助鼠标还是没有出现"。渲染器吃的是画布局部坐标,所以点也要跟着换算。
-        let bounds = Self.overlayBounds()
+        let bounds = Self.overlayBounds(current.screens)
+        let window = ensureWindow(bounds.union)
         if window.frame != bounds.union { window.setFrame(bounds.union, display: false) }
         // 抢前台的点击(只画环)且这时没有光标在显示:这一刻叠层在最上层 —— 目标刚被激活,钉在它上面一层的叠层
         // 会被它压住,环在前 0.25 s(下一次重钉之前)可能看不见。这扇窗口环一放完就收,不会留在用户的窗口上面。
         // 光标还在显示时照旧钉着(不让一支后台留下的光标浮到用户的窗口上面,10-17 定的)。
         let floatRingOnTop = !cue.drawsCursor && renderer.scene.presence.to == 0
         anchorId = floatRingOnTop ? 0 : windowId
-        targetId = target != 0 ? target : windowId
         if windowId != 0 && !floatRingOnTop {
             pinOverlay(window, above: windowId, layer: layer)
-            startRepinning()
         } else {
-            stopRepinning()
             window.level = AgentCursorOverlayWindow.unanchoredLevel
             if !window.isVisible { window.orderFrontRegardless() }
         }
+        if targetId != 0 { startRepinning() }
 
         func local(_ p: CGPoint) -> CGPoint {
             OverlayGeometry.canvasPoint(p, union: bounds.union, primaryHeight: bounds.primaryHeight)
@@ -142,8 +184,7 @@ final class AgentCursor {
             scene.show(at: now)
             switch cue {
             case .click(let count):
-                let arrival = scene.fly(toTip: tip, at: now)
-                scene.click(at: tip, count: count, time: arrival, withCursor: true)
+                scene.indicateClick(at: tip, count: count, now: now, instant: instantClick)
             case .move:
                 scene.fly(toTip: tip, at: now)
             case .scroll(let dx, let dy):
@@ -232,6 +273,8 @@ final class AgentCursor {
         teardownTask = nil
         renderer.reset()
         stopRepinning()
+        geometry = nil
+        anchorId = 0
         guard let window = overlay else { return }
         window.orderOut(nil)
         window.contentView = nil
@@ -239,8 +282,7 @@ final class AgentCursor {
         overlay = nil
     }
 
-    /// 光标停留期间(旧调用方 8 秒;整轮模式到这一轮结束)每 250ms 重钉一次(Codex 评审):目标被用户切到前台会压过光标;钉着的下拉 / 菜单关了,
-    /// 光标还在 101 层就会盖住用户的前台窗口 —— 那时退回钉在目标上,目标也不在屏上了就先收起来。
+    /// 每 250ms 重钉一次。下拉框关闭时收起它上面的提示，避免把旧的点击环移到主窗口。
     private func startRepinning() {
         guard repinTimer == nil else { return }
         let timer = Timer(timeInterval: 0.25, repeats: true) { _ in
@@ -256,13 +298,38 @@ final class AgentCursor {
     }
 
     private func repinTick() {
-        guard let window = overlay, anchorId != 0 else { return stopRepinning() }
-        if cgWindowBounds(windowId: anchorId) == nil, anchorId != targetId { anchorId = targetId }
-        if cgWindowBounds(windowId: anchorId) != nil {
-            pinOverlay(window, above: anchorId)
-        } else if window.isVisible {
-            window.orderOut(nil)
+        guard let geometry else { return stopRepinning() }
+        follow(target: geometry.targetId, frame: cgWindowBounds(windowId: geometry.targetId))
+        if let window = overlay, anchorId != 0 { pinOverlay(window, above: anchorId) }
+    }
+
+    private static func captureGeometry(target: UInt32, frame: CGRect?, anchor: UInt32) -> CursorGeometry {
+        let popup = anchor == target ? frame : cgWindowBounds(windowId: anchor)
+        return CursorGeometry(runId: AgentOverlayTurn.shared.currentRunId, screens: NSScreen.screens.map(\.frame),
+                              targetId: target, targetFrame: frame, anchorId: anchor, anchorFrame: popup)
+    }
+
+    private func follow(target: UInt32, frame: CGRect?) {
+        guard let geometry else { return }
+        discardIfMoved(Self.captureGeometry(target: target, frame: frame, anchor: geometry.anchorId))
+    }
+
+    func discardIfMoved(_ current: CursorGeometry) {
+        if let geometry, !geometry.matches(current) { hideNow() }
+    }
+
+    /// 主线程拿到提示时，投递时的窗口可能已经关掉或移动。
+    func prepare(_ current: CursorGeometry, targetFrame: CGRect?, anchorFrame: CGRect?) -> Bool {
+        let sent = CursorGeometry(runId: current.runId, screens: current.screens,
+                                  targetId: current.targetId, targetFrame: targetFrame ?? current.targetFrame,
+                                  anchorId: current.anchorId, anchorFrame: anchorFrame ?? current.anchorFrame)
+        guard sent.matches(current) else {
+            hideNow()
+            return false
         }
+        discardIfMoved(current)
+        geometry = current
+        return true
     }
 
     private static func scheduleDefault(_ delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> Task<Void, Never> {
@@ -274,19 +341,17 @@ final class AgentCursor {
     }
 
     /// 所有屏幕的并集 + 主屏高度(全局 CG 坐标换算要用)。没有屏幕时退化成零矩形。
-    static func overlayBounds() -> (union: CGRect, primaryHeight: CGFloat) {
-        let frames = NSScreen.screens.map(\.frame)
+    static func overlayBounds(_ frames: [CGRect] = NSScreen.screens.map(\.frame)) -> (union: CGRect, primaryHeight: CGFloat) {
         let union = OverlayGeometry.union(of: frames)
         // ⚠️主屏 = frame 原点在 (0,0) 的那块(全局 CG 坐标的原点就定在它的左上角),**不是** NSScreen.main
         // (那是"当前有 key window 的那块",会跟着焦点跑)、也不保证是 screens.first。
-        let primary = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first
-        return (union.isNull ? .zero : union, primary?.frame.height ?? union.height)
+        return (union.isNull ? .zero : union, OverlayGeometry.primaryHeight(of: frames))
     }
 
-    private func ensureWindow() -> AgentCursorOverlayWindow {
+    private func ensureWindow(_ frame: CGRect) -> AgentCursorOverlayWindow {
         if let overlay { return overlay }
         let window = AgentCursorOverlayWindow(
-            contentRect: Self.overlayBounds().union,
+            contentRect: frame,
             styleMask: .borderless,
             backing: .buffered,
             defer: false
@@ -308,6 +373,8 @@ private final class AgentCursorOverlayWindow: NSWindow {
 
     override init(contentRect: NSRect, styleMask: NSWindow.StyleMask, backing: NSWindow.BackingStoreType, defer flag: Bool) {
         super.init(contentRect: contentRect, styleMask: styleMask, backing: backing, defer: flag)
+        // AppKit 会在显示和收起时缩放整扇窗口。只在画布里做动画，保持屏幕坐标不变。
+        animationBehavior = .none
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false

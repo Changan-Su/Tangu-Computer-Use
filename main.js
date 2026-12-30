@@ -454,7 +454,7 @@ function doneText(locale, steps) {
 
 /** 回包里的 0..1 比例点;坏值 → null(不画)。 */
 function fracPoint(p) {
-  if (!p || typeof p !== 'object') return null
+  if (!p || typeof p !== 'object' || p.x == null || p.y == null) return null
   const x = Number(p.x)
   const y = Number(p.y)
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null
@@ -1542,6 +1542,7 @@ ctx.registerView({
 
     /** 只换文本,不重建节点 —— 每秒重建几次 DOM 没必要,也会让选中/滚动位置抖。 */
     const showMessage = (headline, detail) => {
+      shownFrameSeq = null
       if (msg.parentNode !== stage) stage.replaceChildren(msg)
       zoomBar.className = 'cu-live-zoom'
       msg.replaceChildren()
@@ -1591,6 +1592,7 @@ ctx.registerView({
     let rafId = null
     const rings = []        // { el, pt }
     const overlayTimers = new Set()
+    let shownRunId = null
     let lastSeq = null
     let shownStatus = ''
     let shownDone = ''
@@ -1620,19 +1622,15 @@ ctx.registerView({
       if (t < 1) rafId = raf(stepTween)
       else tween = null
     }
-    /** 光标去 pt(比例点;null = 不画)。两帧之间补着走;减少动态 / 看不见(rAF 不来)/ 第一次出现 → 直接到位。 */
+    /** 普通移动补间。第一次出现、减少动态或看不见时直接到位。 */
     const setCursor = (pt) => {
-      if (!pt) {
-        curPt = null
-        tween = null
-        cursorEl.style.display = 'none'
-        return
-      }
-      cursorEl.style.display = 'block'
-      if (!curPt || !raf || reducedMotionIn(doc) || unseen()) {
+      cursorEl.style.display = pt ? 'block' : 'none'
+      if (!pt || !curPt || !raf || reducedMotionIn(doc) || unseen()) {
+        if (rafId !== null) caf(rafId)
+        rafId = null
         tween = null
         curPt = pt
-        placeOverlay()
+        if (pt) placeOverlay()
         return
       }
       const goal = tween ? tween.to : curPt
@@ -1657,12 +1655,12 @@ ctx.registerView({
         if (ringEl.remove) ringEl.remove()
       }, RING_MS + 120)
     }
-    /** 点击类动作放一次环,双击两圈(间隔 0.15 s)。落点优先用动作自己的坐标,没有就用光标。 */
-    const playRings = (a, fallback) => {
-      const pt = fracPoint({ x: a.x, y: a.y }) || fallback
-      if (!pt) return
-      spawnRing(pt)
-      if (a.kind === 'doubleClick') later(() => spawnRing(pt), DOUBLE_RING_GAP_MS)
+    const clearIndicators = () => {
+      setCursor(null)
+      overlayTimers.forEach((id) => clearTimeout(id))
+      overlayTimers.clear()
+      for (const r of rings) r.el.remove()
+      rings.length = 0
     }
     /** 状态句:变了才换,换的时候滚一下(减少动态时 CSS 不滚)。 */
     const setStatus = (text) => {
@@ -1744,29 +1742,48 @@ ctx.registerView({
       })
     }
     const clearOverlay = () => {
-      setCursor(null)
+      clearIndicators()
+      shownRunId = null
+      lastSeq = null
       setStatus('')
       setDone('')
       setStop(null)
     }
     /** 一帧(活跃的)到手后更新叠层。旧回包(没有协议 20 的字段)→ 全部收起,头部照现在的样子。 */
-    const updateOverlay = (frame) => {
+    const updateOverlay = (frame, canPaint) => {
       const fresh = frame.lastAction !== undefined || frame.cursor !== undefined || frame.runId !== undefined
         || frame.turnActive !== undefined || frame.actionCount !== undefined
       // 没有协议 20 的字段:**带图**的回包才说明是旧 helper → 收起叠层;unchanged / 我们没要图的回包里
       // helper 可能本来就不带这些字段,不能因此让光标和状态句每个静止帧闪没一次。
-      if (!fresh) { if (frame.jpegBase64) clearOverlay(); return }
+      if (!fresh) {
+        if (frame.jpegBase64 || frame.pngBase64) clearOverlay()
+        else if (!canPaint) clearIndicators()
+        return
+      }
       noteFrame(frame)
       const runId = typeof frame.runId === 'string' && frame.runId ? frame.runId : null
+      if (runId !== shownRunId) {
+        clearIndicators()
+        shownRunId = runId
+        lastSeq = null
+      }
       const ended = runId ? runEnded(runId) : frame.turnActive === false
       const a = frame.lastAction && typeof frame.lastAction === 'object' ? frame.lastAction : null
-      const cur = fracPoint(frame.cursor)
-      setCursor(cur)
-      if (a && Number.isFinite(a.seq)) {
-        const isNew = lastSeq !== null ? a.seq !== lastSeq : Number(a.ageMs) < FIRST_RING_MAX_AGE_MS
-        if (isNew && !ended && CLICK_KINDS.has(a.kind)) playRings(a, cur)
-        lastSeq = a.seq
+      const hasSeq = a && Number.isFinite(a.seq)
+      const click = hasSeq && !ended && CLICK_KINDS.has(a.kind)
+      const newClick = click && (lastSeq !== null ? a.seq !== lastSeq : Number(a.ageMs) < FIRST_RING_MAX_AGE_MS)
+      // 环还在时，同一动作的后续帧也用它的落点。新点击先撤掉上一次的环和补间，尖端直接落在环心。
+      const clickPoint = click && (newClick || rings.length) && fracPoint(a)
+      const pt = canPaint && (clickPoint || fracPoint(frame.cursor))
+      if (!pt || newClick) clearIndicators()
+      if (pt) {
+        setCursor(pt)
+        if (newClick) {
+          spawnRing(pt)
+          if (a.kind === 'doubleClick') later(() => spawnRing(pt), DOUBLE_RING_GAP_MS)
+        }
       }
+      if (canPaint && hasSeq) lastSeq = a.seq
       const locale = currentLocale()
       setStatus(statusText(locale, { ended, lastAction: a }))
       setDone(ended ? doneText(locale, runId ? runSteps(runId) : null) : '')
@@ -1887,6 +1904,7 @@ ctx.registerView({
         ? opts => ctx.tangu.request(ENGINE_ID, '/live-window', { method: 'POST', body: opts })
         : host && host.computerUseLiveView
       if (!api) {
+        clearOverlay()
         showMessage(tr('msg.needDesktop'), tr('msg.needDesktopDetail'))
         dot.className = 'cu-live-dot idle'
         age.textContent = ''
@@ -1925,22 +1943,20 @@ ctx.registerView({
       title.textContent = label
       title.title = label
       age.textContent = ago(frame.ageMs)
-      // 光标 / 环 / 状态句 / 结束态:unchanged 与不带图的回包里也有这些字段,每帧都过。
-      updateOverlay(frame)
       // 换了个窗口就回到默认比例:上一个窗口的取景框套在新窗口上毫无意义(还可能停在一片空白上)
       const switchedWindow = Boolean(frame.windowId) && frame.windowId !== shownWindowId
-      if (switchedWindow) { shownWindowId = frame.windowId; shownFrameSeq = null }
-      if (frame.jpegBase64 || frame.pngBase64) {
+      if (switchedWindow) clearOverlay()
+      const hasImage = Boolean(frame.jpegBase64 || frame.pngBase64)
+      const sameImage = !switchedWindow && frame.unchanged && showingImage()
+      if (hasImage) {
+        shownWindowId = frame.windowId || null
         shownFrameSeq = frame.frameSeq || null
         const image = frame.pngBase64 ? `data:image/png;base64,${frame.pngBase64}` : `data:image/jpeg;base64,${frame.jpegBase64}`
         showImage(image, frame.width, frame.height, switchedWindow)
       }
-      // helper 说"和你上次看到的那一帧一样":静止的窗口本来就该长这样,保留现有画面,只刷标题与时间。
-      else if (frame.unchanged) { /* 画面没变 */ }
-      // 慢速期是**我们自己没要图**(image:false),不是拿不到 —— 保留正在显示的那一帧,
-      // 别把画面换成"拿不到这一帧画面"。真拿不到(该给图却没给)才报。
-      else if (!wantedImage) { /* 保留现有画面,只刷新标题与时间 */ }
-      else showMessage(tr('msg.noFrame'), explain(frame.error))
+      // 隐藏时主动不要图，只能保留同一窗口的旧图。换窗后必须等新图才能画落点。
+      else if (switchedWindow || (wantedImage && !sameImage)) showMessage(tr('msg.noFrame'), explain(frame.error))
+      updateOverlay(frame, hasImage || sameImage)
       schedule(unseen() ? HIDDEN_TICK_MS : TICK_MS)
     }
 
@@ -1951,10 +1967,7 @@ ctx.registerView({
       if (timer) clearTimeout(timer)
       if (observer) observer.disconnect()
       if (resizeObserver) resizeObserver.disconnect()
-      if (rafId !== null) caf(rafId)
-      rafId = null
-      overlayTimers.forEach((id) => clearTimeout(id))
-      overlayTimers.clear()
+      clearIndicators()
       unwatchColors()
       // 最后一个视图关了:之后的动作没人看着,计数基数作废 —— 否则下次打开会把这段空白期的动作算进下一轮的步数。
       if (--mountedViews <= 0) { mountedViews = 0; lastCount = null; lastCountRun = null }

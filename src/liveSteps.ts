@@ -93,13 +93,38 @@ export function toFrame(image: Shot): Frame {
 }
 export const cellsChanged = (a: Frame, b: Frame, limit: number): number => a.grid.reduce((n, v, i) => n + (Math.abs(v - b.grid[i]) > limit ? 1 : 0), 0);
 
+const sameSize = (a: Frame, b: Frame): boolean => a.width === b.width && a.height === b.height;
+function compatibleSize(a: Frame, b: Frame): boolean {
+  if (sameSize(a, b)) return true;
+  if (Math.abs(b.width / a.width - b.height / a.height) > 0.01) return false;
+  // A change of resolution scales both axes. The helper truncates the short edge, so allow less
+  // than one pixel of error when projecting it onto the smaller screenshot.
+  if ((a.width - b.width) * (a.height - b.height) <= 0) return false;
+  return Math.abs(a.width * b.height - b.width * a.height) < Math.max(a.width, a.height, b.width, b.height);
+}
+function pixel(value: number, from: number, to: number): number {
+  const rounded = Math.round(value * to / from);
+  return value < from && rounded === to ? to - 1 : rounded;
+}
+const mapPoint = (p: { x: number; y: number }, from: Frame, to: Frame) => ({
+  x: pixel(p.x, from.width, to.width), y: pixel(p.y, from.height, to.height),
+});
+
+/** Keep a field position across resolutions only while both images describe the same layout. */
+export function carriedPoint(point: { x: number; y: number }, from: Frame, to: Frame) {
+  return compatibleSize(from, to) ? mapPoint(point, from, to) : undefined;
+}
+
 /** Per pixel. Returns the width of the area that differs, 0 when too few pixels differ to matter. */
 function changedWidth(a: Frame, b: Frame, left: number, top: number, right: number, bottom: number): number {
+  const scaled = !sameSize(a, b);
   let count = 0, min = Infinity, max = -1;
   for (let row = Math.max(0, Math.floor(top)); row < Math.min(a.height, bottom); row++) {
+    const targetRow = scaled ? pixel(row, a.height, b.height) * b.width : 0;
     for (let col = Math.max(0, Math.floor(left)); col < Math.min(a.width, right); col++) {
       const i = (row * a.width + col) * 4;
-      if (Math.max(Math.abs(a.data[i] - b.data[i]), Math.abs(a.data[i + 1] - b.data[i + 1]), Math.abs(a.data[i + 2] - b.data[i + 2])) <= PIXEL.delta) continue;
+      const j = scaled ? (targetRow + pixel(col, a.width, b.width)) * 4 : i;
+      if (Math.max(Math.abs(a.data[i] - b.data[j]), Math.abs(a.data[i + 1] - b.data[j + 1]), Math.abs(a.data[i + 2] - b.data[j + 2])) <= PIXEL.delta) continue;
       count++;
       if (col < min) min = col;
       if (col > max) max = col;
@@ -107,16 +132,15 @@ function changedWidth(a: Frame, b: Frame, left: number, top: number, right: numb
   }
   return count > PIXEL.count ? max - min + 1 : 0;
 }
-const sameSize = (a: Frame, b: Frame): boolean => a.width === b.width && a.height === b.height;
 
-/** 5 × 3 cells around a point given in `a`'s pixels. Frames of different sizes are compared by brightness only. */
+/** Compare 5 × 3 cells around a point in `a`'s pixels. Sample at the lower resolution to avoid counting a pixel twice. */
 export function pointChanged(a: Frame, b: Frame, x: number, y: number): boolean {
+  if (!compatibleSize(a, b)) return true;
   const cx = Math.floor(x * COLS / a.width), cy = Math.floor(y * ROWS / a.height);
-  if (sameSize(a, b)) {
-    const w = a.width / COLS, h = a.height / ROWS;
-    const width = changedWidth(a, b, (cx - 2) * w, (cy - 1) * h, (cx + 3) * w, (cy + 2) * h);
-    if (width) return width > CARET_WIDTH;
-  }
+  const [small, large] = a.width <= b.width ? [a, b] : [b, a];
+  const w = small.width / COLS, h = small.height / ROWS;
+  const width = changedWidth(small, large, (cx - 2) * w, (cy - 1) * h, (cx + 3) * w, (cy + 2) * h);
+  if (width) return !sameSize(a, b) || width > CARET_WIDTH;
   for (let row = Math.max(0, cy - 1); row <= Math.min(ROWS - 1, cy + 1); row++) {
     for (let col = Math.max(0, cx - 2); col <= Math.min(COLS - 1, cx + 2); col++) {
       if (Math.abs(a.grid[row * COLS + col] - b.grid[row * COLS + col]) > NOISE) return true;
@@ -401,8 +425,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       } while (!signal.aborted && now() - at > liveTiming.freshMs);
       if (reason) break;
       if (reason = interrupted()) break;
-      const scale = frame!.width / before.width;
-      if (Math.abs(frame!.height / before.height - scale) > 0.01) { reason = 'the window changed size'; break; }
+      if (!compatibleSize(before, frame!)) { reason = 'the window changed size'; break; }
       // Nothing has been sent since `settled`, so a change of this size came from somewhere else, or a page is still loading.
       if (cellsChanged(settled ?? before, frame!, NOISE) >= PAGE_CHANGED) { reason = 'the window shows something else now'; break; }
       const { x, y } = step;
@@ -417,9 +440,10 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       if (typing && !name && cellsChanged(before, frame!, NOISE) >= PAGE_CHANGED) { reason = 'an earlier action opened something else'; break; }
       // Keys go to the point clicked last. The helper still verifies the window's keyboard focus.
       const point = x !== undefined && y !== undefined ? { x, y } : typing ? caret : undefined;
-      const input: UiAction = { ...step, ...(point ? { x: Math.round(point.x * scale), y: Math.round(point.y * scale) } : {}),
-        ...(step.scrollX !== undefined ? { scrollX: Math.round(step.scrollX * scale) } : {}), ...(step.scrollY !== undefined ? { scrollY: Math.round(step.scrollY * scale) } : {}) };
       const picture = frame!;
+      const input: UiAction = { ...step, ...(point ? mapPoint(point, before, picture) : {}),
+        ...(step.scrollX !== undefined ? { scrollX: Math.round(step.scrollX * picture.width / before.width) } : {}),
+        ...(step.scrollY !== undefined ? { scrollY: Math.round(step.scrollY * picture.height / before.height) } : {}) };
       const drafted = [draft, drafts.has(windowKey)] as const;
       const writer = writes(step) ? Symbol() : undefined;
       if (writer) { draft = true; drafts.set(windowKey, writer); cap(drafts, 200); }
@@ -553,9 +577,9 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   if (!last && feed && (touched || others)) throw new WindowTouched(parts.join(' '));
   if (!last) throw new Error(parts.join(' '));
   const final = seenOf(last);
-  if (final && frame && caret) {
-    const scale = frame.width / before.width;
-    carets.set(final.stateId, { x: caret.x * scale, y: caret.y * scale });
+  const carried = frame && caret && carriedPoint(caret, before, frame);
+  if (final && carried) {
+    carets.set(final.stateId, carried);
     cap(carets, 24);
   }
   return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow, canFinish, unconfirmedSubmit };

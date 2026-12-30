@@ -145,7 +145,7 @@ private struct CapturedWindowImage {
 	let windowId: UInt32
 	let frame: CGRect
 	/// 一起画进这张图的、同一个 App 叠在上面的窗口(全局屏幕点),见 capture_overlays.swift
-	var overlays: [CGRect] = []
+	var overlays: [OverlayCandidate] = []
 	var ownerPID: Int32? = nil
 }
 
@@ -166,6 +166,7 @@ private struct LookRecord {
 	let observedAt: TimeInterval
 	/// Voice only. The window list from before the first pixel was read.
 	var voiceWindows: [Int]? = nil
+	var overlays: [OverlayCandidate] = []
 }
 
 private struct WindowGrid {
@@ -859,11 +860,11 @@ final class Bridge {
 
 	/// 记下一个动作(找到目标之后、取证之前调;读元素名放在这里,不占「取证 → 投递」的间隔)。返回它的 seq。
 	/// owner 从这条 act 自己的参数取(窗口、pid、runId),不读共享的「被操控窗口」—— 别的 act 可能已经改了它。
-	private func noteLiveAction(kind: String, point: CGPoint?, label: String?, owner: LiveFrameOwner) -> Int {
+	private func noteLiveAction(kind: String, point: CGPoint?, label: String?, owner: LiveFrameOwner, windowFrame: CGRect) -> Int {
 		liveLock.lock()
 		defer { liveLock.unlock() }
 		liveActionCount += 1
-		liveLastAction = LiveActionRecord(kind: kind, seq: liveActionCount, at: OverlayClock.now(), point: point, cursor: nil, label: label, owner: owner)
+		liveLastAction = LiveActionRecord(kind: kind, seq: liveActionCount, at: OverlayClock.now(), point: point, cursor: nil, label: label, owner: owner, windowFrame: windowFrame)
 		return liveActionCount
 	}
 
@@ -2135,10 +2136,11 @@ final class Bridge {
 			guard let jpeg = jpegData(image: image, quality: 0.8) else { throw BridgeFailure(message: "Window image unavailable", code: "encoding_failed") }
 			let width = image.width, height = image.height, lookId = freshLookId()
 			let grid = pictureGrid(image)
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection, observedAt: observedAt, voiceWindows: voiceWindows), publishTarget: publishTarget)
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection, observedAt: observedAt, voiceWindows: voiceWindows, overlays: capture.overlays), publishTarget: publishTarget)
 			let outline = LookNode(element: nil, ref: ref, role: "AXWindow", subrole: "", identifier: "", title: "", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: width, height: height), pictureOnly: true)
 			var picture: [String: Any] = ["jpegBase64": jpeg.base64EncodedString(), "width": width, "height": height]
 			if let grid { picture["grid"] = grid.payload }
+			if !capture.overlays.isEmpty { picture["overlays"] = capture.overlays.count }
 			return ["lookId": lookId, "capturedAt": captureStart.timeIntervalSince1970, "outline": outline.payload(), "image": picture,
 				"window": ["windowId": Int(windowId), "rootRef": ref, "kind": "window", "role": "AXWindow", "isModal": false,
 					"framePoints": ["x": frame.minX, "y": frame.minY, "w": frame.width, "h": frame.height], "scaleFactor": Double(width) / max(1, frame.width)],
@@ -2215,7 +2217,7 @@ final class Bridge {
 			readTextExecuted = true
 			let textStart = Date()
 			let boxes = try recognizeText(in: capture.image, outputWidth: imageWidth, outputHeight: imageHeight)
-			attachOCR(boxes, to: outline, overlays: capture.overlays.map(transform))
+			attachOCR(boxes, to: outline, overlays: capture.overlays.map { transform($0.frame) })
 			readTextMs = elapsedMs(textStart)
 		}
 
@@ -2240,7 +2242,8 @@ final class Bridge {
 			grid: grid ?? baseRecord?.grid, maxDimension: grid == nil ? baseRecord?.maxDimension : maxDimension,
 			focusedElement: grid == nil && baseRecord != nil ? baseRecord?.focusedElement : capturedFocus,
 			textSelection: grid == nil && baseRecord != nil ? baseRecord?.textSelection : capturedSelection,
-			observedAt: grid == nil ? baseRecord?.observedAt ?? observedAt : observedAt, voiceWindows: voiceWindows
+			observedAt: grid == nil ? baseRecord?.observedAt ?? observedAt : observedAt, voiceWindows: voiceWindows,
+			overlays: baseRecord?.overlays ?? capture?.overlays ?? []
 		), publishTarget: publishTarget)
 		let scale = (capture?.frame.width ?? rootFrame.width) > 0 ? Double(imageWidth) / (capture?.frame.width ?? rootFrame.width) : displayScaleFactor(for: rootFrame)
 		let pairing = pairingForWindow(window, pid: pid)
@@ -2865,6 +2868,7 @@ final class Bridge {
 		defer { noteActFinished() }
 		func requireCurrentView() throws { try self.requireCurrentView(record, action: action, target: target, agent: overlay.runId) }
 		try requireCurrentView()
+		let livePace = boolArg(request, "livePace") ?? false
 		let deferRootDelta = boolArg(request, "deferRootDelta") ?? false
 		let delivery = !onDesktop || policy == "background" ? "pid" : ((params["delivery"] as? String) == "pid" ? "pid" : "hid")
 		// pid 投递的坐标点击 / 滚轮投完看画面:变了多少像素(-1 = 截不到图),nil = 没走这条路。
@@ -2934,14 +2938,15 @@ final class Bridge {
 			let candidates = onScreenWindows()
 			let target = candidates.first { $0.id == record.windowId && $0.pid == pid }
 			let anchor = target.map { pointerWindowId(target: $0, candidates: candidates, at: point) } ?? record.windowId
-			let layer = candidates.first { $0.id == anchor }?.layer
+			let anchorWindow = candidates.first { $0.id == anchor }
 			let windowId = record.windowId
 			let requestReduce = overlay.reduceMotion
 			DispatchQueue.main.async {
 				MainActor.assumeIsolated {
 					// 减少动态:宿主说的,或者系统设置里开着,任一为真。
 					let reduce = requestReduce || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-					AgentCursor.shared.perform(cue, at: point, above: anchor, layer: layer, target: windowId, reduceMotion: reduce)
+					AgentCursor.shared.perform(cue, at: point, above: anchor, layer: anchorWindow?.layer, target: windowId,
+						reduceMotion: reduce, targetFrame: target?.frame, anchorFrame: anchorWindow?.frame, instantClick: livePace)
 					if let reply {
 						let report = AgentCursor.shared.approachReport()
 						reply.fulfill(arrival: report.arrival, onScreen: report.onScreen)
@@ -2990,6 +2995,24 @@ final class Bridge {
 			throw BridgeFailure(message: "act target must include ref or x/y", code: "invalid_args")
 		}
 
+		// A point belongs to the exact surface drawn in the screenshot. An app can move a
+		// dropdown without any user input or change to the main window.
+		let needsRecipient = onDesktop && rawPoint != nil && ["press", "click", "scroll", "drag", "moveMouse"].contains(action)
+		@discardableResult
+		func checkRecipient(_ point: CGPoint, windows: [OverlayCandidate]? = nil, clicksSent: Int = 0) throws -> OverlayCandidate? {
+			guard needsRecipient else { return nil }
+			guard let recipient = pictureRecipient(windowId: record.windowId, pid: pid, frame: record.windowFrame,
+				drawn: record.overlays, at: point, in: windows ?? onScreenWindows()) else {
+				if clicksSent > 0 {
+					throw BridgeFailure(message: "The window changed after a click. The remaining clicks were stopped. Check the result before continuing.", code: "stale_recovery")
+				}
+				throw BridgeFailure(message: "No click, drag or scroll sent. The window at that point changed. Observe it again before acting.",
+					code: "user_active", inputDispatch: "none", delivery: "none")
+			}
+			return recipient
+		}
+		let picturedRecipient = try rawPoint.flatMap { try checkRecipient($0) }
+
 		// liveView 的「最近动作」:种类、落点(拖动记松手那一点)、被操作元素的名字。在取证之前读,不占取证 → 投递的间隔。
 		if let kind = LiveViewExtras.kind(action: action, button: params["button"] as? String, clickCount: (params["clickCount"] as? NSNumber)?.intValue) {
 			var point: CGPoint?
@@ -3001,7 +3024,8 @@ final class Bridge {
 			} else {
 				point = rawPoint
 			}
-			liveSeq = noteLiveAction(kind: kind, point: point, label: element.flatMap(elementLabel), owner: LiveFrameOwner(windowId: record.windowId, pid: pid, runId: overlay.runId))
+			let bounds = element == nil ? record.windowFrame : windowInfo(windowId: record.windowId)?.bounds ?? record.windowFrame
+			liveSeq = noteLiveAction(kind: kind, point: point, label: element.flatMap(elementLabel), owner: LiveFrameOwner(windowId: record.windowId, pid: pid, runId: overlay.runId), windowFrame: bounds)
 		}
 
 		// 先到再点(协议 20):落点一算出来就让光标起飞,和下面的按前准备(装 AX 观察器)并行;取证之前只等还没飞完的那段。
@@ -3063,7 +3087,6 @@ final class Bridge {
 			}
 		}
 		// Live control watches the picture itself: no baseline pictures, no wait for a change, a short look for new windows.
-		let livePace = boolArg(request, "livePace") ?? false
 		let eventsLive = !deferRootDelta && ensureRootObserver(pid: pid)
 		if let approach { awaitApproach(approach, budget: arrivalBudget) }
 		let eventCursor = eventsLive ? rootEventCursor(pid: pid) : 0
@@ -3137,6 +3160,7 @@ final class Bridge {
 			let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXTextView", "AXSearchField", "AXComboBox", "AXEditableText", "AXSecureTextField"]
 			guard (!onDesktop || !hasAncestorRole(hit, role: "AXWebArea")), !textRoles.contains(hitRole) else { return false }
 			guard supportsAction(hit, action: kAXPressAction as CFString) else { return false }
+			try checkRecipient(point)
 			guard try press(hit) else { return false }
 			performed["grounding"] = "hit_test"
 			performed["delivery"] = "ax"
@@ -3203,11 +3227,25 @@ final class Bridge {
 			// 纯坐标点击先试后台 AX 按压。带 element 的路径不试:那边刚判过 AXPress 支不支持,
 			// 走到这里就是已经失败过一次,再试一遍只是重复同一个失败。
 			// 走物理事件(前台)的不试:要的就是一次真实点击 —— 它让系统把目标 App 拿到前面,后面的打字才进得去(keysFollow)。
-			if element == nil, delivery != "hid", try backgroundPressAtPoint(point) { return }
+			// AX hit-testing a popup can return a button in the covered main window.
+			if element == nil, delivery != "hid", picturedRecipient == nil || picturedRecipient?.id == record.windowId,
+				try backgroundPressAtPoint(point) { return }
 			performed["grounding"] = "coordinates"
 			if delivery == "pid" { performed["verification"] = "caller_required" }
 			// PID pointer events carry the window number. Protocol 24 also binds background drag to its starting window.
-			let window = delivery == "pid" && (action != "drag" || wireProtocol.windowBoundKeys) ? pointerWindow(target: record.windowId, pid: pid, at: point) : nil
+			let window: PidWindow?
+			if delivery == "pid" && (action != "drag" || wireProtocol.windowBoundKeys) {
+				if let picturedRecipient {
+					guard Self.setWindowLocation != nil else {
+						throw BridgeFailure(message: "Cannot address this window. No input sent.", code: "window_not_found", inputDispatch: "none", delivery: "none")
+					}
+					window = PidWindow(id: picturedRecipient.id, origin: picturedRecipient.frame.origin)
+				} else {
+					window = pointerWindow(target: record.windowId, pid: pid, at: point)
+				}
+			} else {
+				window = nil
+			}
 			if delivery == "pid" && action == "drag" && wireProtocol.windowBoundKeys && window == nil {
 				throw BridgeFailure(message: "Cannot address this window for a background drag. No input sent.", code: "window_not_found")
 			}
@@ -3238,18 +3276,24 @@ final class Bridge {
 			try focusTargetForPhysicalInput()
 			if delivery == "hid" { try preflight(point); try requireUncovered(point) }
 			try requireCurrentView()
+			try checkRecipient(point)
 			switch action {
 			case "press", "click":
 				let clickCount = max(1, min(3, (params["clickCount"] as? NSNumber)?.intValue ?? 1))
 				cue(.click(count: clickCount), at: point)
-				func verifyClickTarget() throws {
-					guard delivery == "hid" else { return }
+				func verifyClickTarget(_ clicksSent: Int) throws {
+					guard delivery == "hid" else {
+						try checkRecipient(point, clicksSent: clicksSent)
+						return
+					}
 					try requireUnlockedScreen()
 					if let element, frameForElement(element)?.contains(point) != true {
 						throw BridgeFailure(message: "The control moved or disappeared. Inspect the original window before continuing.", code: "stale_recovery")
 					}
 					let displays = displayAreas(), dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier
-					let front = topWindow(at: point, candidates: onScreenWindows(), helperPid: getpid(), displays: displays, dockPid: dock)
+					let windows = onScreenWindows()
+					try checkRecipient(point, windows: windows, clicksSent: clicksSent)
+					let front = topWindow(at: point, candidates: windows, helperPid: getpid(), displays: displays, dockPid: dock)
 					guard clientConnected(client), recoveredWindow == nil || recoveredWindow == Int(record.windowId), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
 						let focused = copyAttribute(AXUIElementCreateApplication(pid), attribute: kAXFocusedWindowAttribute as CFString).flatMap(asAXElement),
 						exactWindowID(focused) == inputWindowId, front?.pid == pid, front?.id == inputWindowId,
@@ -3257,7 +3301,7 @@ final class Bridge {
 						throw BridgeFailure(message: "The window moved, lost focus, or is covered. Click sequence stopped. Check the original window before continuing.", code: "stale_recovery")
 					}
 				}
-				try postMouseClick(at: point, pid: pid, button: mouseButton(params["button"] as? String ?? "left"), clickCount: clickCount, delivery: delivery, window: window, beforeDown: delivery == "hid" ? verifyClickTarget : nil)
+				try postMouseClick(at: point, pid: pid, button: mouseButton(params["button"] as? String ?? "left"), clickCount: clickCount, delivery: delivery, window: window, beforeDown: verifyClickTarget)
 			case "moveMouse":
 				cue(.move, at: point)
 				try postMouseMove(to: point, pid: pid, delivery: delivery, window: window)
@@ -4935,7 +4979,7 @@ final class Bridge {
 		}
 		let overlayIds = overlayWindowIds(target: candidate(window), candidates: shareable.windows.map(candidate))
 		let overlays = shareable.windows.filter { overlayIds.contains($0.windowID) }
-		var drawn: [CGRect] = []
+		var drawn: [OverlayCandidate] = []
 		let filter: SCContentFilter
 		if !overlays.isEmpty, let display = shareable.displays.first(where: { $0.frame.contains(window.frame) }) {
 			filter = SCContentFilter(display: display, including: [window] + overlays)
@@ -4943,7 +4987,7 @@ final class Bridge {
 			config.ignoreShadowsDisplay = true
 			// 按屏幕截时系统缺省会把这几扇的子窗口也画进来(单窗口截图不会):只画挑出来的这几扇,OCR 分流才对得上
 			if #available(macOS 14.2, *) { config.includeChildWindows = false }
-			drawn = overlays.map(\.frame)
+			drawn = overlays.map(candidate)
 		} else {
 			filter = SCContentFilter(desktopIndependentWindow: window)
 			config.ignoreShadowsSingleWindow = true
@@ -5334,7 +5378,7 @@ final class Bridge {
 		}
 	}
 
-	private func postMouseClick(at point: CGPoint, pid: Int32, button: CGMouseButton = .left, clickCount: Int = 1, delivery: String = "hid", window: PidWindow? = nil, moveBeforeDown: Bool = true, beforeDown: (() throws -> Void)? = nil) throws {
+	private func postMouseClick(at point: CGPoint, pid: Int32, button: CGMouseButton = .left, clickCount: Int = 1, delivery: String = "hid", window: PidWindow? = nil, moveBeforeDown: Bool = true, beforeDown: ((Int) throws -> Void)? = nil) throws {
 		if delivery == "hid" { physicalInputLock.lock(); ForegroundActivity.shared.enter() }
 		defer { if delivery == "hid" { ForegroundActivity.shared.leave(); physicalInputLock.unlock() } }
 		// Tangu:HID 点击会把**用户的实物指针**挪到目标处并留在那里 —— 前台被抢已经够烦,
@@ -5352,7 +5396,7 @@ final class Bridge {
 			}
 		}
 		if moveBeforeDown {
-			try beforeDown?()
+			try beforeDown?(0)
 			try postMouseMove(to: point, pid: pid, delivery: delivery, window: window)
 		}
 		for index in 1...max(1, clickCount) {
@@ -5363,7 +5407,7 @@ final class Bridge {
 			}
 			down.setIntegerValueField(.mouseEventClickState, value: Int64(index))
 			up.setIntegerValueField(.mouseEventClickState, value: Int64(index))
-			try beforeDown?()
+			try beforeDown?(index - 1)
 			try requireInputGap(delivery, beforeInput: index == 1)
 			postEvent(down, pid: pid, delivery: delivery, window: window)
 			usleep(moveBeforeDown ? 12_000 : 30_000)
@@ -5747,7 +5791,7 @@ final class Bridge {
 			if goal.lookupMisses >= 2 { throw addressExhausted() }
 			return addressReceipt("unknown", "address_waiting_for_match", "none")
 		}
-		try postMouseClick(at: suggestion.point, pid: scope.pid, delivery: "pid", window: suggestion.window, moveBeforeDown: false) {
+		try postMouseClick(at: suggestion.point, pid: scope.pid, delivery: "pid", window: suggestion.window, moveBeforeDown: false) { _ in
 			guard self.clientConnected(client), let current = self.chromeAddressField(pid: scope.pid, windowId: scope.window),
 				self.sameChromeTab(goal.tab, window: current.window), self.sameElement(current.field, bar.field),
 				self.stringAttribute(current.field, attribute: kAXValueAttribute as CFString) == text,

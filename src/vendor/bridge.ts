@@ -1088,6 +1088,10 @@ async function captureCurrentTarget(signal?: AbortSignal, readText: "auto" | "al
 	const previousTarget = state.currentTarget;
 	let target = targetOverride ?? await resolveCurrentTarget(signal);
 	target = await ensureTargetWindowId(target, signal);
+	if (includeImage && maxDimension === AUTO_IMAGE_MAX_DIMENSION && currentPlatformBackend.name === "macos"
+		&& !currentPlatformBackend.isBrowserApp(target.appName, target.bundleId)) {
+		maxDimension = EXPLICIT_IMAGE_MAX_DIMENSION;
+	}
 	const look = await performLook(target, state.pixelsOnly ? { maxDimension: EXPLICIT_IMAGE_MAX_DIMENSION, readText: "never", includeImage: true } : { maxDimension, readText, includeImage }, signal);
 	return adoptWindowCapture(target, look, previousTarget);
 }

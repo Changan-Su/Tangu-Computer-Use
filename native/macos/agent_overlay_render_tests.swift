@@ -127,8 +127,13 @@ struct AgentOverlayRenderTests {
         let bounds = CGRect(x: 100, y: 50, width: 800, height: 524)
         let point = CGPoint(x: 100 + 0.6425 * 800, y: 50 + 0.8811 * 524)
         let frame = LiveFrameOwner(windowId: 42, pid: 7, runId: "run_01HZX8Q2W3")
-        let record = LiveActionRecord(kind: "click", seq: 17, at: 99.82, point: point, cursor: point, label: LiveViewExtras.label(title: "  Send\n", description: nil), owner: frame)
+        let record = LiveActionRecord(kind: "click", seq: 17, at: 99.82, point: point, cursor: point, label: LiveViewExtras.label(title: "  Send\n", description: nil), owner: frame, windowFrame: bounds)
         let built = LiveViewExtras.fields(last: record, actionCount: 17, runId: "run_01HZX8Q2W3", turnActive: true, frame: frame, windowBounds: bounds, now: 100)
+        let moved = LiveViewExtras.fields(last: record, actionCount: 17, runId: frame.runId, turnActive: true, frame: frame, windowBounds: bounds.offsetBy(dx: 100, dy: -925), now: 100)
+        expect((moved["cursor"] as? [String: Double])?["x"] == 0.6425 && (moved["lastAction"] as? [String: Any])?["y"] as? Double == 0.8811, "移到另一块屏幕后，预览仍指向原窗口内的落点")
+        let resized = LiveViewExtras.fields(last: record, actionCount: 17, runId: frame.runId, turnActive: true, frame: frame, windowBounds: bounds.insetBy(dx: 30, dy: 0), now: 100)
+        let resizedAction = resized["lastAction"] as? [String: Any]
+        expect(resized["cursor"] == nil && resizedAction?["x"] == nil && resizedAction?["y"] == nil && resizedAction?["seq"] as? Int == 17, "窗口大小变化后，保留动作，清除已失效的位置")
         // 过一遍 JSON(和真回包一样经 JSONSerialization 出去),再和样例比键集与类型。
         guard let encoded = try? JSONSerialization.data(withJSONObject: built),
             let reparsed = try? JSONSerialization.jsonObject(with: encoded) as? [String: Any]
@@ -150,7 +155,7 @@ struct AgentOverlayRenderTests {
 
         // 落在窗口外、不知道窗口在哪:不给坐标;没有动作:只有计数和轮次。
         let legacy = LiveFrameOwner(windowId: 42, pid: 7, runId: nil)
-        let outside = LiveActionRecord(kind: "scroll", seq: 3, at: 1, point: CGPoint(x: 50, y: 60), cursor: nil, label: nil, owner: legacy)
+        let outside = LiveActionRecord(kind: "scroll", seq: 3, at: 1, point: CGPoint(x: 50, y: 60), cursor: nil, label: nil, owner: legacy, windowFrame: bounds)
         let out = LiveViewExtras.fields(last: outside, actionCount: 3, runId: nil, turnActive: false, frame: legacy, windowBounds: bounds, now: 2)
         expect(out["cursor"] == nil && (out["lastAction"] as? [String: Any])?["x"] == nil, "窗口外的点不给坐标")
         expect(out["runId"] == nil && (out["lastAction"] as? [String: Any])?["label"] == nil, "没有 runId / label 就不给")

@@ -472,6 +472,8 @@ const routes = JSON.parse(readFileSync(new URL('./harness/fixtures/routes.v1.jso
   A.ok(mid.x > 0.5 && mid.x < 1, `缓出:一半时间应已过半程,得到 ${mid.x}`)
   A.deepEqual(T.fracPoint({ x: 1.5, y: -2 }), { x: 1, y: 0 }, '比例夹到 0..1')
   A.equal(T.fracPoint({ x: 'a', y: 1 }), null)
+  A.equal(T.fracPoint({ x: null, y: 0 }), null)
+  A.deepEqual(T.fracPoint({ x: 0, y: 0 }), { x: 0, y: 0 })
   A.equal(T.fracPoint(undefined), null)
   A.deepEqual(T.fracPoint(fixture.cursor), fixture.cursor)
   A.deepEqual(T.overlayPx({ x: 0.5, y: 0.5 }, 800, 600, 0.5, 10, 20), { x: 210, y: 170 }, '光标位置 = 比例 × 画面像素 × 倍率 + 平移')
@@ -480,6 +482,129 @@ const routes = JSON.parse(readFileSync(new URL('./harness/fixtures/routes.v1.jso
 // ── 挂载:新回包 → 光标、环、状态句、停止;宿主状态说结束 → overlay-turn 只发一次、「已完成 · N 步」──
 const findAll = (n, pred, out = []) => { if (pred(n)) out.push(n); (n.children || []).forEach((c) => findAll(c, pred, out)); return out }
 const byClass = (n, cls) => findAll(n, (x) => typeof x.className === 'string' && x.className.split(' ').includes(cls))
+// 手动推进轮询、双击延迟和动画帧，保证在上一段补间还没结束时就拿到下一帧。
+for (const surface of ['desk', 'pip']) {
+  const original = globalThis.window
+  const timers = new Map(), raf = new Map(), mounted = [], requests = []
+  let id = 0, now = 0
+  const timeout = (fn, ms) => { timers.set(++id, { fn, ms }); return id }
+  const host = mkNode('div')
+  host.ownerDocument = { ...document, documentElement: { dataset: {} }, defaultView: {
+    performance: { now: () => now },
+    requestAnimationFrame: fn => { raf.set(++id, fn); return id },
+    cancelAnimationFrame: key => raf.delete(key),
+  } }
+  const base = { active: true, windowId: 15, runId: 'r1', turnActive: true, width: 800, height: 600, jpegBase64: 'AAA', frameSeq: 10 }
+  const action = (kind, seq, x, y) => ({ kind, seq, x, y, ageMs: 20 })
+  const double = action('doubleClick', 3, 0.5, 0.25)
+  let reply = { ...base, cursor: { x: 0.1, y: 0.1 } }
+  globalThis.window = { tangu: { computerUseLiveView: async opts => { requests.push(opts); return reply } } }
+  const teardown = new Function('ctx', 'setTimeout', 'clearTimeout', src)(
+    { registerView: v => mounted.push(v) }, timeout, key => timers.delete(key))
+  const unmount = mounted[0].mount(host, { surface })
+  const node = cls => byClass(host, 'cu-live-' + cls)[0]
+  node('stage').clientWidth = 400
+  node('stage').clientHeight = 300
+  const tick = async frame => {
+    reply = frame
+    const [key, task] = [...timers].find(([, t]) => t.fn.name === 'tick')
+    timers.delete(key)
+    await task.fn()
+  }
+  const checkPoint = (cursor, x, y) => {
+    const xy = cursor.style.transform.match(/-?[\d.]+/g).map(Number)
+    A.equal(cursor.style.display, 'block')
+    A.ok(Math.abs(xy[0] + 1.45 - x) < 0.01 && Math.abs(xy[1] + 1.45 - y) < 0.01,
+      surface + ' 光标尖端应在 ' + [x, y] + '，实际 ' + cursor.style.transform)
+  }
+  const noPending = () => {
+    A.equal(raf.size, 0, '没有上一帧的光标补间')
+    A.equal(timers.size, 1, '只留轮询，不留双击和清环定时器')
+    A.equal(node('ring'), undefined)
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  const cur = node('cur')
+  await tick({ ...base, cursor: { x: 0.7, y: 0.8 }, lastAction: action('move', 1) })
+  A.equal(raf.size, 1, '普通移动仍有补间')
+  now += 50
+  const [key, step] = [...raf][0]
+  raf.delete(key)
+  step()
+  A.notEqual(cur.style.transform, 'translate(38.55px, 28.55px)')
+  const clickFrame = { ...base, cursor: { x: 0.7, y: 0.8 }, lastAction: action('click', 2, 0.75, 0.5) }
+  await tick(clickFrame)
+  checkPoint(cur, 300, 150)
+  A.equal(raf.size, 0)
+  A.equal(node('ring').style.left, '300px')
+  A.equal(node('ring').style.top, '150px')
+  const ring = node('ring')
+  await tick({ ...clickFrame, jpegBase64: undefined, unchanged: true })
+  A.equal(raf.size, 0, '点击仍在显示时，重复的数据不应让光标飞回旧坐标')
+  A.equal(node('ring'), ring)
+  await tick({ active: true, windowId: 15, unchanged: true })
+  A.equal(node('ring'), ring, '同窗静止帧不重播点击')
+  if (surface === 'desk') {
+    node('viewport').fire('wheel', { clientX: 180, clientY: 120, deltaY: -120 })
+    A.notEqual(ring.style.left, '300px')
+    checkPoint(cur, parseFloat(ring.style.left), parseFloat(ring.style.top))
+  }
+  await tick({ ...base, lastAction: double, cursor: double })
+  A.equal(byClass(host, 'cu-live-ring').length, 1, '新落点不留上次点击的环')
+  checkPoint(cur, parseFloat(node('ring').style.left), parseFloat(node('ring').style.top))
+  const next = { ...base, windowId: 16, jpegBase64: 'BBB', frameSeq: 11 }
+  await tick({ ...next, cursor: { x: 0.25, y: 0.5 } })
+  noPending()
+  checkPoint(cur, 100, 150)
+  await tick({ ...next, cursor: double, lastAction: double })
+  A.ok(node('ring'), '不同窗口可以有同一动作序号')
+  await tick({ ...next, runId: 'r2', cursor: { x: 0.8, y: 0.2 } })
+  noPending()
+  checkPoint(cur, 320, 60)
+  await tick({ ...next, cursor: double, lastAction: double })
+  await tick({ ...next, width: 900, lastAction: action('doubleClick', 3) })
+  noPending()
+  A.equal(cur.style.display, 'none', '助手撤掉坐标后不能沿用旧位置')
+  await tick({ ...next, cursor: { x: 0.25, y: 0.75 }, lastAction: action('click', 4) })
+  checkPoint(cur, 100, 225)
+  A.equal(node('ring').style.top, '225px')
+  await tick({ active: true, windowId: 17, unchanged: true, cursor: double, lastAction: double })
+  A.equal(imgsIn(host).length, 0, '新窗口的 unchanged 不能套上一扇窗口的图')
+  noPending()
+  await tick({ ...base, windowId: 17, cursor: double, lastAction: double })
+  A.equal(requests.at(-1).sinceFrame, '')
+  checkPoint(cur, 200, 75)
+  A.ok(node('ring'))
+  await tick({ active: true, windowId: 17, pngBase64: 'OLD', width: 800, height: 600 })
+  noPending()
+  A.equal(cur.style.display, 'none', '旧协议 PNG 也要清叠层')
+  await tick({ ...base, cursor: double, lastAction: double })
+  await tick({ active: true, windowId: 15, error: 'no_frame' })
+  noPending()
+  A.equal(imgsIn(host).length, 0)
+  await tick({ ...base, cursor: double })
+  A.equal(requests.at(-1).sinceFrame, '', '掉帧后重新取完整图片')
+  host.ownerDocument.hidden = true
+  await tick({ active: true, windowId: 16, cursor: double, lastAction: double })
+  A.equal(requests.at(-1).image, false)
+  A.equal(imgsIn(host).length, 0, '隐藏时换窗也要撤掉旧图')
+  noPending()
+  host.ownerDocument.hidden = false
+  await tick({ ...next, cursor: double })
+  A.equal(requests.at(-1).sinceFrame, '')
+  host.ownerDocument.documentElement.dataset.motionFade = 'on'
+  await tick({ ...next, cursor: { x: 0.6, y: 0.7 } })
+  checkPoint(cur, 240, 210)
+  noPending()
+  await tick({ ...next, cursor: double, lastAction: double })
+  A.ok(node('ring'))
+  host.ownerDocument.documentElement.dataset.motionFade = 'off'
+  await tick({ ...next, cursor: { x: 0, y: 0 }, lastAction: action('move', 5) })
+  A.equal(raf.size, 1)
+  unmount()
+  teardown()
+  A.equal(raf.size + timers.size, 0, '销毁不留动画或计时器')
+  globalThis.window = original
+}
 const spyRings = () => {
   const made = []
   const orig = globalThis.document.createElement
@@ -533,7 +658,8 @@ const spyRings = () => {
   await sleep(T.TICK_MS + 80)
   const ringSpy = spyRings()
   // 这一轮开始:样例回包,光标在 (0.2, 0.3),刚点了「Send」
-  reply2 = { ...fixture, jpegBase64: 'BBBB', frameSeq: 2, actionCount: 12, cursor: { x: 0.2, y: 0.3 }, lastAction: { ...fixture.lastAction, seq: 12, ageMs: 100 } }
+  const point = { x: 0.2, y: 0.3 }
+  reply2 = { ...fixture, jpegBase64: 'BBBB', frameSeq: 2, actionCount: 12, cursor: point, lastAction: { ...fixture.lastAction, ...point, seq: 12, ageMs: 100 } }
   await sleep(T.TICK_MS * 2 + 80)
   const cur = byClass(root2(), 'cu-live-cur')[0]
   A.ok(cur && cur.style.display === 'block', '新回包带 cursor → 画光标')
