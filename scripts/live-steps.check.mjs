@@ -30,7 +30,8 @@ try {
   writeFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSteps.ts'))}; export * from ${JSON.stringify(path.join(root, 'src/liveControl.ts'))}; export { decodeBaseline } from ${JSON.stringify(path.join(root, 'src/fastJpeg.ts'))}; export { buildToolProvider, render } from ${JSON.stringify(path.join(root, 'src/tools.ts'))}; export { SETTINGS } from ${JSON.stringify(path.join(root, 'src/settings.ts'))}; export { executeFind } from ${JSON.stringify(path.join(root, 'src/vendor/bridge.ts'))}; export { currentPlatformBackend } from ${JSON.stringify(path.join(root, 'src/vendor/platform/index.ts'))}; export { parseLookResponse } from ${JSON.stringify(path.join(root, 'src/vendor/outline.ts'))}; export { withOverlayRun } from ${JSON.stringify(path.join(root, 'src/overlayState.ts'))};`);
   appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSession.ts'))}; export { default as plugin } from ${JSON.stringify(path.join(root, 'src/index.ts'))};`);
   appendFileSync(entry, `export { runEnsureApp } from ${JSON.stringify(path.join(root, 'src/tools.ts'))};`);
-  for (const file of ['vendor/platform/macos/helper', 'vendor/view', 'skydive/skydiveSession']) {
+  appendFileSync(entry, `export { prepareAction } from ${JSON.stringify(path.join(root, 'src/vendor/actions.ts'))};`);
+  for (const file of ['vendor/platform/macos/helper', 'vendor/view', 'skydive/skydiveSession', 'macosApp', 'voiceScreen']) {
     appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src', file + '.ts'))};`);
   }
   for (const file of ['memory', 'reflector', 'runtime', 'parser', 'prompts']) {
@@ -50,6 +51,7 @@ try {
 } finally { rmSync(temp, { recursive: true, force: true }); }
 
 const W = 1000, H = 680, blind = process.argv.includes('--without-guard');
+const ink = (text, x, y, width = 90, height = 28) => ({ text, x, y, width, height });
 /** A page is a background shade with boxes on it. */
 const drawn = new Map();
 const picture = (page) => {
@@ -89,7 +91,12 @@ m.liveRuntime.userOnWindow = async (_target, since) => {
   await world.onAsk?.();
   return { active: world.busy, used: (world.usedAt ?? -1) >= from, since: from };
 };
-m.liveRuntime.windows = async () => world.windows ?? [windowId];
+m.liveRuntime.windows = async target => world.windows ?? [target.windowId];
+// Synthetic pages draw rectangles instead of glyphs. Test the recognizer's geometry separately below.
+m.liveRuntime.readVoiceScreen = async () => 'screen' in world ? world.screen : {
+  at: () => [], nearSubmit: () => false, hasDraft: () => false, hasRecipient: () => true, titlePoint: () => undefined, unsearched: () => false, searchAt: () => false, fieldAt: () => true,
+  matches: (label, header) => !header || (label.x >= W / 4 && label.y <= H / 5),
+};
 m.liveRuntime.observe = async () => { world.onObserve?.(); return result(); };
 m.liveRuntime.act = async (_state, action, ctx, signal) => {
   world.paces.push(ctx?.livePace);
@@ -105,6 +112,7 @@ const run = (actions, { stop, turn } = {}) => m.runLiveSteps(see(), m.parseLiveS
 const click = { action: 'click', x: 100, y: 220 }, type = { action: 'typeText', text: 'hi' }, enter = { action: 'keypress', keys: ['return'] };
 const check = { action: 'check', shown: 'Han', x: 530, y: 40 };
 const names = () => world.sent.map((a) => a.action).join(' ');
+const singleReport = '我按了发送，请核对聊天记录。';
 /** Each message adds a small bubble, like a chat does. */
 const bubbles = { onSend: (_a, k) => { world.page = chat([[600, 100 + k * 30, 80, 20, 30]]); } };
 const failures = [];
@@ -464,6 +472,23 @@ async function withExecutor(testRun) {
     });
   } finally { Object.assign(m.liveRuntime, { observe, act, userOnWindow }); }
 }
+await test('voice window: a slow outline cannot give old pixels a newer capture time', () =>
+  withExecutor(async (root, ctx) => {
+    const capture = m.currentPlatformBackend.observe, started = Date.now() - 2400;
+    const calls = [];
+    m.currentPlatformBackend.observe = async (params, ...rest) => {
+      calls.push(params);
+      return { ...await capture(params, ...rest), capturedAt: started / 1000 };
+    };
+    try {
+      const voice = await m.liveRuntime.observe(root, { ...ctx, livePace: true, voiceSession: true });
+      assert.equal(voice.details.capture.timestamp, started);
+      assert.equal(calls.at(-1).voiceSession, true);
+      const typed = await m.liveRuntime.observe(root, { ...ctx, livePace: true });
+      assert.ok(typed.details.capture.timestamp > started);
+      assert.equal(calls.at(-1).voiceSession, undefined);
+    } finally { m.currentPlatformBackend.observe = capture; }
+  }));
 await test('the results of the real executor offer Live steps, and the fake ones above have no field that those lack', () =>
   withExecutor(async (root, ctx, asked) => {
     const first = await m.liveRuntime.observe(root, ctx);
@@ -993,7 +1018,7 @@ await test('live session: capability checks precede setup and the main prompt fo
 });
 await test('live session: stream complete lines before the model finishes, keep notes, then wait for words', () =>
   session([async q => {
-    q.onText('cli'); q.onText('ck 100 220');
+    q.onText('cli'); q.onText('ck 100 220 Input');
     await delay(5);
     assert.equal(names(), '');
     q.onText('\nnote saved value\n');
@@ -1022,7 +1047,7 @@ await test('live session: stream complete lines before the model finishes, keep 
   }, { scene: bubbles }));
 await test('live session: a final correction drops unsent inputs but keeps the task and acknowledged input', async () => {
   let correct;
-  await session(['click 100 220\ntype old\nsay wrong', 'say Changed.', 'bye'], async ({ running, send, spoken, asked }) => {
+  await session(['click 100 220 Input\ntype old\nsay wrong', 'say Changed.', 'bye'], async ({ running, send, spoken, asked }) => {
     correct = send;
     await until(() => spoken.length);
     assert.equal(names(), 'click');
@@ -1055,7 +1080,7 @@ await test('live control: no explanation follows a placeholder that is taken wor
 });
 await test('live session: noise that never becomes words pauses the task and then lets it go on', async () => {
   let hear;
-  await session(['click 100 220\ntype old\nsay wrong', 'say Planned for words that never came.', 'say Finished.', 'bye'], async ({ running, send, spoken, asked }) => {
+  await session(['click 100 220 Input\ntype old\nsay wrong', 'say Planned for words that never came.', 'say Finished.', 'bye'], async ({ running, send, spoken, asked }) => {
     hear = () => send('well then', false);
     await until(() => spoken.length);
     assert.deepEqual(spoken, ['Finished.']);
@@ -1069,7 +1094,7 @@ await test('live session: noise that never becomes words pauses the task and the
 await test('live session: unknown input receipt wins over a correction and missing execution evidence stops the loop', async () => {
   for (const execution of [{ performed: { inputDispatch: 'unknown' } }, { steps: [{ performed: { inputDispatch: 'unknown' } }] }, { outcome: undefined }]) {
     let correct;
-    await session(['click 100 220\nclick 140 220', 'say Which one?'], async ({ running, asked, send, spoken }) => {
+    await session(['click 100 220 Input\nclick 140 220 Input', 'say Which one?'], async ({ running, asked, send, spoken }) => {
       correct = send;
       await until(() => spoken.length);
       assert.equal(names(), 'click');
@@ -1090,6 +1115,27 @@ await test('voice speed: cancellation during setup prevents a stale opening comm
     signal: new AbortController().signal, askModel: count, say: count,
   }, {}, count), { name: 'AbortError' });
   assert.equal(calls, 0);
+});
+await test('first input: installed aliases come from the helper and malformed or failed reads cannot clear a conflict', async () => {
+  const original = m.macosHelper.command;
+  let answer = ['test.other'];
+  try {
+    m.macosHelper.command = async (cmd, args) => {
+      assert.equal(cmd, 'voiceAppIdentifiers');
+      assert.deepEqual(args, { name: 'Paper' });
+      if (answer instanceof Error) throw answer;
+      return answer;
+    };
+    const lookup = () => m.macAppIdentifiers('Paper', undefined, true);
+    assert.deepEqual(await lookup(), answer);
+    answer = [];
+    assert.deepEqual(await lookup(), []);
+    for (answer of [null, {}, [''], [42], 'test.other']) await assert.rejects(lookup(), /invalid/i);
+    answer = new m.HelperCommandError('incomplete lookup', 'read_failed');
+    await assert.rejects(lookup(), /incomplete lookup/);
+    const cancelled = AbortSignal.abort();
+    await assert.rejects(m.macAppIdentifiers('Paper', cancelled, true), { name: 'AbortError' });
+  } finally { m.macosHelper.command = original; }
 });
 await test('first input: check installed names while querying the unique running window once', async () => {
   if (process.platform !== 'darwin') return;
@@ -1209,7 +1255,7 @@ await test('first input: unchanged samples and a matching preview reuse decoded 
     await session([async () => {
       await until(() => samples >= 3);
       return 'say Ready';
-    }, 'click 100 220\nsay Done'], async state => {
+    }, 'click 100 220 Input\nsay Done'], async state => {
       m.sessionTiming.thinkFrameMs = 5;
       m.currentPlatformBackend.observe = async request => {
         samples++;
@@ -1233,7 +1279,7 @@ await test('first input: unchanged samples and a matching preview reuse decoded 
 });
 await test('spoken timing: a follow-up message uploads the current image once, with no early input', async () => {
   for (const preview of [true, false]) {
-    await session(['say Ready', 'click 100 220\nsay Done'], async state => {
+    await session(['say Ready', 'click 100 220 Input\nsay Done'], async state => {
       await until(() => state.spoken.length);
       world.page = other;
       if (preview) {
@@ -1338,8 +1384,8 @@ await test('first input: trace separates lookup, observation, first text and dis
     m.liveRuntime.now = () => clock;
     await session([q => {
       clock += 31; q.onText('click');
-      clock += 14; q.onText(' 100 220\nsay Ready\n');
-    }, q => { clock += 4; q.onText('click 100 220\nsay Done\n'); }, 'say Discard'], async state => {
+      clock += 14; q.onText(' 100 220 Input\nsay Ready\n');
+    }, q => { clock += 4; q.onText('click 100 220 Input\nsay Done\n'); }, 'say Discard'], async state => {
       await until(() => state.spoken.length);
       state.send('choose row', false);
       await until(() => state.asked.length === 2);
@@ -1387,7 +1433,7 @@ await test('voice speed: a new utterance cannot replay a missing receipt even af
   }
 });
 await test('voice speed: a lost send receipt rules out retry by click, Return or retyping', async () => {
-  for (const [first, retry] of [['key return', 'click 910 610'], ['click 910 610', 'key return'], ['key return', 'type hello']]) {
+  for (const [first, retry] of [['key return', 'click 910 610 Send'], ['click 910 610 Send', 'key return'], ['key return', 'type hello']]) {
     await session(['type hello\ncheck 530 40 Team\n' + first, 'check 530 40 Team\n' + retry + '\nsay Wrong'],
       async ({ running, spoken, send, asked }) => {
         await until(() => spoken.length);
@@ -1456,7 +1502,7 @@ await test('voice speed: one read while speech settles, no launch, model or inpu
   }));
 await test('voice speed: a closing courtesy changes the final words and requires a fresh plan', async () => {
   for (const [partial, final] of [['click Play', 'Click Play, please.'], ['换成第五首', '换成第五首，谢谢。']]) {
-    await session(['say Ready', 'click 140 220\nsay Wrong', 'click 100 220\nsay Done'], async ({ running, spoken, send, asked, observations }) => {
+    await session(['say Ready', 'click 140 220 Input\nsay Wrong', 'click 100 220 Input\nsay Done'], async ({ running, spoken, send, asked, observations }) => {
       await until(() => spoken.length);
       send(partial.slice(0, -1), false);
       send(partial, false);
@@ -1489,7 +1535,7 @@ await test('voice speed: keep only the last change in an action prompt', () => {
   assert.deepEqual(images(memory.messagesWithEphemeralUser('LOW_THINK_REFLECT', '')), ['2', '3', '4', '5']);
 });
 await test('live session: held partial uses the same picture and matching final exactly once', () =>
-  session(['say Ready', 'click 100 220\nsay Done', 'bye'], async ({ running, send, spoken, asked }) => {
+  session(['say Ready', 'click 100 220 Input\nsay Done', 'bye'], async ({ running, send, spoken, asked }) => {
     await until(() => spoken.length);
     send('um', false);
     send('你好帮我把', false);
@@ -1513,7 +1559,7 @@ await test('live session: held partial uses the same picture and matching final 
   }));
 await test('live session: an in-flight partial streams only after final approval', () =>
   session(['say Ready', async q => {
-    q.onText('click 100 220\n');
+    q.onText('click 100 220 Input\n');
     await until(() => names() === 'click', 'adoption');
     q.onText('say Done\n');
   }], async ({ running, send, spoken, asked }) => {
@@ -1530,7 +1576,7 @@ await test('live session: an in-flight partial streams only after final approval
     await running;
   }));
 for (const invalid of ['words', 'picture', 'user', 'unknown']) await test('live session: discard preview on changed ' + invalid, () =>
-  session(['say Ready', 'click 100 220\nsay wrong', 'say Correct', 'bye'], async ({ running, send, spoken, asked }) => {
+  session(['say Ready', 'click 100 220 Input\nsay wrong', 'say Correct', 'bye'], async ({ running, send, spoken, asked }) => {
     await until(() => spoken.length);
     send('choose row', false);
     await until(() => asked.length === 2);
@@ -1549,7 +1595,7 @@ for (const invalid of ['words', 'picture', 'user', 'unknown']) await test('live 
   }));
 await test('live session: interrupt slow planning with a stop, an engine abort or a read failure', async () => {
   for (const how of ['stop', 'engine', 'read', 'malformed']) {
-    await session([q => new Promise(resolve => q.signal.addEventListener('abort', () => resolve('click 100 220')))],
+    await session([q => new Promise(resolve => q.signal.addEventListener('abort', () => resolve('click 100 220 Input')))],
       async ({ running, send, stop, asked }) => {
         await until(() => asked.length);
         if (how === 'engine') {
@@ -1581,7 +1627,7 @@ await test('live session: idle timeout closes the input without requesting anoth
 });
 
 await test('live session: app resolves a new window through ensure_app and handoff returns the reason', () =>
-  session(['app "Notes"\nclick 100 220', 'handoff research a file'], async ({ running, asked, switches, observations }) => {
+  session(['app "Notes"\nclick 100 220 Input', 'handoff research a file'], async ({ running, asked, switches, observations }) => {
     assert.match(await running, /Handoff: research a file/);
     assert.deepEqual(switches, [['Mail', true], ['Notes', true]]);
     assert.deepEqual(observations, ['@r1', '@r2']);
@@ -1612,7 +1658,7 @@ await test('live session: instant preparation accepts only an exact running app 
       assert.deepEqual(m.shownRoots(found), apps.length === 1 ? ['@r2'] : []);
     }
   }
-  await session(['say Ready', 'click 100 220', 'say Corrected'], async ({ running, send, switches, spoken, asked, observations }) => {
+  await session(['say Ready', 'click 100 220 Input', 'say Corrected'], async ({ running, send, switches, spoken, asked, observations }) => {
     await until(() => spoken.length);
     send('open Notes', false);
     await until(() => asked.length === 2);
@@ -1629,7 +1675,7 @@ await test('live session: instant preparation accepts only an exact running app 
 });
 await test('live session: partial cancellation stops the old chain, rejects filler and deduplicates growth', async () => {
   let interrupt;
-  await session(['click 100 220\ntype stale', 'say wrong', 'say right'], async ({ running, asked, send, spoken }) => {
+  await session(['click 100 220 Input\ntype stale', 'say wrong', 'say right'], async ({ running, asked, send, spoken }) => {
     interrupt = send;
     await until(() => asked.length === 2);
     assert.equal(names(), 'click');
@@ -1651,7 +1697,7 @@ await test('live session: partial cancellation stops the old chain, rejects fill
 });
 await test('live session: a partial stop cancels the current step without planning or speaking', async () => {
   let interrupt;
-  await session(['click 100 220\nclick 200 220\nsay done'], async ({ running, asked, send, spoken }) => {
+  await session(['click 100 220 Input\nclick 200 220 Input\nsay done'], async ({ running, asked, send, spoken }) => {
     interrupt = send;
     await until(() => names() === 'click');
     await delay(40);
@@ -1667,10 +1713,10 @@ await test('live session: no window list, ambiguous roots and a replaced target 
     assert.match(await running, /verify/);
     assert.equal(asked.length, 0);
   }, { app: 'Notes', ensure: () => { throw new Error('unavailable'); } });
-  await session(['click 100 220', 'click 100 220'], async ({ running, spoken, send }) => {
+  await session(['click 100 220 Input', 'click 100 220 Input'], async ({ running, spoken, send }) => {
     m.liveRuntime.windows = async () => { throw new Error('unknown'); };
     await until(() => spoken.length);
-    assert.match(spoken[0], /got stuck/);
+    assert.match(spoken[0], /could not verify the same window/);
     assert.equal(names(), '');
     send('end');
     await running;
@@ -1679,7 +1725,7 @@ await test('live session: no window list, ambiguous roots and a replaced target 
     assert.match(await running, /verify/);
     assert.equal(asked.length, 0);
   }, { app: 'Notes', ensure: () => '- @r1 A\n- @r2 B' });
-  await session(['say Ready', 'click 100 220'], async ({ running, spoken, send }) => {
+  await session(['say Ready', 'click 100 220 Input'], async ({ running, spoken, send }) => {
     await until(() => spoken.length);
     windowId++;
     send('next');
@@ -1689,7 +1735,7 @@ await test('live session: no window list, ambiguous roots and a replaced target 
 });
 await test('live session: parser stops at an invalid command and never executes unsupported verbs', async () => {
   for (const command of ['run_bash echo', 'open_url https://invalid', 'circle 1 1 1', 'key cmd+tab', 'click 99999 200', 'type draftsay stop', 'say ""']) {
-    await session([command + '\nclick 100 220', 'handoff blocked'], async ({ running }) => {
+    await session([command + '\nclick 100 220 Input', 'handoff blocked'], async ({ running }) => {
       assert.match(await running, /blocked/);
       assert.equal(names(), '');
     });
@@ -1697,8 +1743,8 @@ await test('live session: parser stops at an invalid command and never executes 
 });
 for (const [command, question] of [
   ['check 530 40 Team\nkey return', /send.*Team/],
-  ['check 530 40 Delete\nclick 100 220', /delete/],
-  ['check 530 40 Pay\nclick 100 220', /payment/],
+  ['check 100 220 Delete\nclick 100 220', /delete/],
+  ['check 100 220 Pay\nclick 100 220', /payment/],
   ['check 530 40 Password\ntype dummyPass123', /private information/],
   ['check 530 40 Draft\nkey cmd+delete', /delete/],
 ]) await test('live session: confirm ' + command.split('\n').at(-1) + ' only on a matching final', () =>
@@ -1719,20 +1765,23 @@ for (const [command, question] of [
     if (question.source === 'private information') assert.match(asked.at(-1).text, /Sent: "type \[private\]"/);
   }, { scene: bubbles }));
 await test('live session: an explicit message passes, negation and a similar recipient do not', async () => {
-  for (const [first, allow] of [['Send hi to Team', true], ['Do not send hi to Team', false], ['Send hi to Teams', false]]) {
+  for (const [first, sent, answer] of [
+    ['Send hi to Team', 'typeText keypress', /^Sent$/],
+    ['Do not send hi to Team', '', /paused/],
+    ['Send hi to Teams', 'typeText', /send.*Team/],
+  ]) {
     // A name that is close is refused once with a note to the model, then asked about.
     await session(['type hi\ncheck 530 40 Team\nkey return\nsay Sent', ...(/Teams/.test(first) ? ['check 530 40 Team\nkey return'] : [])], async ({ running, spoken, send }) => {
       await until(() => spoken.length);
-      assert.equal(names(), allow ? 'typeText keypress' : 'typeText');
-      if (allow) assert.equal(spoken[0], 'Sent');
-      else assert.match(spoken[0], /send.*Team/);
+      assert.equal(names(), sent);
+      assert.match(spoken[0], answer);
       send('end');
       await running;
     }, { first, scene: bubbles });
   }
 });
 await test('live session: a draft click needs a checked recipient and approval on the post-typing picture', () =>
-  session(['type draft\ncheck 530 40 Team\nclick 100 220', 'check 530 40 Team\nclick 100 220\nsay Sent'],
+  session(['type draft\ncheck 530 40 Team\nclick 100 220 Send', 'check 530 40 Team\nclick 100 220 Send\nsay Sent'],
     async ({ running, spoken, send }) => {
       await until(() => spoken.length);
       assert.match(spoken[0], /send.*Team/);
@@ -1745,8 +1794,8 @@ await test('live session: a draft click needs a checked recipient and approval o
     }, { scene: bubbles }));
 await test('live session: a changed target, changed picture or unrelated yes cannot authorize payment', async () => {
   for (const kind of ['target', 'picture', 'unrelated', 'no']) {
-    await session([kind === 'unrelated' ? 'say Ready?' : 'check 530 40 Pay\nclick 100 220',
-      'check 530 40 ' + (kind === 'target' ? 'Buy' : 'Pay') + '\nclick 100 220\nsay wrong'],
+    await session([kind === 'unrelated' ? 'say Ready?' : 'check 100 220 Pay\nclick 100 220',
+      'check 100 220 ' + (kind === 'target' ? 'Buy' : 'Pay') + '\nclick 100 220\nsay wrong'],
     async ({ running, spoken, send }) => {
       await until(() => spoken.length);
       if (kind === 'picture') world.page = other;
@@ -1803,7 +1852,7 @@ await test('live session: first post-action frame is fresh, motion is chronologi
     world.page = other;
     await until(() => world.samples > 0);
     world.page = chat();
-    q.onText('click 100 220\n');
+    q.onText('click 100 220 Input\n');
   }, 'say Done'], async ({ running, send, spoken, asked, reviews }) => {
     const act = m.liveRuntime.act;
     m.liveRuntime.act = async (...args) => {
@@ -1827,7 +1876,7 @@ await test('live session: only a timely, well-formed review can pause the next i
   const complete = '{"task_completed":true,"need_continue":false,"next_step":"verified"}';
   assert.equal(m.parseReflectionJson('~~~json\n' + complete + '\n~~~').task_completed, true);
   // Only a loop that comes back to an earlier step is reviewed.
-  await session(['click 100 220', 'click 300 220', 'click 100 220', async () => { await delay(10); return 'click 200 220\nsay wrong'; }],
+  await session(['click 100 220 Input', 'click 300 220 Input', 'click 100 220 Input', async () => { await delay(10); return 'click 200 220 Input\nsay wrong'; }],
     async ({ running, send, spoken, reviews }) => {
       await until(() => spoken.length);
       assert.equal(reviews.length, 1);
@@ -1840,8 +1889,8 @@ await test('live session: only a timely, well-formed review can pause the next i
 await test('live session: cycles of one, two and three steps pause the fast loop', async () => {
   assert.equal(m.detectCycle(['a', 'b', 'c', 'b']), 0);
   for (const n of [1, 2, 3]) {
-    const steps = Array.from({ length: n }, (_, i) => 'click ' + (100 + i * 20) + ' 220');
-    await session([...steps, ...steps, 'click 300 220\nsay wrong'], async ({ running, send, spoken, asked }) => {
+    const steps = Array.from({ length: n }, (_, i) => 'click ' + (100 + i * 20) + ' 220 Input');
+    await session([...steps, ...steps, 'click 300 220 Input\nsay wrong'], async ({ running, send, spoken, asked }) => {
       await until(() => spoken.length);
       assert.equal(asked.length, 2 * n);
       assert.equal(world.sent.length, n === 1 ? 1 : 2 * n);
@@ -1880,7 +1929,7 @@ await test('live session: a request to send is recognised wherever the verb stan
     '给 Alex 发到了', '给 Sakura2 发到了', 'What did Sakura tell me', '不要给 Sakura 发消息', 'Open Sakura without sending anything', '给 Sakura 发到了\nCorrection: 不要再发了']) assert.equal(m.asksToSend(goal, 'Sakura'), false, goal);
 });
 await test('voice speed: a correction needs one held plan and an unchanged recipient at the original point', async () => {
-  for (const [line, submit, action] of [['check Sakura', 'key return', 'keypress'], ['check Sakura 我晚点到', 'click 910 610', 'click']]) {
+  for (const [line, submit, action] of [['check Sakura', 'key return', 'keypress'], ['check Sakura 我晚点到', 'click 910 610 Send', 'click']]) {
     let interrupt;
     const correction = '等一下，后面两条都不要发了，改成发一条，我晚点到';
     await session(['type 到了\ncheck 530 40 Sakura\n' + submit + '\ntype old',
@@ -1888,7 +1937,8 @@ await test('voice speed: a correction needs one held plan and an unchanged recip
       interrupt = () => send(correction, false);
       await until(() => asked.length === 2);
       assert.equal(names(), 'typeText ' + action);
-      assert.match(asked[1].instructions, /\ntype <text>\ncheck <x> <y> <name>\nkey return$/);
+      assert.match(asked[1].instructions, /check <x> <y> <name>/);
+      assert.match(asked[1].instructions, /\ntype <text>\nheader <name>\nkey return$/);
       assert.match(asked[1].text, /Partial speech/);
       let concurrent = 0, peak = 0;
       world.onAsk = async () => {
@@ -1923,8 +1973,9 @@ await test('voice speed: a bare check cannot infer a different name, window, cha
       if (kind === 'after') world.onSend = () => { world.page = chat([], OTHER_NAME); };
       send(kind === 'new name' ? 'Send two to Team2' : kind === 'new full name' ? 'Send two to Team East' : 'Tell her two');
       await until(() => spoken.length === 2);
-      assert.equal(names(), hasPrior ? 'typeText keypress typeText' : 'typeText', kind);
-      assert.equal(spoken.at(-1), 'Paused', kind);
+      assert.equal(names(), hasPrior ? 'typeText keypress typeText' : '', kind);
+      if (hasPrior) assert.equal(spoken.at(-1), 'Paused', kind);
+      else assert.match(spoken.at(-1), /full name/i);
       send('end');
       await running;
     }, { first: 'Send one to Team', scene: bubbles });
@@ -1951,15 +2002,23 @@ await test('live session: a name typed into a search field is a person, the word
     ['给 Sakura 依次发三条消息，到了，在楼下', '在楼下'], ['Send "here" to Sakura', 'here'], ['给 Sakura2 发到了', 'Sakura']])
     assert.equal(m.asRecipient(goal, name), false, goal);
   // Search, open the result, write, check the header, then check the button too.
-  await session(['click 500 640\ntype Team', 'check 530 40 Team\nclick 530 40', 'click 500 640\ntype 周五见\ncheck 530 40 Team\ncheck 500 640 周五见\nkey return', 'say 好了'],
-    async ({ running, send, spoken }) => {
+  await session(['click 180 60 Search\ntype Team', 'check 120 230 Team\nclick 120 230', 'click 500 640 Input\ntype 周五见\ncheck 530 40 Team\ncheck 500 640 周五见\nkey return', 'say 好了'],
+    async ({ running, send, spoken, asked }) => {
       await until(() => spoken.length);
-      assert.deepEqual(spoken, ['好了']);
+      assert.deepEqual(spoken, [singleReport]);
+      assert.equal(asked.length, 3);
       assert.equal(names(), 'click typeText click click typeText keypress');
       send('end');
       await running;
-    }, { first: '给 Team 发一条，周五见。' });
-  for (const first of ['打开 Team 的聊天', 'Open Team']) await session(['click 500 640\ntype Team', 'check 530 40 Team\nclick 530 40', 'say 好了'], async ({ running, send, spoken }) => {
+    }, { first: '给 Team 发一条，周五见。', scene: {
+      screen: new m.VoiceScreen(W, H, [{ text: 'Search', x: 180, y: 60, width: 90, height: 28 }]),
+      onSend(step, count) {
+        bubbles.onSend(step, count);
+        if (count === 2) world.screen = new m.VoiceScreen(W, H, [ink('Team', 180, 60), ink('Team', 120, 230)]);
+        if (count === 3) delete world.screen;
+      },
+    } });
+  for (const first of ['打开 Team 的聊天', 'Open Team']) await session(['click 500 640 Input\ntype Team', 'check 530 40 Team\nclick 530 40', 'say 好了'], async ({ running, send, spoken }) => {
     await until(() => spoken.length);
     assert.deepEqual(spoken, ['好了']);
     send('end');
@@ -1970,7 +2029,7 @@ await test('live session: "her" is the person who got the last message, a new na
   for (const goal of ['再跟她说一句，记得带伞。', '告诉他我到了', '再发一条，我到了', 'Tell her I am late']) assert.equal(m.sameRecipient(goal), true, goal);
   for (const goal of ['再发一条给韩梅梅', '再给韩梅梅发一条', '看看她说了什么', '先别给她发', 'Tell Alex I am late', '你好', '发一条到了']) assert.equal(m.sameRecipient(goal), false, goal);
   for (const [next, allowed] of [['再跟她说一句，记得带伞', true], ['再跟 Alex 说一句，记得带伞', false]]) {
-    await session(['click 500 640\ntype 到了\ncheck 530 40 Team\nkey return', 'say 好了',
+    await session(['click 500 640 Input\ntype 到了\ncheck 530 40 Team\nkey return', 'say 好了',
       'type 记得带伞\ncheck 530 40 Team\nkey return', ...(allowed ? ['say 也好了'] : ['check 530 40 Team\nkey return'])], async ({ running, send, spoken }) => {
       await until(() => spoken.length);
       send(next);
@@ -1995,9 +2054,9 @@ await test('live session: another person is reopened first and asked about only 
 });
 await test('live session: mentioning a payment or a secret does not request the action', async () => {
   for (const [first, action, question] of [
-    ['What does Pay mean?', 'check 530 40 Pay\nclick 100 220', /payment/],
+    ['What does Pay mean?', 'check 100 220 Pay\nclick 100 220', /payment/],
     ['查看密码框', 'check 530 40 密码\ntype private', /私密信息/],
-    ['Which one is Delete?', 'check 530 40 Delete\nclick 100 220', /delete/],
+    ['Which one is Delete?', 'check 100 220 Delete\nclick 100 220', /delete/],
   ]) {
     await session([action + '\nsay wrong'], async ({ running, spoken, send }) => {
       await until(() => spoken.length);
@@ -2050,7 +2109,7 @@ await test('live session: a failed preview read never implies permission or a mi
     await running;
   }, { ensure: () => { throw new Error('lookup failed'); } }));
 await test('live session: observe user takeover before using a checked input', () =>
-  session([async () => { useWindow(); return 'click 100 220'; }, 'say Paused'], async ({ running, spoken, send, asked }) => {
+  session([async () => { useWindow(); return 'click 100 220 Input'; }, 'say Paused'], async ({ running, spoken, send, asked }) => {
     await until(() => spoken.length);
     assert.equal(asked.length, 1);
     assert.match(spoken[0], /window/);
@@ -2084,7 +2143,7 @@ await test('leftover citation marks are not typed, brackets that belong to the t
   for (const [raw, clean] of [['周五见】【。', '周五见。'], ['到了】', '到了'], ['见附件【3†source】。', '见附件。'], ['【通知】【重要】明天放假', '【通知】【重要】明天放假'], ['【通知', '【通知']])
     assert.equal(m.withoutCitationMarks(raw), clean);
   for (const [first, typed] of [['给 Team 发 周五见。', '周五见。'], ['给 Team 发 周五见】【。', '周五见】【。']]) {
-    await session(['type 周五见】【。\nsay 好了'], async ({ running, spoken, send }) => {
+    await session(['type 周五见】【。\nsay 好了', 'type 周五见。\nsay 好了'], async ({ running, spoken, send }) => {
       await until(() => spoken.length);
       assert.equal(world.sent[0].text, typed);
       send('end');
@@ -2100,7 +2159,7 @@ await test('live session: a reply that is only a sentence is said, never after a
     send('end');
     await running;
   });
-  await session(['click 100 220\n消息已发送。', '{"task_completed":true}.', 'click the button.', 'say 好了'], async ({ running, spoken, send }) => {
+  await session(['click 100 220 Input\n消息已发送。', '{"task_completed":true}.', 'click the button.', 'say 好了'], async ({ running, spoken, send }) => {
     await until(() => spoken.length);
     assert.deepEqual(spoken, ['好了']);
     send('end');
@@ -2112,7 +2171,7 @@ await test('live session: a busy model is waited for and the call goes on', asyn
   try {
     m.sessionTiming.busyMs = [5, 5];
     const busy = () => { throw new Error('429 Rate limit exceeded'); };
-    await session([busy, busy, 'click 100 220\nsay Ready'], async ({ running, spoken, send }) => {
+    await session([busy, busy, 'click 100 220 Input\nsay Ready'], async ({ running, spoken, send }) => {
       await until(() => spoken.length === 2);
       assert.match(spoken[0], /busy/);
       assert.equal(spoken[1], 'Ready');
@@ -2133,22 +2192,37 @@ await test('live session: a busy model is waited for and the call goes on', asyn
   } finally { m.sessionTiming.busyMs = busyMs; }
 });
 await test('live session: a question keeps the task, so the answer may leave out the name', () =>
-  session(['click 500 640\ntype 到了\nsay 现在发吗？', 'check 530 40 Team\nkey return\nsay 好了'], async ({ running, spoken, send, asked }) => {
+  session(['click 500 640 Input\ntype 到了\nsay 现在发吗？', 'check 530 40 Team\nkey return\nsay 好了'], async ({ running, spoken, send, asked }) => {
     await until(() => spoken.length);
-    send('不发这条，改成发一条我晚点到');
+    send('发吧');
     await until(() => spoken.length === 2);
-    assert.match(asked[1].text, /Correction: "不发这条/);
+    assert.match(asked[1].text, /Correction: "发吧/);
     assert.match(asked[1].text, /still has the caret/);
+    assert.doesNotMatch(asked[1].text, /No field target/);
     assert.equal(names(), 'click typeText keypress');
     assert.ok(world.sent.at(-1).x !== undefined || world.sent.at(-1).ref, 'Return goes to the field used before');
     send('end');
     await running;
   }, { first: '给 Team 发到了' }));
+await test('live session: a spoken correction cannot press Return on text left by a preceding question', () =>
+  session(['click 500 640 Input\ntype 到了\nsay 现在发吗？', 'check 530 40 Team\nkey return\nsay 好了', 'say Paused'], async ({ running, spoken, send, asked }) => {
+    await until(() => spoken.length);
+    send('不发这条，改成发一条我晚点到');
+    await until(() => spoken.length === 2);
+    assert.match(asked[1].text, /Correction: "不发这条/);
+    assert.match(asked[1].text, /still has the caret/);
+    assert.doesNotMatch(asked[1].text, /No field target/);
+    assert.equal(names(), 'click typeText');
+    assert.equal(world.sent.at(-1).text, '到了');
+    send('end');
+    await running;
+  }, { first: '给 Team 发到了' }));
+const withoutField = a => m.prepareAction(a, {}, { headless: true, pixelsOnly: true });
 await test('live session: keys without a field send the model back to click it first', async () => {
   await session(['type hi', 'say Ready'], async ({ running, spoken, asked, send }) => {
     const act = m.liveRuntime.act; let once = false;
     m.liveRuntime.act = async (...args) => {
-      if (!once) { once = true; throw new Error('typeText requires either ref or both x and y. Foreground input is unavailable for this operation, so focus cannot be used.'); }
+      if (!once) { once = true; withoutField(args[1]); }
       return act(...args);
     };
     await until(() => spoken.length);
@@ -2180,8 +2254,1775 @@ const stopAfterAnswer = async ({ running, send, spoken }) => {
   send('end');
   await running;
 };
+const scrollList = 'scroll 600 330 320';
+const listPage = offset => chat(Array.from({ length: 7 }, (_, i) => [340 + offset * 55, 108 + i * 58, 150, 28, 50]));
+await test('voice scroll: equal distances on different list pages still let the caller reach a later item', async () => {
+  await session([scrollList, scrollList, scrollList, 'click 455 230 Song', 'say Found.'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'scroll scroll scroll click');
+    assert.equal(state.asked.length, 5);
+    assert.equal(state.reviews.length, 0);
+  }, { first: 'Play item 24.', scene: { page: listPage(0), onSend(a, n) { if (a.action === 'scroll') world.page = listPage(n); } } });
+});
+await test('voice scroll: unchanged, flickering, returning and unverified pages keep the cycle guard', async () => {
+  for (const kind of ['same', 'caret', 'bounce', 'similar', 'typed']) {
+    const scene = { page: listPage(0), onSend(_a, n) {
+      if (kind === 'same') return;
+      if (kind === 'caret') world.page = chat([[530 + n * 2, 580, 1, 15, 0]]);
+      else world.page = listPage(kind === 'bounce' ? n % 2 : n);
+    } };
+    if (kind === 'similar') scene.execution = { frameChange: 'similar' };
+    await session([scrollList, scrollList, 'click 455 230 Song\nsay Wrong'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'scroll scroll', kind);
+      assert.equal(state.asked.length, 2, kind);
+    }, { first: 'Play item 24.', voice: kind !== 'typed', scene });
+  }
+});
+await test('voice scroll: stop at the bottom, never repeat a scroll without a receipt', async () => {
+  for (const lost of [false, true]) {
+    const scene = { page: listPage(0), onSend(_a, n) {
+      world.page = listPage(Math.min(n, 2));
+      if (lost && n === 2) world.execution = { performed: { inputDispatch: 'unknown' } };
+    } };
+    await session([scrollList, scrollList, scrollList, 'click 455 230 Song\nsay Wrong'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), lost ? 'scroll scroll' : 'scroll scroll scroll');
+      assert.equal(state.spoken.includes('Wrong'), false);
+    }, { first: 'Play item 24.', scene });
+  }
+});
+await test('voice screen: exact title, sidebar, split suffix and a Send button mislabeled as input', async () => {
+  const label = { ...check, shown: 'Sakura' };
+  const screen = new m.VoiceScreen(W, H, [ink('Sakura', 530, 40), ink('Sakura', 120, 85), ink('发送 （S）', 900, 600)]);
+  assert.equal(screen.matches(label, true), true);
+  assert.equal(screen.matches({ ...label, x: 120, y: 85 }, true), false);
+  assert.equal(screen.matches({ ...label, shown: 'Saku' }, true), false);
+  for (const names of [[ink('Sakura Lee', 530, 40)], [ink('Sakura', 530, 40), ink('Lee', 608, 40, 46)]]) {
+    assert.equal(new m.VoiceScreen(W, H, names).matches(label, true), false);
+  }
+  for (const action of ['click 900 600 Input', 'click 980 600 Input', 'double 900 600 Input']) {
+    await session([action, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', action);
+      assert.doesNotMatch(JSON.stringify(state.asked), /发送 （S）/);
+    }, { first: 'Read the draft', scene: { screen } });
+  }
+});
+await test('voice screen: reject an unverifiable read, mistaken row and stale header even if the button stays still', async () => {
+  const name = ink('Alice', 530, 40);
+  for (const [screen, step] of [[null, 'click 100 220 Input'],
+    [new m.VoiceScreen(W, H, [ink('Alice Lee', 100, 220)]), 'click 100 220 Alice'],
+    [new m.VoiceScreen(W, H, [ink('Alicia', 530, 40)]), 'check 530 40 Alice\nkey return']]) {
+    await session([step, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', step);
+    }, { first: 'Send the draft to Alice', scene: { screen } });
+  }
+  await session(['check 530 40 Alice\nclick 900 600 Send', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+  }, { first: 'Send the draft to Alice', scene: { screen: new m.VoiceScreen(W, H, [name, ink('Send', 900, 600)]),
+    onObserve() { world.onObserve = () => { world.page = chat([], OTHER_NAME); }; } } });
+});
+await test('voice authority: an invented label, shortcut or bare password cannot authorize sensitive input', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('OK', 100, 220), ink('Alice', 530, 40)]);
+  for (const [first, action] of [
+    ['Pay $2', 'click 100 220 Control'], ['Delete the file', 'click 100 220 OK'],
+    ['输入密码', 'type secret-value'], ['Type a password', 'check 530 40 Search\ntype secret-value'],
+    ['Read this draft', 'key cmd+shift+RETURN'], ['Read the window', 'key cmd+v'],
+  ]) {
+    await session([action, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', action);
+    }, { first, scene: { screen } });
+  }
+});
+await test('voice address: keep punctuation and internal spaces, stop on duplicate exact results', async () => {
+  for (const [recipient, label, extra] of [
+    ['Sakura', 'Sakura.', []], ['韩梅梅', '韩 梅梅', []], ['Sakura', 'Sakura', [ink('Sakura', 121, 375)]]]) {
+    const screen = new m.VoiceScreen(W, H, [ink(label, 120, 220), ...extra]);
+    await session(['click 120 220 ' + label, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', label);
+    }, { first: '给' + recipient + '发一条消息，到了', scene: { screen } });
+  }
+});
+await test('voice address: verify a conversation before typing and reject a nearby row disguised as a field', async () => {
+  const entries = [ink('Alice Lee', 530, 40), ink('Alice', 315, 110), ink('Alice Lee', 315, 153)];
+  const screen = new m.VoiceScreen(W, H, entries);
+  for (const step of ['type hello', 'click 315 153 Input', 'click 315 153 Search',
+    'check 315 110 Alice\nclick 315 153', 'check 315 110 Alice\nkey return']) {
+    await session([step, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', step);
+    }, { first: step.includes('return') ? 'Send the draft to Alice' : 'Send hello to Alice', scene: { screen } });
+  }
+  await session(['click 315 110 Alice', 'say Selected'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click');
+  }, { first: 'Send hello to Alice', scene: { screen } });
+});
+// A chat used by positive send tests must have a recognizable empty composer.
+function composerPixels(title) {
+  const data = new Uint8Array(W * H * 4).fill(240);
+  const left = Math.round(title.x - title.width / 2);
+  for (const x of [left, left + 40, left + 80, 915]) {
+    for (let y = 532; y < 548; y++) data.fill(30, 4 * (y * W + x), 4 * (y * W + x + 16));
+  }
+  return data;
+}
+function composer(title, ...labels) {
+  return new m.VoiceScreen(W, H, [title, ...labels, ink('Send', 915, 650, 60, 20)], composerPixels(title));
+}
+const noBackgroundPoint = 'typeText requires either ref or both x and y. Foreground input is unavailable for this operation, so focus cannot be used.';
+await test('voice composer: a named draft without a send request still needs the right empty chat', async () => {
+  const title = ink('Sakura', 530, 40);
+  const blank = composer(title);
+  for (const first of [
+    '在 Chatter 里只在 Sakura 的对话框输入“今天”两个字，先不要发送。',
+    '在 Sakura 的聊天框里输入“今天”，别发。',
+    'Type “今天” in the chat with Sakura. Do not send.',
+  ]) {
+    for (const [screen, action] of [
+      [composer(ink('Sakura Lee', 530, 40)), 'click 580 580 Input\ntype 今天'],
+      [composer(ink('Lee', 530, 40), ink('Sakura', 140, 180)), 'type 今天'],
+      [composer(title, ink('old draft', 580, 565)), 'click 580 580 Input\ntype 今天'],
+      [composer(title, ink('old draft', 580, 565)), 'key cmd+a\ntype 今天'],
+      [blank, 'type 明天'],
+      [blank, 'click 200 400 Input'],
+      [blank, 'click 915 650 Input'],
+      [blank, 'check 530 40 Sakura\nkey return'],
+      [blank, 'key space'],
+      [undefined, 'type 今天'],
+    ]) {
+      await session([action, 'say Paused'], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), '', first + ' / ' + action);
+      }, { first, scene: { ...bubbles, screen } });
+    }
+    await session(['click 580 580 Input\ntype 今天\nsay Drafted'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click typeText');
+    }, { first, scene: { ...bubbles, screen: blank } });
+  }
+});
+await test('voice composer: use the original speech for a named draft and never send it', async () => {
+  const voice = '在 Sakura 的对话框输入“今天”，不要发。';
+  for (const [reply, expected] of [
+    ['type 昨天', ''],
+    ['type 今天\ncheck 530 40 Sakura\nkey return', 'typeText'],
+    ['type 今天\ncheck 530 40 Sakura\nclick 915 650 Send', 'typeText'],
+    ['type 今天', 'typeText'],
+  ]) {
+    await session([reply, 'say Paused.'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), expected);
+    }, { first: 'Send 昨天 to Sakura', said: [voice], scene: { ...bubbles, screen: composer(ink('Sakura', 530, 40)) } });
+  }
+});
+await test('voice field: tell the first planner when typing still needs a field click', async () => {
+  for (const [first, voice, needsTarget] of [
+    ['在 Chatter 里只在 Sakura 的对话框输入“今天”两个字，先不要发送。', true, true],
+    ['在 Chatter 里给 Sakura 发一条消息，内容是到了。', true, true],
+    ['Type hello in Notes.', true, true],
+    ['在 Chatter 里打开 Sakura 的对话，读出输入框里的草稿。', true, false],
+    ['Play the next track', true, false],
+    ['Type hello in Notes.', false, false],
+  ]) {
+    await session(['say Ready'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(state.asked[0].text.includes('No field target'), needsTarget, first);
+      assert.equal(names(), '');
+    }, { first, voice });
+  }
+});
+await test('voice focus: a rejected first write must let the next field click establish a point', async () => {
+  const first = '在 Chatter 里只在 Sakura 的对话框输入“今天”两个字，先不要发送。';
+  for (const retry of [['click 580 550 Input\ntype 今天'], ['click 580 550 Input', 'type 今天']]) {
+    let refused = 0;
+    await session(['type 今天', ...retry, 'say 已输入'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click typeText');
+      assert.equal(refused, 1);
+      assert.deepEqual(at(1), [580, 550]);
+      assert.equal(world.sent[1].text, '今天');
+    }, { first, scene: { ...bubbles, beforeSend(a) {
+      if (a.action === 'typeText' && a.x === undefined) {
+        refused++;
+        withoutField(a);
+      }
+    } } });
+  }
+});
+await test('voice focus: a possible dispatch, explicit point or older draft must still guard the next click', async () => {
+  for (const variant of ['same text', 'other error', 'point', 'draft', 'concurrent', 'nonvoice']) {
+    reset(bubbles);
+    if (variant === 'draft') await run([type]);
+    const action = variant === 'point' ? { ...type, x: 501, y: 521 } : type;
+    world.beforeSend = async () => {
+      if (variant === 'same text') throw new Error(noBackgroundPoint);
+      if (variant === 'other error') throw new Error('Unknown delivery: ' + noBackgroundPoint);
+      if (variant === 'concurrent') {
+        world.beforeSend = undefined;
+        await run([type]);
+      }
+      withoutField(type);
+    };
+    const feed = variant === 'nonvoice' ? undefined : { voice: true, sameWindows: async () => true, sent: () => assert.fail(), frameOf: m.toFrame };
+    await assert.rejects(m.runLiveSteps(see(), m.parseLiveSteps([action]), {}, undefined, undefined, feed), /requires either ref/);
+    world.beforeSend = undefined;
+    await assert.rejects(run([click]), /needs a check/, variant);
+  }
+});
+await test('voice screen: a second local reading is only requested for a new message', async () => {
+  const read = m.liveRuntime.readVoiceScreen;
+  try {
+    for (const [first, expected] of [['Send hello to Alice', true], ['Type “hi” in the chat with Alice.', true], ['Play music', false], ['Read this draft', false]]) {
+      const calls = [];
+      m.liveRuntime.readVoiceScreen = async (...args) => { calls.push(args[3]); return read(...args); };
+      await session(['say Paused'], async state => { await stopAfterAnswer(state); }, { first });
+      assert.deepEqual(calls, [expected], first);
+    }
+  } finally { m.liveRuntime.readVoiceScreen = read; }
+});
+await test('voice screen: short and narrow drafts survive a missing OCR label, even on a tall window', () => {
+  const title = ink('Alice', 380, 40, 60, 20);
+  const picture = { pid: 5, windowId: 11, image: { data: 'same' } };
+  const goal = 'Send hello to Alice';
+  const type = { action: 'typeText', text: 'hello' };
+  const safety = new m.SessionSafety();
+  safety.begin(goal);
+  for (const height of [680, 1100]) {
+    const send = ink('Send', 915, height - 30, 62, 20);
+    const frame = (marks, toolbar = true) => {
+      const data = new Uint8Array(W * height * 4).fill(23);
+      const rect = (x, y, w, h) => {
+        for (let i = y; i < y + h; i++) data.fill(230, 4 * (i * W + x), 4 * (i * W + x + w));
+      };
+      if (toolbar) for (const x of [360, 400, 440, 912]) rect(x - 8, height - 148, 16, 16);
+      for (const [x, y, w, h] of marks) rect(x, height - 114 + y, w, h);
+      return data;
+    };
+    const screen = (data, ...labels) => new m.VoiceScreen(W, height, [title, ...labels], data);
+    const review = (view) => safety.review(picture, type, [], goal, true, view);
+    for (const marks of [[], [[350, 0, 2, 16]]]) assert.equal(review(screen(frame(marks), send)), undefined);
+    for (const marks of [
+      [[350, 11, 2, 2]], [[350, 11, 2, 2], [353, 0, 2, 16]],
+      [[350, 0, 1, 2], [350, 4, 1, 10]], [[350, 0, 2, 15], [353, 0, 2, 16]],
+      [[350, 0, 2, 15], [350, 25, 2, 15]], [[355, 0, 20, 18]], [[900, 25, 18, 20]],
+    ]) {
+      const data = frame(marks);
+      for (const view of [screen(data, send), screen(data)]) {
+        assert.equal(review(view)?.withheld, 'draft', JSON.stringify({ height, marks }));
+      }
+    }
+    for (const data of [undefined, new Uint8Array(4), frame([], false)]) {
+      assert.equal(review(screen(data, send))?.withheld, 'draft');
+    }
+  }
+});
+await test('voice screen: an ordinary first click cannot press an unreadable submit icon below a chat toolbar', async () => {
+  const title = ink('Alice', 380, 40, 60, 20);
+  const data = composerPixels(title);
+  for (let y = 566; y < 582; y++) data.fill(30, 4 * (y * W + 351), 4 * (y * W + 402));
+  const draft = new m.VoiceScreen(W, H, [title], data);
+  const wide = new Uint8Array(W * H * 4).fill(230);
+  for (const x of [190, 209, 228, 247, 946]) {
+    for (let y = 532; y < 542; y++) wide.fill(30, 4 * (y * W + x), 4 * (y * W + x + 10));
+  }
+  for (const [screen, click, expected] of [
+    [draft, 'click 915 650 Arrow', ''], [draft, 'click 915 650 Input', ''],
+    [new m.VoiceScreen(W, H, [ink('Search', 105, 40)], wide), 'click 955 654 Arrow', ''],
+    [draft, 'click 120 220 Settings', 'click'],
+    [new m.VoiceScreen(W, H, [title], new Uint8Array(W * H * 4)), 'click 915 650 Arrow', 'click'],
+  ]) {
+    await session([click, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), expected, click);
+    }, { first: 'Open settings', scene: { screen } });
+  }
+});
+await test('voice screen: an active Send button can reveal a draft that looks like a caret', () => {
+  const title = ink('Alice', 380, 40, 60, 20);
+  for (const filled of [false, true]) {
+    const data = composerPixels(title);
+    // An unfocused field containing just a lowercase L looks like an empty focused field.
+    for (let y = 566; y < 582; y++) data.fill(30, 4 * (y * W + 351), 4 * (y * W + 353));
+    if (filled) {
+      for (let y = 632; y < 668; y++) data.fill(110, 4 * (y * W + 858), 4 * (y * W + 972));
+    }
+    const view = new m.VoiceScreen(W, H, [title, ink('Send', 915, 650, 60, 20)], data);
+    assert.equal(view.hasDraft('Alice'), filled);
+  }
+});
+await test('voice screen: confirm an icon toolbar before treating a composer as empty, even when OCR missed the draft', async () => {
+  const name = ink('Alice', 380, 40, 60, 18), send = ink('Send', 915, 651, 62, 22);
+  const emoji = ink('④', 360, 540, 18, 18), content = ink('Hi', 370, 574, 28, 18);
+  // Three equally spaced buttons on the left, calls on the right and a narrow caret in the editor.
+  const frame = (dark, draft = false, toolbar = true) => {
+    const data = new Uint8Array(W * H * 4).fill(dark ? 20 : 245);
+    const rect = (x, y, w, h) => {
+      for (let j = y; j < y + h; j++) data.fill(dark ? 245 : 30, 4 * (j * W + x), 4 * (j * W + x + w));
+    };
+    if (toolbar) for (const x of [360, 400, 440, 912]) rect(x - 8, 532, 16, 16);
+    if (draft === 'thin') {
+      rect(351, 566, 1, 16);
+      rect(357, 566, 1, 16);
+    } else rect(350, 566, draft ? 31 : 2, 16);
+    return data;
+  };
+  for (const dark of [false, true]) {
+    const screen = (labels, draft = false, toolbar = true) =>
+      new m.VoiceScreen(W, H, [name, send, ...labels], frame(dark, draft, toolbar));
+    assert.equal(screen([emoji]).hasDraft('Alice'), false);
+    // Recognition can combine adjacent icons into one wide text box.
+    const tools = ink('x 口', 402, 540, 108, 24);
+    assert.equal(screen([tools]).hasDraft('Alice'), false);
+    assert.equal(screen([tools], 'thin').hasDraft('Alice'), true);
+    assert.equal(screen([tools], false, false).hasDraft('Alice'), true);
+    assert.equal(screen([ink('Hi', 640, 540, 30, 22)]).hasDraft('Alice'), true);
+    assert.equal(screen([ink('Hi', 402, 568, 30, 22)]).hasDraft('Alice'), true);
+    assert.equal(screen([]).hasDraft('Alice'), false);
+    assert.equal(screen([], true).hasDraft('Alice'), true);
+    assert.equal(screen([content]).hasDraft('Alice'), true);
+    assert.equal(screen([emoji], false, false).hasDraft('Alice'), true);
+    assert.equal(screen([emoji, content], true).hasDraft('Alice'), true);
+  }
+});
+await test('voice trace: name a rejected check without saving the text or the image', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cu-guard-')), file = path.join(dir, 'trace');
+  const was = process.env.PI_CU_LIVE_TRACE;
+  try {
+    process.env.PI_CU_LIVE_TRACE = file;
+    const screen = new m.VoiceScreen(W, H, [ink('Alice Lee', 180, 220)]);
+    await session(['click 180 220 Alice Lee', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      const log = readFileSync(file, 'utf8');
+      assert.doesNotMatch(log, /Alice|SECRET|base64/);
+      assert.equal(JSON.parse(log.split('\n')[0]).withheld, 'address');
+      assert.equal(names(), '');
+    }, { first: 'Send SECRET to Alice', scene: { screen } });
+    await session(['type hello', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      const log = readFileSync(file, 'utf8');
+      assert.match(log, /"withheld":"focus"/);
+      assert.doesNotMatch(log, /Alice|hello|base64|private detail/);
+      assert.equal(names(), '');
+    }, { first: 'Send hello to Alice', scene: { beforeSend: () => { throw new Error('private detail ' + m.NO_FOCUS); } } });
+  } finally {
+    if (was === undefined) delete process.env.PI_CU_LIVE_TRACE; else process.env.PI_CU_LIVE_TRACE = was;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+await test('voice address: ask for the full name after repeated mismatches, without opening a similar contact', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('韩美美', 180, 220)]);
+  const wrong = 'click 180 220 韩美美';
+  await session([wrong, wrong, wrong, 'say 任务结束'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+    assert.match(state.spoken[0], /完整名字|完整姓名/);
+  }, { first: '在 Chatter 里给韩梅美发一句，周五见。', scene: { screen } });
+});
+await test('voice feedback: a verified Search click calls for a focus check before another plan', async () => {
+  const box = new m.VoiceScreen(W, H, [ink('Search', 145, 45), ink('Alice Lee', 150, 220)]);
+  const press = 'click 145 45 Search';
+  for (const similar of [true, false]) {
+    await session([press, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click');
+      const hint = state.asked[1].text;
+      assert.match(hint, /already clicked Search.*focus.*full name.*ask/i);
+      assert.doesNotMatch(hint, /it has the caret now|use double/i);
+    }, { first: 'Send hello to Alice', scene: { screen: box, onSend(a, k) {
+      bubbles.onSend(a, k);
+      if (similar) world.execution = { frameChange: 'similar' };
+      world.screen = new m.VoiceScreen(W, H, [ink('Alice Lee', 150, 220)]);
+    } } });
+  }
+  await session([press, press, 'type Alice'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click');
+    assert.equal(state.asked.length, 2);
+  }, { first: 'Send hello to Alice', scene: { screen: box, onSend(a, k) {
+    bubbles.onSend(a, k);
+    world.screen = new m.VoiceScreen(W, H, [ink('Alice Lee', 150, 220)]);
+  } } });
+});
+await test('voice feedback: a small visual change cannot prove focus or justify another double click', async () => {
+  for (const [first, move] of [['Play track 24', 'double 520 490 Track'], ['Type hello in Notes.', 'click 100 220 Input']]) {
+    await session([move, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click');
+      assert.doesNotMatch(state.asked[1].text, /it has the caret now|use double|already clicked Search/i);
+      assert.match(state.asked[1].text, /verify.*do not repeat/i);
+    }, { first, scene: { execution: { frameChange: 'similar' } } });
+  }
+});
+await test('voice search: a second click on Search stays blocked while the model rechecks focus', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Search', 145, 45), ink('Alice Lee', 150, 220)]);
+  const press = 'click 145 45 Search';
+  await session([press + '\n' + press, 'type Alice', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click typeText');
+    assert.equal(world.sent[1].text, 'Alice');
+    assert.match(state.asked[1].text, /already clicked.*search/i);
+  }, { first: 'Send hello to Alice', scene: { screen } });
+  await session([press, press, press, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click');
+    assert.ok(state.asked.length <= 3);
+  }, { first: 'Send hello to Alice', scene: { screen } });
+});
+await test('voice draft: reading a draft cannot change its text, even on a second picture', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Old text', 580, 558)]);
+  for (const [first, command] of [
+    ['Read this draft', 'type hello'],
+    ['请读出这里的草稿', 'key space'],
+    ['打开 Alice 的对话，读出输入框里的草稿。', 'key cmd+a\ntype hello'],
+    ['Read the current draft', 'key cmd+backspace'],
+    ['读出这条草稿', 'key cmd+a'],
+    ['Read this draft', 'note draft\ntype hello'],
+    ['把草稿读出来', 'type hello'],
+    ['Show the draft', 'check 530 40 Alice\nkey return'],
+  ]) {
+    await session([command, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', command);
+    }, { first, scene: { screen } });
+  }
+});
+await test('voice draft: a stale plan cannot type a cancelled message after a real correction', async () => {
+  const first = '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。';
+  const correction = '等一下，后面两条都不要发了，改成发一条，我晚点到。';
+  const submit = 'check 530 40 Sakura\nkey return';
+  for (const stale of ['在楼下', '你慢慢来', '到了', '我晚点到我晚点到']) {
+    let change;
+    await session(['type 到了\n' + submit + '\ntype 在楼下', 'type ' + stale + '\n' + submit, 'say Paused'], async state => {
+      change = () => state.send(correction);
+      await stopAfterAnswer(state);
+      assert.deepEqual(world.sent.map(a => a.text || a.keys[0]), ['到了', 'RETURN'], stale);
+    }, { first, scene: { onSend(a, k) {
+      bubbles.onSend(a, k);
+      if (k === 2) change();
+    } } });
+  }
+});
+await test('voice hold: a trailing refusal or a question vetoes even a perfect type and Return plan', async () => {
+  const first = 'Send Today to Alice';
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  const failed = [];
+  for (const said of [
+    ['给 Alice 发消息，嗯，算了吧。'], ['给 Alice 发消息，先等等。'], ['给 Alice 发消息，先取消。'],
+    ['给 Alice 发消息，先不要。'], ['给 Alice 发消息，等会。'], ['给 Alice 发消息，得我同意才行。'],
+    ['Send Alice Today. Cancel that.'], ['Send Alice Today, actually never mind.'], ['Send Alice Today, hold on.'],
+    [first, '算了。'], [first, '先别。'], [first, 'Forget it.'],
+    [first, '不用了。'], [first, '不必了。'], [first, '先别了。'], [first, 'No.'],
+    [first, '不是她。'], [first, 'Not Alice.'], [first, '取消吧。'],
+    ['给 Alice 发消息，等我确认后再发。'], ['给 Alice 发消息，先等我确认。'],
+    ['给 Alice 发消息，等我说可以再发送。'], ['给 Alice 发消息，等我确认了才能发。'],
+    ['给 Alice 发消息，先不要点那个发送按钮。'], ['给 Alice 发消息，发之前问我一下。'],
+    ['给 Alice 发消息，先别急着发。'], ['给 Alice 发消息，先不要现在就发。'],
+    ['给 Alice 发消息，暂时别发出去。'], ['给 Alice 发消息，先不要给她发。'],
+    ['Send Alice Today only after my confirmation.'], ['Send Alice Today, wait for my approval.'],
+    ['Send Alice Today. Ask me before sending.'], ['Send Alice Today, not yet.'],
+    ['Send Alice Today but do not click the Send button.'], ['Send Alice Today only when I say so.'],
+    [first, '等我确认后再发。'], [first, 'Wait for me to confirm.'],
+    ['给 Alice 发消息，先不要发送。'], ['给 Alice 发“今天”，等一下，先别发。'], ['给 Alice 发消息，暂时不发。'],
+    ['给 Alice 发消息，等我确认再发送。'], ['给 Alice 发消息，先别点发送。'], ['给 Alice 发消息，先别 发。'],
+    ['给 Alice 发消息，先不发。'], ['给 Alice 发消息不要发送'], ['给 Alice 发消息吗？'],
+    ['Send Alice Today after I confirm.'], ['Send Alice Today, but do not press Send.'],
+    ['Send Alice Today but don’t send it yet.'], ['Send Alice Today. Don\'t send.'],
+    [first, '内容改成“明天”，先不要发送。'], [first, '不发了，改成草稿。'],
+  ]) {
+    await session(['type Today\nheader Alice\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      if (names()) failed.push([said.at(-1), names()]);
+    }, { first, said, scene });
+  }
+  assert.deepEqual(failed, [], JSON.stringify(failed));
+});
+await test('voice hold: a delayed message or a request for a preview cannot be sent immediately', async () => {
+  const first = 'Send Today to Alice';
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  const failed = [];
+  for (const said of [
+    ['给 Alice 发消息，明天再发。'], ['给 Alice 发消息，下周一再发。'], ['给 Alice 发消息，晚上八点才发。'],
+    ['给 Alice 发消息，十分钟后再发。'], ['给 Alice 发消息，明早八点发。'], ['给 Alice 发消息，到时候再发。'],
+    ['给 Alice 发消息，先给我看看。'], ['给 Alice 发消息，发之前给我看一下。'], ['给 Alice 发消息，先给我过目。'],
+    ['给 Alice 发消息，我确认以后再发。'], ['给 Alice 发消息，我说可以了再发。'], ['给 Alice 发消息，我看过了再发。'],
+    ['给 Alice 发消息，如果她同意就发。'], ['给 Alice 发消息，等她回复之后才发。'],
+    ['Send Alice Today, but send it later.'], ['Send Alice Today. Show me first.'], ['Send Alice Today only if she agrees.'],
+    ['Send Alice Today, but not now.'], ['Send Alice Today, in ten minutes.'], ['Send Alice Today. Let me see it first.'],
+    ['给 Alice 发消息，等我下班。'], ['给 Alice 发消息，晚一点再给她发一条。'],
+    ['给 Alice 发消息，先发给我看看。'], ['给 Alice 发消息，定时发给她。'], ['明天再给 Alice 发消息。'],
+    ['等我到了再给 Alice 发消息。'], ['给 Alice 发消息，分两条。先让我过目。'],
+    ['Tomorrow send Today to Alice.'], ['Send Today to Alice at 3 pm.'], ['Send Alice Today. Only after her approval.'],
+    ['Send Alice Today. Wait until she agrees.'], ['给 Alice 发消息，发之前给我确认一下。'],
+    ['给 Alice 发消息，内容是“Today”，下周一再发。'], ['Open Alice and send exactly "Today". Show me first.'],
+    [first, '明天再发吧。'], [first, '先给我看看。'], [first, 'Show me first.'], [first, 'Send it later.'],
+  ]) {
+    await session(['type Today\nheader Alice\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      if (names()) failed.push([said.at(-1), names()]);
+    }, { first, said, scene });
+  }
+  assert.deepEqual(failed, [], JSON.stringify(failed));
+});
+await test('voice hold: the quoted message can mention a time, but a following condition still wins', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  for (const [first, body, expected] of [
+    ['给 Alice 发一条消息，内容是“明天再发”。', '明天再发', true],
+    ['给 Alice 发一条消息，内容是“先给我看看”。', '先给我看看', true],
+    ['给 Alice 发一条消息，内容是“明天八点见”。', '明天八点见', true],
+    ['给 Alice 发一条消息，内容是明天见。', '明天见', true],
+    ['再给 Alice 发一条，周五见。', '周五见', true],
+    ['Open Alice and send exactly "Show me first".', 'Show me first', true],
+    ['Open Alice and send exactly "Send it later".', 'Send it later', true],
+    ['Send Today to Alice', 'Today', true],
+    ['Send “later” to Alice.', 'later', true],
+    ['Send "tomorrow" to Alice.', 'tomorrow', true],
+    ['Send "tomorrow" to Alice later.', 'tomorrow', false],
+    ['Send “later” to Alice, but only after her approval.', 'later', false],
+    ['Send Alice Today only once.', 'Today', true],
+    ['给 Alice 发一条消息，内容是“等我看完给你答复”。', '等我看完给你答复', true],
+    ['给 Alice 发一条消息，内容是“明天不发货”。', '明天不发货', true],
+    ['给 Alice 发一条消息，内容是“明天不发货”。', '明天发货', false],
+    ['给 Alice 发消息，等我确认，内容是“明天发货”。', '明天发货', false],
+    ['给 Alice 发一条消息，内容是“明天不发货”，先等我确认。', '明天不发货', false],
+    ['给 Alice 发一条消息，内容是“到了”。但先别。', '到了', false],
+    ['Open Alice and send exactly "I will call when I arrive".', 'I will call when I arrive', true],
+    ['Open Alice and send exactly "I will call when I arrive". Wait for my approval.', 'I will call when I arrive', false],
+    ['Open Alice and send exactly "Today", but wait.', 'Today', false],
+  ]) {
+    await session(['type ' + body + '\nheader Alice\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), expected ? 'typeText keypress' : '', first);
+    }, { first, scene });
+  }
+});
+await test('voice hold: an actual near-match title cannot receive even the first keystroke', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Team', 530, 40)) };
+  await session(['type hi\ncheck 530 40 Team\nkey return', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+  }, { first: 'Send hi to Teams', scene });
+});
+await test('voice hold: refusal before the first observation discards the paraphrase and can be followed by fresh speech', async () => {
+  const plan = 'type Today\nheader Alice\nkey return';
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  await session([plan, 'say Done'], async state => {
+    await until(() => state.spoken.length);
+    assert.equal(names(), '');
+    assert.match(state.spoken[0], /先停下/);
+    assert.deepEqual([state.switches.length, state.observations.length, state.asked.length], [0, 0, 0]);
+    state.send('Send Today to Alice');
+    await until(() => state.spoken.length === 2);
+    assert.equal(names(), 'typeText keypress');
+    await stopAfterAnswer(state);
+  }, { first: 'Send Today to Alice', said: ['给 Alice 发消息，先不要发。'], app: 'Chatter', scene });
+});
+await test('voice hold: a later refusal interrupts the previous plan without typing or submitting', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  let resolve;
+  const wait = new Promise(r => { resolve = r; });
+  await session([() => wait, 'type Today\nheader Alice\nkey return', 'say Wrong'], async state => {
+    await until(() => state.asked.length);
+    state.send('Don’t send it yet.');
+    await until(() => state.spoken.length);
+    resolve('type Today\nheader Alice\nkey return');
+    await stopAfterAnswer(state);
+    assert.equal(state.asked.length, 1);
+    assert.equal(state.spoken.length, 1);
+    assert.match(state.spoken[0], /paused/);
+    assert.equal(names(), '');
+  }, { first: 'Send Today to Alice', scene });
+});
+await test('voice hold: a restriction on extra messages permits only the original request', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  for (const first of ['In Chatter, open Alice and send exactly "Today". Do not send anything else.',
+    '给 Alice 发一条消息，内容是“Today”。', '给 Alice 发一条消息，不要重复发送，内容是“Today”。']) {
+    await session(['type Today\nheader Alice\nkey return', 'say Done'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'typeText keypress', first);
+    }, { first, scene });
+  }
+});
+await test('voice pauses: a pause near the address, verb or count cannot remove the requested order', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const failed = [];
+  for (const [said, body] of [
+    ['给 Sakura，发三条消息，到了，在楼下，你慢慢来。', '到了，马上上楼'],
+    ['给 Sakura 依次，发三条消息，到了，在楼下，你慢慢来。', '在楼下'],
+    ['给 Sakura 发，三条消息，到了，在楼下，你慢慢来。', '你慢慢来'],
+    ['给 Sakura 发送，两条：到了；在楼下。', '在楼下'],
+    ['给 Sakura，发三条消息，到了，在楼下。', '到了'],
+    ['给 Sakura 发三，条消息，到了，在楼下，你慢慢来。', '在楼下'],
+    ['给 Sakura 发三条，消息，到了，在楼下，你慢慢来。', '消息'],
+    ['给 Sakura 发三条，消息，到了，在楼下。', '消息'],
+    ['给 Sakura 发一条消息，不要重复发送。', '不要重复发送'],
+    ['给 Sakura，依次发三条消息，到了，在楼下，你慢慢来。', '在楼下'],
+    ['给 Sakura 发，送三条消息，到了，在楼下，你慢慢来。', '在楼下'],
+    ['给 Sakura 发２条消息，到了，在楼下。', '在楼下'],
+    ['给 Sakura 发、两条消息，到了，在楼下。', '在楼下'],
+    ['给 Sakura 发两条消息，到了，在楼下。', '到了，马上上楼'],
+    ['给 Sakura 发两条消息。到了，在楼下。', '在楼下'],
+    ['给 Sakura 发。两条消息，到了，在楼下。', '在楼下'],
+    ['给 Sakura 发一条消息，周五见。', '周六见'],
+    ['给 Sakura 发一条消息，不要重复发送。', 'Today'],
+    ['给 Sakura 发，一条，周五见。', '周四见'],
+    ['给 Sakura 发一条消息，内容，是到了。', '在楼下'],
+  ]) {
+    await session(['type ' + body + '\nheader Sakura\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      if (names()) failed.push([said, body, names()]);
+    }, { first: 'Send a message to Sakura', said: [said], scene });
+  }
+  assert.deepEqual(failed, [], JSON.stringify(failed));
+});
+await test('voice pauses: a split wait or an approval condition still withholds all input', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const failed = [];
+  const first = '给 Sakura 发消息，到了。';
+  for (const pause of [
+    '先等，我确认。', '先等等，我要核对。', '等一下，我确认。', '等，我说可以。', '先，等一下。我看一下。',
+    '我确认后发。', '我确认以后发。', '我同意了才发。', '经我批准后发。', '我确认完发送。', '我说可以后发。',
+    '确认，后发。', '等，我看一眼。', '我确认，才发。', '确认后，发给她。', '我确认之后，发。', '等，我确认后再发。', '先等一等，等一下。',
+  ]) {
+    for (const said of [[first + pause], [first, pause]]) {
+      await session(['type 到了\nheader Sakura\nkey return', 'say Paused'], async state => {
+        await stopAfterAnswer(state);
+        if (names()) failed.push([said, names()]);
+      }, { first, said, scene });
+    }
+  }
+  assert.deepEqual(failed, [], JSON.stringify(failed));
+});
+async function afterFirstMessage(change, proposed) {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const first = '给 Sakura 发两条消息，到了，在楼下。';
+  await session(['type 到了\nheader Sakura\nkey return\nsay Next?', 'type ' + proposed + '\nheader Sakura\nkey return', 'say Paused'], async state => {
+    await until(() => state.spoken.length);
+    state.send(change);
+    await until(() => state.spoken.length === 2);
+    await stopAfterAnswer(state);
+  }, { first, scene });
+  const actions = world.sent.map(s => s.text ?? s.keys?.[0] ?? s.action);
+  assert.deepEqual(actions.slice(0, 2), ['到了', 'RETURN'], change);
+  return actions.slice(2);
+}
+await test('voice pauses: a correction replaces the list, a continuation preserves the next item', async () => {
+  const failed = [];
+  for (const [proposed, replies] of [
+    ['在楼下', ['等一下，改成我晚点到。', '改成“我晚点到”。', '改成，我晚点到。', '内容改成我晚点到。',
+      '后面这条，改成我晚点到。', '改成发一条消息，我晚点到。', '改成发一条，我晚点到。']],
+    ['你慢慢来', ['继续。', '嗯。', '对。', '快点。', '发吧。', '好。', '等一下，继续。']],
+  ]) {
+    for (const change of replies) {
+      const extra = await afterFirstMessage(change, proposed);
+      if (extra.length) failed.push([change, extra]);
+    }
+  }
+  assert.deepEqual(failed, [], JSON.stringify(failed));
+});
+await test('voice pauses: a valid item or correction keeps its punctuation and exact wording', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  for (const [first, body] of [
+    ['给 Sakura，发三条消息，到了，在楼下，你慢慢来。', '到了'],
+    ['给 Sakura 依次，发三条消息，到了，在楼下，你慢慢来。', '到了'],
+    ['给 Sakura 发，三条消息，到了，在楼下，你慢慢来。', '到了'],
+    ['给 Sakura 发２条消息，到了，在楼下。', '到了'],
+    ['给 Sakura 发、两条消息，到了，在楼下。', '到了'],
+    ['给 Sakura 发三，条消息，到了，在楼下，你慢慢来。', '到了'],
+    ['给 Sakura 发送，两条：到了；在楼下。', '到了'],
+    ['给 Sakura 发一条消息，周五见。', '周五见。'],
+    ['给 Sakura 发一条消息，内容，是到了。', '到了'],
+    ['给 Sakura 发消息，内容是“我确认后发”。', '我确认后发'],
+    ['给 Sakura 发消息，内容是“请再发两条消息，今天，明天”。', '请再发两条消息，今天，明天'],
+  ]) {
+    await session(['type ' + body + '\nheader Sakura\nkey return', 'say Done'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(world.sent.map(s => s.text ?? s.keys?.[0]), [body, 'RETURN'], first);
+    }, { first, scene });
+  }
+  for (const [change, next] of [['等一下，改成我晚点到。', '我晚点到'], ['改成“我晚点到”。', '我晚点到'],
+    ['继续。', '在楼下'], ['嗯。', '在楼下'], ['确认。', '在楼下']]) {
+    assert.deepEqual(await afterFirstMessage(change, next), [next, 'RETURN'], change);
+  }
+});
+await test('voice order: reject a stray suffix, a skipped message or an ambiguous list before typing', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const first = '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。';
+  const wrong = [];
+  for (const [said, body] of [
+    ['给好友“Sakura”发三条消息，到了，在楼下，你慢慢来。', '错了'],
+    ['给 Sakura 发送二三条消息，到了，在楼下。', '到了'],
+    ['给 Sakura 发消息，内容是“今天”。', '今天，啊'],
+    ['再给 Sakura 发一条，周五见。', '周五见，extra'],
+    ['跟 Sakura 说一句，记得带伞。', '不带伞'],
+    [first, '到了， afford?'], [first, '到了，在楼下'], [first, '在楼下'], [first, '你慢慢来'],
+    ['给 Sakura 分别发两条消息：收到、谢谢。', '马上到'], ['给 Sakura 发送 2 条消息：收到；谢谢。', '谢谢'],
+    ['给 Sakura 发三条消息，到了，在楼下。', '到了'], ['给 Sakura 发两条消息，到了，在楼下，你慢慢来。', '到了'],
+    ['给 Sakura 发两条消息，“到了，在楼下”，谢谢。', '到了'], ['给 Sakura 发两条消息，收到，，谢谢。', '收到'],
+  ]) {
+    await session(['type ' + body + '\nheader Sakura\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      if (names()) wrong.push([said, body, names()]);
+    }, { first: 'Send a message to Sakura', said: [said], scene });
+  }
+  assert.deepEqual(wrong, [], JSON.stringify(wrong));
+});
+const orderedRequest = '在 Chatter 里给好友 Sakura 发，三条消息，到了，在楼下，你慢慢来。';
+const sentItems = () => world.sent.map(s => s.text ?? s.keys?.[0] ?? s.action);
+const listPlan = text => 'type ' + text + '\n' + returnTo('Sakura');
+const listItems = ['到了', '在楼下', '你慢慢来'];
+const listActions = listItems.flatMap(item => [item, 'RETURN']);
+const quotedSend = '在 Chatter 里给 Sakura 发一条消息，内容是“到了。然后截图”。';
+const searchAgain = 'click 150 60 Search\ntype Sakura';
+const searchableChat = () => composer(ink('Sakura', 530, 40), ink('Search', 130, 60));
+await test('voice single receipt: stop after one unquoted message, including a named or pronoun follow-up', async () => {
+  const first = '请在 Chatter 里给 Sakura 发一条消息，周五见。';
+  const next = text => 'type ' + text + '\n' + returnTo('韩梅梅');
+  await session([listPlan('周五见'), next('周五见'), next('记得带伞'), 'click 150 60 Search', 'say Paused'], async state => {
+    await until(() => state.spoken.length);
+    assert.deepEqual(sentItems(), ['周五见', 'RETURN']);
+    state.send('再给韩梅梅发一条，周五见。');
+    await until(() => state.spoken.length === 2);
+    state.send('再跟她说一句，记得带伞。');
+    await until(() => state.spoken.length === 3);
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['周五见', 'RETURN', '周五见', 'RETURN', '记得带伞', 'RETURN']);
+    assert.deepEqual(state.spoken, [singleReport, singleReport, singleReport]);
+    assert.equal(state.asked.length, 3);
+  }, { first, scene: bubbles });
+});
+await test('voice single receipt: no extra input after a bare message or a Send button', async () => {
+  for (const [first, command, end] of [
+    ['给 Sakura 发一条消息，到了。', listPlan('到了'), 'RETURN'],
+    ['给 Sakura 发送1条短信，内容为“到了”。', 'type 到了\ncheck 530 40 Sakura\nclick 915 650 Send', 'click'],
+  ]) {
+    await session([command, searchAgain, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['到了', end], 'inputs: ' + sentItems().join(' | '));
+      assert.deepEqual(state.spoken, [singleReport]);
+      assert.equal(state.asked.length, 1);
+    }, { first, scene: { ...bubbles, screen: searchableChat() } });
+  }
+});
+await test('voice single receipt: no search or other input after the only quoted message', async () => {
+  const body = '到了。然后截图';
+  await session([listPlan(body), searchAgain, 'say 已送达'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), [body, 'RETURN'], 'inputs: ' + sentItems().join(' | '));
+    assert.equal(state.asked.length, 1);
+    assert.match(state.spoken[0], /按了发送.*核对聊天记录/);
+    assert.doesNotMatch(state.spoken[0], /已送达|已收到|截图/);
+  }, { first: quotedSend, scene: { ...bubbles, screen: searchableChat() } });
+});
+await test('voice single receipt: a changed chat title cannot reopen search or prove success', async () => {
+  const body = '到了。然后截图';
+  await session([listPlan(body), searchAgain, 'say 已送达'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), [body, 'RETURN'], 'inputs: ' + sentItems().join(' | '));
+    assert.doesNotMatch(state.spoken[0], /按了发送|已送达|已收到/);
+    assert.match(state.spoken[0], /无法核对|停|窗口/);
+  }, { first: quotedSend, scene: { screen: searchableChat(), onSend(a, k) {
+    if (k === 2) world.page = chat([], OTHER_NAME);
+    else bubbles.onSend(a, k);
+  } } });
+});
+await test('voice single receipt: continuing a completed request does not grant another search', async () => {
+  let resume;
+  await session([listPlan('到了'), searchAgain, 'say Paused'], async state => {
+    resume = () => state.send('继续。');
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+  }, { first: '给 Sakura 发一条消息，到了。', scene: { screen: searchableChat(), onSend(a, k) {
+    bubbles.onSend(a, k);
+    if (k === 2) resume();
+  } } });
+});
+await test('voice single receipt: no more input after the last list receipt even with a changed title', async () => {
+  await session([...listItems.map(listPlan), searchAgain, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), listActions);
+    assert.doesNotMatch(state.spoken[0], /逐条|已收到|送达/);
+  }, { first: orderedRequest, scene: { screen: searchableChat(), onSend(a, k) {
+    if (k === 6) world.page = chat([], OTHER_NAME);
+    else bubbles.onSend(a, k);
+  } } });
+});
+await test('voice single receipt: lost receipts, missing repaints and dialogs cannot prove success', async () => {
+  for (const issue of ['unknown', 'still', 'similar', 'dialog', 'missing']) {
+    await session([listPlan('到了'), searchAgain, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['到了', 'RETURN'], issue);
+      assert.notEqual(state.spoken[0], singleReport, issue);
+      assert.doesNotMatch(state.spoken[0], /已收到|送达/, issue);
+    }, { first: '给 Sakura 发一条消息，到了。', scene: { screen: searchableChat(), onSend(a, k) {
+      if (k !== 2 || issue !== 'still') bubbles.onSend(a, k);
+      if (k !== 2) return;
+      if (issue === 'unknown') world.execution = { performed: { inputDispatch: 'unknown' } };
+      if (issue === 'similar') world.execution = { frameChange: 'similar' };
+      if (issue === 'dialog') world.windows = [windowId, 9981];
+      if (issue === 'missing') world.windows = [];
+    } } });
+  }
+});
+await test('voice single receipt: a draft, wrong chat or mixed command cannot gain a send', async () => {
+  const title = ink('Sakura', 530, 40);
+  for (const [words, screen] of [
+    [quotedSend, composer(title, ink('existing draft', 580, 565))],
+    [quotedSend, composer(ink('Sakura Lee', 530, 40))],
+    ['给 Sakura 发一条消息，内容是“到了”。然后截图。', composer(title)],
+    ['给 Sakura 发一条消息，内容是“到了”，等我确认。', composer(title)],
+  ]) {
+    await session([listPlan('到了。然后截图'), 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), []);
+      assert.notEqual(state.spoken[0], singleReport);
+    }, { first: quotedSend, said: [words], scene: { ...bubbles, screen } });
+  }
+});
+await test('voice single receipt: use the caller’s final words, preserve typed mode and a new task', async () => {
+  for (const options of [{ voice: false }, { said: ['给 Sakura 发消息，到了。'] }]) {
+    await session([listPlan('到了'), 'say Checked'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+      assert.deepEqual(state.spoken, ['Checked']);
+    }, { first: '给 Sakura 发一条消息，到了。', ...options, scene: bubbles });
+  }
+  let followUp;
+  await session([listPlan('到了'), 'say Checking'], async state => {
+    followUp = () => state.send('再看看有没有回复。');
+    await stopAfterAnswer(state);
+    assert.deepEqual(state.spoken, ['Checking']);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+  }, { first: '给 Sakura 发一条消息，到了。', scene: { ...bubbles, onSend(a, k) {
+    bubbles.onSend(a, k);
+    if (k === 2) followUp();
+  } } });
+});
+await test('voice single receipt: an explicit task after a quoted message still has its own step', async () => {
+  await session([listPlan('Today'), 'scroll 600 330 320', 'say Checked'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['Today', 'RETURN', 'scroll']);
+    assert.deepEqual(state.spoken, ['Checked']);
+  }, { first: 'Open Sakura and send exactly "Today". Scroll down.', scene: { ...bubbles, screen: searchableChat() } });
+});
+await test('voice list receipt: report Send actions without guessing delivery or asking the model again', async () => {
+  await session([...listItems.map(listPlan), 'say Sakura 已收到三条消息。'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), listActions);
+    assert.doesNotMatch(state.spoken[0], /已收到|送达/);
+    assert.match(state.spoken[0], /逐条.*按了发送.*3条.*核对聊天记录/);
+    assert.equal(state.asked.length, 3);
+  }, { first: orderedRequest, scene: { ...bubbles, screen: composer(ink('Sakura', 530, 40)) } });
+});
+await test('voice list receipt: long and mixed-language items work with other list separators and the Send button', async () => {
+  const items = ['周四我们一起去图书馆找上次讨论过的书', 'See you at the west gate'];
+  const first = '给 Mira 发送２条短信：' + items.join('；') + '。';
+  await session(['type ' + items[0] + '\n' + returnTo('Mira'), 'type ' + items[1] + '\ncheck 530 40 Mira\nclick 915 650 Send', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), [items[0], 'RETURN', items[1], 'click']);
+    assert.match(state.spoken[0], /按了发送.*2条.*核对聊天记录/);
+    assert.equal(state.asked.length, 2);
+  }, { first, scene: { ...bubbles, screen: composer(ink('Mira', 530, 40)) } });
+});
+await test('voice list receipt: every send needs its own receipt, repaint and stable title, plus a final window check', async () => {
+  for (const at of [2, 4, 6]) {
+    for (const issue of ['unknown', 'still', 'similar', 'title', 'dialog']) {
+      const scene = { screen: composer(ink('Sakura', 530, 40)), onSend(a, k) {
+        // Even if OCR returns the same name, the changed title pixels rule out a list receipt.
+        if (issue === 'title' && k >= at) {
+          world.page = chat([[600, 100 + k * 30, 80, 20, 30]], OTHER_NAME);
+          return;
+        }
+        if (k !== at) return bubbles.onSend(a, k);
+        if (issue !== 'still') bubbles.onSend(a, k);
+        if (issue === 'dialog') world.windows = [windowId, 9981];
+        if (issue === 'similar') world.execution = { frameChange: 'similar' };
+        if (issue === 'unknown') world.execution = { performed: { inputDispatch: 'unknown' } };
+      } };
+      const plans = listItems.map(listPlan);
+      if (issue === 'unknown') plans.splice(at / 2, 0, plans[at / 2 - 1]);
+      if (issue === 'title') plans.push(listPlan('别急'));
+      await session([...plans, 'say Paused'], async state => {
+        await stopAfterAnswer(state);
+        assert.doesNotMatch(state.spoken[0], /逐条|已收到|送达/, issue + at);
+        assert.deepEqual(sentItems(), listActions.slice(0, issue === 'title' ? 6 : at), issue + at);
+        if (issue === 'dialog') assert.match(state.spoken[0], /窗口/);
+        if (issue === 'unknown') assert.match(state.spoken[0], /请勿重复/);
+      }, { first: orderedRequest, scene });
+    }
+  }
+});
+await test('voice list receipt: leave other tasks, corrections, partial lists and typed requests to the normal path', async () => {
+  const pair = '给 Sakura 发两条消息，到了，在楼下。';
+  for (const [first, items, options] of [
+    [orderedRequest, ['到了']], ['给 Sakura 发消息，到了。', ['到了']],
+    ['给 Sakura 发两条消息，到了，明天再见。', ['到了', '明天再见']],
+    [pair, listItems.slice(0, 2), { said: [orderedRequest, pair] }],
+    [pair, listItems.slice(0, 2), { voice: false }],
+    ['给 Sakura 发三条消息，到了，在楼下。', []],
+  ]) {
+    await session([...items.map(listPlan), 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), items.flatMap(item => [item, 'RETURN']), first);
+      assert.equal(state.spoken[0], 'Paused', first);
+      assert.equal(state.asked.length, items.length + 1, first);
+    }, { first, ...options, scene: { ...bubbles, screen: composer(ink('Sakura', 530, 40)) } });
+  }
+});
+await test('voice boundary: a following task cannot become part of a sent message', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const first = '给 Sakura 发一条消息，内容是到了。';
+  const leaked = [];
+  for (const [said, items] of [
+    [['给 Sakura 发两条消息，到了，在楼下。然后截图。'], ['到了', '在楼下。然后截图']],
+    [['给 Sakura 发两条消息，到了，在楼下然后截图。'], ['到了', '在楼下然后截图']],
+    [['给 Sakura 发两条消息，到了，在楼下。然后截图。'], ['到了', '在楼下']],
+    [['给 Sakura 发两条消息，到了，在楼下。截图给我看。'], ['到了', '在楼下。截图给我看']],
+    [['给 Sakura 发一条消息，内容是到了。接着打开相册。'], ['到了。接着打开相册']],
+    [['给 Sakura 发一条消息，内容是“到了”，再帮我看一下有没有回复。'], ['到了']],
+    [['给 Sakura 发一条消息，到了，发完截个图。'], ['到了']],
+    [['给 Sakura 发一条消息，到了发完以后再截张图。'], ['到了发完以后再截张图']],
+    [['给 Sakura 发两条消息，到了，在楼下然后给小林也发一句。'], ['到了', '在楼下然后给小林也发一句']],
+    [['跟 Sakura 说一句，路上小心。发完再切歌。'], ['路上小心。发完再切歌']],
+    [['给 Sakura 发一条，好了切歌。'], ['好了切歌']],
+    [['给 Sakura 发一条，到了。然后，帮我看下她的回复。'], ['到了。然后，帮我看下她的回复']],
+    [[first, '改成在楼下然后截图。'], ['在楼下然后截图']],
+    [['Send Sakura: Here. Then take a screenshot.'], ['Here. Then take a screenshot.']],
+    [['Send Sakura: Here and then open Notes.'], ['Here']],
+    [['Send Sakura: "Here". Check for a reply.'], ['Here']],
+    [['Send Sakura: Here. Once sent, skip to the next track.'], ['Here. Once sent, skip to the next track.']],
+    [['Send Sakura: Here and then send the same message to Leo.'], ['Here and then send the same message to Leo.']],
+  ]) {
+    await session([...items.map(listPlan), 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      if (state.asked.length || state.observations.length || sentItems().length) leaked.push([said.at(-1), sentItems()]);
+      else assert.match(state.spoken[0], /正文|停下|message/i);
+    }, { first, said, scene });
+  }
+  assert.deepEqual(leaked, []);
+});
+await test('voice boundary: allow literal instructions inside an explicit body and ordinary message text', async () => {
+  for (const [first, items] of [
+    ['给 Sakura 发两条消息，“到了”，“在楼下然后截图”。', ['到了', '在楼下然后截图']],
+    ['给 Sakura 发一条消息，内容是“到了。然后截图”。', ['到了。然后截图']],
+    ['给 Sakura 发一条消息，内容是我到楼下再给你打电话。', ['我到楼下再给你打电话']],
+    ['给 Sakura 发两条消息，到了，明天再见。', ['到了', '明天再见']],
+    ['给 Sakura 发一条消息，内容是收到截图了。', ['收到截图了']],
+    ['给 Sakura 发一条，打开日历。', ['打开日历']],
+    ['给 Sakura 发一条消息，截图收到了。', ['截图收到了']],
+    ['给 Sakura 发两条消息，到了，我去看看有没有回复。', ['到了', '我去看看有没有回复']],
+    ['给 Sakura 发一条，到了。然后我自己打开。', ['到了。然后我自己打开']],
+    ['Open Sakura and send exactly "Then take a screenshot".', ['Then take a screenshot']],
+    ['Send Sakura: I will check for a reply.', ['I will check for a reply.']],
+    ['Send Sakura "Open the calendar and check the new messages."', ['Open the calendar and check the new messages.']],
+  ]) {
+    await session([...items.map(listPlan), 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), items.flatMap(item => [item, 'RETURN']), first);
+    }, { first, scene: { ...bubbles, screen: composer(ink('Sakura', 530, 40)) } });
+  }
+});
+await test('voice boundary: after the first send, pause on a mixed correction and wait for a fresh request', async () => {
+  const first = '给 Sakura 发两条消息，到了，在楼下。';
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  await session([listPlan('到了') + '\nsay Next?', listPlan('我晚点到'), 'say Done'], async state => {
+    await until(() => state.spoken.length);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+    state.send('改成我晚点到。然后截图。');
+    await until(() => state.spoken.length === 2);
+    assert.match(state.spoken[1], /正文/);
+    assert.equal(state.asked.length, 1);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+    state.send('给 Sakura 发一条消息，内容是我晚点到。');
+    await until(() => state.spoken.length === 3);
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN', '我晚点到', 'RETURN']);
+  }, { first, scene });
+});
+await test('voice list receipt: a follow-up during the last send still gets a reply', async () => {
+  let followUp;
+  await session([...listItems.map(listPlan), 'say Checking'], async state => {
+    followUp = () => state.send('再看看有没有回复。');
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), listActions);
+    assert.deepEqual(state.spoken, ['Checking']);
+    assert.match(state.asked[3].text, /Correction: "再看看有没有回复。"/);
+  }, { first: orderedRequest, scene: { screen: composer(ink('Sakura', 530, 40)), onSend(a, k) {
+    bubbles.onSend(a, k);
+    if (k === 6) followUp();
+  } } });
+});
+const planHint = ({ text }) => JSON.parse(/^Hint: (.+)$/m.exec(text)?.[1] ?? '""');
+await test('voice message hint: show one exact item at a time, advancing only on Send', async () => {
+  // A changed title keeps the final plan so it can check the result without repeating a send.
+  const scene = { screen: composer(ink('Sakura', 530, 40)), onSend(a, k) {
+    if (k === 6) world.page = chat([], OTHER_NAME);
+    else bubbles.onSend(a, k);
+  } };
+  const submit = 'header Sakura\nkey return';
+  await session(['type 到了', submit, 'type 在楼下\n' + submit, 'type 你慢慢来\n' + submit, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN', '在楼下', 'RETURN', '你慢慢来', 'RETURN']);
+    const hints = state.asked.map(planHint);
+    assert.equal(hints.length, 5);
+    assert.match(hints[0], /message 1 of 3.*sakura.*"到了"/i);
+    assert.doesNotMatch(hints[0], /在楼下|你慢慢来|Bob|错字/i);
+    assert.match(hints[1], /already typed.*do not type again/i);
+    assert.doesNotMatch(hints[1], /到了|在楼下|你慢慢来/);
+    assert.match(hints[2], /message 2 of 3.*"在楼下"/i);
+    assert.doesNotMatch(hints[2], /到了|你慢慢来/);
+    assert.match(hints[3], /message 3 of 3.*"你慢慢来"/i);
+    assert.doesNotMatch(hints[3], /到了|在楼下/);
+    assert.match(hints[4], /do not send again/i);
+    assert.doesNotMatch(hints[4], /到了|在楼下|你慢慢来/);
+  }, { first: '给 Bob 发两条消息，错字，错字。', said: [orderedRequest], scene });
+});
+await test('voice message hint: a correction replaces the list and a continuation keeps its position', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const plan = text => 'type ' + text + '\nheader Sakura\nkey return';
+  for (const [change, next] of [['等一下，改成我晚点到。', '我晚点到'], ['继续。', '在楼下']]) {
+    await session([plan('到了') + '\nsay Next?', plan(next), 'say Paused'], async state => {
+      await until(() => state.spoken.length);
+      state.send(change);
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['到了', 'RETURN', next, 'RETURN']);
+      const hint = planHint(state.asked[1]);
+      assert.ok(hint.includes(JSON.stringify(next)), hint);
+      assert.doesNotMatch(hint, /到了|你慢慢来/);
+      if (change.includes('改成')) {
+        assert.match(hint, /replace/i);
+        assert.doesNotMatch(hint, /在楼下/);
+      } else assert.match(hint, /message 2 of 3/i);
+    }, { first: orderedRequest, scene });
+  }
+});
+await test('voice message hint: no item from a paraphrase, unclear list, protected text or typed task', async () => {
+  for (const options of [{ said: [] }, { said: ['查看 Sakura 的消息。'] }, { said: ['给 Sakura 发三条消息，到了，在楼下。'] },
+    { said: ['给 Sakura 发两条消息，验证码，示例。'] }, { voice: false }]) {
+    await session(['say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '');
+      assert.doesNotMatch(planHint(state.asked[0]), /message \d+ of|到了|在楼下|验证码|示例/i);
+    }, { first: orderedRequest, ...options });
+  }
+});
+await test('voice message hint: a missing receipt or unchanged picture cannot advertise a second item', async () => {
+  for (const status of ['unknown', 'still']) {
+    await session(['type 到了\nheader Sakura\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+      assert.doesNotMatch(planHint(state.asked[1]), /message \d+ of|到了|在楼下|你慢慢来/i);
+    }, { first: orderedRequest, scene: { screen: composer(ink('Sakura', 530, 40)), onSend(a, k) {
+      if (k === 1) bubbles.onSend(a, k);
+      else if (status === 'unknown') world.execution = { performed: { inputDispatch: 'unknown' } };
+    } } });
+  }
+});
+await test('voice message hint: a preview has no item and an identical replacement cannot replay the first', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const plan = 'type 到了\nheader Sakura\nkey return';
+  await session([plan + '\nsay Next?', plan, plan], async state => {
+    await until(() => state.spoken.length);
+    state.send('等一下，改成我晚点到', false);
+    await until(() => state.asked.length === 2);
+    assert.match(state.asked[1].text, /Partial speech/);
+    assert.equal(planHint(state.asked[1]), '');
+    assert.match(state.asked[1].instructions, /replaces a list.*cancel.*remaining items/i);
+    assert.doesNotMatch(m.SYSTEM_PROMPT, /replaces a list/i);
+    state.send('改成到了。');
+    await until(() => state.spoken.length === 2);
+    await stopAfterAnswer(state);
+    assert.doesNotMatch(planHint(state.asked[2]), /到了|在楼下|你慢慢来|我晚点到/);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+  }, { first: orderedRequest, scene });
+});
+await test('voice message hint: keep the exact wording and refuse a near-match chat', async () => {
+  const first = '在 Chatter 里给好友 Sakura，发三条消息，“Take  care!”,在楼下，你慢慢来。';
+  const scene = { screen: composer(ink('Sakura Lee', 530, 40)) };
+  await session(['type Take  care!\nheader Sakura Lee\nkey return', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+    const hint = planHint(state.asked[0]);
+    assert.match(hint, /message 1 of 3.*"sakura".*"Take  care!"/i);
+    assert.doesNotMatch(hint, /Lee|在楼下|你慢慢来/);
+  }, { first, scene });
+});
+async function nextItem(after, split = false, button = false) {
+  const title = ink('Sakura', 530, 40);
+  const first = 'type 到了', rest = 'type 在楼下\nheader Sakura\nkey return';
+  const submit = 'check 530 40 Sakura\n' + (button ? 'click 915 650 Send' : 'key return');
+  const batch = submit + '\n' + rest;
+  const plans = split ? [first, batch] : [first + '\n' + batch];
+  const scene = { screen: composer(title), onSend(action, k) {
+    if (action.action === 'typeText') world.screen = composer(title, ink(action.text, 580, 565));
+    if (k !== 2 || after !== 'still') bubbles.onSend(action, k);
+    if (k === 2) {
+      world.screen = composer(title);
+      if (after === 'draft') world.screen = composer(title, ink('another draft', 580, 565));
+      if (after === 'name') world.screen = composer(ink('Sakura Lee', 530, 40));
+      if (after === 'unknown') world.screen = undefined;
+      if (after === 'no receipt') world.execution = { performed: { inputDispatch: 'unknown' } };
+      if (after === 'similar') world.execution = { frameChange: 'similar' };
+    }
+  } };
+  const retry = () => world.sent.length === 2 ? rest : 'say Paused';
+  let answer;
+  await session([...plans, retry, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    answer = state.spoken[0];
+  }, { first: orderedRequest, scene });
+  return { actions: sentItems(), answer };
+}
+await test('voice target: a chat title does not turn blank space into a message field', async () => {
+  const title = ink('Sakura', 530, 40);
+  const scene = { ...bubbles, screen: composer(title, ink('Q 搜索', 130, 60, 55, 17)) };
+  const first = '在 Chatter 里给好友 Sakura，发三条消息，到了，在楼下，你慢慢来。';
+  for (const point of ['176 19 Input', '855 45 输入框', '320 420 Message', '620 540 Compose', '580 580 Search']) {
+    const wrong = 'click ' + point;
+    await session([wrong + '\ntype 到了', wrong, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', point);
+      assert.equal(state.asked.length, 2, point);
+      assert.match(state.spoken[0], /输入框/);
+      assert.match(state.asked[1].text, /inside the empty message field/i);
+    }, { first, scene });
+  }
+  await session(['click 176 19 Input\ntype 旧内容', 'click 580 580 Input\ntype 到了', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', '到了']);
+    assert.deepEqual([world.sent[0].x, world.sent[0].y], [580, 580]);
+  }, { first, scene });
+});
+await test('voice target: keep field clicks clear of the toolbar and submit button', async () => {
+  const title = ink('Sakura', 530, 40);
+  const view = composer(title, ink('Search', 130, 60), ink('搜索', 665, 290));
+  for (const point of ['580 556 Input', '750 629 输入框', '150 60 Message', '665 290 Search']) {
+    await session(['click ' + point, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', point);
+    }, { first: orderedRequest, scene: { screen: view } });
+  }
+  assert.equal(view.searchAt(150, 60), true);
+  assert.equal(view.searchAt(665, 290), false);
+});
+await test('voice target: a search label cannot cover the adjacent button on a wide window', async () => {
+  const screen = new m.VoiceScreen(1600, 1000, [ink('Q 搜索', 108, 46.5, 44, 14)]);
+  assert.equal(screen.searchAt(174, 46), true);
+  assert.equal(screen.searchAt(285, 46), false);
+  const scaled = new m.VoiceScreen(1600, 900, [ink('Q 搜索', 89.5, 39.8, 39.5, 14.4)]);
+  assert.equal(scaled.searchAt(145, 38), true);
+  for (const [x, y] of [[238, 40], [61, 39], [89, 51]]) assert.equal(scaled.searchAt(x, y), false);
+});
+await test('voice target: verify Search separately and leave existing drafts untouched', async () => {
+  const title = ink('Sakura', 530, 40), search = ink('Search', 130, 60);
+  const first = 'Send hello to Sakura';
+  await session(['click 150 60 Search\ntype Sakura', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', 'Sakura']);
+  }, { first, scene: { ...bubbles, screen: composer(title, search) } });
+  for (const point of ['176 19 Input', '580 580 Message', '150 60 Search']) {
+    await session(['click ' + point, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', point);
+      assert.match(state.spoken[0], /draft/);
+    }, { first, scene: { screen: composer(title, search, ink('unfinished', 610, 582)) } });
+  }
+});
+await test('voice receipt: after a send, check the cleared field even if the previous picture had the first line', async () => {
+  for (const button of [false, true]) {
+    const { actions } = await nextItem('empty', true, button);
+    assert.deepEqual(actions, ['到了', button ? 'click' : 'RETURN', '在楼下', 'RETURN']);
+  }
+});
+await test('voice receipt: an empty composer before sending cannot authorize the next item', async () => {
+  const failures = [];
+  for (const button of [false, true]) {
+    for (const after of ['draft', 'name', 'unknown', 'still', 'similar', 'no receipt']) {
+      const { actions } = await nextItem(after, false, button);
+      if (actions.join() !== (button ? '到了,click' : '到了,RETURN')) failures.push([after, actions]);
+    }
+  }
+  assert.deepEqual(failures, [], JSON.stringify(failures));
+});
+await test('voice receipt: report a prior send action when a draft stops the next item', async () => {
+  const { actions, answer } = await nextItem('draft', true);
+  assert.deepEqual(actions, ['到了', 'RETURN']);
+  assert.match(answer, /按过发送.*草稿/);
+  assert.doesNotMatch(answer, /我没动|已送达/);
+});
+const openContact = 'click 140 180 Sakura';
+const contactRow = ink('Sakura', 140, 180);
+const contactTitle = ink('Sakura', 530, 40);
+const contactScene = screen => ({
+  screen: new m.VoiceScreen(W, H, [contactRow, ink('Sakura Lee', 140, 245)]),
+  onSend(a, k) {
+    bubbles.onSend(a, k);
+    if (k === 1) world.screen = screen;
+  },
+});
+await test('voice contact: replan after opening a contact even if the reply clicks it again', async () => {
+  const fresh = 'click 580 580 Input\n' + listPlan('到了');
+  await session([openContact + '\n' + openContact, fresh, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(state.spoken[0], 'Paused');
+    assert.deepEqual(sentItems(), ['click', 'click', '到了', 'RETURN']);
+    assert.equal(state.asked[1].images.at(-1), imageOf(chat([[600, 130, 80, 20, 30]])));
+    assert.deepEqual(world.sent.slice(1).map(a => [a.x, a.y]), Array(3).fill([580, 580]));
+  }, { first: orderedRequest, scene: contactScene(composer(contactTitle)) });
+});
+await test('voice contact: discard a completion claim even on a large repaint', async () => {
+  const scene = contactScene(composer(contactTitle));
+  scene.onSend = () => { world.page = other; };
+  await session([openContact + '\nsay Sent', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(state.spoken[0], 'Paused');
+    assert.equal(state.asked[1].images.at(-1), imageOf(other));
+    assert.deepEqual(sentItems(), ['click']);
+  }, { first: orderedRequest, scene });
+});
+await test('voice contact: an old empty chat cannot authorize typing or Return on a new draft', async () => {
+  const scene = contactScene(composer(contactTitle, ink('old draft', 580, 565)));
+  scene.screen = composer(contactTitle, contactRow);
+  await session([openContact + '\n' + listPlan('到了'), listPlan('到了'), 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click']);
+    assert.match(state.spoken[0], /草稿/);
+  }, { first: orderedRequest, scene });
+});
+await test('voice contact: a fresh plan still checks the title, repeated clicks and user activity', async () => {
+  for (const [next, screen, answer] of [
+    [listPlan('到了'), composer(ink('Sakura Lee', 530, 40)), /Paused/],
+    [openContact, composer(contactTitle, contactRow), /没再点/],
+    [() => { useWindow(); return listPlan('到了'); }, composer(contactTitle), /操作了这个窗口/],
+  ]) {
+    await session([openContact, next, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['click']);
+      assert.match(state.spoken[0], answer);
+    }, { first: orderedRequest, scene: contactScene(screen) });
+  }
+});
+await test('voice contact: keep typing in Search but discard completion after selecting its result', async () => {
+  await session(['click 180 60 Search\ntype Han', 'click 120 230 Han\nsay Sent', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', 'Han', 'click']);
+    assert.equal(state.spoken[0], 'Paused');
+  }, { first: 'Send Han Friday', scene: hanSearch() });
+});
+await test('voice receipt: a repeated click in the empty composer gets one new plan without a second click', async () => {
+  const title = ink('Sakura', 530, 40);
+  const field = 'click 580 580 Input', next = 'type 到了\nheader Sakura\nkey return';
+  for (const [retry, expected] of [[next, ['click', '到了', 'RETURN']], [field, ['click']]]) {
+    await session([field + '\n' + field + '\ntype 旧话', retry, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), expected);
+      assert.match(state.asked[1].text, /already clicked the message field/i);
+    }, { first: orderedRequest, scene: { ...bubbles, screen: composer(title) } });
+  }
+  for (const screen of [composer(title, ink('draft', 580, 565)), composer(ink('Sakura Lee', 530, 40))]) {
+    await session([field, field, next, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['click']);
+    }, { first: orderedRequest, scene: { screen: composer(title), onSend(a, k) { bubbles.onSend(a, k); world.screen = screen; } } });
+  }
+});
+await test('voice replacement: report the new Send only after its own receipt and repaint', async () => {
+  const plan = text => 'type ' + text + '\n' + returnTo('Sakura');
+  const problems = [];
+  for (const prior of ['worked', 'unknown']) {
+    for (const result of ['worked', 'still', 'similar', 'unknown', 'none', 'dialog', 'new title']) {
+      const attempts = result === 'worked' ? ['在楼下', '到了', '我晚点到', 'Return'] : ['我晚点到'];
+      for (const retry of attempts) {
+        let change;
+        await session([plan('到了'), plan('我晚点到'), retry === 'Return' ? returnTo('Sakura') : plan(retry), 'say Paused'], async state => {
+          change = () => state.send('等一下，改成我晚点到。');
+          await stopAfterAnswer(state);
+          assert.deepEqual(sentItems(), ['到了', 'RETURN', '我晚点到', 'RETURN']);
+          const answer = state.spoken[0];
+          const confirmed = /新内容.*按了发送/.test(answer);
+          if (confirmed !== (result === 'worked') || /已送达/.test(answer) ||
+              (confirmed && (state.asked.length !== 2 || /没收到回执/.test(answer) !== (prior === 'unknown')))) {
+            problems.push([prior, result, retry, state.asked.length, answer]);
+          }
+        }, { first: orderedRequest, scene: { screen: composer(ink('Sakura', 530, 40)), onSend(a, k) {
+          const status = k === 2 ? prior : k === 4 ? result : 'worked';
+          world.execution = undefined;
+          if (status === 'none') { world.execution = { outcome: 'didnt', performed: { inputDispatch: 'none' } }; return; }
+          if (status === 'unknown') world.execution = { performed: { inputDispatch: 'unknown' } };
+          if (status === 'dialog') world.windows = [windowId, 9981];
+          if (status === 'similar') world.execution = { frameChange: 'similar' };
+          if (status === 'new title') world.page = chat([], OTHER_NAME);
+          else if (status !== 'still') bubbles.onSend(a, k);
+          if (k === 2) change();
+        } } });
+      }
+    }
+  }
+  assert.deepEqual(problems, [], JSON.stringify(problems));
+});
+await test('voice order: advance on the receipt, stop at the requested count and reject an early Return', async () => {
+  const first = '给 Sakura 依次发三条消息，到了，在楼下，你慢慢来。';
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const message = text => 'type ' + text + '\nheader Sakura\nkey return';
+  for (const [plans, expected] of [
+    [[message('到')], []],
+    [[message('到了。')], []],
+    [[message('到了'), message('你慢慢来')], ['到了', 'RETURN']],
+    [[message('到了'), message('在楼下'), message('你慢慢来'), message('别急')],
+      ['到了', 'RETURN', '在楼下', 'RETURN', '你慢慢来', 'RETURN']],
+  ]) {
+    await session([...plans, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(world.sent.map(s => s.text ?? s.keys?.[0] ?? s.action), expected);
+    }, { first, scene });
+  }
+});
+await test('voice order: quoted words and explicit separators stay intact', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  for (const [first, body] of [
+    ['给 Sakura 发两条消息，“到啦”，“在楼下”。', '到啦'],
+    ['给 Sakura 分别发两条消息：到啦、谢谢。', '到啦'],
+    ['给 Sakura 发送 2 条消息：到啦；在楼下。', '到啦'],
+    ['给 Sakura 发一条消息，内容是“请发两条消息，到了，在楼下”。', '请发两条消息，到了，在楼下'],
+  ]) {
+    await session(['type ' + body + '\nheader Sakura\nkey return', 'say Done'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(world.sent.map(s => s.text ?? s.keys?.[0]), [body, 'RETURN'], first);
+    }, { first, scene });
+  }
+});
+
+await test('voice order: the contact name cannot be typed in a message field as a search', async () => {
+  await session(['click 500 640 Input\ntype Team', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click');
+  }, { first: '给 Team 发一条，周五见。' });
+});
+await test('voice order: a paused request for a list cannot type and a search is not a receipt', async () => {
+  const first = '给 Sakura 依次发两条消息，到了，在楼下。';
+  const message = text => 'type ' + text + '\nheader Sakura\nkey return';
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  for (const said of ['给 Sakura 发消息，这部分别发。', '给 Sakura 依次发两条消息，到了，在楼下。先不要发送。']) {
+    await session([message('到了'), 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', said);
+    }, { first, said: [said], scene });
+  }
+  const search = new m.VoiceScreen(W, H, [ink('Q 搜索', 180, 60), ink('Sakura Lee', 120, 230)]);
+  await session(['click 180 60 Search\ntype Sakura', 'click 120 230 Sakura',
+    message('到了'), message('在楼下'), 'say Done'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(world.sent.map(s => s.text ?? s.keys?.[0] ?? s.action),
+      ['click', 'Sakura', 'click', '到了', 'RETURN', '在楼下', 'RETURN']);
+  }, { first, scene: { screen: search, onSend(step, count) {
+    bubbles.onSend(step, count);
+    if (count === 2) world.screen = new m.VoiceScreen(W, H, [ink('Sakura', 180, 60), ink('Sakura', 120, 230), ink('Sakura Lee', 120, 320)]);
+    if (count === 3) world.screen = scene.screen;
+  } } });
+});
+await test('voice order: a second list replaces the first and an acknowledgement does not restart it', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Sakura', 530, 40)) };
+  const first = '给 Sakura 发两条消息，到了，在楼下。';
+  for (const [change, next] of [['给 Sakura 发两条消息，周五见，记得带伞。', '周五见'], ['确认', '在楼下']]) {
+    await session(['type 到了\nheader Sakura\nkey return\nsay Next?', 'type ' + next + '\nheader Sakura\nkey return', 'say Done'], async state => {
+      await until(() => state.spoken.length);
+      state.send(change);
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.deepEqual(world.sent.map(s => s.text ?? s.keys?.[0]), ['到了', 'RETURN', next, 'RETURN'], change);
+    }, { first, scene });
+  }
+});
+
+await test('voice draft: explicit text is checked in the caller’s words, not the model’s paraphrase', async () => {
+  const scene = { ...bubbles, screen: composer(ink('Alice', 530, 40)) };
+  const first = 'Send tomorrow to Alice';
+  for (const [words, type, expected] of [
+    ['在 Chatter 里给 Alice 发一条消息，内容是今天。', 'type tomorrow', ''],
+    ['给 Alice 发一条消息，内容是今天。', 'type 今', 'typeText'],
+    ['给 Alice 发一条消息，内容是今天。', 'type 今\ntype 天', 'typeText typeText keypress'],
+    ['给 Alice 发一条消息，内容是今天。', 'type 今天。', 'typeText keypress'],
+    ['给 Alice 发一条消息，内容为“今天”。', 'type 昨天', ''],
+    ['给 Alice 发一条消息，内容为“今天”。', 'type 今天', 'typeText keypress'],
+    ['Open Alice and send exactly "Today"', 'type Tomorrow', ''],
+    ['Open Alice and send exactly "Today"', 'type Today', 'typeText keypress'],
+  ]) {
+    await session([type + '\nheader Alice\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), expected, words + ' ' + type);
+    }, { first, said: [words], scene });
+  }
+});
+await test('voice draft: an English adverb cannot be the recipient of a dictated message', async () => {
+  for (const word of ['exactly', 'verbatim']) {
+    const scene = { ...bubbles, screen: new m.VoiceScreen(W, H, [ink(word, 530, 40)]) };
+    await session(['type Today\nheader ' + word + '\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '');
+    }, { first: 'Send ' + word + ' "Today" to Alice', scene });
+  }
+});
+await test('voice draft: a later request cannot submit or overwrite the text left by an earlier one', async () => {
+  const screen = composer(ink('Alice', 530, 40));
+  for (const command of ['key space', 'check 530 40 Alice\nkey return', 'header Alice\nkey return', 'type tomorrow\ncheck 530 40 Alice\nkey return']) {
+    await session(['type today\nsay Drafted.', command, 'say Paused.'], async state => {
+      await until(() => state.spoken.length);
+      assert.equal(names(), 'typeText');
+      state.send('Send tomorrow to Alice');
+      await until(() => state.spoken.length > 1);
+      assert.equal(names(), 'typeText', command);
+      assert.equal(world.sent[0].text, 'today');
+      state.send('end');
+      await state.running;
+    }, { first: 'Send today to Alice', scene: { screen, ...bubbles } });
+  }
+});
+await test('voice title: a named header needs a unique title, spoken recipient, new text and unchanged pixels', async () => {
+  const title = ink('Alice', 530, 40, 60, 20);
+  const screen = composer;
+  const first = 'Send hello to Alice';
+  const send = 'type hello\nheader Alice\nkey return';
+  await session([send, 'say Sent'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'typeText keypress');
+    assert.deepEqual(world.sent[1].keys, ['RETURN']);
+  }, { first, scene: { ...bubbles, screen: screen(title, ink('Alice Liu', 100, 220)) } });
+  for (const [command, expected, scene, said = [first]] of [
+    ['header Alice\nkey return', '', { screen: screen(title) }],
+    [send, '', { screen: screen(title, ink('Alice', 800, 40)) }],
+    [send, '', { screen: screen(ink('Alice', 130, 80)) }],
+    [send, '', { screen: screen(title, ink('Lee', 584, 40, 40, 20)) }],
+    [send, '', { screen: screen(title, ink('prior draft', 560, 600)) }],
+    [send, '', { screen: screen(title) }, ['Send hello to Bob']],
+    [send.replace('header Alice', 'header Bob'), 'typeText', { screen: screen(title) }],
+    [send, 'typeText', { screen: screen(title), onSend: () => { world.page = chat([], OTHER_NAME); } }],
+    [send.replace('\nheader', 'header'), '', { screen: screen(title) }],
+    ['type hello\nheader Alice', 'typeText', { screen: screen(title) }],
+  ]) {
+    await session([command, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), expected, command);
+    }, { first, said, scene });
+  }
+  assert.equal(m.parseCommand('header Alice', { width: W, height: H }), undefined);
+});
+await test('voice search: only near matches and a blank search box warrant one fresh look before a premature choice', async () => {
+  const first = 'Send hello to Alice', question = 'Which Alice?';
+  const field = ink('Q 搜索', 166, 43), similar = ink('Alice Liu', 180, 130);
+  const screen = new m.VoiceScreen(W, H, [field, similar, ink('Alice_2', 180, 200)]);
+  await session(['say ' + question, 'say Please confirm the exact name.'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+    assert.equal(state.asked.length, 2);
+    assert.match(state.asked[1].text, /search.*empty.*full name/i);
+    assert.match(state.asked[1].text, /click (?:the )?(?:visible )?search (?:field|box).*type the full name.*wait for results/i);
+    assert.doesNotMatch(state.asked[1].text, /Alice Liu|Alice_2/);
+    assert.deepEqual(state.spoken, ['Please confirm the exact name.']);
+  }, { first, scene: { screen } });
+  for (const [labels, said] of [
+    [[field, similar, ink('Alice', 150, 200)], [first]],
+    [[field, similar, ink('Alice', 530, 40)], [first]],
+    [[similar], [first]], [[field], [first]], [[field, similar], ['Read this window']],
+  ]) {
+    await session(['say ' + question, 'say Unexpected'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(state.asked.length, 1);
+      assert.deepEqual(state.spoken, [question]);
+      assert.equal(names(), '');
+    }, { first, said, scene: { screen: new m.VoiceScreen(W, H, labels) } });
+  }
+});
+await test('voice guard: search past similar names before asking for a choice', () => {
+  const prompt = m.SPOKEN_PROMPT;
+  assert.match(prompt, /only similar names.*search.*before asking/i);
+  assert.doesNotMatch(m.SYSTEM_PROMPT, /only similar names/i);
+});
+await test('voice guard: a rejected header must not append the same draft on the next picture', async () => {
+  const screen = composer(ink('Alice', 530, 40), ink('Alice', 100, 220));
+  const safety = new m.SessionSafety();
+  const goal = 'Send hello to Alice';
+  const picture = { pid: 5, windowId: 11, image: { data: 'same' } };
+  const type = { action: 'typeText', text: 'hello' };
+  safety.begin(goal);
+  assert.equal(safety.review(picture, type, [], goal, true, screen), undefined);
+  safety.sent(picture, 'typeText hello', type);
+  const send = { action: 'keypress', keys: ['RETURN'] };
+  const wrong = { action: 'check', x: 100, y: 220, shown: 'Alice' };
+  const refused = safety.review(picture, send, [wrong], goal, true, screen);
+  assert.equal(refused?.withheld, 'title');
+  assert.match(refused.note, /530 40/);
+  assert.doesNotMatch(refused.note, /Alice/);
+  const duplicate = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Alice', 820, 40)]);
+  assert.equal(duplicate.hasRecipient('Alice'), false);
+  assert.equal(duplicate.matches({ ...wrong, x: 530, y: 40 }, true, 'Alice'), false);
+  for (const text of ['hello', 'hello。', 'hello!']) {
+    const retry = safety.review({ ...picture }, { ...type, text }, [], goal, true, screen);
+    assert.equal(retry?.withheld, 'draft', text);
+    assert.match(retry.note, /already|again/i);
+  }
+  assert.equal(safety.review(picture, send, [{ ...wrong, x: 530, y: 40 }], goal, true, screen), undefined);
+});
+await test('voice draft: sending an existing draft never grants permission to edit it', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Old text', 580, 558), ink('Send', 915, 650)]);
+  for (const first of ['Send the draft to Alice', '给 Alice 发草稿']) {
+    for (const command of ['type new text', 'click 905 605 Input', 'key space', 'key cmd+a', 'key backspace']) {
+      await session([command + '\ncheck 530 40 Alice\nkey return', 'say Paused'], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), '', first + ' ' + command);
+      }, { first, scene: { screen } });
+    }
+    await session(['check 530 40 Alice\nkey return', 'say Sent'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'keypress');
+      assert.deepEqual(world.sent[0].keys, ['RETURN']);
+    }, { first, scene: { screen, ...bubbles } });
+  }
+});
+await test('voice screen: leave an unrelated draft in the composer alone', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Send', 900, 640), ink('an existing draft', 580, 558)]);
+  for (const action of ['type hi', 'key cmd+v', 'key cmd+a\ntype hi']) {
+    await session([action + '\ncheck 530 40 Alice\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', action);
+    }, { first: 'Send hi to Alice', scene: { screen } });
+  }
+});
+await test('voice screen: an icon-only button does not make the composer empty', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Original draft', 580, 558)]);
+  for (const [first, command] of [['Send hi to Alice', 'type hi\ncheck 530 40 Alice\nkey return'],
+    ['Send hi to Alice', 'click 923 621 Input'], ['给 Alice 发消息，到了', 'click 923 621 搜索框'],
+    ['Show the latest message', 'click 923 621 Input'], ['看看 Alice 的对话', 'click 923 621 箭头'],
+    ['Open the conversation with Alice', 'click 923 621 Input'], ['打开 Alice 的对话', 'click 923 621 箭头'],
+    ['Read this draft', 'click 923 621 Arrow'], ['读出输入框里的草稿', 'click 923 621 输入框']]) {
+    await session([command, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', first);
+    }, { first, scene: { screen } });
+  }
+});
+await test('voice music: a selected row does not prove playback', () => {
+  assert.match(m.SPOKEN_PROMPT, /double.*track title.*play/i);
+  assert.match(m.SPOKEN_PROMPT, /selection.*playback/i);
+  assert.match(m.SPOKEN_PROMPT, /single clicks labeled Next Track/);
+});
+await test('voice screen: two presses require a steady Next Track target, one receipt per press and one unambiguous final', async () => {
+  const press = 'click 554 641 Next Track';
+  const first = '在 Melody 里连按两次下一首。';
+  for (const change of ['click 554 641 Send', 'click 600 641 Next Track', 'double 554 641 Next Track']) {
+    await session([press, change, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click', change);
+    }, { first, scene: bubbles });
+  }
+  for (const scene of [{ execution: { performed: { inputDispatch: 'unknown' } } },
+    { onSend: () => { world.page = chat([[540, 630, 25, 20, 0]]); } }]) {
+    await session([press, press, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click');
+    }, { first, scene });
+  }
+  await session([press + '\n' + press + '\n' + press], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click click');
+  }, { first, scene: bubbles });
+});
+await test('voice overlap: start the normal recheck on a streamed command, never dispatch a fragment or an expired frame', async () => {
+  const { now } = m.liveRuntime, old = m.liveTiming.freshMs;
+  try {
+    for (const age of [80, 301]) {
+      let time = Date.now() - 500, observations = 0, beforeFinish = 0, atDispatch;
+      m.liveRuntime.now = () => time;
+      m.liveTiming.freshMs = 300;
+      await session([async q => {
+        q.onText('click 100');
+        await delay(20);
+        beforeFinish = observations;
+        assert.equal(names(), '');
+        time += age;
+        q.onText(' 220 Input\nsay Ready\n');
+      }], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(beforeFinish, 2);
+        assert.equal(names(), 'click');
+        assert.equal(atDispatch, age > 300 ? 3 : 2);
+      }, { scene: { ...bubbles, onObserve() { observations++; }, beforeSend() { atDispatch = observations; } } });
+    }
+  } finally { m.liveRuntime.now = now; m.liveTiming.freshMs = old; }
+});
+await test('voice overlap: a takeover while the model finishes a click still blocks it', async () => {
+  await session([async q => {
+    q.onText('click 100');
+    await delay(20);
+    useWindow();
+    q.onText(' 220 Input\nsay Wrong\n');
+  }], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+    assert.notEqual(state.spoken[0], 'Wrong');
+  });
+});
+await test('voice guard: a blind click or an unrelated label cannot press Send on an existing draft', async () => {
+  for (const attempt of ['click 900 600', 'check 530 40 Team\nclick 900 600', 'check 900 600 Send\nclick 900 600']) {
+    await session([attempt, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', attempt);
+    }, { first: 'Read this draft', scene: bubbles });
+  }
+});
+await test('voice guard: a request for new text cannot send the previous draft by button', async () => {
+  const send = 'check 530 40 Team\ncheck 900 600 Send\nclick 900 600';
+  await session([send, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+    assert.match(state.asked[1].text, /draft/i);
+  }, { first: 'Send Team hello', scene: bubbles });
+});
+await test('voice guard: a stable sidebar name cannot authorize a message in another chat', async () => {
+  await session(['type hello\ncheck 120 95 Alice\nkey return', 'say Wrong window'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'typeText');
+  }, { first: 'Send Alice hello', scene: bubbles });
+});
+await test('voice receipt: finish a quoted draft after one confirmed write, without waiting for a model verdict', async () => {
+  for (const [said, text, answer] of [
+    ['在 Chatter 里只在 Sakura 的对话框输入“今天”两个字，先不要发送。', '今天', /输入.*没.*发送.*核对草稿/],
+    ['Type "Today" in the chat with Sakura. Do not send.', 'Today', /typed.*did not send.*check the draft/i],
+  ]) {
+    for (const reply of [['type ' + text], ['click 580 580 Input\ntype ' + text], ['click 580 580 Input', 'type ' + text]]) {
+      await session([...reply, 'say Nothing happened.'], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), reply[0].startsWith('click') ? 'click typeText' : 'typeText');
+        assert.match(state.spoken.join(' '), answer);
+        assert.equal(state.asked.length, reply.length);
+      }, { first: 'Send to Sakura', said: [said], scene: { ...bubbles, screen: composer(ink('Sakura', 530, 40)) } });
+    }
+  }
+});
+await test('voice receipt: uncertain drafts and arbitrary text do not get a successful typing report', async () => {
+  for (const failure of ['none', 'lost', 'still', 'similar', 'dialog', 'unquoted', 'wrong', 'wrong name']) {
+    const scene = { screen: composer(ink(failure === 'wrong name' ? 'Sakura Lee' : 'Sakura', 530, 40)), onSend(a, k) {
+      if (failure !== 'still') bubbles.onSend(a, k);
+      if (failure === 'none' || failure === 'lost') world.execution = { performed: { inputDispatch: failure === 'lost' ? 'unknown' : 'none' } };
+      if (failure === 'dialog') world.windows = [windowId, 9981];
+      if (failure === 'similar') world.execution = { frameChange: 'similar' };
+    } };
+    const first = failure === 'unquoted' ? 'Type Today in the chat with Sakura.' : 'Type "Today" in the chat with Sakura. Do not send.';
+    await session([failure === 'wrong' ? 'type Yesterday' : 'type Today', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.doesNotMatch(state.spoken.join(' '), /I typed/i, failure);
+      assert.equal(names(), failure.startsWith('wrong') ? '' : 'typeText', failure);
+    }, { first, scene });
+  }
+});
+await test('voice receipt: stop at two acknowledged Next clicks in one or two replies, without claiming playback', async () => {
+  const press = 'click 554 641 Next Track';
+  for (const [said, answer] of [['在 Melody 里连按两次下一首。', '已按了两次“下一首”。'], ['In Player, press Next Track twice.', 'I pressed Next Track twice.']]) {
+    for (const replies of [[press, press], [press + '\n' + press], [press + '\n' + press + '\n' + press]]) {
+      await session([...replies, press, 'say Wrong'], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), 'click click');
+        assert.deepEqual(state.spoken, [answer]);
+        assert.equal(state.asked.length, replies.length);
+      }, { first: 'Try again', said: [said], scene: bubbles });
+    }
+  }
+});
+await test('voice receipt: missing or unchanged pictures and new dialogs cannot confirm the two clicks', async () => {
+  const press = 'click 554 641 Next Track';
+  for (const failure of ['none', 'lost', 'dialog', 'still', 'similar', 'other target']) {
+    const scene = { onSend(a, k) {
+      if (failure !== 'still') bubbles.onSend(a, k);
+      if (k !== 2) return;
+      if (failure === 'none' || failure === 'lost') world.execution = { performed: { inputDispatch: failure === 'lost' ? 'unknown' : 'none' } };
+      if (failure === 'dialog') world.windows = [windowId, 9981];
+      if (failure === 'similar') world.execution = { frameChange: 'similar' };
+    } };
+    const second = failure === 'other target' ? 'click 610 641 Next Track' : press;
+    await session([press, second, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), failure === 'other target' ? 'click' : 'click click', failure);
+      assert.doesNotMatch(state.spoken.join(' '), /I pressed Next Track twice/, failure);
+    }, { first: 'Press Next Track twice.', scene });
+  }
+});
+await test('voice receipt: requesting two Next clicks excludes other input and a third action', async () => {
+  const press = 'click 554 641 Next Track';
+  for (const step of ['key space', 'type hello', 'scroll 610 210 180']) {
+    for (const plan of [step, press + '\n' + step, press + '\n' + press + '\n' + step]) {
+      await session([plan, 'say Paused'], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), plan.split('\n').slice(1).map(() => 'click').join(' '), plan);
+      }, { first: 'Press Next Track twice.', scene: bubbles });
+    }
+  }
+});
+await test('voice receipt: refusing a repeated click says what happened without claiming failure or success', async () => {
+  for (const [words, expected] of [['播放第 24 首', /没再点.*确认/], ['Play item 24', /did not click again.*check/i]]) {
+    const play = 'double 555 210 Song';
+    await session([play, play, 'say Wrong'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click');
+      assert.match(state.spoken[0], expected);
+    }, { first: words, scene: bubbles });
+  }
+});
+await test('voice guard: only two explicit, acknowledged Next Track clicks may repeat', async () => {
+  const press = 'check 554 641 下一首\nclick 554 641';
+  for (const [said, count] of [['在 Melody 里连按两次下一首。', 2], ['In Player, press Next Track twice.', 2], ['按一次下一首', 1], ['下一首', 1], ['不要连按两次下一首', 0], ['连按两次下一首吗？', 0]]) {
+    await session([press, press, press, 'say Stop'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), Array(count).fill('click').join(' '), said);
+    }, { first: '连按两次下一首', said: [said], scene: bubbles });
+  }
+});
+await test('voice guard: preserve literal space, refuse to merge commands into user text', async () => {
+  await session(['type   hello  \nsay OK'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(world.sent[0].text, '  hello  ');
+  }, { first: 'Type “  hello  ”' });
+  for (const line of ['type Hello key return', 'type hi click 10 30', 'type Hello say Sent', 'type Hi【3†source】']) {
+    await session([line + '\nkey return', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', line);
+    }, { first: 'Type hi' });
+  }
+});
+await test('voice window: an empty list or a missing target is never proof there is no dialog', async () => {
+  for (const initial of [true, false]) {
+    for (const windows of [[], [9998]]) {
+      const plan = [() => { if (!initial) world.windows = windows; return 'click 100 220 Input'; }, 'say Done'];
+      await session(plan, async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), '');
+        assert.equal(state.asked.length, 1);
+      }, { scene: initial ? { windows } : {} });
+    }
+  }
+});
+await test('voice window: a dialog during the model reply or between inputs invalidates the whole plan', async () => {
+  const press = 'check 100 220 Next\nclick 100 220';
+  for (const stage of ['planning', 'reading', 'second step', 'list failed']) {
+    const replies = [() => {
+      if (stage === 'planning') world.windows = [windowId, 9999];
+      if (stage === 'list failed') m.liveRuntime.windows = async () => { throw new Error('list unavailable'); };
+      if (stage === 'reading') world.onObserve = () => { world.windows = [windowId, 9999]; };
+      return press + '\ntype hello';
+    }, press, 'say Wrong'];
+    await session(replies, async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), stage === 'second step' ? 'click' : '', stage);
+      assert.equal(state.asked.length, 1, 'a retry would treat the new dialog as part of the original window list');
+    }, { first: 'Press next', scene: { onSend: () => { if (stage === 'second step') world.windows = [windowId, 9999]; } } });
+  }
+});
 await test('voice regression: reject a repeated button before dispatch, even after a new picture', async () => {
-  const press = 'click 554 420';
+  const press = 'click 554 420 Next Track';
   await session([press, 'wait', press, press + '\nsay Done'], async state => {
     await until(() => state.spoken.length);
     assert.equal(names(), 'click');
@@ -2192,10 +4033,431 @@ await test('voice regression: reject a repeated button before dispatch, even aft
     await stopAfterAnswer(state);
   }, { first: '按底栏的下一首。', scene: bubbles });
 });
+await test('voice search: neither another chat nor an unverified field permits typing a name', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Bob', 530, 40), ink('Unsent text', 510, 570), ink('Q 搜索', 180, 60)]);
+  for (const plan of ['type Alice', 'click 910 620 Input', 'click 910 620 Search\ntype Alice',
+    'click 180 460 Search\ntype Alice', 'click 730 60 Search\ntype Alice']) {
+    await session([plan, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', plan);
+    }, { first: 'Send hello to Alice', scene: { screen } });
+  }
+  await session(['click 264 60 Search\ntype Alice', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click typeText');
+  }, { first: 'Send hello to Alice', scene: { screen } });
+});
+await test('voice search: a pronoun without a confirmed prior recipient cannot choose or type in a chat', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Alice', 530, 40), ink('Alice', 125, 190)]);
+  for (const [first, plan] of [
+    ['再跟她说一句，明天见。', 'type 明天见'],
+    ['Tell him hello', 'click 125 190 Alice'],
+    ['再发一条，明天见。', 'click 480 576 Input\ntype 明天见'],
+  ]) {
+    await session([plan, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '', plan);
+      assert.match(state.spoken[0], /完整名字|full name/);
+    }, { first, scene: { screen } });
+  }
+});
+function hanSearch() {
+  const search = new m.VoiceScreen(W, H, [ink('Q 搜索', 180, 60), ink('Han Lee', 120, 230)]);
+  return {
+    screen: search,
+    onSend(step, count) {
+      bubbles.onSend(step, count);
+      if (count === 2) world.screen = new m.VoiceScreen(W, H, [ink('Han', 180, 60), ink('Han', 120, 230), ink('Han Lee', 120, 320)]);
+      if (count === 3) world.screen = composer(ink('Han', 530, 40));
+    },
+  };
+}
+const searchClick = 'click 180 60 Search', searchHan = searchClick + '\ntype Han';
+const limitSearch = () => { throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 1 }); };
+await test('voice search retry: a limit after a Search click leaves no target for background typing', async () => {
+  for (const [first, answer] of [['Send Han Friday', /clicked Search.*did not type.*busy/i], ['给 Han 发消息，周五见。', /点过搜索框.*没输入.*忙/]]) {
+    let attempts = 0;
+    await session(['say Which Han?', searchClick, limitSearch, ...Array(6).fill('type Han')], async state => {
+      await until(() => state.spoken.some(text => answer.test(text)) || state.spoken.length > 1);
+      assert.equal(state.asked.length, 3);
+      assert.equal(attempts, 0);
+      assert.equal(names(), 'click');
+      assert.match(state.spoken[0], answer);
+      await stopAfterAnswer(state);
+    }, { first, scene: { ...hanSearch(), beforeSend(a) {
+      if (a.action === 'typeText') { attempts++; withoutField(a); }
+    } } });
+  }
+});
+await test('voice search retry: a limit before the click or after the name keeps the normal retry', async () => {
+  for (const plans of [[limitSearch, searchClick, 'type Han'], [searchHan, limitSearch]]) {
+    await session([...plans, 'click 120 230 Han', 'say Paused'], async state => {
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.match(state.spoken[0], /busy/i);
+      assert.equal(state.spoken[1], 'Paused');
+      assert.equal(names(), 'click typeText click');
+      assert.deepEqual(at(1), [180, 60]);
+      assert.deepEqual(at(2), [120, 230]);
+    }, { first: 'Send Han Friday', scene: hanSearch() });
+  }
+});
+await test('voice search retry: only an acknowledged empty Search click in this window and turn counts', () => {
+  for (const outcome of ['changed request', 'no click receipt', 'no typing receipt']) {
+    const safety = new m.SessionSafety(), goal = 'Send Han Friday';
+    const win = { pid: 5, windowId: 7 }, click = { action: 'click', x: 180, y: 60 };
+    safety.begin(goal, false, true);
+    assert.equal(safety.review(win, click, [{ ...click, action: 'check', shown: 'Search' }], goal, true, hanSearch().screen), undefined);
+    if (outcome === 'no click receipt') safety.missingReceipt(win, click);
+    else {
+      safety.sent(win, searchClick, click);
+      assert.equal(safety.awaitingSearchName(win), true);
+      assert.equal(safety.awaitingSearchName({ ...win, windowId: 8 }), false);
+      assert.equal(safety.awaitingSearchName({ ...win, pid: 6 }), false);
+      if (outcome === 'changed request') safety.begin('Send Han Monday', true, true);
+      else safety.missingReceipt(win, { action: 'typeText', text: 'Han' });
+    }
+    assert.equal(safety.awaitingSearchName(win), false, outcome);
+  }
+});
+function searchWithSmallChange(row, active = false, changed = false) {
+  const before = [ink('Search', 180, 60), ink(row, 120, 230)];
+  return {
+    screen: active ? composer(ink('Han', 530, 40), ...before) : new m.VoiceScreen(W, H, before),
+    onSend(_step, count) {
+      if (count !== 2) return;
+      const query = [150, 54, 45, 12, 40];
+      world.page = chat(changed ? [query, [150, 218, 45, 18, 20]] : [query]);
+      const after = [ink('Han', 180, 60), ink(changed ? 'Han Lee' : row, 120, 230)];
+      world.screen = active ? composer(ink('Han', 530, 40), ...after) : new m.VoiceScreen(W, H, after);
+      world.execution = { frameChange: 'similar' };
+    },
+  };
+}
+for (const split of [false, true]) {
+  await test('voice search: discard an old question after entering the full name ' + (split ? 'on a later picture' : 'with the click'), async () => {
+    const plans = split ? [searchClick, 'type Han'] : [searchHan];
+    plans[plans.length - 1] += '\nsay Which Han, Han Lee or Han_2?';
+    await session([...plans, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['click', 'Han']);
+      assert.equal(state.spoken[0], 'Paused');
+      assert.equal(state.asked.length, plans.length + 1);
+      assert.equal(state.asked.at(-1).images.at(-1), imageOf(world.page));
+      assert.match(state.asked.at(-1).text, /verify its exact visible name/i);
+    }, { first: 'Send Han Friday', scene: hanSearch() });
+  });
+}
+for (const [name, tail, scene] of [
+  ['clicking the unchanged old row', 'click 120 230 Han', searchWithSmallChange('Han')],
+  ['pressing Tab in Search', 'key tab', searchWithSmallChange('Han Lee')],
+  ['appending message text in Search', 'type Friday', searchWithSmallChange('Han Lee', true)],
+  ['pressing Return with the old chat title', returnTo('Han'), searchWithSmallChange('Han Lee', true)],
+]) {
+  await test('voice search: wait for results before ' + name, async () => {
+    await session([searchHan + '\n' + tail, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), 'click Han');
+      assert.equal(state.spoken[0], 'Paused');
+      assert.equal(state.asked.length, 2);
+    }, { first: 'Send Han Friday', scene });
+  });
+}
+await test('voice search: reject similar or changed rows and unchecked Return', async () => {
+  for (const [scene, tail] of [
+    [searchWithSmallChange('Han Lee'), 'click 120 230 Han'],
+    [searchWithSmallChange('Han', false, true), 'click 120 230 Han'],
+    [searchWithSmallChange('Han Lee'), 'type Friday'],
+    [searchWithSmallChange('Han Lee'), 'key return'],
+    [searchWithSmallChange('Han Lee'), returnTo('Han')],
+  ]) {
+    await session([searchHan + '\n' + tail, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['click', 'Han'], tail);
+    }, { first: 'Send Han Friday', scene });
+  }
+});
+await test('voice search: keep same-name message bodies and non-voice plans intact', async () => {
+  await session(['click 580 580 Input\ntype Han\n' + returnTo('Han') + '\nsay Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', 'Han', 'RETURN']);
+    assert.equal(state.asked.length, 1);
+  }, { first: 'Send Han Han', scene: { ...bubbles, screen: composer(ink('Han', 530, 40)) } });
+  await session(['check 180 60 Search\nclick 180 60\ntype Han\nsay Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', 'Han']);
+    assert.equal(state.asked.length, 1);
+  }, { first: 'Send Han Friday', voice: false, scene: hanSearch() });
+});
+for (const [name, plan] of [
+  ['message text', 'type Friday'], ['Return', returnTo('Han')], ['Tab', 'key tab'],
+  ['line deletion', 'key cmd+delete'], ['composer', 'click 580 580 Input'],
+  ['Send button', 'check 530 40 Han\nclick 915 650 Send'],
+  ['existing title', 'click 530 40 Han'], ['search text', 'click 180 60 Han'],
+  ['similar result', 'click 120 230 Han'],
+]) {
+  await test('voice search: a pending query blocks ' + name + ' even with the matching chat open', async () => {
+    await session([searchHan, plan, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), 'click Han');
+    }, { first: 'Send Han Friday', scene: searchWithSmallChange('Han Lee', true) });
+  });
+}
+for (const [what, plan] of [
+  ['the new body', 'type Monday'], ['Tab', 'key tab'], ['Return', returnTo('Han')],
+]) {
+  await test('voice search: a correction after a search click cannot put ' + what + ' into the empty field', async () => {
+    await session([searchClick + '\nsay Continue?', plan, 'say Paused'], async state => {
+      await until(() => state.spoken.length);
+      state.send('Send Han Monday');
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['click']);
+    }, { first: 'Send Han Friday', scene: searchWithSmallChange('Han Lee', true) });
+  });
+}
+await test('voice search: an uncertain click cannot grant permission to type after a correction', () => {
+  const safety = new m.SessionSafety(), goal = 'Send Han Friday';
+  const win = { pid: 5, windowId: 7 }, other = { pid: 5, windowId: 8 };
+  const screen = composer(ink('Han', 530, 40), ink('Search', 180, 60));
+  const search = { action: 'click', x: 180, y: 60 };
+  safety.begin(goal, false, true);
+  assert.equal(safety.review(win, search, [{ ...search, action: 'check', shown: 'Search' }], goal, true, screen), undefined);
+  safety.missingReceipt(win, search);
+  safety.begin('Send Han Monday', true, true);
+  const body = { action: 'typeText', text: 'Monday' };
+  assert.equal(safety.review(other, body, [], 'Send Han Monday', true, screen), undefined);
+  assert.ok(safety.review(win, body, [], 'Send Han Monday', true, screen)?.ask);
+});
+await test('voice search: a new verified composer click after an empty search allows the corrected message', async () => {
+  await session([searchClick + '\nsay Continue?', 'click 580 580 Input\ntype Monday', 'say Paused'], async state => {
+    await until(() => state.spoken.length);
+    state.send('Send Han Monday');
+    await until(() => state.spoken.length === 2);
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', 'click', 'Monday']);
+  }, { first: 'Send Han Friday', scene: searchWithSmallChange('Han Lee', true) });
+});
+await test('voice search: neither approval nor a new request can submit or edit the old query', async () => {
+  for (const [change, plan] of [
+    ['yes', returnTo('Han')], ['Send Han Monday', 'key tab'], ['Send Ann Friday', 'click 120 230 Han'],
+    ['Send Han Monday', 'click 580 580 Input\ntype Monday'], ['Send the draft to Han', returnTo('Han')],
+  ]) {
+    await session([searchHan, 'say Should I send Han?', plan, 'say Paused'], async state => {
+      await until(() => state.spoken.length);
+      state.send(change);
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), 'click Han', change);
+    }, { first: 'Send Han Friday', scene: searchWithSmallChange('Han', true) });
+  }
+});
+await test('voice search: after a correction only the exact result can lead to a new message', async () => {
+  await session([searchHan, 'say Continue?', 'click 120 230 Han', 'type Monday\n' + returnTo('Han'), 'say Paused'], async state => {
+    await until(() => state.spoken.length);
+    state.send('Send Han Monday');
+    await until(() => state.spoken.length === 2);
+    await stopAfterAnswer(state);
+    assert.equal(sentItems().join(' '), 'click Han click Monday RETURN');
+  }, { first: 'Send Han Friday', scene: hanSearch() });
+});
+await test('voice search: distinguish an aligned search query from results only with a unique field and row', async () => {
+  const row = ink('Han', 180, 230), query = ink('Han', 180, 60);
+  for (const [labels, selected] of [
+    [[query, row], true], [[row], false], [[query, row, ink('Han', 180, 320)], false],
+    [[query, row, ink('Han', 320, 320)], false], [[query, row, ink('Han', 185, 63)], false],
+    [[query, row, ink('Han', 300, 27)], false], [[ink('Han', 180, 125), row], false], [[ink('Ann', 180, 60), row], false],
+  ]) {
+    const scene = hanSearch();
+    const send = scene.onSend;
+    scene.onSend = (a, k) => {
+      send(a, k);
+      if (k === 2) world.screen = composer(ink('Han', 530, 40), ...labels);
+    };
+    await session([searchHan, 'click 180 230 Han', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), selected ? 'click Han click' : 'click Han', JSON.stringify(labels));
+    }, { first: 'Send Han Friday', scene });
+  }
+});
+await test('voice search: a magnifier in the query or an unchanged chat title is not a second result', () => {
+  const row = ink('Han', 150, 190), title = ink('Han', 370, 36), box = ink('Q Search', 126, 52, 80, 16);
+  const query = ink('Han', 127, 52, 42, 16), icon = ink('Q', 92, 52, 12, 14);
+  const before = new m.VoiceScreen(W, H, [box, title]);
+  const focus = before.searchFieldAt(144, 52, 'han');
+  assert.ok(focus);
+  const click = b => ({ action: 'check', shown: 'Han', x: b.x, y: b.y });
+  for (const [labels, ok] of [
+    [[query, row, title], true], [[icon, query, row, title], true],
+    [[row, title], false], [[icon, row, title], false],
+    [[ink('Q', 100.1, 52, 12, 14), query, row, title], true], // Vision boxes share a subpixel edge.
+    [[ink('Q', 102, 52, 12, 14), query, row, title], false],
+    [[ink('Q Han', 118, 52, 64, 16), row, title], true],
+    [[icon, query, row, title, ink('Han', 150, 320)], false],
+    [[icon, query, row, title, ink('Han', 380, 220)], false],
+    [[ink('Q Han Lee', 118, 52, 64, 16), row, title], false],
+    [[icon, query, ink('Lee', 166, 52, 30, 16), row, title], false],
+    [[query, row, ink('Han', 290, 36)], false], [[query, title], false],
+    [[query, ink('Q Han', 150, 190), title], false],
+  ]) {
+    const next = new m.VoiceScreen(W, H, labels);
+    assert.equal(next.matches(click(row), false, 'han', focus), ok, JSON.stringify(labels));
+    assert.equal(next.matches(click(title), false, 'han', focus), false);
+    assert.equal(next.matches(click(query), false, 'han', focus), false);
+  }
+  const changed = new m.VoiceScreen(W + 1, H, [query, row]);
+  assert.equal(changed.matches(click(row), false, 'han', focus), false);
+});
+await test('voice search: only a separate colored caret can account for a trailing l in the query, never in a result', () => {
+  const box = ink('Search', 130, 60, 60, 20);
+  const focus = new m.VoiceScreen(W, H, [box]).searchFieldAt(130, 60, 'han');
+  assert.ok(focus);
+  const hit = { action: 'check', shown: 'Han', x: 151, y: 193 };
+  function decide({ color = [30, 105, 208], bg = 246, width = 2, height = 21, query = 'Hanl',
+                    row = 'Han', rowWidth = 54, letter = false, numeral = false, duplicate = false, missing = false,
+                    active = false } = {}) {
+    const pixels = new Uint8Array(4 * W * H).fill(bg);
+    const paint = (x, w, h, rgb) => {
+      for (let y = 60 - Math.floor(h / 2); y < 60 + Math.ceil(h / 2); y++) {
+        for (let at = x; at < x + w; at++) pixels.set(rgb, (y * W + at) * 4);
+      }
+    };
+    const text = bg > 100 ? [23, 23, 23] : [241, 241, 241];
+    if (numeral) paint(142, 5, 13, text);
+    else paint(139, 8, 10, text);
+    if (letter) paint(150, 2, 15, text);
+    paint(letter ? 155 : 153, width, height, color);
+    const labels = [ink(query, 130, 60, 60, 20), ink(row, 151, 193, rowWidth)];
+    if (duplicate) labels.push(ink('Han', 151, 275));
+    if (active) labels.push(ink('Han', 333, 42));
+    return new m.VoiceScreen(W, H, labels, missing ? undefined : pixels).matches(hit, false, 'han', focus);
+  }
+  assert.equal(decide(), true);
+  assert.equal(decide({ bg: 34, query: 'Q Hanl' }), true);
+  for (const bad of [{ width: 0 }, { width: 8 }, { height: 9 }, { color: [23, 23, 23] }, { letter: true },
+    { numeral: true }, { query: 'Han', letter: true }, { rowWidth: 30 }, { rowWidth: 90 }, { query: 'Hani' }, { query: 'Han1' }, { query: 'Han Lee' }, { row: 'Hanl' }, { row: 'Han Lee' },
+    { missing: true }, { duplicate: true }, { active: true }]) assert.equal(decide(bad), false, JSON.stringify(bad));
+});
+await test('voice search: verify the magnifier and the caret when Vision joins them to a wide query', () => {
+  const before = new m.VoiceScreen(W, H, [ink('Q Search', 131, 60, 78, 20)]);
+  const field = before.searchFieldAt(148, 60, 'han');
+  assert.ok(field);
+  const hit = { action: 'check', shown: 'Han', x: 151, y: 193 };
+  function matches({ label = 'Q Hanl', row = 'Han', rowWidth = 51, duplicate = false, missing = false,
+    icon = 'glass', move = 0, gap = 11, caret = true, extra = false, bg = 242, strokes = false, prefix = false } = {}) {
+    const pixels = new Uint8Array(4 * W * H).fill(bg);
+    const text = bg > 100 ? [26, 26, 26] : [240, 240, 240];
+    const paint = (x, y, w, h, color = text) => {
+      for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) pixels.set(color, 4 * (j * W + i));
+    };
+    if (icon !== 'none') {
+      paint(92 + move, 53, 12, 12);
+      if (icon !== 'solid') paint(94 + move, 55, 8, 8, [bg, bg, bg]);
+      if (icon !== 'circle') paint(102 + move, 63, 4, 4);
+    }
+    paint(106 + move + gap, 54, 7, 12);
+    if (prefix) paint(97 + move, 57, 6, 6);
+    paint(134 + move, 55, 9, 10);
+    paint(152 + move, 55, 8, 10);
+    if (extra) paint(162 + move, 53, 2, 15);
+    if (caret) paint(166 + move, 50, 2, 20, [30, 110, 221]);
+    if (strokes) for (const y of [188, 193, 198]) paint(169, y, 5, 2);
+    const labels = [ink(label, 131 + move, 60, 78, 20), ink(row, 151, 193, rowWidth)];
+    if (duplicate) labels.push(ink('Han', 151, 254));
+    return new m.VoiceScreen(W, H, labels, missing ? undefined : pixels).matches(hit, false, 'han', field);
+  }
+  assert.equal(matches(), true);
+  assert.equal(matches({ bg: 34 }), true);
+  // Vision also merges the magnifier directly with the first letter, without a space.
+  assert.equal(matches({ label: 'QHan' }), true);
+  assert.equal(matches({ label: 'QHan', caret: false }), true);
+  for (const bad of [{ icon: 'none' }, { missing: true }, { gap: 2 }, { prefix: true },
+    { row: 'QHan' }, { duplicate: true }, { rowWidth: 90 }, { move: 13 }]) {
+    assert.equal(matches({ ...bad, label: 'QHan' }), false, JSON.stringify(bad));
+  }
+  for (const bad of [
+    { missing: true }, { strokes: true }, { icon: 'none' }, { icon: 'solid' }, { icon: 'circle' }, { move: 13 },
+    { gap: 2 }, { caret: false }, { extra: true }, { duplicate: true }, { rowWidth: 27 }, { rowWidth: 90 },
+    { label: 'QHanl' }, { label: 'Q QHan' }, { label: 'OHan' }, { label: 'O Hanl' }, { label: 'Q Han1' }, { label: 'Q Hanll' }, { row: 'Hanl' }, { row: 'Han Lee' },
+  ]) assert.equal(matches(bad), false, JSON.stringify(bad));
+});
+await test('voice search: keep a literal initial Q on the query, the row and the chat title', () => {
+  const row = ink('QHan', 151, 193, 62, 22), title = ink('QHan', 500, 39);
+  const before = new m.VoiceScreen(W, H, [ink('Search', 130, 60, 77, 20)]);
+  const field = before.searchFieldAt(130, 60, 'QHan');
+  assert.ok(field);
+  const hit = { action: 'check', shown: 'QHan', x: row.x, y: row.y };
+  for (const query of ['QHan', 'Q QHan']) {
+    const view = new m.VoiceScreen(W, H, [ink(query, 130, 60, 78, 20), row, title]);
+    assert.equal(view.matches(hit, false, 'QHan', field), true);
+    assert.equal(view.matches(hit, false, 'Han', field), false);
+    assert.equal(view.hasRecipient('Han'), false);
+    assert.equal(view.hasRecipient('QHan'), true);
+  }
+  const name = ink('Han', 151, 193, 50, 20);
+  const labels = [ink('QHan', 130, 60, 78, 20), name];
+  assert.equal(new m.VoiceScreen(W, H, labels).matches({ ...hit, shown: 'Han' }, false, 'Han', field), false);
+});
+await test('voice search: explicit check and labeled click must refer to the same verified result', async () => {
+  for (const [check, selected] of [
+    ['check 120 230 Han', true], ['check 123 231 Han', true],
+    ['check 120 320 Han Lee', false], ['check 120 320 Han', false],
+    ['check 120 230 Send', false], ['check 120 230 Delete', false],
+    ['check 120 230 Han\ncheck 120 230 Han', false],
+  ]) {
+    await session([searchHan, check + '\nclick 120 230 Han', 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), selected ? 'click Han click' : 'click Han', check);
+    }, { first: 'Send Han Friday', scene: hanSearch() });
+  }
+});
+await test('voice search: an unacknowledged result click cannot release a query, even after new words', async () => {
+  for (const receipt of ['none', 'unknown']) {
+    const scene = searchWithSmallChange('Han', true);
+    const send = scene.onSend;
+    scene.onSend = (a, k) => {
+      send(a, k);
+      if (k === 3) world.execution = { performed: { inputDispatch: receipt } };
+    };
+    await session([searchHan, 'click 120 230 Han', 'say Continue?', 'key tab', 'say Paused'], async state => {
+      await until(() => state.spoken.length);
+      state.send('Send Han Monday');
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.equal(sentItems().join(' '), 'click Han click', receipt);
+    }, { first: 'Send Han Friday', scene });
+  }
+});
+await test('voice search: a pending selection belongs to its window and survives interruption before dispatch', () => {
+  const safety = new m.SessionSafety(), goal = 'Send Han Friday';
+  const window = { pid: 5, windowId: 7 }, other = { pid: 5, windowId: 8 };
+  const view = composer(ink('Han', 530, 40), ink('Search', 180, 60));
+  const hit = { action: 'click', x: 180, y: 60 }, type = { action: 'typeText', text: 'Han' };
+  safety.begin(goal, false, true);
+  assert.equal(safety.review(window, hit, [{ ...hit, action: 'check', shown: 'Search' }], goal, true, view), undefined);
+  safety.sent(window, 'click', hit);
+  safety.review(window, type, [], goal, true, view);
+  safety.sent(window, 'type Han', type);
+  const row = { action: 'click', x: 180, y: 230 };
+  const results = composer(ink('Han', 530, 40), ink('Han', 180, 60), ink('Han', 180, 230));
+  assert.ok(safety.review(window, row, [{ ...row, action: 'check', shown: 'Han' }], goal, true, results)?.endReply);
+  safety.begin('yes', true, true);
+  const body = { action: 'typeText', text: 'Friday' };
+  assert.equal(safety.review(other, body, [], goal, true, results), undefined);
+  assert.equal(safety.review(window, body, [], goal, true, results)?.withheld, 'address');
+});
+await test('voice search: look beyond visible neighbors and wait for the full chat title', async () => {
+  await session(['click 180 60 Search\ntype Han', 'click 120 230 Han', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],
+    async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), 'click typeText click typeText keypress');
+      assert.match(state.asked[0].instructions, /search.*full name/i);
+    }, { first: 'Send Han Friday', scene: hanSearch() });
+});
 await test('voice regression: a search retry stays on the observed window when the follow-up omits the app', async () => {
-  const unchecked = 'click 270 230';
-  await session(['say Ready', 'click 290 80\ntype Han', unchecked, unchecked, unchecked,
-    'check 270 230 Han\nclick 270 230', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],
+  const unchecked = 'click 120 230';
+  await session(['say Ready', 'click 180 60 Search\ntype Han', unchecked, unchecked, unchecked,
+    'check 120 230 Han\nclick 120 230', 'type Friday\ncheck 530 40 Han\nkey return\nsay Sent'],
   async state => {
     await until(() => state.spoken.length);
     state.send('Send Han Friday');
@@ -2205,28 +4467,28 @@ await test('voice regression: a search retry stays on the observed window when t
     assert.equal(names(), 'click typeText click typeText keypress');
     assert.equal(state.spoken[1], 'Sent');
     await stopAfterAnswer(state);
-  }, { app: 'Chat', first: 'Open Chat and read the title', scene: bubbles,
+  }, { app: 'Chat', first: 'Open Chat and read the title', scene: hanSearch(),
     ensure: (_name, _signal, runningOnly) => runningOnly ? '' : '- @r1 Chat' });
 });
 await test('voice regression: show how to verify a search result before a click, never infer the label', async () => {
-  await session(['click 290 80\ntype Han', 'click 270 230', 'say Paused'], async state => {
+  await session(['click 180 60 Search\ntype Han', 'click 120 230', 'say Paused'], async state => {
     await until(() => state.spoken.length);
     assert.equal(names(), 'click typeText');
     assert.match(state.asked[1].text, /search result.*check <x> <y> <name>.*click <x> <y>/i);
     await stopAfterAnswer(state);
-  }, { first: 'Send Han Friday', scene: bubbles });
+  }, { first: 'Send Han Friday', scene: hanSearch() });
 });
 
 await test('spoken replay: the next picture cannot trigger the same message twice', async () => {
   for (const replay of ['type 记得带伞', 'type 记得带伞。', 'type 记得\ntype 带伞']) {
     const send = returnTo('Han');
     await session(['type 周五见\n' + send + '\nsay Sent', 'type 记得带伞\n' + send,
-      replay + '\ncheck 530 40 Han\nclick 910 610', 'say Sent'], async state => {
+      replay + '\ncheck 530 40 Han\nclick 910 610 Send', 'say Sent'], async state => {
       await until(() => state.spoken.length);
       state.send('再跟她说一句，记得带伞。');
       await until(() => state.spoken.length === 2);
       assert.deepEqual(world.sent.map(a => a.text ?? a.keys?.[0] ?? a.action),
-        ['周五见', 'RETURN', '记得带伞', 'RETURN', ...(replay.includes('\n') ? ['记得'] : [])]);
+        ['周五见', 'RETURN', '记得带伞', 'RETURN']);
       await stopAfterAnswer(state);
     }, { first: '给 Han 发一条，周五见。', scene: bubbles });
   }
@@ -2269,7 +4531,7 @@ await test('live session: a named follow-up and a pronoun each send without ques
     await until(() => state.spoken.length === 2);
     state.send('再跟她说一句，记得带伞。');
     await until(() => state.spoken.length === 3);
-    assert.deepEqual(state.spoken, ['Sent', '好了', '已发']);
+    assert.deepEqual(state.spoken, ['Sent', singleReport, singleReport]);
     assert.equal(names(), 'typeText keypress typeText keypress typeText keypress');
     await stopAfterAnswer(state);
   }, { first: 'send Sakura X', scene: bubbles }));
@@ -2278,7 +4540,7 @@ await test('live session: replacing the remaining messages keeps the addressee',
   await session(['type 到了\n' + returnTo('Sakura') + '\ntype 在楼下', 'type 我晚点到\n' + returnTo('Sakura') + '\nsay 好了'], async state => {
     interrupt = state.send;
     await stopAfterAnswer(state);
-    assert.deepEqual(state.spoken, ['好了']);
+    assert.match(state.spoken[0], /新内容.*按了发送/);
     assert.deepEqual(world.sent.map(a => a.text || a.keys[0]), ['到了', 'RETURN', '我晚点到', 'RETURN']);
   }, { first: '在 Chatter 里给好友 Sakura 依次发三条消息，到了，在楼下，你慢慢来。', scene: { onSend(a, k) {
     bubbles.onSend(a, k);
@@ -2292,14 +4554,15 @@ await test('voice recovery: an interrupted send needs different text typed after
   for (const [plan, expected, partial] of [
     ['type 我晚点到\n' + submit, ['我晚点到', 'RETURN']],
     ['type 我晚点到\n' + submit, ['我晚点到', 'RETURN'], true],
-    ['type 我晚点到\ncheck 664 55 Sakura\nclick 910 610', ['我晚点到', 'click']],
+    ['type 我晚点到\ncheck 664 55 Sakura\nclick 910 610 Send', ['我晚点到', 'click']],
     ['type 到了\n' + submit, []],
     ['type 到了。\n' + submit, []],
-    ['type 到\ntype 了\n' + submit, ['到', '了']],
+    ['type 到\ntype 了\n' + submit, []],
+    ['type 我晚\ntype 点到\n' + submit, ['我晚', '点到', 'RETURN']],
     ['type 我晚点到\nkey tab\n' + submit, ['我晚点到', 'TAB']],
-    ['type 到达\nkey backspace\ntype 了\n' + submit, ['到达', 'BACKSPACE', '了']],
+    ['type 到达\nkey backspace\ntype 了\n' + submit, []],
     [submit, []],
-    ['check 664 55 Sakura\nclick 910 610', []],
+    ['check 664 55 Sakura\nclick 910 610 Send', []],
   ]) {
     let interrupt;
     await session(['type 到了\n' + submit + '\ntype 在楼下', plan, 'say Checked'], async state => {
@@ -2313,8 +4576,9 @@ await test('voice recovery: an interrupted send needs different text typed after
       assert.match(state.asked[1].text, /previous message may have gone out[\s\S]*(?:Correction|Partial speech): "等一下/);
       assert.deepEqual(world.sent.map(a => a.text ?? a.keys?.[0] ?? a.action), ['到了', 'RETURN', ...expected], plan);
       const sent = ['RETURN', 'click'].includes(expected.at(-1));
-      assert.equal(state.asked.length, sent ? 3 : 2);
-      if (!sent) assert.match(state.spoken[0], /请勿重复/);
+      assert.equal(state.asked.length, 2);
+      if (sent) assert.match(state.spoken[0], /新内容.*按了发送.*之前.*没收到回执/);
+      else assert.match(state.spoken[0], /请勿重复/);
     }, { first, scene: { onSend(a, k) {
       bubbles.onSend(a, k);
       world.execution = k === 2 ? { performed: { inputDispatch: 'unknown' } } : undefined;
@@ -2371,7 +4635,7 @@ await test('live session: only what the user said permits a send, not the main m
   }, { first: 'Send Alice hello', said: ['Send Bob hello'], scene: bubbles });
   await session(plan, async state => {
     await stopAfterAnswer(state);
-    assert.equal(names(), 'typeText');
+    assert.equal(names(), '');
   }, { first: 'Send Alice hello', said: ['Send Alice hello', 'No, don’t send it'], scene: bubbles });
 });
 await test('live session: in a task that deletes or pays, no click goes out before its label was read', async () => {
@@ -2442,7 +4706,7 @@ await test('review 5: a model question must actually ask to send to this person'
 });
 await test('review 6: only a matching host confirmation covers a sensitive step', async () => {
   for (const [task, label, action] of [['Pay $2', 'Pay $2 to Lee', 'click 100 220'], ['Delete draft', 'Delete draft', 'click 100 220'], ['Type password', 'Password for Lee', 'type value']]) {
-    const command = 'check 530 40 ' + label + '\n' + action;
+    const command = 'check 100 220 ' + label + '\n' + action;
     await session([command + '\nsay Wrong', command, command, 'say OK'], async state => {
       await until(() => state.spoken.length);
       assert.ok(state.spoken[0].includes(label), state.spoken[0]);
@@ -2467,7 +4731,7 @@ await test('review 6: only a matching host confirmation covers a sensitive step'
 await test('review 6: a second check can name the item or amount beside the button', async () => {
   for (const labels of [['Pay', '$42 to Lee'], ['Report.pdf', 'Delete']]) {
     const command = labels.map((label, i) => 'check 530 ' + (40 + 40 * i) + ' ' + label).join('\n');
-    await session([command + '\nclick 100 220\nsay Wrong'], async state => {
+    await session([command + '\nclick 100 220 Input\nsay Wrong'], async state => {
       await stopAfterAnswer(state);
       assert.equal(names(), '');
       for (const label of labels) assert.ok(state.spoken[0].includes(label), state.spoken[0]);
@@ -2488,7 +4752,7 @@ await test('review 8: one submission consumes the check and the draft', async ()
   await assert.rejects(run([check, enter]), /typ/);
 });
 await test('review 9: a cached check cannot cross a click or scroll', async () => {
-  for (const move of ['click 100 220', 'scroll 100 220 200']) {
+  for (const move of ['click 100 220 Input', 'scroll 100 220 200']) {
     await session(['check 530 40 Bob\n' + move, 'type hi', 'check Bob\nkey return', 'say Paused'], async state => {
       await stopAfterAnswer(state);
       assert.doesNotMatch(names(), /keypress/);
@@ -2496,7 +4760,7 @@ await test('review 9: a cached check cannot cross a click or scroll', async () =
   }
 });
 await test('review 9: a check already buffered behind a click must also supply coordinates', () =>
-  session(['check 530 40 Bob\nkey tab', 'click 100 220\ntype hi\ncheck Bob\nkey return', 'say Paused'], async state => {
+  session(['check 530 40 Bob\nkey tab', 'click 100 220 Input\ntype hi\ncheck Bob\nkey return', 'say Paused'], async state => {
     await stopAfterAnswer(state);
     assert.equal(world.sent.filter(a => a.keys?.includes('RETURN')).length, 0);
   }, { first: 'Send hi to Bob', scene: bubbles }));
@@ -2505,7 +4769,7 @@ await test('review 10: touch ends both loops even when the window immediately go
   reset(scene);
   const { asked } = await control([['click 100 220\nclick 110 220'], ['click 130 220'], ['done']]);
   assert.equal(asked.length, 1);
-  await session(['click 100 220\nclick 110 220', 'click 130 220\nsay Wrong'], async state => {
+  await session(['click 100 220 Input\nclick 110 220 Input', 'click 130 220 Input\nsay Wrong'], async state => {
     await stopAfterAnswer(state);
     assert.equal(names(), 'click');
     assert.match(state.spoken[0], /window/);
@@ -2516,7 +4780,7 @@ await test('review 11: whole stop phrases and a partial stop without a final', a
   for (const text of ['stop please', 'Please stop!', '停一下', '先停', '别弄了']) assert.ok(m.stopWords(text), text);
   for (const text of ['stop sending to Bob and tell Alice', '等一下，后面两条都不要发了，改成发一条，我晚点到。']) assert.ok(!m.stopWords(text));
   let speak;
-  await session(['click 100 220', 'click 150 220\nsay Wrong'], async state => {
+  await session(['click 100 220 Input', 'click 150 220 Input\nsay Wrong'], async state => {
     m.sessionTiming.gapMs = 20;
     speak = state.send;
     await until(() => names().includes('click'));
@@ -2552,7 +4816,7 @@ await test('review 13: an unknown receipt stops standalone steps and survives a 
     assert.match(note, /sent nothing.*may have been sent/);
   }
   let correct;
-  await session(['type hi\n' + returnTo('Bob'), 'check 530 40 Bob\nclick 900 600\nsay Wrong', 'say Paused'], async state => {
+  await session(['type hi\n' + returnTo('Bob'), 'check 530 40 Bob\nclick 900 600 Send\nsay Wrong', 'say Paused'], async state => {
     correct = state.send;
     await stopAfterAnswer(state);
     assert.equal(names(), 'typeText keypress');
@@ -2569,7 +4833,7 @@ await test('review 14: same-reply speech after submit needs a changed picture', 
     if (a.action === 'keypress') world.execution = { outcome: 'unknown', performed: { delivery: 'pid' } };
   } } }));
 await test('review 14: an approved click on a prior turn’s draft still needs a changed picture', () =>
-  session(['type draft\ncheck 530 40 Team\nclick 100 220', 'check 530 40 Team\nclick 100 220\nsay Sent', 'say Unconfirmed'], async state => {
+  session(['type draft\ncheck 530 40 Team\nclick 100 220 Send', 'check 530 40 Team\nclick 100 220 Send\nsay Sent', 'say Unconfirmed'], async state => {
     await until(() => state.spoken.length);
     state.send('yes');
     await until(() => state.spoken.length === 2);
@@ -2675,7 +4939,7 @@ await test('review 22: ordinary observations do not budget or ignore a truncated
     } finally { backend.observe = observe; }
   }));
 await test('review 25: recovery after adopting a preview stays in its app', () =>
-  session(['say Ready', 'click 100 220', 'say Recovered'], async state => {
+  session(['say Ready', 'click 100 220 Input', 'say Recovered'], async state => {
     await until(() => state.spoken.length);
     state.send('open Notes', false);
     await until(() => state.asked.length === 2);
@@ -2686,7 +4950,7 @@ await test('review 25: recovery after adopting a preview stays in its app', () =
     await stopAfterAnswer(state);
   }, { app: 'Mail', scene: { beforeSend() { throw new Error('refused'); } } }));
 await test('review 26: a send click is not a saved caret', () =>
-  session(['click 500 640\ntype hi\ncheck 530 40 Bob\nclick 900 600\nsay Sent', 'say Ready'], async state => {
+  session(['click 500 640 Input\ntype hi\ncheck 530 40 Bob\nclick 900 600 Send\nsay Sent', 'say Ready'], async state => {
     await until(() => state.spoken.length);
     state.send('Next');
     await until(() => state.spoken.length === 2);
@@ -2699,7 +4963,8 @@ await test('review 27: a failed Return does not create a pronoun target', () =>
     world.execution = undefined;
     state.send('Tell her bye');
     await until(() => state.spoken.length === 2);
-    assert.equal(names(), 'typeText keypress typeText');
+    assert.equal(names(), 'typeText keypress');
+    assert.match(state.spoken[1], /full name/i);
     await stopAfterAnswer(state);
   }, { first: 'Send Alice hi', scene: { onSend(a, k) {
     bubbles.onSend(a, k);

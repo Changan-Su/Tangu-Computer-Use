@@ -1,7 +1,7 @@
 // Ported from MiniSkydive (Apache-2.0), src/skydive_agent/context/memory.py@ea82529, changed for Forsion.
 import type { ToolModelRequest } from '@forsion/tangu-agent';
 import type { Seen } from '../liveSteps.ts';
-import { REVIEW_PROMPT, SYSTEM_PROMPT } from './prompts.ts';
+import { REVIEW_PROMPT, SPOKEN_PROMPT, SYSTEM_PROMPT } from './prompts.ts';
 
 export type Prompt = Pick<ToolModelRequest, 'instructions' | 'text' | 'images'>;
 type MemoryTurn = { lines: string[]; tokens: number; hasScreen: boolean };
@@ -24,7 +24,7 @@ export class SharedKVCacheMemory {
   private latestRequest?: MemoryTurn;
 
   // Reserve room for the prompt, four pictures and the reply.
-  constructor(private inputBudget = 20_000) {}
+  constructor(private inputBudget = 20_000, private spoken = false) {}
 
   append(kind: string, text: string) {
     const request = kind === 'User' || kind === 'Correction';
@@ -67,7 +67,7 @@ export class SharedKVCacheMemory {
     const lines = this.turns.flatMap(t => t.lines);
     if (this.archived.length) lines.splice(this.turns[0].lines.length, 0, line('Earlier events', this.archived.join('\n')));
     const images = preview ? [...this.images.slice(-3), picture(preview)] : this.images.slice();
-    return { instructions: mode === 'LOW_THINK_REFLECT' ? REVIEW_PROMPT : SYSTEM_PROMPT, text: [...lines, `[MODE: ${mode}]`, tail].join('\n'), images };
+    return { instructions: mode === 'LOW_THINK_REFLECT' ? REVIEW_PROMPT : this.spoken ? SPOKEN_PROMPT : SYSTEM_PROMPT, text: [...lines, `[MODE: ${mode}]`, tail].join('\n'), images };
   }
 
   fastAction(seen: Seen, size: { width: number; height: number }, hint: string, partial?: string) {

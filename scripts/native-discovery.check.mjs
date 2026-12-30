@@ -1,5 +1,6 @@
 // Exercise a window that is replaced between enumeration and capture.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { build } from 'esbuild';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +10,10 @@ if (process.platform === 'win32') await import('./windows-app-discovery.check.mj
 if (process.platform !== 'darwin') process.exit(0);
 const dir = mkdtempSync(path.join(tmpdir(), 'cu-native-discovery-'));
 try {
+  const probe = path.join(dir, 'voice-app-names');
+  execFileSync('xcrun', ['swiftc', '-parse-as-library', 'native/macos/voice_app_names.swift',
+    'native/macos/voice_app_names_tests.swift', '-o', probe], { stdio: 'inherit' });
+  execFileSync(probe, [], { stdio: 'inherit' });
   const file = path.join(dir, 'discovery.mjs');
   await build({ stdin: { contents: "export {runEnsureApp} from './src/tools.ts'; export {withOverlayRun} from './src/overlayState.ts'; export {rememberClick, clickReceipt} from './src/backgroundRecovery.ts'", resolveDir: process.cwd() }, outfile: file, platform: 'node', bundle: true, format: 'esm',
     alias: { '@earendil-works/pi-coding-agent': path.resolve('src/pi-compat.ts') },

@@ -50,7 +50,7 @@ final class WindowTouches {
 	init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) { self.now = now }
 
 	/// Call before reading the window, so that input during the read counts as later than it.
-	func beginObservation(window: UInt32) -> TimeInterval {
+	func beginObservation(window: UInt32, pid: Int32? = nil) -> TimeInterval {
 		if queue.sync(execute: { listeningSince }) == nil, listens, !Thread.isMainThread {
 			let ready = DispatchSemaphore(value: 0)
 			DispatchQueue.main.async { [self] in install(); ready.signal() }
@@ -58,6 +58,7 @@ final class WindowTouches {
 		}
 		return queue.sync {
 			let start = now()
+			if window != 0, let pid, pid > 0 { watch(window, pid: pid, at: start) }
 			watches[window]?.observedAt = start
 			return start
 		}
@@ -65,12 +66,14 @@ final class WindowTouches {
 
 	func observed(window: UInt32, pid: Int32, at time: TimeInterval) {
 		guard window != 0 else { return }
-		queue.sync {
-			lastUse = now()
-			// A window id can be reused by another process.
-			if watches[window]?.pid != pid { watches[window] = Watch(pid: pid, since: time, observedAt: time) }
-			if watches.count > Self.maxWindows, let oldest = watches.min(by: { $0.value.observedAt < $1.value.observedAt }) { watches[oldest.key] = nil }
-		}
+		queue.sync { watch(window, pid: pid, at: time) }
+	}
+
+	/// Already on the event queue. A window id can be reused by another process.
+	private func watch(_ window: UInt32, pid: Int32, at time: TimeInterval) {
+		lastUse = now()
+		if watches[window]?.pid != pid { watches[window] = Watch(pid: pid, since: time, observedAt: time) }
+		if watches.count > Self.maxWindows, let oldest = watches.min(by: { $0.value.observedAt < $1.value.observedAt }) { watches[oldest.key] = nil }
 	}
 
 	/// `agent` sent input to this window.

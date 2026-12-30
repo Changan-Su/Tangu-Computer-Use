@@ -69,6 +69,31 @@ import Vision
 		check(zh.contains("粉丝群") && zh.contains("佐藤樱") && zh.contains("联系人"), "Chinese is read with the helper's languages: \(zh)")
 		let en = ocr(render(["Did you push the fix?", "Play all (30)"]))
 		check(en == "Did you push the fix? | Play all (30)", "English reads the same after folding: \(en)")
+		let image = render(["Title", ""])
+		let title = OCRBox(string: "Title", confidence: 1, rect: CGRect(x: 300, y: 2, width: 45, height: 14))
+		let send = OCRBox(string: "发送 （S）", confidence: 0.9, rect: CGRect(x: 90, y: 4, width: 52, height: 16))
+		let labels = voiceComposerLabels(in: image, full: [title]) { part in
+			check(part.width == 180 && part.height == 24, "only the bottom-right corner is read again")
+			return [send]
+		}
+		guard labels.count == 2 else { print("FAIL Send label missing"); exit(1) }
+		check(labels[0].string == "Title" && labels[1].rect == send.rect.offsetBy(dx: 540, dy: 136),
+			"a recovered Send label uses whole-window coordinates")
+		for known in [[], [send], labels] {
+			let kept = voiceComposerLabels(in: image, full: known) { _ in preconditionFailure("unexpected second read") }
+			check(kept.count == known.count, "no title or a known control needs no second read")
+		}
+		let unrelated = OCRBox(string: "Alex", confidence: 1, rect: send.rect)
+		for crop in [[], [unrelated], [send, unrelated], [send, send]] {
+			let kept = voiceComposerLabels(in: image, full: [title]) { _ in crop }
+			check(kept.count == 1 && kept[0].string == title.string, "a corner cannot add a name or resolve ambiguity")
+		}
+		enum Failure: Error { case unavailable }
+		do {
+			_ = try voiceComposerLabels(in: image, full: [title]) { _ in throw Failure.unavailable }
+			preconditionFailure("a failed read was accepted")
+		} catch Failure.unavailable { check(true, "recognition errors propagate") }
+
 	}
 
 	static func render(_ lines: [String]) -> CGImage {

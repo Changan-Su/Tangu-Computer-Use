@@ -4,6 +4,7 @@
 // 判定只读状态文件(argv[1],每次变化原子写入),不信 agent 的自述;catalog 字段是答案表,测试不必再抄一份数据。
 //
 // 命令行:<exe> <statePath> [--frame x,y,w,h] [--page <页>] [--play <序号>] [--behind] [--no-activate] [--selftest [--hold]]
+//   --slow 打开歌单时加载 3 秒。--dialog 在打开歌单后另开一扇提示窗，原窗内容不变。
 //   --frame    整个窗口的位置和大小:全局屏幕点、左上角原点(与 CGWindowList 的 bounds 同一约定)
 //   --page     直接开在某页(只给截图冒烟用):home | daily | comments:<序号> | loading | playlist:<歌单名>
 //              | featured | podcast | roam | follow | liked | recent | local
@@ -25,7 +26,8 @@ struct Options {
 	var inactiveSpace = false
 	var page: String?
 	var play: Int?
-	var behind = false, selftest = false, hold = false, noActivate = false
+	var slow = false, dialog = false
+	var behind = false, background = false, selftest = false, hold = false, noActivate = false
 }
 
 let options: Options = {
@@ -39,10 +41,13 @@ let options: Options = {
 			let n = (next ?? "").split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
 			if n.count == 4 { o.frame = NSRect(x: n[0], y: n[1], width: n[2], height: n[3]) }
 			i += 1
+		case "--slow": o.slow = true
+		case "--dialog": o.dialog = true
 		case "--page": o.page = next; i += 1
 		case "--play": o.play = Int(next ?? ""); i += 1
 		case "--inactive-space": o.inactiveSpace = true
 		case "--behind": o.behind = true
+		case "--background": o.background = true; o.behind = true
 		case "--no-activate": o.noActivate = true
 		case "--selftest": o.selftest = true
 		case "--hold": o.hold = true
@@ -949,6 +954,23 @@ final class Canvas: NSView {
 		push()
 		if card.title == "每日推荐" { offsets[.daily] = 0; setPage(.daily) } else { setPage(.playlist, playlist: card.title) }
 		startLoading(autoEnd: true)
+		if options.dialog {
+			DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1100)) { [weak self] in
+				guard let self, self.detailsWindow == nil else { return }
+				let dialog = NSWindow(contentRect: NSRect(x: 260, y: 240, width: 320, height: 150),
+					styleMask: [.titled, .closable], backing: .buffered, defer: false)
+				dialog.isReleasedWhenClosed = false
+				dialog.title = "Melody"
+				let label = NSTextField(labelWithString: "已切换播放设备，请确认后继续")
+				label.frame = NSRect(x: 40, y: 70, width: 260, height: 24)
+				dialog.contentView?.addSubview(label)
+				if options.background { dialog.level = NSWindow.Level(rawValue: -1) }
+				self.detailsWindow = dialog
+				dialog.orderBack(nil)
+				self.log("dialog", "opened")
+				self.save()
+			}
+		}
 	}
 	func openComments(_ i: Int) {
 		if page != .comments { push() }
@@ -985,7 +1007,7 @@ final class Canvas: NSView {
 		guard autoEnd else { return }
 		// 显式 1ms 容差:asyncAfter 的缺省容差会把 700ms 拖到 730+
 		let end = DispatchSource.makeTimerSource(queue: .main)
-		end.schedule(deadline: .now() + .milliseconds(700), leeway: .milliseconds(1))
+		end.schedule(deadline: .now() + .milliseconds(options.slow ? 3000 : 700), leeway: .milliseconds(1))
 		end.setEventHandler { [weak self] in
 			end.cancel()
 			guard let self, self.loading, self.loadGen == gen else { return }
@@ -1377,6 +1399,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 	}
 	@objc func testPress() { canvas.log("axButton", "pressed"); canvas.changed() }
 	func show() {
+		if options.background { window.level = NSWindow.Level(rawValue: -1) }
 		if options.behind { window.orderBack(nil) } else { window.orderFrontRegardless() }
 		if options.inactiveSpace { prepareInactiveSpace() }
 		canvas.save()

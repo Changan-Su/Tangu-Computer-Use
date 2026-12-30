@@ -43,6 +43,29 @@ func foldFullwidthASCII(_ s: String) -> String {
 	return String(out)
 }
 
+struct OCRBox {
+	let string: String
+	let confidence: Double
+	let rect: CGRect
+}
+
+/// 深色界面上，整图可能漏读灰色的发送按钮。只补同一张图里单独可辨的按钮。
+/// 不补会话名，不覆盖已有文字。没有标题或角落里有其他字时保留原结果。
+func voiceComposerLabels(in image: CGImage, full: [OCRBox], read: (CGImage) throws -> [OCRBox]) rethrows -> [OCRBox] {
+	let w = CGFloat(image.width), h = CGFloat(image.height)
+	let x = floor(w * 0.75), y = floor(h * 0.85)
+	let corner = CGRect(x: x, y: y, width: w - x, height: h - y)
+	guard full.contains(where: { $0.rect.midX >= w * 0.25 && $0.rect.midY <= h * 0.12 }),
+		!full.contains(where: { corner.intersects($0.rect) }),
+		let crop = image.cropping(to: corner) else { return full }
+	let local = try read(crop)
+	guard local.count == 1, let label = local.first else { return full }
+	let word = foldFullwidthASCII(label.string).lowercased().filter { !$0.isWhitespace }
+	let rect = label.rect.offsetBy(dx: x, dy: y)
+	guard ["send", "send(s)", "发送", "发送(s)"].contains(word), corner.contains(rect) else { return full }
+	return full + [OCRBox(string: label.string, confidence: label.confidence, rect: rect)]
+}
+
 /// pid 投递的指针事件该交给哪扇窗口:candidates 按从前到后排,取点上第一扇「目标自己,或会画进目标截图的叠窗」。
 func pointerWindowId(target: OverlayCandidate, candidates: [OverlayCandidate], at point: CGPoint) -> UInt32 {
 	let overlays = Set(overlayWindowIds(target: target, candidates: candidates))

@@ -2,6 +2,7 @@
 // consult the names the installed bundles publish for other languages.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { HelperCommandError, macosHelper } from './vendor/platform/macos/helper.ts';
 
 const run = promisify(execFile);
 const lookup = `
@@ -62,6 +63,19 @@ function run(argv) {
 }`;
 
 export async function macAppIdentifiers(name: string, signal?: AbortSignal, includeAliases = false): Promise<string[]> {
+  if (includeAliases && /^[a-z][\w-]{1,47}$/i.test(name)) {
+    signal?.throwIfAborted();
+    try {
+      const ids = await macosHelper.command<unknown>('voiceAppIdentifiers', { name }, { signal, timeoutMs: 2500 });
+      signal?.throwIfAborted();
+      if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !id.trim())) throw new Error('Invalid application identifiers.');
+      return ids;
+    } catch (error) {
+      signal?.throwIfAborted();
+      // Older helpers still need the full localized-name check.
+      if (!(error instanceof HelperCommandError) || error.code !== 'unknown_command') throw error;
+    }
+  }
   const { stdout } = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', lookup, '--', name, ...(includeAliases ? ['aliases'] : [])], { signal, timeout: 5000 });
   return JSON.parse(stdout);
 }

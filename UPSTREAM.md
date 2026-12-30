@@ -143,7 +143,8 @@ replay it** (`npm run check:actions`, part of `npm run check`, goes red if it is
   model: 1800 against a 1520 px capture of a 760 pt window went twice as far as meant. Windows and Linux
   are untouched (their wheel units are not pixels).
 - `wheelAction()` in `bridge.ts`, called from `helperAct()` before a coordinate scroll (macOS), with the policy
-  that scroll goes out under (background first, foreground on retry); Mos rewrites pid-posted wheel events too.
+  that scroll goes out under (background first, foreground on retry). Mos rewrites pid-posted wheel events too.
+  A voice scroll uses this path with strict background delivery. The normal headless batch skips wheel adjustment.
   It imports `applyWheelFix` / `wheelFix` from `src/wheel.ts` (the one import that reaches out of vendor):
   - It first sends one zero-distance wheel event to the same point. With a smooth-scrolling mouse utility
     running (Mos), the first wheel event aimed at a window that was not the previous scroll target never
@@ -397,7 +398,9 @@ The model must identify sensitive controls on the picture. The plugin also check
 All voice input goes through `runLiveSteps` in the background. After an unknown dispatch the model can inspect the result.
 Further input waits for final words. A correction can arrive while the helper is confirming a send. In that window,
 a new send needs different text typed after the correction and a fresh recipient check. User activity pauses the task.
-A rate limit triggers one spoken notice and waits of 3, 6, 12, 20 and 30 seconds. Speech interrupts the wait.
+A rate limit triggers one spoken notice. If it arrives after a verified Search click and before typing
+the name, voice control pauses for the caller. A retry would lose the background input coordinates.
+Otherwise the session honors a retry delay of up to a minute. Longer delays wait for the caller. Without a provider delay it waits 3, 6, 12, 20 and 30 seconds. Speech interrupts the wait.
 If the last retry is also rate limited, the task waits for the caller's next words.
 A host confirmation covers one matching action on the same picture. A model question can only confirm a send to the named recipient.
 A partial can select a unique
@@ -408,7 +411,117 @@ The host supplies a single text field and up to four images per call. It exposes
 cache prefill. History stays in memory. `PI_CU_LIVE_TRACE` names an optional timing file. Set `PI_CU_LIVE_TRACE_TEXT=1`
 to include recorded commands. Protected entries are masked. Run the offline scenes with `npm run check:live-steps`.
 
-**Known limits.** Without reading the window, an ordinary click can send a pre-existing draft (7). A stable label can be in the sidebar (9). Input during the first observation can escape the window watch (16). A slow tree read can make a picture older than its timestamp suggests (23). A failed window query can look empty and a dialog can open between checks (24). Parsing may trim spaces, merge commands into text or remove citation marks (29).
+In a call, a short app name can match an installed app’s localized name. The macOS helper reads those names
+on each lookup, in parallel. An older helper can use the original lookup. A failed read cannot rule out a second match.
+The first observation starts after the spoken request is final and the host has approved the tool. Once a command
+starts streaming, the plugin can start the usual pre-input observation. The parser still needs a complete command.
+The ordinary time, pixel, window and user activity checks apply. The second Next Track press needs an explicit request
+for two presses, a receipt for the first single click and a stable target in the same window.
+Only single clicks on Next Track are eligible in that request. With both receipts, a changed picture and a final
+window check, the host can report the two presses. That does not establish which song is playing.
+A blocked repeated click by itself cannot prove either success or failure.
+
+After a single acknowledged voice scroll, equal distances can reveal new items. A visibly different
+picture of the same window must show a new view. A stationary list, an earlier view or a missing receipt
+cannot relax the cycle check. The same rule does not extend to clicks or keys.
+
+Voice commands name each click. Apple Vision reads the window JPEG locally while the model plans. Its labels stay
+out of the prompt and trace. The plugin compares the name at the click point and the current chat title against the
+spoken recipient. After acknowledged typing, `header <name>` supplies a check only if the model reads the full
+spoken name and the same picture has exactly one matching chat title. The check itself sends no input.
+A changed title blocks Send even if the button did not move. The model may search for an exact match when only
+longer names are visible. Without the right title, typing the name requires an acknowledged click on a
+visible search box in that window. A pronoun needs a confirmed prior recipient. One retry can redirect the
+model to an empty search box. For new messages, the click must land inside the verified editor
+or on a visible search box above the list. Search padding scales with the text size. A matching
+chat title cannot authorize a click on blank space. A misplaced field click allows one new plan,
+never a substitute click. After a verified Search click, the planner must check focus before typing
+the name. A similar picture alone proves neither focus nor playback.
+
+A first background write can lack a target. Only a local refusal marked in `src/vendor/actions.ts` can undo
+that write's provisional draft for a missing point. A new observation and a field click are still required.
+An older or concurrent draft stays protected. An identical error message cannot prove non-delivery.
+
+The voice planner gets a field hint when writing needs a first click. For recognized requests to type in
+a named chat without sending, verify the exact title and an empty composer too. An explicit quoted body
+can veto a different draft. These checks never grant send permission.
+When a named draft matches the exact quoted text, an input receipt, a visibly changed picture
+and a final window check let the host report typing without claiming that the app saved it.
+A refusal can come at the end of a spoken request or in a correction. If the final words put a send on hold,
+discard the pending plan before looking for a window. A later request must stand on its own.
+A final request to wait for permission or cancel the remaining messages can omit the send verb.
+A single request can end with an explicitly dictated, quoted message. Check for a pause
+outside that message. A condition following the quote still counts.
+A request to preview a message, send later or wait for another person's agreement can also
+interrupt a send. A pause does not create a scheduled task. A time word quoted as the message
+in a request such as `send “later” to Bob` is distinct from a time condition after the address.
+The veto recognizes common English and Chinese phrases. An explicit request to read or type a draft
+keeps its own restrictions. A request for one replacement still needs the recipient and the new wording.
+
+Reading a draft does not allow typing or keystrokes. A request to send an existing draft leaves its text alone.
+New text needs a verified empty composer. A previous unsent message, an unreadable Send control, an unfamiliar
+toolbar or even a single ambiguous stroke can stop input. If the bottom corner lacks a label, the helper can
+read that part of the same JPEG again locally. Only an isolated Send label can be added. This read cannot
+supply a recipient. An explicit confirmation can still finish its own request on the same picture.
+A rejected title check does not allow typing the same text again on a new picture.
+For a single explicitly dictated message, recognized instructions such as “内容是” or “改成发一条” can veto
+different text. This comparison cannot grant permission to send. Free-form wording still relies on the model.
+For a counted Chinese message list, the spoken count and separators must agree. Each input
+must match one whole item in order. The input must still match when the plugin checks Send.
+In voice mode, clicking Search and typing the full recipient name can share a plan.
+The host ends the plan once the helper acknowledges typing that query or clicking a verified recipient.
+It discards all remaining instructions, including questions and completion claims based on the old picture.
+A correction does not move the caret. After clicking Search, a new request must establish focus again
+before typing. Once a query has been entered, that window stays blocked until a new picture shows
+both the query and a unique exact result and the helper acknowledges clicking that row. Neither the
+search text nor an open chat title can stand in for the result. Only inside the known field, local
+recognition can treat a trailing l as a caret if the pixels show a separate narrow colored stroke
+after a wider glyph. Compare the query width and final strokes with the independently read result.
+If Vision joins the magnifier to the text, the earlier search field must locate the same icon.
+Before excluding it from a wide query or reading a name with no space after the icon, check its
+outline, handle, spacing and the width of the remaining text on the same picture. Do not remove a
+second prefix. This cannot recover an arbitrary misreading. A result or chat title still requires
+a full, exact match. Unclear focus, missing text, ambiguous results and a changed window
+size can stop the task. The next plan still checks the new chat title and draft.
+The helper's input receipt cannot show whether a result list has finished loading.
+Only a receipt for a submission advances the list. After a voice submission, the previous picture cannot
+authorize another input. The next plan must use the returned picture to check the title and the empty composer.
+If the submission did not visibly change the picture, the model can report what it sees but cannot continue typing.
+An ephemeral hint can identify just the next item from the final spoken list. The preview never gets
+this hint. Typing alone, a name search and an unconfirmed Send cannot advance the list. A new request replaces the list. A confirmation
+continues at the current item. A pause before the verb or in the count does not discard the list.
+A short spoken replacement such as “改成我晚点到” must match the new wording.
+After the caller replaces a list with one explicit message, the host can report pressing Send
+for that text after an input receipt, a repaint and a stable title. A missing earlier receipt
+stays unresolved. This does not confirm delivery. “继续” preserves
+the next item without approving a pending action. Pauses inside a wait for confirmation do
+not allow early input. These comparisons cannot grant permission to send.
+If an utterance appears to join a message and another action, such as taking a
+screenshot or sending to another person, the host pauses before planning. It asks
+for the recipient and message separately. It never guesses where to cut the text.
+Quoted message text is excluded only from this extra check. All other vetoes apply.
+For a single, clearly dictated final message, a Send receipt ends input for that message.
+The host can say it pressed Send after checking the submitted text, the recipient,
+a repaint and an unchanged title in the same window. It does not claim delivery.
+Commands inside the complete quoted text are part of the message. A separate task
+after the closing quote does not qualify for this shortcut. A completed list also
+blocks more input for those words, even if the title changed. Unclear results can
+still need a read-only check. The next spoken request is evaluated separately.
+For a single explicit list, the host can report the number of Send actions without
+another model call. Each item needs an input receipt, a repaint and the same chat
+title in the same window. The final window check still applies. This reports
+button presses, never receipt by the other person. A new utterance resets this count.
+The helper registers its input watch and takes the window list before capture. It checks again before dispatch.
+A lost watch or unreadable list cannot grant input. Voice text keeps spaces after the command separator.
+Suspicious joined commands and citation marks require a literal match in the caller’s words.
+
+**Known limits.** Natural phrasing can hide a follow-up instruction or make a literal message sound like a command.
+Text recognition can miss an icon, misread a short name or overlook a draft. The title and composer
+checks assume a chat title near the top and to the right of the sidebar, and a bottom editor
+with a labeled Send button. Wide windows, icon-only buttons and unusual layouts can stop a valid message.
+The window list omits small panels, menus and dialogs owned by other processes. A window can change between
+the last check and delivery. Test with the matching helper before distribution. Older helpers cannot verify voice
+observations and the plugin will stop before sending input.
 
 ### PACKAGE_ROOT — no longer patched, but still guarded
 `platform/{macos,windows,linux}/helper.ts` locate `scripts/setup-helper.mjs` via

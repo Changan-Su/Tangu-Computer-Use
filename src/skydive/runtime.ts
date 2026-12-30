@@ -3,7 +3,7 @@ import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from '../pi-compat.ts';
 import { named, controlLimits, rateLimited, readSignal, runLiveControl, seeWindow, startRoot, type VoiceTiming, type VoiceTurn } from '../liveControl.ts';
 import type { Ensure, SessionSafety, Stream } from '../liveSession.ts';
-import { asksToSend } from '../messageRequest.ts';
+import { asksToSend, spokenMessagePause } from '../messageRequest.ts';
 import { cellsChanged, liveRuntime, seenOf, toFrame, type Frame, type Seen } from '../liveSteps.ts';
 import { currentPlatformBackend } from '../vendor/platform/index.ts';
 import { sessionText } from '../i18n.ts';
@@ -141,7 +141,7 @@ function recordFramesDuringThink(target: Seen, previous: Frame, memory: SharedKV
 export class SkyDiveRuntime {
   private readonly lifetime = new AbortController();
   private readonly stop: AbortSignal;
-  private readonly memory = new SharedKVCacheMemory();
+  private readonly memory: SharedKVCacheMemory;
   private readonly speech = new PartialSpeech();
   private readonly pending: string[] = [];
   private active?: AbortController;
@@ -174,6 +174,7 @@ export class SkyDiveRuntime {
   constructor(private input: Stream, ask: Ask, private say: (text: string) => void | Promise<void>,
     private ensure: Ensure, private ctx: ExtensionContext, private safety: SessionSafety, private engine?: AbortSignal,
     private readonly live?: { readonly voice?: boolean; readonly said?: readonly string[] }) {
+    this.memory = new SharedKVCacheMemory(undefined, ctx.voiceSession);
     this.stop = engine ? AbortSignal.any([this.lifetime.signal, engine]) : this.lifetime.signal;
     // Previews, reviews and action plans share the host's allowance for this tool call.
     this.ask = async request => {
@@ -341,11 +342,22 @@ export class SkyDiveRuntime {
           this.goal = this.goal ? this.goal + '\nCorrection: ' + text : text;
           this.lastWords = text;
         }
-        if (words.length) this.safety.begin(words.length === 1 ? this.lastWords : '', continuing);
+        if (words.length) this.safety.begin(words.length === 1 ? this.lastWords : '', continuing, this.live?.voice);
         const turn = this.active = new AbortController();
         const prepared = this.preview;
         this.preview = undefined;
         try {
+          const pauseMessage = this.live?.voice && spokenMessagePause(this.asked);
+          if (pauseMessage) {
+            prepared?.cancel();
+            this.clearLook();
+            this.goal = '';
+            app = undefined;
+            const held = sessionText(this.asked)[pauseMessage];
+            await this.speak(held);
+            this.memory.append('Said', held);
+            continue;
+          }
           const result = await this.runGoal(turn.signal, firstAction, app, words.length === 1 ? prepared : undefined);
           if (result !== undefined) return result;
           if (this.requests >= 60) return sessionText(this.lastWords).allowance;
@@ -464,11 +476,12 @@ export class SkyDiveRuntime {
       };
       const voice: VoiceTurn = {
         header, timing, previewFrame,
-        prompt: (frame, size, hint) => {
+        prompt: (frame, size, hint, verifyOnly) => {
           this.target = frame;
           planningFrame = size;
-          const search = this.live?.voice && this.safety.searchHint(frame, this.asked);
-          return this.memory.fastAction(frame, size, search ? [hint, search].filter(Boolean).join(' ') : hint);
+          const next = this.live?.voice && !verifyOnly && !this.uncertain &&
+            (this.safety.searchHint(frame, this.asked) || this.safety.messageHint(frame, this.asked));
+          return this.memory.fastAction(frame, size, next ? [hint, next].filter(Boolean).join(' ') : hint);
         },
         finishThinking: () => {
           finishFrames?.();
@@ -489,13 +502,23 @@ export class SkyDiveRuntime {
           this.uncertain = !send || !this.pending.length;
           return send;
         },
-        blocked: () => this.uncertain || !this.asked.trim(),
-        confirm: (step, checks) => this.safety.review(this.target!, step, checks, this.asked, this.live?.voice),
-        afterAction: (frame, signature) => {
+        blocked: () => this.uncertain || !this.asked.trim() || (!!this.live?.voice && this.safety.messageInputComplete(this.asked)),
+        literal: raw => this.asked.split('\nCorrection: ').at(-1)!.includes(raw),
+        titleCheck: (shown, screen) => this.safety.titleCheck(this.target!, shown, this.asked, screen),
+        confirmedAction: (frame, last) => this.safety.confirmedAction(frame, this.asked, last),
+        retrySearch: (answer, screen) => this.safety.retrySearch(this.target!, answer, this.asked, screen),
+        confirm: (step, checks, screen) => this.safety.review(this.target!, step, checks, this.asked, this.live?.voice, screen),
+        afterAction: (frame, signature, advanced) => {
           this.target = frame;
           this.memory.appendFrame(frame);
+          const action = signature.trim().toLowerCase();
+          // Retain the last scroll so the very next unchanged picture can still end a loop.
+          if (advanced && signatures.at(-1) === action) {
+            postAction = false;
+            return false;
+          }
           postAction = true;
-          signatures.push(signature.trim().toLowerCase());
+          signatures.push(action);
           if (signatures.length > 8) signatures.shift();
           return detectCycle(signatures) !== 0;
         },
@@ -512,6 +535,10 @@ export class SkyDiveRuntime {
       if (run && 'result' in run) problem = run.note;
       else if (run?.action === 'busy' || run?.action === 'rateLimit') {
         const limited = run.action === 'rateLimit';
+        // A retry starts without the click coordinates. Never click Search again to recover them.
+        if (limited && this.live?.voice && !this.uncertain && this.target && this.safety.awaitingSearchName(this.target)) {
+          return void await this.askCaller(t.searchLimited);
+        }
         if (limited ? !this.announcedLimit : !busy) {
           this.announcedLimit = limited;
           await this.speak(t.busy);
@@ -541,6 +568,7 @@ export class SkyDiveRuntime {
         continue;
       }
       if (!run || 'result' in run) return t.blocked;
+      if (run.action === 'windowChanged') return void await this.askCaller(t.windowChanged);
       if (run.action === 'touched') return void await this.askCaller(t.touched);
       if (run.action === 'timeout') return void await this.askCaller(t.stuck);
       if (run.action === 'uncertain') return void await this.askCaller(t.uncertain);
