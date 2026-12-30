@@ -398,7 +398,9 @@ The model must identify sensitive controls on the picture. The plugin also check
 All voice input goes through `runLiveSteps` in the background. After an unknown dispatch the model can inspect the result.
 Further input waits for final words. A correction can arrive while the helper is confirming a send. In that window,
 a new send needs different text typed after the correction and a fresh recipient check. User activity pauses the task.
-A rate limit triggers one spoken notice. The session honors a retry delay of up to a minute. Longer delays wait for the caller. Without a provider delay it waits 3, 6, 12, 20 and 30 seconds. Speech interrupts the wait.
+A rate limit triggers one spoken notice. If it arrives after a verified Search click and before typing
+the name, voice control pauses for the caller. A retry would lose the background input coordinates.
+Otherwise the session honors a retry delay of up to a minute. Longer delays wait for the caller. Without a provider delay it waits 3, 6, 12, 20 and 30 seconds. Speech interrupts the wait.
 If the last retry is also rate limited, the task waits for the caller's next words.
 A host confirmation covers one matching action on the same picture. A model question can only confirm a send to the named recipient.
 A partial can select a unique

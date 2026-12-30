@@ -535,6 +535,10 @@ export class SkyDiveRuntime {
       if (run && 'result' in run) problem = run.note;
       else if (run?.action === 'busy' || run?.action === 'rateLimit') {
         const limited = run.action === 'rateLimit';
+        // A retry starts without the click coordinates. Never click Search again to recover them.
+        if (limited && this.live?.voice && !this.uncertain && this.target && this.safety.awaitingSearchName(this.target)) {
+          return void await this.askCaller(t.searchLimited);
+        }
         if (limited ? !this.announcedLimit : !busy) {
           this.announcedLimit = limited;
           await this.speak(t.busy);

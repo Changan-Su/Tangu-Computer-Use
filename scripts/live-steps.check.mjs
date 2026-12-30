@@ -4073,6 +4073,53 @@ function hanSearch() {
   };
 }
 const searchClick = 'click 180 60 Search', searchHan = searchClick + '\ntype Han';
+const limitSearch = () => { throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 1 }); };
+await test('voice search retry: a limit after a Search click leaves no target for background typing', async () => {
+  for (const [first, answer] of [['Send Han Friday', /clicked Search.*did not type.*busy/i], ['给 Han 发消息，周五见。', /点过搜索框.*没输入.*忙/]]) {
+    let attempts = 0;
+    await session(['say Which Han?', searchClick, limitSearch, ...Array(6).fill('type Han')], async state => {
+      await until(() => state.spoken.some(text => answer.test(text)) || state.spoken.length > 1);
+      assert.equal(state.asked.length, 3);
+      assert.equal(attempts, 0);
+      assert.equal(names(), 'click');
+      assert.match(state.spoken[0], answer);
+      await stopAfterAnswer(state);
+    }, { first, scene: { ...hanSearch(), beforeSend(a) {
+      if (a.action === 'typeText') { attempts++; withoutField(a); }
+    } } });
+  }
+});
+await test('voice search retry: a limit before the click or after the name keeps the normal retry', async () => {
+  for (const plans of [[limitSearch, searchClick, 'type Han'], [searchHan, limitSearch]]) {
+    await session([...plans, 'click 120 230 Han', 'say Paused'], async state => {
+      await until(() => state.spoken.length === 2);
+      await stopAfterAnswer(state);
+      assert.match(state.spoken[0], /busy/i);
+      assert.equal(state.spoken[1], 'Paused');
+      assert.equal(names(), 'click typeText click');
+      assert.deepEqual(at(1), [180, 60]);
+      assert.deepEqual(at(2), [120, 230]);
+    }, { first: 'Send Han Friday', scene: hanSearch() });
+  }
+});
+await test('voice search retry: only an acknowledged empty Search click in this window and turn counts', () => {
+  for (const outcome of ['changed request', 'no click receipt', 'no typing receipt']) {
+    const safety = new m.SessionSafety(), goal = 'Send Han Friday';
+    const win = { pid: 5, windowId: 7 }, click = { action: 'click', x: 180, y: 60 };
+    safety.begin(goal, false, true);
+    assert.equal(safety.review(win, click, [{ ...click, action: 'check', shown: 'Search' }], goal, true, hanSearch().screen), undefined);
+    if (outcome === 'no click receipt') safety.missingReceipt(win, click);
+    else {
+      safety.sent(win, searchClick, click);
+      assert.equal(safety.awaitingSearchName(win), true);
+      assert.equal(safety.awaitingSearchName({ ...win, windowId: 8 }), false);
+      assert.equal(safety.awaitingSearchName({ ...win, pid: 6 }), false);
+      if (outcome === 'changed request') safety.begin('Send Han Monday', true, true);
+      else safety.missingReceipt(win, { action: 'typeText', text: 'Han' });
+    }
+    assert.equal(safety.awaitingSearchName(win), false, outcome);
+  }
+});
 function searchWithSmallChange(row, active = false, changed = false) {
   const before = [ink('Search', 180, 60), ink(row, 120, 230)];
   return {

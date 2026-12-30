@@ -314,11 +314,16 @@ export class SessionSafety {
     return true;
   }
 
-  searchHint(seen: Seen, goal: string) {
+  awaitingSearchName(seen: Seen): boolean {
     const key = windowKey(seen), query = this.searches.get(key);
+    return !!query && !query.name && this.lastClick?.window === key && !!this.lastClick.search &&
+      !this.drafts.has(key) && !this.unconfirmed.has(key);
+  }
+
+  searchHint(seen: Seen, goal: string) {
+    const query = this.searches.get(windowKey(seen));
     if (!query) return '';
-    if (!query.name && this.lastClick?.window === key && this.lastClick.search &&
-        !this.drafts.has(key) && !this.unconfirmed.has(key) && messageRequest(goal)?.recipient) {
+    if (this.awaitingSearchName(seen) && messageRequest(goal)?.recipient) {
       if (this.noted.has('focus')) return '';
       return 'Already clicked Search. If Search visibly has focus, type only the requested full name. Otherwise ask. Do not click again or press Return.';
     }
