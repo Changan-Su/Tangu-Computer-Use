@@ -68,11 +68,17 @@ try {
       return s
     } finally { clearTimeout(timer) }
   }
-  await delay(500)
-  const first = await state()
-  const pid = fixture.pid, windowId = first.id
+  // Wait only for this fixture's first on-screen frame. A cold launch can take longer than 500 ms.
+  const pid = fixture.pid
+  let first = await state()
+  const windowId = first.id
   const target = s => s.windows.find(w => w.pid === pid && w.id === windowId)
-  assert.ok(target(first))
+  for (let i = 0; i < 60 && !target(first); i++) {
+    await delay(50)
+    first = await state()
+    assert.equal(first.id, windowId)
+  }
+  assert.ok(target(first), 'The fixture did not appear in the window list')
   const look = async () => {
     const shot = await ask('look', { pid, windowId, expectedPid: pid, includeImage: true, maxDimension: 1600, readText: 'never', screenshotOnly: pixels })
     assert.equal(shot.window.windowId, windowId)

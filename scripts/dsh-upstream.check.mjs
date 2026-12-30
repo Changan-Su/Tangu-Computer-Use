@@ -3,12 +3,13 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync,
-  readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  readdirSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 const scratch = mkdtempSync(join(tmpdir(), 'dsh-upstream-'));
+const windows = process.platform === 'win32';
 const source = join(scratch, 'source');
 const script = join(scratch, 'scripts/dsh-upstream.mjs');
 const target = join(scratch, 'native/macos/dsh');
@@ -22,9 +23,10 @@ const files = [
 ].map(name => `${name}.swift`);
 
 function git(...args) {
-  return execFileSync('git', ['-C', source, ...args], {
+  return execFileSync('git', ['-C', source, '-c', 'core.autocrlf=false', ...args], {
     env: {
-      PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: windows ? 'NUL' : '/dev/null',
       GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
       GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
     },
@@ -32,7 +34,6 @@ function git(...args) {
 }
 
 function commit(message) {
-  git('add', '--all');
   git('commit', '-q', '-m', message);
   return git('rev-parse', 'HEAD').toString().trim();
 }
@@ -51,7 +52,7 @@ function run(args, error) {
   } else {
     assert.equal(result.status, 0, result.stderr);
   }
-  return result.stdout;
+  return result.stdout.replaceAll('\r\n', '\n');
 }
 
 function update(sha, error) {
@@ -83,10 +84,12 @@ try {
   }));
   for (const name of files) write(`${native}/Sources/CuaNative/${name}`, `// ${name}\r\n`);
   write(`${native}/Sources/CuaNative/Unselected.swift`, 'excluded');
+  git('add', '--all');
   const first = commit('Initial upstream');
   write(`${native}/Sources/CuaNative/AXAccess.swift`, 'changed');
   write('packages/computer-use/cua/src/api.ts', 'shared');
   write('packages/computer-use/cua-windows/src/app.ts', 'other');
+  git('add', '--all');
   const second = commit('Second upstream');
   write(`${native}/Sources/CuaNative/AXAccess.swift`, 'dirty worktree');
 
@@ -95,6 +98,7 @@ try {
   update('HEAD', /full 40-character SHA/);
   update(first.slice(0, 12), /full 40-character SHA/);
   run(['--source', source, '--ref', 'HEAD', '--update', first], /--source/);
+  run(['--source', join(source, 'packages')], /Expected a local checkout root/);
   run(['--source', source, '--ref', first]);
   assert.equal(existsSync(target), false);
   mkdirSync(target);
@@ -115,6 +119,10 @@ try {
   }
   run([]);
   run(['--check', '--source', source, '--ref', first]);
+  if (windows) {
+    const gitPath = source.replaceAll('\\', '/').replace(/^[A-Z]:/, drive => drive.toLowerCase());
+    run(['--check', '--source', gitPath, '--ref', first]);
+  }
   const preview = run(['--source', source]);
   assert.match(preview, new RegExp(`HEAD ${second}`));
   assert.match(preview, /shared \(1\)\n  A packages\/computer-use\/cua\/src\/api.ts/);
@@ -139,15 +147,25 @@ try {
   unlinkSync(changed);
   rejected(/Missing AXAccess.swift/);
   writeFileSync(changed, clean.get('AXAccess.swift'));
+  const renamed = join(target, 'axaccess.swift');
+  const temporary = join(target, 'rename.tmp');
+  renameSync(changed, temporary);
+  renameSync(temporary, renamed);
+  rejected(/Unexpected file axaccess.swift/);
+  renameSync(renamed, temporary);
+  renameSync(temporary, changed);
   writeFileSync(join(target, 'extra'), 'unowned');
   rejected(/Unexpected file extra/);
   unlinkSync(join(target, 'extra'));
   unlinkSync(changed);
   const external = join(scratch, 'external');
   writeFileSync(external, clean.get('AXAccess.swift'));
-  symlinkSync(external, changed);
+  // Windows can create a junction even when it cannot create file symlinks.
+  if (windows) symlinkSync(source, changed, 'junction');
+  else symlinkSync(external, changed, 'file');
   rejected(/regular unlinked file/);
-  unlinkSync(changed);
+  if (windows) rmdirSync(changed);
+  else unlinkSync(changed);
   linkSync(external, changed);
   rejected(/regular unlinked file/);
   unlinkSync(changed);
@@ -165,16 +183,19 @@ try {
 
   const moved = join(scratch, 'moved');
   renameSync(target, moved);
-  symlinkSync(moved, target);
+  symlinkSync(moved, target, windows ? 'junction' : 'dir');
   rejected(/directory without links/);
-  unlinkSync(target);
+  if (windows) rmdirSync(target);
+  else unlinkSync(target);
   renameSync(moved, target);
-  const unsafe = join(source, native, 'Sources/CuaNative/AXAccess.swift');
-  unlinkSync(unsafe);
-  symlinkSync('AXObservedChildren.swift', unsafe);
+  // Store the link in Git even when the checkout has core.symlinks=false.
+  const unsafe = `${native}/Sources/CuaNative/AXAccess.swift`;
+  write('link-target', 'AXObservedChildren.swift');
+  const link = git('hash-object', '-w', 'link-target').toString().trim();
+  git('update-index', '--cacheinfo', '120000', link, unsafe);
   update(commit('Reject linked Git object'), /regular Git file/);
   assert.deepEqual(contents(), clean);
-  unlinkSync(unsafe);
+  git('update-index', '--force-remove', unsafe);
   update(commit('Reject missing Git object'), /regular Git file/);
   assert.deepEqual(contents(), clean);
   assert.equal(existsSync(lock), false);

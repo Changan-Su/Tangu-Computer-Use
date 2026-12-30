@@ -41,7 +41,8 @@ function git(checkout, ...args) {
   // A sparse or partial checkout must fail locally if an object is missing.
   return execFileSync('git', ['-C', checkout, ...args], {
     env: {
-      PATH: process.env.PATH, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
+      GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
       GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0',
       GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
     },
@@ -256,7 +257,9 @@ function main() {
     return;
   }
   const checkout = realpathSync(source);
-  requireThat(git(checkout, 'rev-parse', '--show-toplevel').toString().trim() === checkout, 'Expected a local checkout root');
+  // Git prints Windows paths with forward slashes. An empty prefix also works for linked worktrees.
+  const location = git(checkout, 'rev-parse', '--is-inside-work-tree', '--show-prefix').toString().trimEnd();
+  requireThat(location === 'true', 'Expected a local checkout root');
   const head = resolveCommit(checkout, 'HEAD');
   const sha = resolveCommit(checkout, update ?? ref ?? head);
   requireThat(!update || update === sha, '--update must name the commit itself');

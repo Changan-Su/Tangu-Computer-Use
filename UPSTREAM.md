@@ -10,7 +10,7 @@ MIT notices live in [native/macos/dsh](native/macos/dsh). Keep that directory by
 | Surface | Implementation |
 |---|---|
 | macOS window observations and accessibility waits | DSH batch reads, child recovery, bounded traversal and CFEqual identity. Forsion retains its reference format, focus, scroll, protected-field and webpage refresh rules. |
-| macOS window pictures | DSH WindowCapture, process verification and WindowGeometry. The helper composes same-app popups with its dedicated capture path. |
+| macOS window pictures | DSH WindowCapture, process verification and WindowGeometry. Text and click guards recheck each grid with the capture path that produced it. The helper composes same-app popups with its dedicated capture path. |
 | Input, verification and live preview | Existing Forsion and PI-derived paths retain window-bound keys, draft checks, approvals, stop, overlay alignment and receipt handling. |
 | Windows and Linux | Existing native backends behind the same platform interface. No change in system grants. |
 
@@ -52,7 +52,9 @@ node scripts/build-native.mjs --arch all
 ```
 
 Use a separately signed and authorized test app in `PI_COMPUTER_USE_HELPER_APP_PATH` for
-`npm run check:slow-window`, `npm run check:window-alignment` and the same check with `-- --pixels`. The slow fixture uses private
+`npm run check:slow-window`, `npm run check:window-alignment` and the same check with `-- --pixels`. Run
+`npm run check:dsh-typing` under the same lock. This types into a background fixture search field,
+checks the exact result and verifies that a stale grid blocks further input. The slow fixture uses private
 sockets, creates inactive windows and sends no input. Verify the fast button, slow tree, slow
 preflight, semantic privacy, fused fallback, and pixel-only path. Recheck live voice interruption
 and delivery against isolated fixtures. Roll back the plugin, matching helper and launcher together.

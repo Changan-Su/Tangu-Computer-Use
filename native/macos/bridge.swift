@@ -159,6 +159,7 @@ private struct LookRecord {
 	let hasImage: Bool
 	var parentWindowId: UInt32? = nil
 	var grid: WindowGrid? = nil
+	var dshCapture = false
 	var maxDimension: Int? = nil
 	var focusedElement: AXUIElement? = nil
 	var textSelection: CFRange? = nil
@@ -2171,7 +2172,7 @@ final class Bridge {
 			guard let jpeg = jpegData(image: image, quality: 0.8) else { throw BridgeFailure(message: "Window image unavailable", code: "encoding_failed") }
 			let width = image.width, height = image.height, lookId = freshLookId()
 			let grid = pictureGrid(image)
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection, observedAt: observedAt, voiceWindows: voiceWindows, overlays: capture.overlays), publishTarget: publishTarget)
+			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, dshCapture: dsh, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection, observedAt: observedAt, voiceWindows: voiceWindows, overlays: capture.overlays), publishTarget: publishTarget)
 			let outline = LookNode(element: nil, ref: ref, role: "AXWindow", subrole: "", identifier: "", title: "", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: width, height: height), pictureOnly: true)
 			outline.truncated = dsh
 			var picture: [String: Any] = ["jpegBase64": jpeg.base64EncodedString(), "width": width, "height": height]
@@ -2290,7 +2291,8 @@ final class Bridge {
 			imageWidth: baseRecord?.imageWidth ?? imageWidth,
 			imageHeight: baseRecord?.imageHeight ?? imageHeight,
 			hasImage: baseRecord?.hasImage ?? (capture != nil), parentWindowId: parentWindowId,
-			grid: grid ?? baseRecord?.grid, maxDimension: grid == nil ? baseRecord?.maxDimension : maxDimension,
+			grid: grid ?? baseRecord?.grid, dshCapture: grid == nil ? (baseRecord?.dshCapture ?? false) : dsh,
+			maxDimension: grid == nil ? baseRecord?.maxDimension : maxDimension,
 			focusedElement: grid == nil && baseRecord != nil ? baseRecord?.focusedElement : capturedFocus,
 			textSelection: grid == nil && baseRecord != nil ? baseRecord?.textSelection : capturedSelection,
 			observedAt: grid == nil ? baseRecord?.observedAt ?? observedAt : observedAt, voiceWindows: voiceWindows,
@@ -2373,13 +2375,24 @@ final class Bridge {
 		"look_\(UUID().uuidString)"
 	}
 
-	private func verifyTextScreenshot(_ record: LookRecord) throws {
-		let failure = BridgeFailure(message: "No text sent. The window no longer matches the screenshot. Observe the intended recipient or field and its caret before typing. If the view keeps changing, stop and report the blocked draft.", code: "text_screenshot_changed")
-		guard let before = record.grid, let shot = try? captureWindow(windowId: record.windowId),
-			shot.ownerPID == record.pid, shot.frame.size == record.windowFrame.size else { throw failure }
+	// Verify the grid with the same capture path that produced it. The two ScreenCaptureKit
+	// configurations can render different grids even when the window has not changed.
+	private func matchesPicture(_ record: LookRecord, client: Int32?, requireOrigin: Bool) -> Bool {
+		guard let before = record.grid,
+			let shot = try? observationCapture(windowId: record.windowId, expectedPid: Int(record.pid), client: client, dsh: record.dshCapture),
+			shot.ownerPID == record.pid, shot.frame.size == record.windowFrame.size,
+			!requireOrigin || shot.frame.origin == record.windowFrame.origin else { return false }
 		let image = downscaledImage(shot.image, maxDimension: record.maxDimension) ?? shot.image
 		guard image.width == record.imageWidth, image.height == record.imageHeight,
-			let after = pictureGrid(image), before.resembles(after) else { throw failure }
+			let after = pictureGrid(image) else { return false }
+		return before.resembles(after)
+	}
+
+	private func verifyTextScreenshot(_ record: LookRecord, client: Int32?, reportUnsent: Bool = false) throws {
+		guard matchesPicture(record, client: client, requireOrigin: false) else {
+			throw BridgeFailure(message: "No text sent. The window no longer matches the screenshot. Observe the intended recipient or field and its caret before typing. If the view keeps changing, stop and report the blocked draft.", code: "text_screenshot_changed",
+				inputDispatch: reportUnsent ? "none" : nil, delivery: "none")
+		}
 	}
 
 	private func lookRecord(for lookId: String) -> LookRecord? {
@@ -2919,7 +2932,7 @@ final class Bridge {
 				guard !clicks || record.grid != nil, ForegroundInputGap.waitUntilAvailable(delivery: delivery) else {
 					throw userActiveBeforeInput()
 				}
-				if clicks { try requireSamePicture(record) }
+				if clicks { try requireSamePicture(record, client: client) }
 			}
 			try requireInputGap(delivery, beforeKey: action == "keypress", beforeInput: true)
 		}
@@ -3531,7 +3544,7 @@ final class Bridge {
 				if let element, focus.map({ sameElement($0, element) }) != true { throw changed }
 				if boolArg(request, "verifyTextScreenshot") == true {
 					if let previous = record.focusedElement, focus.map({ sameElement($0, previous) }) != true { throw changed }
-					try verifyTextScreenshot(record)
+					try verifyTextScreenshot(record, client: client, reportUnsent: wireProtocol == .dshObservation && delivery == "pid")
 				}
 				func verifyFocus() throws {
 					guard self.clientConnected(client) else { throw BridgeFailure(message: "Caller disconnected before text delivery.", code: "cancelled") }
@@ -3582,7 +3595,7 @@ final class Bridge {
 				if let previous = record.focusedElement, focus.map({ sameElement(previous, $0) }) != true {
 					throw BridgeFailure(message: "No text sent. The focused field changed since the screenshot. Observe the intended recipient or field and its caret before typing.", code: "keyboard_field_changed")
 				}
-				try verifyTextScreenshot(record)
+				try verifyTextScreenshot(record, client: client)
 			}
 			try postUnicodeText(text, pid: pid, delivery: delivery, windowId: delivery == "hid" ? inputWindowId : keyWindow, literal: literal) {
 				guard self.clientConnected(client) else {
@@ -3731,7 +3744,8 @@ final class Bridge {
 		let outcome = outcomes.contains("didnt") ? "didnt" : (outcomes.contains("unknown") ? "unknown" : "worked")
 		var response: [String: Any] = ["outcome": outcome, "performed": ["transaction": true, "actionCount": steps.count], "steps": steps]
 		if let stoppedAt { response["stoppedAt"] = stoppedAt }
-		return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature)
+		let liveStep = actions.count == 1 && boolArg(actions[0], "livePace") == true
+		return attachRootDelta(to: response, before: beforeRootSnapshot, beforeFrontmostPid: beforeFrontmostPid, pid: pid, eventsLive: eventsLive, eventCursor: eventCursor, beforeCgSignature: beforeCgSignature, wait: liveStep ? 0.05 : 0.40)
 	}
 
 	private func rootIdentity(_ root: [String: Any]) -> String {
@@ -5354,13 +5368,8 @@ final class Bridge {
 		}
 	}
 
-	private func requireSamePicture(_ record: LookRecord) throws {
-		guard let before = record.grid else { return }
-		if let shot = try? captureWindow(windowId: record.windowId), shot.ownerPID == record.pid, shot.frame == record.windowFrame {
-			let image = downscaledImage(shot.image, maxDimension: record.maxDimension) ?? shot.image
-			if image.width == record.imageWidth, image.height == record.imageHeight,
-				let after = pictureGrid(image), before.resembles(after) { return }
-		}
+	private func requireSamePicture(_ record: LookRecord, client: Int32?) throws {
+		if matchesPicture(record, client: client, requireOrigin: true) { return }
 		throw BridgeFailure(message: "No input sent for this step. The window changed while the user was using this Mac. Observe it again, then continue.", code: "user_active", inputDispatch: "none")
 	}
 
