@@ -470,10 +470,13 @@ In voice mode, clicking Search and typing the full recipient name can share a pl
 The host ends the plan once the helper acknowledges typing that query or clicking a verified recipient.
 It discards all remaining instructions, including questions and completion claims based on the old picture.
 A correction does not move the caret. After clicking Search, a new request must establish focus again
-before typing. Once a query has been entered, that window stays blocked until a new picture shows a
-unique exact result for the requested name and the helper acknowledges clicking that row. A check on
-the search text or an open chat title cannot select the row. Unclear focus, ambiguous results and a
-changed window size can stop the task. The next plan still checks the new chat title and draft.
+before typing. Once a query has been entered, that window stays blocked until a new picture shows
+both the query and a unique exact result and the helper acknowledges clicking that row. Neither the
+search text nor an open chat title can stand in for the result. Only inside the known field, local
+recognition can treat a trailing l as a caret if the pixels show a separate narrow colored stroke
+after a wider glyph and the query and result have similar widths. A result or chat title still
+requires a full, exact match. Unclear focus, missing text, ambiguous results and a changed window
+size can stop the task. The next plan still checks the new chat title and draft.
 The helper's input receipt cannot show whether a result list has finished loading.
 Only a receipt for a submission advances the list. After a voice submission, the previous picture cannot
 authorize another input. The next plan must use the returned picture to check the title and the empty composer.

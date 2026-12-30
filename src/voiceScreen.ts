@@ -194,6 +194,46 @@ export class VoiceScreen {
     return buttons.length !== 1 || !this.emptyEditor(title, buttons[0], point);
   }
 
+  // Vision can join the colored caret to the last glyph as an extra l. Only inspect the typed query.
+  private queryMatches(b: Label, text: string, name: string, result: Label): boolean {
+    const exact = text === name;
+    // Only consider a single extra stroke on text close in width to the independently read row.
+    if (!exact && (text !== name + 'l' || Math.abs(b.width - result.width) >= b.height / 2)) return false;
+    const { width, height, pixels } = this;
+    const h = Math.round(b.height), end = Math.round(b.x + b.width / 2), mid = Math.round(b.y);
+    const left = end - h, right = end + Math.ceil(h / 5), half = Math.floor(h / 2);
+    if (!pixels || pixels.length !== width * height * 4 || h < 10 || h > height / 8 ||
+        left < 0 || right >= width || mid - half < 0 || mid + half >= height) return exact;
+    const runs: { start: number; end: number; colored: number; top: number; bottom: number }[] = [];
+    for (let x = left; x < right; x++) {
+      let colored = 0, top = height, bottom = -1;
+      for (let y = mid - half; y <= mid + half; y++) {
+        const i = 4 * (y * width + x), bg = 4 * (y * width + right);
+        const r = pixels[i], g = pixels[i + 1], blue = pixels[i + 2];
+        if (Math.max(Math.abs(r - pixels[bg]), Math.abs(g - pixels[bg + 1]), Math.abs(blue - pixels[bg + 2])) < 54) continue;
+        if (Math.max(r, g, blue) - Math.min(r, g, blue) >= 54) colored++;
+        top = Math.min(top, y);
+        bottom = y;
+      }
+      if (bottom < top) continue;
+      const prior = runs.at(-1);
+      if (!prior || x !== prior.end + 1) runs.push({ start: x, end: x, colored, top, bottom });
+      else {
+        prior.end = x;
+        prior.colored = Math.max(prior.colored, colored);
+        prior.top = Math.min(prior.top, top);
+        prior.bottom = Math.max(prior.bottom, bottom);
+      }
+    }
+    // A narrow letter followed by the actual caret is not a recognition error.
+    const caret = runs.at(-1), glyph = runs.at(-2);
+    if (!caret || !glyph || caret.start < end - h * 0.45 || caret.end > end ||
+        caret.end - caret.start + 1 > h / 5 || caret.colored < h * 0.75) return exact;
+    const w = glyph.end - glyph.start + 1, tall = glyph.bottom - glyph.top + 1;
+    if (exact) return /[il1|]$/.test(name) || tall < h / 2 || w > tall / 4;
+    return w >= h / 4 && w >= tall * 0.7 && tall <= h * 0.65;
+  }
+
   /** A matching row elsewhere (in particular in the conversation list) does not establish the active chat. */
   matches(point: CheckStep, header = false, expected?: string, search?: SearchField): boolean {
     const name = sameText(point.shown);
@@ -212,14 +252,12 @@ export class VoiceScreen {
       const field = sidebar.filter(b => Math.abs(b.y - search.y) <= search.height * 0.6 &&
         Math.abs(b.x - b.width / 2 - search.left) <= search.height * 1.6).sort((a, b) => a.x - b.x);
       // Vision can read the magnifier separately or join it to the query. Never strip it from a result.
-      const value = field.at(-1);
-      if (value) {
-        const icon = field.length === 2 ? field[0] : undefined;
-        if (field.length > 2 || (icon && (!/^[qo.]$/i.test(sameText(icon.text)) ||
-            icon.x + icon.width / 2 > value.x - value.width / 2))) return false;
-        const text = sameText(value.text);
-        if ((text !== name && (icon || text.replace(/^[qo.] /, '') !== name)) || !this.entire(value, text, icon)) return false;
-      }
+      const value = field.at(-1), icon = field.length === 2 ? field[0] : undefined;
+      if (!value || field.length > 2 || (icon && (!/^[qo.]$/i.test(sameText(icon.text)) ||
+          Math.round(icon.x + icon.width / 2) > Math.round(value.x - value.width / 2)))) return false;
+      const text = sameText(value.text);
+      const query = icon || text === name ? text : text.replace(/^[qo.] /, '');
+      if (!this.entire(value, text, icon) || !this.queryMatches(value, query, name, hit)) return false;
       // On narrow windows the title band and the sidebar overlap. Only ignore a known, stationary title.
       const title = search.header && this.title(name);
       const unchanged = title && search.header &&

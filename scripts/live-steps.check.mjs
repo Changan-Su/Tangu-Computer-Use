@@ -51,6 +51,7 @@ try {
 } finally { rmSync(temp, { recursive: true, force: true }); }
 
 const W = 1000, H = 680, blind = process.argv.includes('--without-guard');
+const ink = (text, x, y, width = 90, height = 28) => ({ text, x, y, width, height });
 /** A page is a background shade with boxes on it. */
 const drawn = new Map();
 const picture = (page) => {
@@ -2011,7 +2012,7 @@ await test('live session: a name typed into a search field is a person, the word
       screen: new m.VoiceScreen(W, H, [{ text: 'Search', x: 180, y: 60, width: 90, height: 28 }]),
       onSend(step, count) {
         bubbles.onSend(step, count);
-        if (count === 2) world.screen = new m.VoiceScreen(W, H, [{ text: 'Team', x: 120, y: 230, width: 90, height: 28 }]);
+        if (count === 2) world.screen = new m.VoiceScreen(W, H, [ink('Team', 180, 60), ink('Team', 120, 230)]);
         if (count === 3) delete world.screen;
       },
     } });
@@ -2251,7 +2252,6 @@ const stopAfterAnswer = async ({ running, send, spoken }) => {
   send('end');
   await running;
 };
-const ink = (text, x, y, width = 90, height = 28) => ({ text, x, y, width, height });
 const scrollList = 'scroll 600 330 320';
 const listPage = offset => chat(Array.from({ length: 7 }, (_, i) => [340 + offset * 55, 108 + i * 58, 150, 28, 50]));
 await test('voice scroll: equal distances on different list pages still let the caller reach a later item', async () => {
@@ -3487,7 +3487,7 @@ await test('voice order: a paused request for a list cannot type and a search is
       ['click', 'Sakura', 'click', '到了', 'RETURN', '在楼下', 'RETURN']);
   }, { first, scene: { screen: search, onSend(step, count) {
     bubbles.onSend(step, count);
-    if (count === 2) world.screen = new m.VoiceScreen(W, H, [ink('Sakura', 120, 230), ink('Sakura Lee', 120, 320)]);
+    if (count === 2) world.screen = new m.VoiceScreen(W, H, [ink('Sakura', 180, 60), ink('Sakura', 120, 230), ink('Sakura Lee', 120, 320)]);
     if (count === 3) world.screen = scene.screen;
   } } });
 });
@@ -3932,7 +3932,7 @@ function hanSearch() {
     screen: search,
     onSend(step, count) {
       bubbles.onSend(step, count);
-      if (count === 2) world.screen = new m.VoiceScreen(W, H, [ink('Han', 120, 230), ink('Han Lee', 120, 320)]);
+      if (count === 2) world.screen = new m.VoiceScreen(W, H, [ink('Han', 180, 60), ink('Han', 120, 230), ink('Han Lee', 120, 320)]);
       if (count === 3) world.screen = composer(ink('Han', 530, 40));
     },
   };
@@ -4082,7 +4082,7 @@ await test('voice search: after a correction only the exact result can lead to a
 await test('voice search: distinguish an aligned search query from results only with a unique field and row', async () => {
   const row = ink('Han', 180, 230), query = ink('Han', 180, 60);
   for (const [labels, selected] of [
-    [[query, row], true], [[row], true], [[query, row, ink('Han', 180, 320)], false],
+    [[query, row], true], [[row], false], [[query, row, ink('Han', 180, 320)], false],
     [[query, row, ink('Han', 320, 320)], false], [[query, row, ink('Han', 185, 63)], false],
     [[query, row, ink('Han', 300, 27)], false], [[ink('Han', 180, 125), row], false], [[ink('Ann', 180, 60), row], false],
   ]) {
@@ -4107,6 +4107,9 @@ await test('voice search: a magnifier in the query or an unchanged chat title is
   const click = b => ({ action: 'check', shown: 'Han', x: b.x, y: b.y });
   for (const [labels, ok] of [
     [[query, row, title], true], [[icon, query, row, title], true],
+    [[row, title], false], [[icon, row, title], false],
+    [[ink('Q', 100.1, 52, 12, 14), query, row, title], true], // Vision boxes share a subpixel edge.
+    [[ink('Q', 102, 52, 12, 14), query, row, title], false],
     [[ink('Q Han', 118, 52, 64, 16), row, title], true],
     [[icon, query, row, title, ink('Han', 150, 320)], false],
     [[icon, query, row, title, ink('Han', 380, 220)], false],
@@ -4122,6 +4125,36 @@ await test('voice search: a magnifier in the query or an unchanged chat title is
   }
   const changed = new m.VoiceScreen(W + 1, H, [query, row]);
   assert.equal(changed.matches(click(row), false, 'han', focus), false);
+});
+await test('voice search: only a separate colored caret can account for a trailing l in the query, never in a result', () => {
+  const box = ink('Search', 130, 60, 60, 20);
+  const focus = new m.VoiceScreen(W, H, [box]).searchFieldAt(130, 60, 'han');
+  assert.ok(focus);
+  const hit = { action: 'check', shown: 'Han', x: 151, y: 193 };
+  function decide({ color = [30, 105, 208], bg = 246, width = 2, height = 21, query = 'Hanl',
+                    row = 'Han', rowWidth = 54, letter = false, numeral = false, duplicate = false, missing = false,
+                    active = false } = {}) {
+    const pixels = new Uint8Array(4 * W * H).fill(bg);
+    const paint = (x, w, h, rgb) => {
+      for (let y = 60 - Math.floor(h / 2); y < 60 + Math.ceil(h / 2); y++) {
+        for (let at = x; at < x + w; at++) pixels.set(rgb, (y * W + at) * 4);
+      }
+    };
+    const text = bg > 100 ? [23, 23, 23] : [241, 241, 241];
+    if (numeral) paint(142, 5, 13, text);
+    else paint(139, 8, 10, text);
+    if (letter) paint(150, 2, 15, text);
+    paint(letter ? 155 : 153, width, height, color);
+    const labels = [ink(query, 130, 60, 60, 20), ink(row, 151, 193, rowWidth)];
+    if (duplicate) labels.push(ink('Han', 151, 275));
+    if (active) labels.push(ink('Han', 333, 42));
+    return new m.VoiceScreen(W, H, labels, missing ? undefined : pixels).matches(hit, false, 'han', focus);
+  }
+  assert.equal(decide(), true);
+  assert.equal(decide({ bg: 34, query: 'Q Hanl' }), true);
+  for (const bad of [{ width: 0 }, { width: 8 }, { height: 9 }, { color: [23, 23, 23] }, { letter: true },
+    { numeral: true }, { query: 'Han', letter: true }, { rowWidth: 30 }, { rowWidth: 90 }, { query: 'Hani' }, { query: 'Han1' }, { query: 'Han Lee' }, { row: 'Hanl' }, { row: 'Han Lee' },
+    { missing: true }, { duplicate: true }, { active: true }]) assert.equal(decide(bad), false, JSON.stringify(bad));
 });
 await test('voice search: explicit check and labeled click must refer to the same verified result', async () => {
   for (const [check, selected] of [
