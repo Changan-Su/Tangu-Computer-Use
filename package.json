@@ -57,6 +57,7 @@
     "check:repeat-send": "node scripts/repeat-send-native.check.mjs",
     "check:protected-text": "node scripts/protected-ax-text.check.mjs",
     "dsh:upstream": "node scripts/dsh-upstream.mjs",
+    "dsh:status": "node scripts/dsh-upstream.mjs --status",
     "check:dsh": "node scripts/dsh-upstream.check.mjs && node scripts/dsh-native.check.mjs && node scripts/dsh-observe.check.mjs",
     "check:dsh-typing": "node scripts/dsh-typing.check.mjs",
     "check:slow-window": "node scripts/slow-window.check.mjs && node scripts/slow-window.check.mjs --preflight",

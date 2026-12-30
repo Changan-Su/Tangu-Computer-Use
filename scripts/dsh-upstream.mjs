@@ -1,5 +1,6 @@
 // node scripts/dsh-upstream.mjs [--check] [--source <checkout> [--ref <ref>]]
 // node scripts/dsh-upstream.mjs --source <checkout> --update <full commit SHA>
+// node scripts/dsh-upstream.mjs --status [--source <checkout> [--ref <ref>]]
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -9,6 +10,7 @@ import {
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { officialTip } from './dsh-status.mjs';
 
 const repo = 'https://github.com/deepseek-ai/deepseek-harness';
 const computerUse = 'packages/computer-use';
@@ -87,7 +89,7 @@ function makeManifest(metadata, files) {
   return Buffer.from(JSON.stringify({ ...manifest, snapshotSha256: digest(JSON.stringify(manifest)) }, null, 2) + '\n');
 }
 
-function snapshot(checkout, sha, paths = [...sources.keys()]) {
+function inventory(checkout, sha) {
   const entries = new Map();
   const listing = git(checkout, 'ls-tree', '-r', '-t', '-z', '--full-tree', sha, '--', 'LICENSE', 'package.json', computerUse);
   for (const record of listing.toString().split('\0')) {
@@ -95,6 +97,12 @@ function snapshot(checkout, sha, paths = [...sources.keys()]) {
     const [mode, type, id, path] = record.match(/^(\d+) (\w+) ([a-f0-9]+)\t([\s\S]+)$/).slice(1);
     entries.set(path, { mode, type, id });
   }
+  const tree = git(checkout, 'rev-parse', `${sha}^{tree}`).toString().trim();
+  return { sha, tree, entries };
+}
+
+function snapshot(checkout, sha, paths = [...sources.keys()]) {
+  const { tree, entries } = inventory(checkout, sha);
   function blob(path) {
     const item = entries.get(path);
     requireThat(item?.type === 'blob' && /^100(644|755)$/.test(item.mode), `Expected a regular Git file at ${path}`);
@@ -111,7 +119,7 @@ function snapshot(checkout, sha, paths = [...sources.keys()]) {
     modules[name] = { version: pkg.version, tree: entries.get(path).id };
   }
   const metadata = {
-    sha, tree: git(checkout, 'rev-parse', `${sha}^{tree}`).toString().trim(), version: root.version,
+    sha, tree, version: root.version,
     computerUse: { path: computerUse, tree: entries.get(computerUse).id }, packages: modules,
   };
   const files = new Map(paths.map(path => [path, blob(sources.get(path))]));
@@ -164,6 +172,63 @@ function verify(actual, expected) {
   requireThat(actual.files.size === expected.files.size, 'Unexpected DSH files');
 }
 
+function changesBetween(oldEntries, newEntries) {
+  const groups = { shared: [], native: [], other: [] };
+  const paths = new Set([...oldEntries.keys(), ...newEntries.keys()]);
+  for (const path of [...paths].sort()) {
+    const a = oldEntries.get(path);
+    const b = newEntries.get(path);
+    if (a?.type === 'tree' || b?.type === 'tree' || (a?.id === b?.id && a?.mode === b?.mode)) continue;
+    const name = path.slice(computerUse.length + 1).split('/')[0];
+    const shared = path.startsWith(computerUse + '/') && packages.includes(name) && name !== 'cua-macos';
+    const group = path.startsWith(native + '/') ? 'native' : shared ? 'shared' : 'other';
+    const change = !a ? 'A' : !b ? 'D' : 'M';
+    groups[group].push(`${change} ${path}`);
+  }
+  return groups;
+}
+
+function statusReport(previous, candidate, source) {
+  const { sha, tree, computerUse: subtree } = previous.metadata;
+  const pinned = { sha, tree, computerUseTree: subtree.tree };
+  const baseline = previous.entries ? 'verified-git' : 'manifest-only';
+  const selected = [];
+  const next = { ...pinned, sha: candidate.sha };
+  requireThat(shaPattern.test(next.sha) && (candidate.entries || next.sha === sha), 'Missing candidate metadata');
+  if (candidate.entries) {
+    const scope = candidate.entries.get(computerUse);
+    requireThat(scope?.type === 'tree' && scope.mode === '040000' && shaPattern.test(scope.id)
+      && shaPattern.test(candidate.tree), 'Missing Computer Use tree');
+    next.tree = candidate.tree;
+    next.computerUseTree = scope.id;
+    for (const [name, path] of sources) {
+      const entry = candidate.entries.get(path);
+      requireThat(entry?.type === 'blob' && /^100(644|755)$/.test(entry.mode) && shaPattern.test(entry.id),
+        `Expected a regular Git file at ${path}`);
+      // Git blob IDs signal changes. The importer still verifies the original bytes and SHA-256.
+      const bytes = previous.files.get(name);
+      const id = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+      if (entry.id !== id) selected.push(path);
+    }
+  }
+  const computerUseChanged = next.computerUseTree !== pinned.computerUseTree;
+  const treeChanged = next.tree !== pinned.tree;
+  requireThat(next.sha !== sha || !treeChanged, 'Commit and tree disagree');
+  requireThat(treeChanged || (!computerUseChanged && !selected.length), 'Inconsistent root tree');
+  requireThat(computerUseChanged || !selected.some(path => path.startsWith(computerUse + '/')),
+    'Inconsistent Computer Use tree');
+  let status = 'same-commit';
+  if (next.sha !== sha) status = treeChanged ? 'other-changes' : 'same-tree';
+  if (computerUseChanged) status = 'computer-use-changed';
+  if (selected.length) status = 'selected-changed';
+  const result = { status, source, baseline, pinned, candidate: next, computerUseChanged, selected };
+  if (previous.entries) {
+    const groups = changesBetween(previous.entries, candidate.entries);
+    result.changes = Object.fromEntries(Object.entries(groups).map(([group, paths]) => [group, paths.length]));
+  }
+  console.log(JSON.stringify(result));
+}
+
 function report(head, previous, candidate) {
   console.log(`HEAD ${head}`);
   for (const [label, state] of [['Current', previous], ['Candidate', candidate]]) {
@@ -184,18 +249,7 @@ function report(head, previous, candidate) {
     console.log('Pinned commit unavailable locally. Only the selected files were compared.');
     return;
   }
-  const groups = { shared: [], native: [], other: [] };
-  const paths = new Set([...previous.entries.keys(), ...candidate.entries.keys()]);
-  for (const path of [...paths].sort()) {
-    const a = previous.entries.get(path);
-    const b = candidate.entries.get(path);
-    if (a?.type === 'tree' || b?.type === 'tree' || (a?.id === b?.id && a?.mode === b?.mode)) continue;
-    const name = path.slice(computerUse.length + 1).split('/')[0];
-    const shared = path.startsWith(computerUse + '/') && packages.includes(name) && name !== 'cua-macos';
-    const group = path.startsWith(native + '/') ? 'native' : shared ? 'shared' : 'other';
-    const change = !a ? 'A' : !b ? 'D' : 'M';
-    groups[group].push(`${change} ${path}`);
-  }
+  const groups = changesBetween(previous.entries, candidate.entries);
   for (const [label, changes] of Object.entries(groups)) {
     console.log(`${label} (${changes.length})`);
     for (const change of changes) console.log(`  ${change}`);
@@ -238,21 +292,29 @@ function install(previous, candidate) {
   }
 }
 
-function main() {
+async function main() {
   const { values, tokens } = parseArgs({
-    options: { check: { type: 'boolean' }, source: { type: 'string' }, ref: { type: 'string' }, update: { type: 'string' } },
+    options: {
+      check: { type: 'boolean' }, status: { type: 'boolean' }, source: { type: 'string' },
+      ref: { type: 'string' }, update: { type: 'string' },
+    },
     tokens: true,
   });
   requireThat(new Set(tokens.map(t => t.name)).size === tokens.length, 'Duplicate arguments');
-  const { source, ref, update, check } = values;
+  const { source, ref, update, check, status } = values;
+  requireThat(!status || (!check && update === undefined), '--status cannot be combined with --check or --update');
   requireThat(update === undefined || (source && ref === undefined && !check), 'Use --source <checkout> --update <full SHA>');
   requireThat(ref === undefined || (ref && source), '--ref requires --source');
   requireThat(update === undefined || shaPattern.test(update), '--update requires a full 40-character SHA');
   requireThat(source === undefined || source, '--source requires a local checkout');
   for (const parent of ['../..', '..']) requireThat(directory(resolve(target, parent)), 'Missing native directory');
-  const previous = readSnapshot(target, Boolean(source && !check));
+  const previous = readSnapshot(target, Boolean(source && !check && !status));
+  if (status || !source) requireThat(previous, 'Missing native/macos/dsh snapshot');
   if (!source) {
-    requireThat(previous, 'Missing native/macos/dsh snapshot');
+    if (status) {
+      const tip = await officialTip(previous.metadata.sha, sources.values());
+      return statusReport(previous, tip, 'github');
+    }
     console.log(`Verified ${previous.metadata.sha} (${sources.size} files)`);
     return;
   }
@@ -263,7 +325,7 @@ function main() {
   const head = resolveCommit(checkout, 'HEAD');
   const sha = resolveCommit(checkout, update ?? ref ?? head);
   requireThat(!update || update === sha, '--update must name the commit itself');
-  const candidate = snapshot(checkout, sha);
+  const candidate = status ? inventory(checkout, sha) : snapshot(checkout, sha);
   if (previous && hasObject(checkout, previous.metadata.sha)) {
     const paths = [...previous.files.keys()].filter(name => name !== 'upstream.json');
     const pinned = snapshot(checkout, resolveCommit(checkout, previous.metadata.sha), paths);
@@ -272,6 +334,7 @@ function main() {
   } else if (previous && update) {
     throw new Error(`Pinned commit ${previous.metadata.sha} is missing from the local checkout`);
   }
+  if (status) return statusReport(previous, candidate, 'local');
   report(head, previous, candidate);
   if (check) verify(previous, candidate);
   if (update && !previous?.files.get('upstream.json').equals(candidate.files.get('upstream.json'))) {
@@ -281,8 +344,9 @@ function main() {
 }
 
 try {
-  main();
+  await main();
 } catch (error) {
-  console.error(error.message);
+  if (process.argv.includes('--status')) console.log(JSON.stringify({ status: 'unknown', reason: error.message }));
+  else console.error(error.message);
   process.exitCode = 1;
 }
