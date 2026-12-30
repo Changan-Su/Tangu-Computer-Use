@@ -38,6 +38,7 @@ export interface VoiceDecision {
   note?: string;
   ask?: string;
   uncertain?: boolean;
+  replacement?: string;
   withheld?: 'address' | 'title' | 'draft' | 'repeat'
     | 'editedDraft' | 'submitted' | 'repeatedInput' | 'replacementMismatch' | 'unconfirmedSend';
 }
@@ -180,6 +181,7 @@ const SAME = { delta: 8, cells: 3 };
 /** Where the caret was when a new message from the user ended a run. The next run in that window goes on typing there. */
 const left = new Map<string, Caret>();
 const LEFT_MS = 120_000;
+const CARET_HINT = 'The text field used last still has the caret. To write there, type without clicking it again.';
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** Look at the window first. undefined = it gives no picture that steps can be compared with. */
@@ -212,6 +214,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   left.delete(windowKey);
   let caretKept = false, wrote = false, draftText = '', protectedField = false;
   let correction: string | undefined;
+  let replacement: string | undefined;
   let verifyOnly = false;
   const request = messageRequest(goal);
   const redact = (text: string) => voice ? voice.redact(text) : text;
@@ -247,7 +250,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     // Anyone who used the window in between may have moved the caret.
     const used = await liveRuntime.userOnWindow({ pid: start.pid, windowId: start.windowId }, kept.lookId).then((a) => a.active || a.used, () => true);
     if (!used) { point = { x: kept.x, y: kept.y }; caretKept = true; }
-    if (!used) note = 'The text field used last still has the caret. To write there, type without clicking it again.';
+    if (!used) note = CARET_HINT;
   }
   // A visible caret cannot route background text. Tell the planner before it tries to write.
   const newDraft = spoken && !request && !!namedDraft(goal);
@@ -298,6 +301,14 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     return true;
   };
   const look = async (): Promise<boolean> => follow(await liveRuntime.observe(seen.root, ctx, stop));
+  // Keep the original observation as the activity baseline even after a fresh, identical picture.
+  const sameField = async () => {
+    if (!kept?.lookId || !caretKept || !point || stop?.aborted || turn?.aborted) return false;
+    const [initial, current, activity] = await Promise.all([known, windows(),
+      liveRuntime.userOnWindow({ pid: start.pid, windowId: start.windowId }, kept.lookId).catch(() => undefined)]);
+    return activity?.active === false && activity.used === false && now() - kept.at < LEFT_MS &&
+      initial?.has(start.windowId) && current?.length === initial.size && [...initial].every(id => current.includes(id));
+  };
 
   for (let turns = 0; ; turns++) {
     stop?.throwIfAborted();
@@ -410,6 +421,14 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (spoken && opened !== false) { cut.abort(); return windowChanged(); }
     if (voice && opened === undefined) { cut.abort(); return back('stopped because the window list is unknown.'); }
     if (opened) { cut.abort(); return back('stopped because the app opened another window. Call find_roots for this app and look at that window first.'); }
+    if (replacement && (first?.action !== 'typeText' || first.text !== replacement || !await sameField())) {
+      cut.abort();
+      if (first && !exits(first) && first.action !== 'wait') {
+        const reason = first.action === 'typeText' && first.text === replacement ? 'blocked' : 'replacementMismatch';
+        trace({ firstMs: thought, ...times(), ...refusal(first, reason) });
+      }
+      return { action: 'uncertain', text: '' };
+    }
     if (!first) {
       cut.abort();
       if (correction) return back('stopped. ' + correction);
@@ -473,6 +492,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const steps: LiveStep[] = [];
     let checks: CheckStep[] = [];
     let withheld: VoiceDecision['withheld'];
+    let replan: string | undefined;
     let denied: ReturnType<typeof refusal> | undefined;
     let endReplyAt: number | undefined;
     const admit = (s: LiveStep): LiveStep | undefined => {
@@ -481,7 +501,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         checks.push(s);
         return s;
       }
-      if (voice?.blocked()) {
+      // After the exact replacement, only one independently checked Return can follow.
+      if (voice?.blocked() || (replacement && taken && (taken !== 1 || checks.length !== 1 ||
+          s.action !== 'keypress' || s.keys?.length !== 1 || s.keys[0] !== 'RETURN'))) {
         if (spoken && tracing) denied = refusal(s, 'blocked');
         terminal = { action: 'uncertain', text: '' };
         return;
@@ -526,6 +548,10 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       const review = voice?.confirm(s, checks, screen);
       withheld = review?.withheld;
       if (review?.uncertain) {
+        if (spoken && !turns && voice.previewFrame && voice.correction && !taken && !log.length && !noted &&
+            !verifyOnly && (review.withheld === 'unconfirmedSend' || review.withheld === 'replacementMismatch')) {
+          replan = review.replacement;
+        }
         if (spoken && tracing) denied = refusal(s, review.withheld ?? 'blocked');
         terminal = { action: 'uncertain', text: '' };
         return;
@@ -553,7 +579,20 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (!voice && !step && terminal?.action === 'stop') { cut.abort(); return back('stopped. ' + terminal.text); }
     if (!step && correction) { cut.abort(); return back('stopped. ' + (held || correction)); }
     if (mismatch) correction = held;
-    if (voice && !step && terminal) { cut.abort(); return terminal; }
+    if (voice && !step && terminal) {
+      cut.abort();
+      // Discard the entire premature reply, including queued text, checks and keys.
+      // Only a fresh plan for the caller's different, final wording can proceed.
+      if (replan && terminal.action === 'uncertain' && kept && caretKept && !turn?.aborted && !stop?.aborted &&
+          await look().catch(() => false) && seen.image.data === start.image.data &&
+          seen.image.mimeType === start.image.mimeType && await sameField() && !voice.blocked()) {
+        replacement = replan;
+        note = CARET_HINT;
+        continue;
+      }
+      return terminal;
+    }
+    if (replacement && !step) { cut.abort(); return { action: 'uncertain', text: '' }; }
     if (!step) { cut.abort(); note = held || 'A check sends nothing by itself. Write the command it protects after it.'; if (++refused > 2) return back('stopped because the replies were not usable commands.'); if (!await look()) return back('stopped because this window no longer gives a screenshot.'); continue; }
     let run: Awaited<ReturnType<typeof runLiveSteps>>;
     const sentFrom = log.length;
@@ -590,7 +629,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       run = await runLiveSteps(seen, steps, ctx, stop, dispatchTurn, {
         deadline,
         more: async () => placed(await more()), tail: async () => { await more(true); },
-        voice: !!voice, sent, uncertain, frameOf, cancel: () => cut.abort(),
+        voice: !!voice, sent, uncertain, frameOf, cancel: () => cut.abort(), requireSameStart: !!replacement,
         sameWindows: spoken ? async () => await windowAdded() === false : undefined, recheck,
         dispatch: tracing ? at => { dispatchAt ??= at; } : undefined,
       });
@@ -606,6 +645,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         trace({ firstMs: thought, ...times(), dispatchAt: log.length > sentFrom ? dispatchAt : undefined,
           withheld, steps: steps.map(s => s.action) }, log.slice(sentFrom));
       }
+      if (replacement) return { action: 'uncertain', text: '' };
       // Refused before any input for a reason the loop can correct itself.
       if (!correction && !stop?.aborted && ++refused <= 2 && (message.startsWith('No input sent, because') || message.includes(NO_FOCUS) || noPoint)) {
         note = noPoint ? 'Nothing was sent: no text field has the caret. Click the text field first, then write the keys or text.' : message.replace(/ Nothing was sent, so this screenshot.*$/, '');
@@ -625,6 +665,8 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     }
     if (outOfTime()) return timeout();
     if (voice) keepCaret();
+    if (replacement && !turn?.aborted && (!submitted || run.uncertain)) return { action: 'uncertain', text: '' };
+    replacement = undefined;
     if (voice && run.uncertain) {
       if (turn?.aborted) continue;
       note = 'The last input may have gone out. Do not send more input. Ask the caller how to proceed.';

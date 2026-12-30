@@ -153,6 +153,7 @@ export class SkyDiveRuntime {
   private uncertain = false;
   private requests = 0;
   private announcedLimit = false;
+  private retryAt = 0;
   private readonly ask: Ask;
   private resume = false;
   /** The task waits for an answer. Noise must not start it again. */
@@ -181,12 +182,20 @@ export class SkyDiveRuntime {
       const exhausted = () => this.stopCurrent(sessionText(this.lastWords).allowance);
       if (this.requests >= 60) exhausted();
       this.stop.throwIfAborted();
+      // A preview or concurrent review can get a deadline while the final observation is in flight.
+      const remaining = this.retryAt - liveRuntime.now();
+      if (remaining > 0) throw Object.assign(new Error('Model rate limited'), { status: 429, retryAfterMs: remaining });
       this.requests++;
       try { return await ask({ ...request, text: this.safety.redact(request.text) }); }
       catch (error) {
         const message = String((error as Error)?.message ?? error);
         const hostLimit = /(?:ask_?model|host_model|per tool call).*(?:limit|60|exhaust)|(?:limit|60 requests).*tool call/i.test(message);
-        if (this.requests >= 60 || (hostLimit && !rateLimited(error))) exhausted();
+        const limited = rateLimited(error);
+        const delay = (error as { retryAfterMs?: unknown } | undefined)?.retryAfterMs;
+        if (limited && typeof delay === 'number' && Number.isFinite(delay) && delay > 0) {
+          this.retryAt = Math.max(this.retryAt, liveRuntime.now() + Math.ceil(delay));
+        }
+        if (this.requests >= 60 || (hostLimit && !limited)) exhausted();
         throw error;
       }
     };
@@ -319,7 +328,7 @@ export class SkyDiveRuntime {
     void this.listen();
     try {
       while (!this.stop.aborted) {
-        if (this.partial && this.target) {
+        if (this.partial && this.target && this.retryAt <= liveRuntime.now()) {
           this.preview = new Preview(this.partial.text, this.partial.app, this.stop);
           this.partial = undefined;
           void this.preview.start(this.prepareLook(this.target, this.preview.app), this.memory, this.ask,
@@ -407,9 +416,27 @@ export class SkyDiveRuntime {
     let timing: VoiceTiming | undefined = process.env.PI_CU_LIVE_TRACE
       ? { finalAt: this.finalAt, findMs: 0, lookMs: 0, attempts: 0 } : undefined;
     const correction: VoiceTurn['correction'] = this.live?.voice && this.asked.includes('\nCorrection: ') ? {} : undefined;
+    const announceLimit = async () => {
+      if (this.announcedLimit) return;
+      this.announcedLimit = true;
+      await this.speak(t.busy);
+    };
     let trouble = 0, busy = 0, unseen = 0;
     for (let switches = 0; switches < controlLimits.turns; switches++) {
       signal.throwIfAborted();
+      // Keep the service deadline across corrections. After waiting, plan from a fresh picture.
+      while (this.retryAt > liveRuntime.now()) {
+        prepared?.cancel();
+        prepared = undefined;
+        await announceLimit();
+        const remaining = this.retryAt - liveRuntime.now();
+        if (remaining > 60_000) {
+          this.asking = true;
+          return;
+        }
+        if (remaining > 0) await pause(remaining, signal);
+        signal.throwIfAborted();
+      }
       const candidate = prepared?.plannedWindow;
       const expected = candidate ?? this.target;
       let seen: Seen | undefined;
@@ -540,8 +567,9 @@ export class SkyDiveRuntime {
         if (limited && this.live?.voice && !this.uncertain && this.target && this.safety.awaitingSearchName(this.target)) {
           return void await this.askCaller(t.searchLimited);
         }
-        if (limited ? !this.announcedLimit : !busy) {
-          this.announcedLimit = limited;
+        if (limited) await announceLimit();
+        else if (!busy) {
+          this.announcedLimit = false;
           await this.speak(t.busy);
         }
         if (busy >= sessionTiming.busyMs.length) {
@@ -550,14 +578,14 @@ export class SkyDiveRuntime {
           this.asking = true;
           return;
         }
-        // A provider deadline avoids both early retries and waiting through another backoff interval.
+        // The next iteration checks the shared deadline before observing. Only use backoff without one.
         const retry = limited ? run.retryAfterMs : undefined;
         if (retry !== undefined && retry > 60_000) {
           this.asking = true;
           return;
         }
         const fallback = sessionTiming.busyMs[busy++];
-        await pause(retry !== undefined && retry > 0 ? retry : fallback, signal);
+        if (!retry || retry < 0) await pause(fallback, signal);
         switches--;
         continue;
       }
