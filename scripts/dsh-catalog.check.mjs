@@ -47,6 +47,7 @@ function checkCatalog(rows, windows, cmd) {
     assert.equal(row?.title, 'Catalog fixture')
     assert.equal(row.role, 'AXWindow')
     assert.equal(row.metadata.pairing.confidence, 'exact')
+    if (!baseline) assert.equal(row.isOnscreen, true, 'An exact visible background window must retain its visibility')
     assert.equal(row.metadata.sheetCount, index)
     assert.equal(row.isModal, index === 1)
     const { x, y, w, h } = row.framePoints

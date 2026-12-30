@@ -850,6 +850,41 @@ try {
   // Return is allowed after any newer text at another point, for example in the second field of a form. That rule does not
   // look at the picture, so the cases where text without coordinates is missing or elsewhere cover clicks only.
   const clickAgain = sendAgain.slice(0, 3);
+  // An exact window can supply both images before the window list sees its layer.
+  // Missing visibility must not discard the evidence for a lost edit or allow focus reuse.
+  for (const mode of ['cleared-lost', 'retained-lost', 'cleared-arrived']) {
+    await checkChat('incomplete visibility preserves draft evidence ' + mode, async () => {
+      const original = fixture.target.isOnscreen;
+      fixture.target.isOnscreen = false;
+      try {
+        await inChat({}, async ({ app, clickAt, typeHere, step, look, refused }) => {
+          const field = { x: 1084, y: 1020 }, send = { x: 1479, y: 1084 };
+          const type = (text) => step({ action: 'typeText', text, ...field });
+          app.keep = mode === 'retained-lost';
+          await clickAt(chatPoints.contact);
+          await clickAt(field);
+          const sentBefore = fixture.requests.length;
+          await assert.rejects(typeHere('unaddressed'), /no focus to follow/);
+          assert.equal(fixture.requests.length, sentBefore);
+          await look();
+          await type('到了');
+          await clickAt(send);
+          app.loseText = mode.endsWith('lost');
+          if (app.loseText) fixture.replies.push({ outcome: 'unknown', performed: { delivery: 'pid', grounding: 'coordinates', textMethod: 'window-unicode' } });
+          await type('在楼下');
+          await look();
+          if (app.loseText) {
+            await refused({ action: 'click', ...send }, { action: 'keypress', keys: ['Return'], ...field });
+            assert.deepEqual(app.delivered, ['到了']);
+          } else {
+            await clickAt(send);
+            assert.deepEqual(app.delivered, ['到了', '在楼下']);
+          }
+          assert.equal(fixture.activations.length, 0);
+        });
+      } finally { fixture.target.isOnscreen = original; }
+    });
+  }
   const chatShapes = { 'after a click in the text field': chatPoints.composer, 'after a click on the contact only': chatPoints.contact };
   for (const paintedButton of [true, false]) for (const [shape, start] of Object.entries(chatShapes)) {
     const name = `${shape}, Send ${paintedButton ? 'painted' : 'without visible bounds'}`;

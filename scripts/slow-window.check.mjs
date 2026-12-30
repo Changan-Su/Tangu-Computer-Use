@@ -186,8 +186,15 @@ async function measure({ executeFind, executeObserve, backend, macosHelper }, mo
       } else {
         await assert.rejects(request('look', { ...observed, readText: 'never', includeImage: false,
           windowRef: 'cgwindow:' + pid + ':' + windowId }), { code: 'root_not_found' })
+        // A different live owner and an unavailable PID fail at distinct stages.
+        // Use our own runner instead of guessing whether the adjacent PID exists.
+        assert.notEqual(pid, process.pid)
         await assert.rejects(request('look', { ...observed, readText: 'never', includeImage: true,
-          screenshotOnly: true, expectedPid: pid + 1 }), { code: 'root_not_found' })
+          screenshotOnly: true, expectedPid: process.pid }), { code: 'root_not_found' })
+        if (protocolVersion >= 28) {
+          await assert.rejects(request('look', { ...observed, readText: 'never', includeImage: true,
+            screenshotOnly: true, expectedPid: 0x7fffffff }), { code: 'stale_look' })
+        }
         const present = await request('axWaitFor', { ...observed, text: 'Probe ready', timeoutMs: 1000 })
         assert.ok(present.found && present.target?.role === 'AXButton' && present.target.elementRef)
       }

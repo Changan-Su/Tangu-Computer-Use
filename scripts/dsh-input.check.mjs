@@ -59,6 +59,7 @@ async function state(command = 'read') {
   windowId ??= target.id
   siblingId ??= sibling.id
   assert.ok(target.id === windowId && sibling.id === siblingId && windowId !== siblingId)
+  if (command === 'overlap') assert.deepEqual(sibling.frame, target.frame)
   assert.ok(!sibling.received && !sibling.presses && !sibling.pad.length && !sibling.keys.length && sibling.text.every(t => t === ''),
     'An event or edit reached the other window')
   assert.ok(rawKeys.every(([id]) => id !== siblingId), 'Key addressed to the other window')
@@ -221,6 +222,39 @@ try {
   await step('focus-return', 'keypress', { keys: ['return'] }, 0, 'keyboard')
   await step('focus-ref-return', 'keypress', { keys: ['return'] }, 0, 'keyboard')
   await step('native-replace', 'setText', { text: 'A 替换 Alpha' }, 0)
+  await state('overlap')
+  await delay(200)
+  await step('overlap-point', 'click', click)
+  await step('overlap-button', 'press', {})
+  if (!baseline) {
+    // The same PID, title and frame do not make another window's button valid here.
+    const pid = fixture.pid
+    const pair = id => ask('look', { pid, expectedPid: pid, windowId: id, readText: 'never',
+      includeImage: true, maxDimension: 700, preserveLiveTarget: true })
+    const other = await pair(siblingId)
+    const current = await pair(windowId)
+    for (const [look, id] of [[other, siblingId], [current, windowId]]) {
+      assert.equal(look.window.windowId, id)
+      assert.equal(look.window.metadata.pairing.confidence, 'exact')
+    }
+    const nodes = [other.outline]
+    for (const item of nodes) nodes.push(...item.children)
+    const ref = nodes.find(n => n.identifier === 'fixture-count')?.ref
+    assert.ok(ref)
+    const before = await state()
+    const start = performance.now()
+    const result = await ask('act', { pid, expectedWindowId: windowId, lookId: current.lookId, target: { ref },
+      action: 'press', params: { delivery: 'pid' }, policy: 'background', cursorOverlay: false, livePace: true, deferRootDelta: true })
+    const elapsedMs = Math.round(performance.now() - start)
+    await delay(180)
+    const after = await state()
+    assert.equal(result.error?.code, 'stale_control')
+    assert.equal(after.presses, before.presses)
+    assert.equal(after.received, before.received)
+    assert.deepEqual(after.text, before.text)
+    console.log(JSON.stringify({protocolVersion, name: 'other-window-ref', elapsedMs, error: result.error.code,
+      presses: after.presses - before.presses, received: after.received - before.received, failed: []}))
+  }
   console.log(JSON.stringify({ protocolVersion, status: baseline ? 'baseline' : gaps.length ? 'fail' : 'pass', gaps }))
   if (!baseline) assert.deepEqual(gaps, [])
 } finally {

@@ -60,6 +60,12 @@ The build adapts the following interfaces to the existing Tangu contract.
 Desktop-wide discovery, foreground HID, application-specific shortcuts and AX scrolling
 still use the existing adapters. A driver update leaves the voice model and settings alone.
 
+An exact window ID can identify a visible window even when its layer excludes it from
+geometry matching. The per-process catalog uses WindowServer's visibility bit for that ID.
+The client can compare two exact draft pictures even if the catalog does not confirm
+visibility. Only a visible window can reuse the previous click for typing. Test this with
+`npm run check:desktop-delivery` and, under the GUI lock, `npm run check:repeat-send`.
+
 The build reads only local sources. [scripts/dsh-native.mjs](scripts/dsh-native.mjs) compiles whole
 modules where possible and selects named declarations from the larger Swift files. It
 rejects missing or ambiguous declarations. It connects AXAccess to a deadline and an explicit list
@@ -131,8 +137,10 @@ Run `npm run check:dsh-input` with the same lock and helper. Two inactive AppKit
 share a title. Check the event destination and text, the button count, both wheel directions,
 a click followed by typing, a moved caret and an intervening change of focus. The fixture
 relays each correctly addressed key to its own window once because neither window can become
-key. The separate search fixture exercises its own keyboard handling. The `--baseline` flag
-records gaps with a protocol 27 helper.
+key. The separate search fixture exercises its own keyboard handling. For the last three
+checks the windows overlap exactly. A click and a button press must reach only the chosen
+window. A button reference from the other window must be refused. The `--baseline` flag
+records gaps with a protocol 27 helper and skips the deliberately mismatched reference.
 
 An externally managed socket requires a matching signed helper and executable path.
 The automatic setup path leaves it alone. Run `npm run check:helper-protocol` and
@@ -908,14 +916,14 @@ Permissions deliberately still require the user: granting Accessibility/Screen R
 security setting. `guideMissingPermissions()` pre-registers the app in the Privacy panes and opens the
 right pane (once per kind per process, or a retrying agent spams System Settings).
 
-### Known residual: same-app window pairing
-`backgroundPressAtPoint` scopes its hit-test to the target app and then requires the hit to sit inside
-the AX subtree of `windowElement(pid:windowId:)`. That last step relies on upstream's greedy
-title/geometry pairing between CG window ids and AX windows, which has no tie-break for two windows of
-one app with the same title **and** near-identical overlapping frames. In that (rare) case the press
-can land in the front window instead of the one the screenshot came from. The `ref` path has exactly
-the same exposure — fixing it means real AX↔CG window identity, which needs private API
-(`_AXUIElementGetWindow`). Deliberately not done; noted so nobody assumes the subtree check is airtight.
+### Same-app window pairing
+Discovery prefers an exact WindowServer ID and can still use title and geometry to list
+unmatched windows. Two overlapping windows may have the same title and frame. Protocol 28
+requires an exact owner for a background control action. The helper checks the control's AX
+window number or its ancestry under a verified window. If the ID cannot be established, a
+reference is refused. A coordinate hit that cannot be verified as an AX button can still
+use the independently verified window-local pointer route. The helper rechecks the button's
+frame immediately before a coordinate-based AX press. Older protocols retain their behavior.
 
 ### Bundle layout
 ```

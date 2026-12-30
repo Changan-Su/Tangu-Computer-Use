@@ -2017,8 +2017,17 @@ final class Bridge {
 			windows = Array(axElementArray(appElement, attribute: kAXWindowsAttribute as CFString).prefix(128))
 			fields = [:]
 		}
-		let candidates = cgWindowCandidates(pid: pid, entries: cgEntries)
+		let entries = cgEntries ?? allCGWindowEntries()
+		let candidates = cgWindowCandidates(pid: pid, entries: entries)
 		let pairings = windowPairings(windows: windows, candidates: candidates, fields: fields)
+		// A nonstandard layer excludes a window from geometric pairing. It does
+		// not make an exactly identified window disappear from its current Space.
+		// Consult the same snapshot without broadening the set of candidates.
+		let visibleIds: Set<UInt32> = catalog == nil ? [] : Set(entries.compactMap { entry in
+			guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+				let row = WindowRow(entry), row.onScreen else { return nil }
+			return row.id
+		})
 
 		var output: [[String: Any]] = []
 		for (zIndex, window) in windows.enumerated() {
@@ -2030,6 +2039,9 @@ final class Bridge {
 			let axFrame = info?.frame ?? frameForWindow(window)
 			let pairing = pairings[ObjectIdentifier(window)] ?? WindowPairing(candidate: nil, score: -Double.greatestFiniteMagnitude, confidence: "low")
 			let candidate = pairing.candidate
+			let isOnscreen = candidate.map {
+				$0.isOnscreen || (pairing.confidence == "exact" && visibleIds.contains($0.windowId))
+			} ?? false
 
 			let effectiveFrame = axFrame.width > 1 && axFrame.height > 1 ? axFrame : (candidate?.bounds ?? axFrame)
 			if catalog != nil && (effectiveFrame.width <= 0 || effectiveFrame.height <= 0) { throw DSHWindowCatalog.unavailable() }
@@ -2062,7 +2074,7 @@ final class Bridge {
 				],
 				"scaleFactor": scale,
 				"isMinimized": isMinimized,
-				"isOnscreen": candidate?.isOnscreen ?? false,
+				"isOnscreen": isOnscreen,
 				"isMain": isMain,
 				"isFocused": isFocused,
 				"metadata": rootMetadata(pairing: pairing, sheetCount: sheetCount),
@@ -2090,7 +2102,7 @@ final class Bridge {
 					"framePoints": ["x": sheetFrame.origin.x, "y": sheetFrame.origin.y, "w": sheetFrame.width, "h": sheetFrame.height],
 					"scaleFactor": displayScaleFactor(for: sheetFrame),
 					"isMinimized": false,
-					"isOnscreen": sheetCandidate?.isOnscreen ?? candidate?.isOnscreen ?? false,
+					"isOnscreen": sheetCandidate?.isOnscreen ?? isOnscreen,
 					"isMain": false,
 					"isFocused": isFocused,
 					"metadata": ["pairing": ["confidence": sheetCandidate == nil ? pairing.confidence : "high", "score": sheetCandidate == nil ? pairing.score : 100], "sheetCount": 0],
@@ -3028,6 +3040,20 @@ final class Bridge {
 		let deferRootDelta = boolArg(request, "deferRootDelta") ?? false
 		let delivery = !onDesktop || policy == "background" ? "pid" : ((params["delivery"] as? String) == "pid" ? "pid" : "hid")
 		let useDSH = wireProtocol.usesDSHInput && delivery == "pid"
+		// A title and a matching frame are useful for discovery only. A cached ref
+		// can outlive its original window or come from a different look in this app.
+		func ownsControl(_ control: AXUIElement) -> Bool {
+			guard record.windowId != 0, pidForElement(control) == pid else { return false }
+			if let root = copyAttribute(control, attribute: kAXWindowAttribute as CFString).flatMap(asAXElement),
+				let id = exactWindowID(root) { return id == record.windowId }
+			guard let window = exactWindow(pid: pid, id: record.windowId) else { return false }
+			return isElement(control, descendantOf: window)
+		}
+		func requireControl(_ control: AXUIElement) throws {
+			guard clientConnected(client), ownsControl(control) else {
+				throw BridgeFailure(message: "The control could not be matched to the observed window. No input sent.", code: "stale_control", inputDispatch: "none", delivery: "none")
+			}
+		}
 		if useDSH, let clicked, clicked.element == nil, action == "typeText" || action == "keypress" {
 			throw BridgeFailure(message: "No keyboard input sent. Inspect the clicked field before continuing.", code: "keyboard_field_changed", inputDispatch: "none", delivery: "none")
 		}
@@ -3211,6 +3237,7 @@ final class Bridge {
 			guard let stored = resolved else {
 				throw BridgeFailure(message: "Element reference is stale", code: "stale_ref")
 			}
+			if useDSH { try requireControl(stored) }
 			if refound { performed["refound"] = true }
 			element = stored
 		} else if let xNumber = target["x"] as? NSNumber, let yNumber = target["y"] as? NSNumber {
@@ -3359,17 +3386,7 @@ final class Bridge {
 		func control(_ operation: DSHControlInput, _ targetElement: AXUIElement, before: () throws -> Void = {}) throws -> AXError {
 			do {
 				let status = try operation.deliver(to: targetElement) {
-					guard clientConnected(client), pidForElement(targetElement) == pid else {
-						throw BridgeFailure(message: "The target control is no longer available.", code: "stale_control", inputDispatch: "none", delivery: "none")
-					}
-					if record.windowId != 0 {
-						let root = copyAttribute(targetElement, attribute: kAXWindowAttribute as CFString).flatMap(asAXElement)
-						let matches = root.flatMap(exactWindowID).map { $0 == record.windowId }
-							?? windowElement(pid: pid, windowId: record.windowId).map { isElement(targetElement, descendantOf: $0) }
-						guard matches == true else {
-							throw BridgeFailure(message: "The control no longer belongs to this window.", code: "stale_control", inputDispatch: "none", delivery: "none")
-						}
-					}
+					try requireControl(targetElement)
 					try self.requireCurrentView(record, action: action, target: target, agent: overlay.runId)
 					try requireUnlockedScreen()
 					try before()
@@ -3385,7 +3402,12 @@ final class Bridge {
 			let result: AXError
 			if useDSH {
 				result = try control(.press, element) {
-					if let rawPoint { try checkRecipient(rawPoint) }
+					if let rawPoint {
+						guard frameForElement(element)?.contains(rawPoint) == true else {
+							throw BridgeFailure(message: "The button has moved. Inspect its new position before clicking.", code: "stale_control", inputDispatch: "none", delivery: "none")
+						}
+						try checkRecipient(rawPoint)
+					}
 				}
 			} else { result = AXUIElementPerformAction(element, kAXPressAction as CFString) }
 			if !wasActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
@@ -3403,7 +3425,11 @@ final class Bridge {
 			let status = AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(point.x), Float(point.y), &hitRef)
 			guard status == .success, let hit = hitRef else { return false }
 			if onDesktop {
-				guard let root = windowElement(pid: pid, windowId: record.windowId), isElement(hit, descendantOf: root) else { return false }
+				if useDSH {
+					guard ownsControl(hit) else { return false }
+				} else {
+					guard let root = windowElement(pid: pid, windowId: record.windowId), isElement(hit, descendantOf: root) else { return false }
+				}
 			} else {
 				// AXWindows can omit the inactive window even when the hit element reports its own AXWindow.
 				guard let window = copyAttribute(hit, attribute: kAXWindowAttribute as CFString).flatMap(asAXElement) ?? exactWindow(pid: pid, id: record.windowId),
@@ -3538,6 +3564,7 @@ final class Bridge {
 					throw BridgeFailure(message: "Cannot address this window. No input sent.", code: "window_not_found", inputDispatch: "none", delivery: "none")
 				}
 				try runDSH(windowId: window.id, origin: window.origin, check: { clicks in
+					if let element { try requireControl(element) }
 					if let element, self.frameForElement(element)?.contains(point) != true {
 						throw BridgeFailure(message: "The control moved or disappeared. Inspect the window again.", code: "stale_control")
 					}

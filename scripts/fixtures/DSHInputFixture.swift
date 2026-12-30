@@ -140,6 +140,10 @@ app.editorWindow = target
         field.setSelectedRange(NSRange(location: field.string.utf16.count, length: 0))
     case "move":
         target.setFrame(target.frame.offsetBy(dx: 46, dy: 25), display: true)
+    case "overlap":
+        sibling.setFrame(target.frame, display: true)
+        target.orderBack(nil)
+        precondition(sibling.frame == target.frame)
     case "select":
         target.fields[1].setSelectedRange(NSRange(location: 1, length: 1))
     case "read": break

@@ -2868,9 +2868,12 @@ function recordScreenshotFeedback(state: OperationState, before: LookResponse, a
 	// Only the successor of a plain click may reuse its point to route text.
 	// Native window binding verifies keyboard focus again at delivery.
 	const target = after.target;
-	if (currentPlatformBackend.name !== "macos" || target.bundleId === "com.google.Chrome" || !target.isOnscreen) return;
+	if (currentPlatformBackend.name !== "macos" || target.bundleId === "com.google.Chrome") return;
+	// Two exact pictures can show that a draft never arrived even when the
+	// catalog lacks a visibility flag. A click point still needs a visible window.
 	if (action?.action === "typeText" && !execution.error && execution.outcome !== "didnt" &&
 		exactObservedWindow(before, target) && exactObservedWindow(after.look, target)) noteTextShown(target, image.grid, next.grid);
+	if (!target.isOnscreen) return;
 	if (action?.action !== "click" || (action.button ?? "left") !== "left" || (action.clickCount ?? 1) !== 1 || action.x === undefined || action.y === undefined) return;
 	if (execution.error || execution.outcome === "didnt" || execution.rootDelta?.some(delta => delta.change === "appeared" || delta.change === "closed")) return;
 	const run = currentOverlayRunId();
