@@ -361,6 +361,7 @@ export class SessionSafety {
     if (spoken && key && !/^(?:RETURN|TAB|ESCAPE|UP|DOWN|LEFT|RIGHT|SPACE|BACKSPACE|cmd\+(?:a|BACKSPACE|RETURN))$/.test(key)) {
       return { note: 'Nothing was pressed. Use literal text or a supported navigation key. Do not paste unknown clipboard contents.' };
     }
+    let contact: VoiceDecision | undefined;
     if (spoken && step.action === 'click') {
       const near = label && Math.hypot(label.x - step.x!, label.y - step.y!) < 48;
       if (!near || !screen) return { note: 'Nothing was clicked. Each click needs a check of the exact control at its point: click <x> <y> <label>. For an icon, name its function.' };
@@ -437,6 +438,7 @@ export class SessionSafety {
         this.noted.set('address', misses + 1);
         return { withheld: 'address', note: 'Nothing was clicked. Search for the exact full name. Click the matching text only. If no exact result, ask.' };
       }
+      if (recipient && !field && !isField) contact = { opensChat: true };
     }
     let checked = label?.shown ?? '';
     const submit = /RETURN$/.test(key) || (step.action === 'click' && (this.drafts.has(windowKey(seen)) || (spoken && risks.send.test(checked))));
@@ -507,7 +509,7 @@ export class SessionSafety {
     if (!risk && step.action === 'click' && !label && (about === 'pay' || about === 'remove')) {
       return { note: 'Nothing was clicked. This task deletes or pays, so write a check with the text on the control before every click.' };
     }
-    if (!risk) return;
+    if (!risk) return contact;
     if (risk === 'secret') {
       if (field === 'secret') this.protectedField = { window: windowKey(seen), label: checked };
       else checked = this.protectedField?.label ?? '';
@@ -533,7 +535,7 @@ export class SessionSafety {
     if (risk === 'send' && step.action === 'click' && label && typed && normalize(label.shown) === normalize(typed) &&
       Math.hypot(label.x - step.x!, label.y - step.y!) < 60 && (!request || allowed)) {
       this.drafts.delete(windowKey(seen));
-      return;
+      return contact;
     }
     if (risk === 'send' && (allowed || match) && request?.needsText && !typed && (spoken || /RETURN$/.test(key))) {
       const halted = spoken ? 'Nothing was sent.' : 'Return was not pressed.';

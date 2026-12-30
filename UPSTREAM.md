@@ -466,6 +466,9 @@ For a single explicitly dictated message, recognized instructions such as “内
 different text. This comparison cannot grant permission to send. Free-form wording still relies on the model.
 For a counted Chinese message list, the spoken count and separators must agree. Each input
 must match one whole item in order. The input must still match when the plugin checks Send.
+Once the helper acknowledges a voice click on a verified recipient, the host ends that plan.
+It discards even a completion claim from the old picture. The next plan uses the new picture
+and must still check the chat title and draft. Clicking Search or the composer is a separate action.
 Only a receipt for a submission advances the list. After a voice submission, the previous picture cannot
 authorize another input. The next plan must use the returned picture to check the title and the empty composer.
 If the submission did not visibly change the picture, the model can report what it sees but cannot continue typing.

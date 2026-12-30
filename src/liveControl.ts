@@ -34,6 +34,7 @@ export interface VoiceTiming {
 type Exit = { action: 'done' | 'stop' | 'say' | 'app' | 'handoff' | 'bye' | 'uncertain' | 'busy' | 'rateLimit' | 'touched' | 'windowChanged' | 'timeout'; text: string; host?: boolean; retryAfterMs?: number };
 export type Command = LiveStep | { action: 'header'; text: string } | { action: 'wait' } | { action: 'note'; text: string } | Exit;
 export interface VoiceDecision {
+  opensChat?: boolean;
   note?: string;
   ask?: string;
   uncertain?: boolean;
@@ -442,6 +443,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const steps: LiveStep[] = [];
     let checks: CheckStep[] = [];
     let withheld: VoiceDecision['withheld'];
+    let chatClick: LiveStep | undefined;
     const admit = (s: LiveStep): LiveStep | undefined => {
       if (outOfTime()) return;
       if (isCheck(s)) {
@@ -491,6 +493,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       if (review?.uncertain) { terminal = { action: 'uncertain', text: '' }; return; }
       if (review?.note) { held = review.note; return; }
       if (review?.ask) { terminal = { action: 'say', text: review.ask, host: true }; return; }
+      if (spoken && review?.opensChat) chatClick = s;
       taken++;
       if (s.action === 'click' || s.action === 'scroll' || submits(s)) checks = [];
       return s;
@@ -525,6 +528,8 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       const s = steps[i];
       if (isCheck(s)) return;
       if (s.action === 'click') {
+        // The next command, including a completion claim, needs the picture returned by this click.
+        if (s === chatClick) cut.abort();
         point = sending ? undefined : { x: s.x!, y: s.y! };
         caretKept = false;
         draftText = '';

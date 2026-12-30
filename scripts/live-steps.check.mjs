@@ -3321,6 +3321,65 @@ await test('voice receipt: report a prior send action when a draft stops the nex
   assert.match(answer, /按过发送.*草稿/);
   assert.doesNotMatch(answer, /我没动|已送达/);
 });
+const openContact = 'click 140 180 Sakura';
+const contactRow = ink('Sakura', 140, 180);
+const contactTitle = ink('Sakura', 530, 40);
+const contactScene = screen => ({
+  screen: new m.VoiceScreen(W, H, [contactRow, ink('Sakura Lee', 140, 245)]),
+  onSend(a, k) {
+    bubbles.onSend(a, k);
+    if (k === 1) world.screen = screen;
+  },
+});
+await test('voice contact: replan after opening a contact even if the reply clicks it again', async () => {
+  const fresh = 'click 580 580 Input\n' + listPlan('到了');
+  await session([openContact + '\n' + openContact, fresh, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(state.spoken[0], 'Paused');
+    assert.deepEqual(sentItems(), ['click', 'click', '到了', 'RETURN']);
+    assert.equal(state.asked[1].images.at(-1), imageOf(chat([[600, 130, 80, 20, 30]])));
+    assert.deepEqual(world.sent.slice(1).map(a => [a.x, a.y]), Array(3).fill([580, 580]));
+  }, { first: orderedRequest, scene: contactScene(composer(contactTitle)) });
+});
+await test('voice contact: discard a completion claim even on a large repaint', async () => {
+  const scene = contactScene(composer(contactTitle));
+  scene.onSend = () => { world.page = other; };
+  await session([openContact + '\nsay Sent', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(state.spoken[0], 'Paused');
+    assert.equal(state.asked[1].images.at(-1), imageOf(other));
+    assert.deepEqual(sentItems(), ['click']);
+  }, { first: orderedRequest, scene });
+});
+await test('voice contact: an old empty chat cannot authorize typing or Return on a new draft', async () => {
+  const scene = contactScene(composer(contactTitle, ink('old draft', 580, 565)));
+  scene.screen = composer(contactTitle, contactRow);
+  await session([openContact + '\n' + listPlan('到了'), listPlan('到了'), 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click']);
+    assert.match(state.spoken[0], /草稿/);
+  }, { first: orderedRequest, scene });
+});
+await test('voice contact: a fresh plan still checks the title, repeated clicks and user activity', async () => {
+  for (const [next, screen, answer] of [
+    [listPlan('到了'), composer(ink('Sakura Lee', 530, 40)), /Paused/],
+    [openContact, composer(contactTitle, contactRow), /没再点/],
+    [() => { useWindow(); return listPlan('到了'); }, composer(contactTitle), /操作了这个窗口/],
+  ]) {
+    await session([openContact, next, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['click']);
+      assert.match(state.spoken[0], answer);
+    }, { first: orderedRequest, scene: contactScene(screen) });
+  }
+});
+await test('voice contact: keep typing in Search but discard completion after selecting its result', async () => {
+  await session(['click 180 60 Search\ntype Han', 'click 120 230 Han\nsay Sent', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', 'Han', 'click']);
+    assert.equal(state.spoken[0], 'Paused');
+  }, { first: 'Send Han Friday', scene: hanSearch() });
+});
 await test('voice receipt: a repeated click in the empty composer gets one new plan without a second click', async () => {
   const title = ink('Sakura', 530, 40);
   const field = 'click 580 580 Input', next = 'type 到了\nheader Sakura\nkey return';
