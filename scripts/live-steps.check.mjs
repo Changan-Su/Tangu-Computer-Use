@@ -112,6 +112,7 @@ const run = (actions, { stop, turn } = {}) => m.runLiveSteps(see(), m.parseLiveS
 const click = { action: 'click', x: 100, y: 220 }, type = { action: 'typeText', text: 'hi' }, enter = { action: 'keypress', keys: ['return'] };
 const check = { action: 'check', shown: 'Han', x: 530, y: 40 };
 const names = () => world.sent.map((a) => a.action).join(' ');
+const singleReport = '我按了发送，请核对聊天记录。';
 /** Each message adds a small bubble, like a chat does. */
 const bubbles = { onSend: (_a, k) => { world.page = chat([[600, 100 + k * 30, 80, 20, 30]]); } };
 const failures = [];
@@ -2002,9 +2003,10 @@ await test('live session: a name typed into a search field is a person, the word
     assert.equal(m.asRecipient(goal, name), false, goal);
   // Search, open the result, write, check the header, then check the button too.
   await session(['click 180 60 Search\ntype Team', 'check 120 230 Team\nclick 120 230', 'click 500 640 Input\ntype 周五见\ncheck 530 40 Team\ncheck 500 640 周五见\nkey return', 'say 好了'],
-    async ({ running, send, spoken }) => {
+    async ({ running, send, spoken, asked }) => {
       await until(() => spoken.length);
-      assert.deepEqual(spoken, ['好了']);
+      assert.deepEqual(spoken, [singleReport]);
+      assert.equal(asked.length, 3);
       assert.equal(names(), 'click typeText click click typeText keypress');
       send('end');
       await running;
@@ -2975,6 +2977,139 @@ const sentItems = () => world.sent.map(s => s.text ?? s.keys?.[0] ?? s.action);
 const listPlan = text => 'type ' + text + '\n' + returnTo('Sakura');
 const listItems = ['到了', '在楼下', '你慢慢来'];
 const listActions = listItems.flatMap(item => [item, 'RETURN']);
+const quotedSend = '在 Chatter 里给 Sakura 发一条消息，内容是“到了。然后截图”。';
+const searchAgain = 'click 150 60 Search\ntype Sakura';
+const searchableChat = () => composer(ink('Sakura', 530, 40), ink('Search', 130, 60));
+await test('voice single receipt: stop after one unquoted message, including a named or pronoun follow-up', async () => {
+  const first = '请在 Chatter 里给 Sakura 发一条消息，周五见。';
+  const next = text => 'type ' + text + '\n' + returnTo('韩梅梅');
+  await session([listPlan('周五见'), next('周五见'), next('记得带伞'), 'click 150 60 Search', 'say Paused'], async state => {
+    await until(() => state.spoken.length);
+    assert.deepEqual(sentItems(), ['周五见', 'RETURN']);
+    state.send('再给韩梅梅发一条，周五见。');
+    await until(() => state.spoken.length === 2);
+    state.send('再跟她说一句，记得带伞。');
+    await until(() => state.spoken.length === 3);
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['周五见', 'RETURN', '周五见', 'RETURN', '记得带伞', 'RETURN']);
+    assert.deepEqual(state.spoken, [singleReport, singleReport, singleReport]);
+    assert.equal(state.asked.length, 3);
+  }, { first, scene: bubbles });
+});
+await test('voice single receipt: no extra input after a bare message or a Send button', async () => {
+  for (const [first, command, end] of [
+    ['给 Sakura 发一条消息，到了。', listPlan('到了'), 'RETURN'],
+    ['给 Sakura 发送1条短信，内容为“到了”。', 'type 到了\ncheck 530 40 Sakura\nclick 915 650 Send', 'click'],
+  ]) {
+    await session([command, searchAgain, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['到了', end], 'inputs: ' + sentItems().join(' | '));
+      assert.deepEqual(state.spoken, [singleReport]);
+      assert.equal(state.asked.length, 1);
+    }, { first, scene: { ...bubbles, screen: searchableChat() } });
+  }
+});
+await test('voice single receipt: no search or other input after the only quoted message', async () => {
+  const body = '到了。然后截图';
+  await session([listPlan(body), searchAgain, 'say 已送达'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), [body, 'RETURN'], 'inputs: ' + sentItems().join(' | '));
+    assert.equal(state.asked.length, 1);
+    assert.match(state.spoken[0], /按了发送.*核对聊天记录/);
+    assert.doesNotMatch(state.spoken[0], /已送达|已收到|截图/);
+  }, { first: quotedSend, scene: { ...bubbles, screen: searchableChat() } });
+});
+await test('voice single receipt: a changed chat title cannot reopen search or prove success', async () => {
+  const body = '到了。然后截图';
+  await session([listPlan(body), searchAgain, 'say 已送达'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), [body, 'RETURN'], 'inputs: ' + sentItems().join(' | '));
+    assert.doesNotMatch(state.spoken[0], /按了发送|已送达|已收到/);
+    assert.match(state.spoken[0], /无法核对|停|窗口/);
+  }, { first: quotedSend, scene: { screen: searchableChat(), onSend(a, k) {
+    if (k === 2) world.page = chat([], OTHER_NAME);
+    else bubbles.onSend(a, k);
+  } } });
+});
+await test('voice single receipt: continuing a completed request does not grant another search', async () => {
+  let resume;
+  await session([listPlan('到了'), searchAgain, 'say Paused'], async state => {
+    resume = () => state.send('继续。');
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+  }, { first: '给 Sakura 发一条消息，到了。', scene: { screen: searchableChat(), onSend(a, k) {
+    bubbles.onSend(a, k);
+    if (k === 2) resume();
+  } } });
+});
+await test('voice single receipt: no more input after the last list receipt even with a changed title', async () => {
+  await session([...listItems.map(listPlan), searchAgain, 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), listActions);
+    assert.doesNotMatch(state.spoken[0], /逐条|已收到|送达/);
+  }, { first: orderedRequest, scene: { screen: searchableChat(), onSend(a, k) {
+    if (k === 6) world.page = chat([], OTHER_NAME);
+    else bubbles.onSend(a, k);
+  } } });
+});
+await test('voice single receipt: lost receipts, missing repaints and dialogs cannot prove success', async () => {
+  for (const issue of ['unknown', 'still', 'similar', 'dialog', 'missing']) {
+    await session([listPlan('到了'), searchAgain, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['到了', 'RETURN'], issue);
+      assert.notEqual(state.spoken[0], singleReport, issue);
+      assert.doesNotMatch(state.spoken[0], /已收到|送达/, issue);
+    }, { first: '给 Sakura 发一条消息，到了。', scene: { screen: searchableChat(), onSend(a, k) {
+      if (k !== 2 || issue !== 'still') bubbles.onSend(a, k);
+      if (k !== 2) return;
+      if (issue === 'unknown') world.execution = { performed: { inputDispatch: 'unknown' } };
+      if (issue === 'similar') world.execution = { frameChange: 'similar' };
+      if (issue === 'dialog') world.windows = [windowId, 9981];
+      if (issue === 'missing') world.windows = [];
+    } } });
+  }
+});
+await test('voice single receipt: a draft, wrong chat or mixed command cannot gain a send', async () => {
+  const title = ink('Sakura', 530, 40);
+  for (const [words, screen] of [
+    [quotedSend, composer(title, ink('existing draft', 580, 565))],
+    [quotedSend, composer(ink('Sakura Lee', 530, 40))],
+    ['给 Sakura 发一条消息，内容是“到了”。然后截图。', composer(title)],
+    ['给 Sakura 发一条消息，内容是“到了”，等我确认。', composer(title)],
+  ]) {
+    await session([listPlan('到了。然后截图'), 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), []);
+      assert.notEqual(state.spoken[0], singleReport);
+    }, { first: quotedSend, said: [words], scene: { ...bubbles, screen } });
+  }
+});
+await test('voice single receipt: use the caller’s final words, preserve typed mode and a new task', async () => {
+  for (const options of [{ voice: false }, { said: ['给 Sakura 发消息，到了。'] }]) {
+    await session([listPlan('到了'), 'say Checked'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+      assert.deepEqual(state.spoken, ['Checked']);
+    }, { first: '给 Sakura 发一条消息，到了。', ...options, scene: bubbles });
+  }
+  let followUp;
+  await session([listPlan('到了'), 'say Checking'], async state => {
+    followUp = () => state.send('再看看有没有回复。');
+    await stopAfterAnswer(state);
+    assert.deepEqual(state.spoken, ['Checking']);
+    assert.deepEqual(sentItems(), ['到了', 'RETURN']);
+  }, { first: '给 Sakura 发一条消息，到了。', scene: { ...bubbles, onSend(a, k) {
+    bubbles.onSend(a, k);
+    if (k === 2) followUp();
+  } } });
+});
+await test('voice single receipt: an explicit task after a quoted message still has its own step', async () => {
+  await session([listPlan('Today'), 'scroll 600 330 320', 'say Checked'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['Today', 'RETURN', 'scroll']);
+    assert.deepEqual(state.spoken, ['Checked']);
+  }, { first: 'Open Sakura and send exactly "Today". Scroll down.', scene: { ...bubbles, screen: searchableChat() } });
+});
 await test('voice list receipt: report Send actions without guessing delivery or asking the model again', async () => {
   await session([...listItems.map(listPlan), 'say Sakura 已收到三条消息。'], async state => {
     await stopAfterAnswer(state);
@@ -3025,7 +3160,7 @@ await test('voice list receipt: every send needs its own receipt, repaint and st
 await test('voice list receipt: leave other tasks, corrections, partial lists and typed requests to the normal path', async () => {
   const pair = '给 Sakura 发两条消息，到了，在楼下。';
   for (const [first, items, options] of [
-    [orderedRequest, ['到了']], ['给 Sakura 发一条消息，到了。', ['到了']],
+    [orderedRequest, ['到了']], ['给 Sakura 发消息，到了。', ['到了']],
     ['给 Sakura 发两条消息，到了，明天再见。', ['到了', '明天再见']],
     [pair, listItems.slice(0, 2), { said: [orderedRequest, pair] }],
     [pair, listItems.slice(0, 2), { voice: false }],
@@ -4246,7 +4381,7 @@ await test('spoken replay: the next picture cannot trigger the same message twic
       state.send('再跟她说一句，记得带伞。');
       await until(() => state.spoken.length === 2);
       assert.deepEqual(world.sent.map(a => a.text ?? a.keys?.[0] ?? a.action),
-        ['周五见', 'RETURN', '记得带伞', 'RETURN', ...(replay.includes('\n') ? ['记得'] : [])]);
+        ['周五见', 'RETURN', '记得带伞', 'RETURN']);
       await stopAfterAnswer(state);
     }, { first: '给 Han 发一条，周五见。', scene: bubbles });
   }
@@ -4289,7 +4424,7 @@ await test('live session: a named follow-up and a pronoun each send without ques
     await until(() => state.spoken.length === 2);
     state.send('再跟她说一句，记得带伞。');
     await until(() => state.spoken.length === 3);
-    assert.deepEqual(state.spoken, ['Sent', '好了', '已发']);
+    assert.deepEqual(state.spoken, ['Sent', singleReport, singleReport]);
     assert.equal(names(), 'typeText keypress typeText keypress typeText keypress');
     await stopAfterAnswer(state);
   }, { first: 'send Sakura X', scene: bubbles }));

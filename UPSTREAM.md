@@ -494,6 +494,13 @@ If an utterance appears to join a message and another action, such as taking a
 screenshot or sending to another person, the host pauses before planning. It asks
 for the recipient and message separately. It never guesses where to cut the text.
 Quoted message text is excluded only from this extra check. All other vetoes apply.
+For a single, clearly dictated final message, a Send receipt ends input for that message.
+The host can say it pressed Send after checking the submitted text, the recipient,
+a repaint and an unchanged title in the same window. It does not claim delivery.
+Commands inside the complete quoted text are part of the message. A separate task
+after the closing quote does not qualify for this shortcut. A completed list also
+blocks more input for those words, even if the title changed. Unclear results can
+still need a read-only check. The next spoken request is evaluated separately.
 For a single explicit list, the host can report the number of Send actions without
 another model call. Each item needs an input receipt, a repaint and the same chat
 title in the same window. The final window check still applies. This reports

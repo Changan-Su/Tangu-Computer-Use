@@ -79,11 +79,23 @@ function messageQuestion(text: string) {
 const draftKey = (text: string) => normalize(text.replace(/[\u200b-\u200f\u2060\ufeff]/g, ''));
 
 // A list can constrain typing even when a follow-up task still needs a model reply.
-function standaloneListSize(goal: string) {
-  if (/[\r\n。.!?！？]/u.test(goal.trim().replace(/[。.]$/u, ''))) return;
-  if (/然后|接着|接下来|再|并|顺便|另外|之后|发(?:送)?(?:完|后)|还要|还有|核实|核对|确认|检查|截.*图|告诉我/.test(goal) ||
-      /\b(?:then|also|afterwards?|when done|and (?:check|show|tell|open|read))\b/i.test(goal)) return;
-  return orderedMessages(goal)?.length;
+function hasFollowUp(goal: string) {
+  return /[\r\n。.!?！？]/u.test(goal.trim().replace(/[。.]$/u, '')) ||
+    /然后|接着|接下来|再|并|顺便|另外|之后|发(?:送)?(?:完|后)|还要|还有|核实|核对|确认|检查|截.*图|告诉我/.test(goal) ||
+    /\b(?:then|also|afterwards?|when done|and (?:check|show|tell|open|read))\b/i.test(goal);
+}
+
+// A quoted body can contain commands. A task after the closing quote still needs a turn.
+function finalMessage(goal: string, correction = false) {
+  if (/[\r\n]/.test(goal)) return;
+  const body = dictatedMessage(goal, correction);
+  if (!body) return;
+  const line = goal.trim().replace(/[。.]$/u, '').trimEnd();
+  const quoted = line.endsWith(`“${body}”`) || line.endsWith(`"${body}"`);
+  if (!quoted && !line.endsWith(body)) return;
+  const outside = quoted ? line.slice(0, -body.length - 2) : line;
+  const standalone = !/["“”「」]/u.test(body) && (quoted || !/[,，;；]/u.test(body)) && !hasFollowUp(outside.replace(/^再/, ''));
+  return { body, standalone };
 }
 
 function repeats(step: UiAction, prior: UiAction) {
@@ -258,14 +270,30 @@ export class SessionSafety {
     return screen.titleCheck(shown, recipient);
   }
 
+  // A receipt consumes the requested input even if the picture cannot prove the outcome.
+  messageInputComplete(goal: string) {
+    if (!this.acknowledgedMessages) return false;
+    const current = goal.split('\nCorrection: ').findLast(line => !continuesMessage(line));
+    if (!current) return false;
+    const list = orderedMessages(current);
+    return list ? this.acknowledgedMessages >= list.length : !!finalMessage(current, goal.includes('\nCorrection: '));
+  }
+
   confirmedAction(seen: Seen, goal: string, last?: LiveStep) {
     const key = windowKey(seen);
     if (this.nextPress?.count === 2 && this.nextPress.window === key) return sessionText(goal).pressedTwice;
     // A new, acknowledged Send says nothing about a previous one interrupted by the caller.
     if (last && this.header?.step === last && windowKey(this.header.seen) === key) {
-      const size = standaloneListSize(goal);
-      if ((!size && !this.header.replacement) || nameChanged(toFrame(this.header.seen.image), toFrame(seen.image), this.header.check)) return;
+      const list = orderedMessages(goal);
+      const size = !hasFollowUp(goal) && list?.length;
+      const message = !list && this.acknowledgedMessages === 1 ? finalMessage(goal) : undefined;
+      const single = message?.standalone && this.submitted.get(key)?.has(draftKey(message.body)) &&
+        (asksToSend(goal, this.header.check.shown) || sameRecipient(goal));
+      if (!size && !single && !this.header.replacement) return;
       const text = sessionText(goal);
+      const changed = nameChanged(toFrame(this.header.seen.image), toFrame(seen.image), this.header.check);
+      if (single) return changed || this.unconfirmed.has(key) ? text.windowChanged : text.sentMessage;
+      if (changed) return;
       if (this.header.replacement) return this.unconfirmed.get(key)?.drafts.size ? text.replacedAfterGap : text.replaced;
       // Count only repainted sends in the same window. A later receipt cannot fill an earlier gap.
       if (size && !this.unconfirmed.has(key) && asksToSend(goal, this.header.check.shown) &&

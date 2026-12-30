@@ -502,7 +502,7 @@ export class SkyDiveRuntime {
           this.uncertain = !send || !this.pending.length;
           return send;
         },
-        blocked: () => this.uncertain || !this.asked.trim(),
+        blocked: () => this.uncertain || !this.asked.trim() || (!!this.live?.voice && this.safety.messageInputComplete(this.asked)),
         literal: raw => this.asked.split('\nCorrection: ').at(-1)!.includes(raw),
         titleCheck: (shown, screen) => this.safety.titleCheck(this.target!, shown, this.asked, screen),
         confirmedAction: (frame, last) => this.safety.confirmedAction(frame, this.asked, last),
