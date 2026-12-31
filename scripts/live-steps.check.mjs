@@ -4501,14 +4501,16 @@ function hanSearch() {
   };
 }
 const searchClick = 'click 180 60 Search', searchHan = searchClick + '\ntype Han';
-await test('voice search: a quiet search click checks the field rather than demanding a page change', async () => {
+for (const repeat of [false,true]) await test('voice search: a quiet search click keeps focus guidance ' + (repeat ? 'after a blocked repeat' : 'on its own'), async () => {
   const scene = { ...hanSearch(), execution:unverifiedPointer };
   const advance = scene.onSend;
   scene.onSend = (s,n) => { if (n > 1) advance(s,n); };
-  await session([searchClick, 'type Han', 'say Paused'], async state => {
+  const plan = repeat ? searchClick + '\n' + searchClick : searchClick;
+  await session([plan, 'type Han', 'say Paused'], async state => {
     await stopAfterAnswer(state);
     assert.deepEqual(sentItems(), ['click', 'Han']);
-    assert.match(state.asked[1].text, /already clicked search.*visibly has focus.*only the requested full name.*otherwise ask/i);
+    assert.match(state.asked[1].text, repeat ? /already clicked search.*do not click.*focus.*full name/i :
+      /already clicked search.*visibly has focus.*only the requested full name.*otherwise ask/i);
     assert.doesNotMatch(state.asked[1].text, /page show no clear response|it has the caret now/i);
     assert.deepEqual([world.sent[1].x, world.sent[1].y], [180,60]);
   }, { first:'Send Han Friday', scene });

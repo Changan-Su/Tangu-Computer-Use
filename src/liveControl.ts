@@ -750,7 +750,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       if (unverified) return noProgress();
       unverified = { ...run.quietClick, frame: from };
       // Keep the repeat guard. A search field has its own focus check and need not navigate.
-      note = voice?.awaitingSearchName?.(seen) ? '' :
+      note = voice?.awaitingSearchName?.(seen) ? held || '' :
         'The click was delivered but the target and page show no clear response. Verify on the latest image. Do not repeat it, double-click, or guess nearby coordinates. If the result is unclear, ask the caller.';
       continue;
     }
