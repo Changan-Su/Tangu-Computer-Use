@@ -279,6 +279,7 @@ export interface LiveRun {
   opened: boolean; canFinish: boolean; unconfirmedSubmit: boolean;
   quietClick?: { x: number; y: number };
   targetMoved?: boolean;
+  pictureUnavailable?: boolean;
 }
 export interface LiveFeed {
   voice?: boolean;
@@ -367,7 +368,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   const sent: string[] = [];
   let index = 0, reason = '', uncertain = false, newWindow = false, canFinish = false, check: CheckStep | undefined;
   let quietClick: LiveRun['quietClick'];
-  let targetMoved = false;
+  let targetMoved = false, pictureUnavailable = false;
   // A stable header can anchor more typing after a send scrolls the chat. It cannot authorize a submit.
   const anchors: CheckStep[] = [];
   let header: CheckStep | undefined;
@@ -427,7 +428,11 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       // A slow answer can make `frame` too old, so then both are done again.
       const until = now() + liveTiming.freshWaitMs;
       do {
-        if (!await fresh(until)) { reason = `no fresh screenshot of this window was available to compare with (the last look took ${Math.round(lookMs)} ms)`; break; }
+        if (!await fresh(until)) {
+          pictureUnavailable = true;
+          reason = `no fresh screenshot of this window was available to compare with (the last look took ${Math.round(lookMs)} ms)`;
+          break;
+        }
         if (!signal.aborted && feed?.sameWindows && !await feed.sameWindows()) {
           newWindow = true;
           reason = 'the app opened another window or its windows could not be verified';
@@ -615,7 +620,8 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     carets.set(final.stateId, carried);
     cap(carets, 24);
   }
-  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow, canFinish: canFinish && !quietClick, unconfirmedSubmit, quietClick, targetMoved: targetMoved && !sent.length };
+  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow,
+    canFinish: canFinish && !quietClick, unconfirmedSubmit, quietClick, pictureUnavailable, targetMoved: targetMoved && !sent.length };
 }
 
 export class WindowTouched extends Error {}

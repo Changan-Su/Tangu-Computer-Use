@@ -2582,6 +2582,38 @@ await test('voice aim: two stale targets stop without spending another plan or s
     assert.match(state.spoken[0], /changed/i);
   }, {first:'Open Library'});
 });
+for (const mode of ['stale', 'recovers', 'stale after one click']) {
+  await test('voice aim: refresh slow captures without another model plan, ' + mode, async () => {
+    const { now } = m.liveRuntime, old = m.liveTiming.freshMs;
+    let clock = Date.now(), reads = 0;
+    const first = mode === 'stale after one click' ? '打开资料库' : 'Open Library';
+    const plan = 'click 460 230 Library';
+    const replies = mode === 'stale after one click' ? [plan, 'click 540 310 Album'] :
+      mode === 'recovers' ? [plan, 'say Ready'] : [plan];
+    m.liveRuntime.now = () => clock;
+    m.liveTiming.freshMs = 300;
+    try {
+      await session([...replies, 'click 461 232 Library', 'say Wrong'], async state => {
+        await stopAfterAnswer(state);
+        assert.equal(names(), mode === 'stale' ? '' : 'click');
+        assert.equal(state.asked.length, replies.length);
+        if (mode === 'recovers') assert.equal(state.spoken[0], 'Ready');
+        else assert.match(state.spoken[0], /current view|最新画面/);
+      }, { first, scene: { ...bubbles, onObserve() {
+        if (mode === 'stale after one click' && !world.sent.length) return;
+        clock += mode === 'recovers' && ++reads > 2 ? 20 : 900;
+      } } });
+    } finally { m.liveRuntime.now = now; m.liveTiming.freshMs = old; }
+  });
+}
+await test('voice aim: two unsent clicks exhaust the plan even if coordinates change', async () => {
+  const execution = { outcome:'didnt', steps:[{performed:{inputDispatch:'none'}, error:{code:'stale_look'}}] };
+  await session(['click 460 230 Library', 'click 465 230 Library', 'click 470 230 Library', 'say Wrong'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual([names(), state.asked.length], ['click click', 2]);
+    assert.match(state.spoken[0], /which one/i);
+  }, { first:'Open Library', scene:{execution} });
+});
 await test('voice aim: a stable new picture allows a corrected point after one stale target', async () => {
   await session([() => { world.page = other; return 'click 460 230 Library'; }, 'click 475 230 Library', 'say Found'], async state => {
     await stopAfterAnswer(state);
