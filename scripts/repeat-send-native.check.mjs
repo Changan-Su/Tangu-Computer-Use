@@ -60,6 +60,16 @@ const sent = () => S().sent.map((message) => `${message.to}:${message.text}`);
 const command = macosHelper.command.bind(macosHelper);
 let fault, acts = [];
 macosHelper.command = async (cmd, args, ...rest) => {
+  if (['focusWindow', 'beginInputSuppression', 'restoreUserFocus'].includes(cmd)) {
+    throw new Error('The background fixture must not take over the desktop');
+  }
+  const actions = cmd === 'actBatch' ? args.actions : cmd === 'act' ? [args] : [];
+  for (const action of actions) {
+    if (!chat || action.pid !== chat.pid || action.expectedWindowId !== chat.windowNumber || action.params?.delivery !== 'pid') {
+      throw new Error('Refusing input outside the background chat fixture');
+    }
+    action.cursorOverlay = false;
+  }
   if (cmd !== 'act') return command(cmd, args, ...rest);
   acts.push({ action: args.action, target: args.target });
   const apply = fault;
@@ -161,7 +171,7 @@ try {
   const app = await buildFixture('chatter');
   scenes: for (let round = 1; round <= rounds; round++) for (const name of opt('cases', 'contact,field,lost-text,lost-twice,same-text,lost-receipt,addressed,addressed-lost,send-first,send-first-three,search,search-lost').split(',')) {
     if (await macScreenLocked()) { console.log('SKIP the screen was locked'); failed ||= 3; break scenes; }
-    chat = await launchFixture(app, statePath, { frame: { x: 200, y: 120, w: 900, h: 640 }, behind: true });
+    chat = await launchFixture(app, statePath, { frame: { x: 200, y: 120, w: 900, h: 640 }, args: ['--background'] });
     await sleep(500);
     acts = []; fault = undefined;
     const started = Date.now();

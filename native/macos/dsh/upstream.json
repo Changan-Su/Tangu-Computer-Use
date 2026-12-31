@@ -98,6 +98,56 @@
       "sha256": "6c4f2dbded1fe1c573c8f523cf58edb1a93871bd252fb73205401667ee0d3023"
     },
     {
+      "path": "DesktopInputActivity.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/DesktopInputActivity.swift",
+      "sha256": "dc4254378427254912a8f52f5d9fa39a4839a27e1831497db91bdc4d10570d35"
+    },
+    {
+      "path": "HeldInputs.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/HeldInputs.swift",
+      "sha256": "67e6140fee7233376ebdc4a26630d5a2e17602874bb3b18c734f3c8bc19f0f68"
+    },
+    {
+      "path": "KeyChord.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/KeyChord.swift",
+      "sha256": "f51e93304a5cd607f2b8c2642a942f49d346f87a5f0f8521b7b96483d8c61be4"
+    },
+    {
+      "path": "KeyboardInput.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/KeyboardInput.swift",
+      "sha256": "9489a77cbf3a19cf5e0ddf65bd208d818ab6f453243c1cc1e369a52e3d19c9b0"
+    },
+    {
+      "path": "PIDEventPoster.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/PIDEventPoster.swift",
+      "sha256": "b1a804cd6bdc588627e05e2f2667164a2c0ded7c1714a74e9eb3a2f4af6da7a3"
+    },
+    {
+      "path": "PointerObstruction.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/PointerObstruction.swift",
+      "sha256": "c1f03e403a9360513e2d87f122dde37bb254596913dfe75c95b041285165eb84"
+    },
+    {
+      "path": "RequestAdmission.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/RequestAdmission.swift",
+      "sha256": "3c2e57d539b4a85b98033e3fa2fdcb8170b05f9c8eadfa9e8625cbc02baa9a55"
+    },
+    {
+      "path": "SystemKeyboardInput.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/SystemKeyboardInput.swift",
+      "sha256": "322ecae23deab4b820e46b114afd95e162157a0d02d593c8e7b1b792c63f3373"
+    },
+    {
+      "path": "SystemPointerInput.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/SystemPointerInput.swift",
+      "sha256": "3c045d51e5bc42f786b206f0d603e67505c6a5ca0d265273e6501bf789da2b78"
+    },
+    {
+      "path": "WindowPointerInput.swift",
+      "source": "packages/computer-use/cua-macos/native/Sources/CuaNative/WindowPointerInput.swift",
+      "sha256": "817fa76f8204325e0aee33b7f3723dc0048f1b9d05c7002954a47a865eca8724"
+    },
+    {
       "path": "cua-driver.json",
       "source": "packages/computer-use/cua-macos/native/upstream.json",
       "sha256": "bf2b784ab7847db54290258651c5d3e859faca954ae7dfb146b62a547f938197"
@@ -113,5 +163,5 @@
       "sha256": "c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9"
     }
   ],
-  "snapshotSha256": "4f43ba129d86d1c6b8b93fb0574b8006bd1086d5f0209230599f37ee34dc8460"
+  "snapshotSha256": "387fb34808a7517231089e4dbd16b067859795863d642012f060c4a5347c00ac"
 }

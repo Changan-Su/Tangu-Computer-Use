@@ -43,6 +43,7 @@ export interface PlatformRootQuery {
 
 export interface PlatformApp {
 	appName: string;
+	appNames?: string[];
 	bundleId?: string;
 	pid: number;
 	isFrontmost?: boolean;
@@ -96,6 +97,8 @@ export interface PlatformFocusWindowResult {
 
 export interface HelperActPerformed {
 	inputDispatch?: "none" | "unknown";
+	/** The macOS executor that dispatched this step. Never a receipt from the application. */
+	inputProvider?: "deepseek-harness";
 	verification?: string;
 	semanticAction?: "edit_selection";
 	grounding?: "description" | "coordinates" | "keyboard-events";

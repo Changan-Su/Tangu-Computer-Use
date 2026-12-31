@@ -160,6 +160,7 @@ private struct LookRecord {
 	var parentWindowId: UInt32? = nil
 	var grid: WindowGrid? = nil
 	var dshCapture = false
+	var process: ProcessIdentity? = nil
 	var maxDimension: Int? = nil
 	var focusedElement: AXUIElement? = nil
 	var textSelection: CFRange? = nil
@@ -1146,7 +1147,7 @@ final class Bridge {
 		case "setWindowFrame":
 			return try setWindowFrame(request)
 		case "look":
-			return try look(request, client: client, dsh: wireProtocol == .dshObservation, captureTextFocus: wireProtocol.literalWindowKeys, captureSelection: wireProtocol.supportsCommittedWindowText)
+			return try look(request, client: client, wire: wireProtocol)
 		case "act":
 			ActivityRecorder.shared.agentEnter(); defer { ActivityRecorder.shared.agentLeave() }
 			return try measured {
@@ -1164,7 +1165,7 @@ final class Bridge {
 		case "overlayTurn":
 			return try overlayTurn(request)
 		case "windowImage":
-			return try windowImage(request, client: client, dsh: wireProtocol == .dshObservation)
+			return try windowImage(request, client: client, dsh: wireProtocol.usesDSHObservation)
 		case "hitTest":
 			return try hitTest(request)
 		case "axWaitFor":
@@ -1534,6 +1535,10 @@ final class Bridge {
 			]
 			if let bundleId = app.bundleIdentifier {
 				data["bundleId"] = bundleId
+				if cgEntries == nil, app.activationPolicy == .regular, let bundle = app.bundleURL {
+					let names = VoiceAppNames.runningNames(at: bundle, bundleId: bundleId)
+					if !names.isEmpty { data["appNames"] = names }
+				}
 			}
 			return data
 		}
@@ -1843,7 +1848,7 @@ final class Bridge {
 	// Desktop-wide discovery and internal focus checks keep their existing selection policies.
 	private func withWindowCatalog<T>(pid: Int32?, wire: MacosWireProtocol, client: Int32?,
 		read: (DSHWindowCatalog?) throws -> T) throws -> T {
-		guard wire == .dshObservation else { return try read(nil) }
+		guard wire.usesDSHObservation else { return try read(nil) }
 		func verifyConsole() throws {
 			let locked = NativePlatform.sessionLocked()
 			if locked == true {
@@ -2016,8 +2021,17 @@ final class Bridge {
 			windows = Array(axElementArray(appElement, attribute: kAXWindowsAttribute as CFString).prefix(128))
 			fields = [:]
 		}
-		let candidates = cgWindowCandidates(pid: pid, entries: cgEntries)
+		let entries = cgEntries ?? allCGWindowEntries()
+		let candidates = cgWindowCandidates(pid: pid, entries: entries)
 		let pairings = windowPairings(windows: windows, candidates: candidates, fields: fields)
+		// A nonstandard layer excludes a window from geometric pairing. It does
+		// not make an exactly identified window disappear from its current Space.
+		// Consult the same snapshot without broadening the set of candidates.
+		let visibleIds: Set<UInt32> = catalog == nil ? [] : Set(entries.compactMap { entry in
+			guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+				let row = WindowRow(entry), row.onScreen else { return nil }
+			return row.id
+		})
 
 		var output: [[String: Any]] = []
 		for (zIndex, window) in windows.enumerated() {
@@ -2029,6 +2043,9 @@ final class Bridge {
 			let axFrame = info?.frame ?? frameForWindow(window)
 			let pairing = pairings[ObjectIdentifier(window)] ?? WindowPairing(candidate: nil, score: -Double.greatestFiniteMagnitude, confidence: "low")
 			let candidate = pairing.candidate
+			let isOnscreen = candidate.map {
+				$0.isOnscreen || (pairing.confidence == "exact" && visibleIds.contains($0.windowId))
+			} ?? false
 
 			let effectiveFrame = axFrame.width > 1 && axFrame.height > 1 ? axFrame : (candidate?.bounds ?? axFrame)
 			if catalog != nil && (effectiveFrame.width <= 0 || effectiveFrame.height <= 0) { throw DSHWindowCatalog.unavailable() }
@@ -2061,7 +2078,7 @@ final class Bridge {
 				],
 				"scaleFactor": scale,
 				"isMinimized": isMinimized,
-				"isOnscreen": candidate?.isOnscreen ?? false,
+				"isOnscreen": isOnscreen,
 				"isMain": isMain,
 				"isFocused": isFocused,
 				"metadata": rootMetadata(pairing: pairing, sheetCount: sheetCount),
@@ -2089,7 +2106,7 @@ final class Bridge {
 					"framePoints": ["x": sheetFrame.origin.x, "y": sheetFrame.origin.y, "w": sheetFrame.width, "h": sheetFrame.height],
 					"scaleFactor": displayScaleFactor(for: sheetFrame),
 					"isMinimized": false,
-					"isOnscreen": sheetCandidate?.isOnscreen ?? candidate?.isOnscreen ?? false,
+					"isOnscreen": sheetCandidate?.isOnscreen ?? isOnscreen,
 					"isMain": false,
 					"isFocused": isFocused,
 					"metadata": ["pairing": ["confidence": sheetCandidate == nil ? pairing.confidence : "high", "score": sheetCandidate == nil ? pairing.score : 100], "sheetCount": 0],
@@ -2125,7 +2142,8 @@ final class Bridge {
 		return ["jpegBase64": jpeg.base64EncodedString(), "width": image.width, "height": image.height]
 	}
 
-	private func look(_ request: [String: Any], client: Int32?, dsh: Bool, captureTextFocus: Bool = false, captureSelection: Bool = false) throws -> [String: Any] {
+	private func look(_ request: [String: Any], client: Int32?, wire: MacosWireProtocol) throws -> [String: Any] {
+		let dsh = wire.usesDSHObservation, captureTextFocus = wire.literalWindowKeys, captureSelection = wire.supportsCommittedWindowText
 		let windowId = optionalIntArg(request, "windowId").map { UInt32($0) }
 		let windowRef = optionalStringArg(request, "windowRef")
 		let maxDimension = optionalIntArg(request, "maxDimension").map { max(1, $0) }
@@ -2138,6 +2156,16 @@ final class Bridge {
 		}
 
 		let requestedRoot = windowRef.flatMap { refStore.window(for: $0) }
+		// Bind both ends of observation to one process generation, even if a PID is recycled.
+		let process: ProcessIdentity?
+		if wire.usesDSHInput {
+			guard let expected = optionalIntArg(request, "expectedPid").flatMap(Int32.init(exactly:))
+				?? windowId.flatMap(pidForWindowId) ?? requestedRoot.flatMap(pidForElement),
+				let owner = try? NativePlatform.identity(expected) else {
+				throw BridgeFailure(message: "Cannot verify the observed application. Inspect the window again.", code: "stale_look")
+			}
+			process = owner
+		} else { process = nil }
 		let requestedRole = requestedRoot.flatMap { root in
 			AXUIElementSetMessagingTimeout(root, 0.08)
 			defer { AXUIElementSetMessagingTimeout(root, 0) }
@@ -2191,7 +2219,7 @@ final class Bridge {
 		if let windowRef, windowRef.hasPrefix("cgmenu:"), refStore.window(for: windowRef) == nil {
 			let frame = windowId.flatMap { windowInfo(windowId: $0)?.bounds } ?? CGRect(x: 0, y: 0, width: 1, height: 1)
 			let lookId = freshLookId()
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId ?? 0, windowFrame: frame, imageWidth: max(1, Int(frame.width)), imageHeight: max(1, Int(frame.height)), hasImage: false, observedAt: observedAt, voiceWindows: voiceWindows), publishTarget: publishTarget)
+			try storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId ?? 0, windowFrame: frame, imageWidth: max(1, Int(frame.width)), imageHeight: max(1, Int(frame.height)), hasImage: false, observedAt: observedAt, voiceWindows: voiceWindows), process: process, publishTarget: publishTarget)
 			let outline = LookNode(element: nil, ref: windowRef, role: "AXMenu", subrole: "", identifier: "", title: "Menu", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: max(1, frame.width), height: max(1, frame.height)), pictureOnly: true)
 			return [
 				"lookId": lookId,
@@ -2227,7 +2255,7 @@ final class Bridge {
 			guard let jpeg = jpegData(image: image, quality: 0.8) else { throw BridgeFailure(message: "Window image unavailable", code: "encoding_failed") }
 			let width = image.width, height = image.height, lookId = freshLookId()
 			let grid = pictureGrid(image)
-			storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, dshCapture: dsh, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection, observedAt: observedAt, voiceWindows: voiceWindows, overlays: capture.overlays), publishTarget: publishTarget)
+			try storeLookRecord(LookRecord(lookId: lookId, pid: pid, windowId: windowId, windowFrame: frame, imageWidth: width, imageHeight: height, hasImage: true, grid: grid, dshCapture: dsh, maxDimension: maxDimension, focusedElement: capturedFocus, textSelection: capturedSelection, observedAt: observedAt, voiceWindows: voiceWindows, overlays: capture.overlays), process: process, publishTarget: publishTarget)
 			let outline = LookNode(element: nil, ref: ref, role: "AXWindow", subrole: "", identifier: "", title: "", description: "", value: "", actions: [], canPress: false, canFocus: false, canSetValue: false, canScroll: false, canIncrement: false, canDecrement: false, isTextInput: false, rect: CGRect(x: 0, y: 0, width: width, height: height), pictureOnly: true)
 			outline.truncated = dsh
 			var picture: [String: Any] = ["jpegBase64": jpeg.base64EncodedString(), "width": width, "height": height]
@@ -2330,7 +2358,7 @@ final class Bridge {
 
 		let lookId = freshLookId()
 		let baseRecord = baseLookId.flatMap { lookRecord(for: $0) }
-		if let baseRecord, baseRecord.pid != pid || (windowId != nil && baseRecord.windowId != windowId) {
+		if let baseRecord, baseRecord.pid != pid || baseRecord.process != process || (windowId != nil && baseRecord.windowId != windowId) {
 			throw BridgeFailure(message: "The base observation belongs to a different window.", code: "stale_look")
 		}
 		var parentWindowId = baseRecord?.parentWindowId
@@ -2339,7 +2367,7 @@ final class Bridge {
 			let pairing = pairingForWindow(parent, pid: pid)
 			if pairing.confidence != "low" { parentWindowId = pairing.candidate?.windowId }
 		}
-		storeLookRecord(LookRecord(
+		try storeLookRecord(LookRecord(
 			lookId: lookId, pid: pid,
 			windowId: windowId ?? baseRecord?.windowId ?? 0,
 			windowFrame: baseRecord?.windowFrame ?? capture?.frame ?? rootFrame,
@@ -2352,7 +2380,7 @@ final class Bridge {
 			textSelection: grid == nil && baseRecord != nil ? baseRecord?.textSelection : capturedSelection,
 			observedAt: grid == nil ? baseRecord?.observedAt ?? observedAt : observedAt, voiceWindows: voiceWindows,
 			overlays: baseRecord?.overlays ?? capture?.overlays ?? []
-		), publishTarget: publishTarget)
+		), process: process, publishTarget: publishTarget)
 		let scale = (capture?.frame.width ?? rootFrame.width) > 0 ? Double(imageWidth) / (capture?.frame.width ?? rootFrame.width) : displayScaleFactor(for: rootFrame)
 		let pairing = pairingForWindow(window, pid: pid)
 		let whole = sameElement(rootElement, window)
@@ -2404,7 +2432,14 @@ final class Bridge {
 		max(0, Int(Date().timeIntervalSince(start) * 1000.0))
 	}
 
-	private func storeLookRecord(_ record: LookRecord, publishTarget: Bool) {
+	private func storeLookRecord(_ observed: LookRecord, process: ProcessIdentity?, publishTarget: Bool) throws {
+		var record = observed
+		if let process {
+			guard process.pid == observed.pid, (try? NativePlatform.verify(process)) != nil else {
+				throw BridgeFailure(message: "The application changed during observation. Inspect the window again.", code: "stale_look")
+			}
+			record.process = process
+		}
 		lookRecordLock.lock()
 		lookRecords[record.lookId] = record
 		lookRecordOrder.append(record.lookId)
@@ -2868,6 +2903,9 @@ final class Bridge {
 		func outdated(_ reason: String) -> BridgeFailure {
 			BridgeFailure(message: "No input sent for this step. \(reason) after your last observation. Check the window again before you continue, using the newest state.", code: "user_active", inputDispatch: "none", delivery: "none")
 		}
+		if let process = record.process, (try? NativePlatform.verify(process)) == nil {
+			throw outdated("The application restarted or its identity could not be verified")
+		}
 		if let windows = record.voiceWindows {
 			guard WindowTouches.shared.knows(window: record.windowId, since: record.observedAt),
 				let current = openWindows(pid: record.pid, includeBackground: true),
@@ -2918,8 +2956,36 @@ final class Bridge {
 		return response
 	}
 
+	// A click within this batch can intentionally move the caret. Only trust a new
+	// field that belongs to the same window and actually covers the click. Never
+	// change the cached observation shared with other callers.
+	private struct ClickedField {
+		let element: AXUIElement?
+		let selection: CFRange?
+	}
+
+	private func clickedField(_ action: [String: Any], record: LookRecord) -> ClickedField {
+		let unverified = ClickedField(element: nil, selection: nil)
+		let app = AXUIElementCreateApplication(record.pid)
+		AXUIElementSetMessagingTimeout(app, 0.08)
+		defer { AXUIElementSetMessagingTimeout(app, 0) }
+		guard let target = action["target"] as? [String: Any], let field = try? focusedElementForText(app) else { return unverified }
+		AXUIElementSetMessagingTimeout(field, 0.08)
+		defer { AXUIElementSetMessagingTimeout(field, 0) }
+		guard pidForElement(field) == record.pid,
+			let window = copyAttribute(field, attribute: kAXWindowAttribute as CFString).flatMap(asAXElement),
+			exactWindowID(window) == (record.parentWindowId ?? record.windowId) else { return unverified }
+		if let ref = target["ref"] as? String {
+			guard let element = refStore.element(for: ref), sameElement(element, field) || isElement(field, descendantOf: element) else { return unverified }
+		} else {
+			guard let x = target["x"] as? NSNumber, let y = target["y"] as? NSNumber, let frame = frameForElement(field),
+				frame.contains(lookPoint(record: record, x: x.doubleValue, y: y.doubleValue)) else { return unverified }
+		}
+		return ClickedField(element: field, selection: isProtectedTextElement(field) ? nil : selectedTextRange(field))
+	}
+
 	/// Tells other agents that use the same window about input this act may have sent.
-	private func recordedAct(_ request: [String: Any], client: Int32?, arrivalBudget: ArrivalBudgetBox, wireProtocol: MacosWireProtocol, mayWait: Bool) throws -> [String: Any] {
+	private func recordedAct(_ request: [String: Any], client: Int32?, arrivalBudget: ArrivalBudgetBox, wireProtocol: MacosWireProtocol, mayWait: Bool, clicked: ClickedField? = nil) throws -> [String: Any] {
 		var unsent = false
 		defer {
 			if !unsent, let record = (request["lookId"] as? String).flatMap(lookRecord) {
@@ -2927,7 +2993,7 @@ final class Bridge {
 			}
 		}
 		do {
-			let response = try act(request, client: client, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol, mayWait: mayWait)
+			let response = try act(request, client: client, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol, mayWait: mayWait, clicked: clicked)
 			unsent = (response["performed"] as? [String: Any])?["inputDispatch"] as? String == "none"
 			return response
 		} catch let failure as BridgeFailure {
@@ -2937,12 +3003,15 @@ final class Bridge {
 	}
 
 	/// arrivalBudget:这一批为等光标还能花的时间(actBatch 传同一个进来;单条 act 自己开一个,见 ArrivalBudget)。
-	private func act(_ request: [String: Any], client: Int32? = nil, arrivalBudget: ArrivalBudgetBox = ArrivalBudgetBox(), wireProtocol: MacosWireProtocol, mayWait: Bool = true) throws -> [String: Any] {
+	private func act(_ request: [String: Any], client: Int32? = nil, arrivalBudget: ArrivalBudgetBox = ArrivalBudgetBox(), wireProtocol: MacosWireProtocol, mayWait: Bool = true, clicked: ClickedField? = nil) throws -> [String: Any] {
 		let lookId = try stringArg(request, "lookId")
 		guard let record = lookRecord(for: lookId) else {
 			throw BridgeFailure(message: "Look id '\(lookId)' is no longer available", code: "stale_look")
 		}
 		let pid = Int32(try intArg(request, "pid"))
+		guard wireProtocol.usesDSHInput == (record.process != nil) else {
+			throw BridgeFailure(message: "The input protocol changed. Observe the target again.", code: "stale_look", inputDispatch: "none", delivery: "none")
+		}
 		if wireProtocol.literalWindowKeys {
 			let expected = optionalIntArg(request, "expectedWindowId")
 			guard record.pid == pid, expected == nil || expected == Int(record.windowId) else {
@@ -2974,6 +3043,25 @@ final class Bridge {
 		let livePace = boolArg(request, "livePace") ?? false
 		let deferRootDelta = boolArg(request, "deferRootDelta") ?? false
 		let delivery = !onDesktop || policy == "background" ? "pid" : ((params["delivery"] as? String) == "pid" ? "pid" : "hid")
+		let useDSH = wireProtocol.usesDSHInput && delivery == "pid"
+		// A title and a matching frame are useful for discovery only. A cached ref
+		// can outlive its original window or come from a different look in this app.
+		func ownsControl(_ control: AXUIElement) -> Bool {
+			guard record.windowId != 0, pidForElement(control) == pid else { return false }
+			if let root = copyAttribute(control, attribute: kAXWindowAttribute as CFString).flatMap(asAXElement),
+				let id = exactWindowID(root) { return id == record.windowId }
+			guard let window = exactWindow(pid: pid, id: record.windowId) else { return false }
+			return isElement(control, descendantOf: window)
+		}
+		func requireControl(_ control: AXUIElement) throws {
+			guard clientConnected(client), ownsControl(control) else {
+				throw BridgeFailure(message: "The control could not be matched to the observed window. No input sent.", code: "stale_control", inputDispatch: "none", delivery: "none")
+			}
+		}
+		if useDSH, let clicked, clicked.element == nil, action == "typeText" || action == "keypress" {
+			throw BridgeFailure(message: "No keyboard input sent. Inspect the clicked field before continuing.", code: "keyboard_field_changed", inputDispatch: "none", delivery: "none")
+		}
+		let expectedField = clicked?.element ?? record.focusedElement
 		// pid 投递的坐标点击 / 滚轮投完看画面:变了多少像素(-1 = 截不到图),nil = 没走这条路。
 		var pixelsChanged: Int?
 		var canWaitForUser = mayWait && ["press", "click", "moveMouse", "scroll"].contains(action)
@@ -3000,6 +3088,72 @@ final class Bridge {
 		}
 		defer { if holdsPhysicalInput { ForegroundActivity.shared.leave(); physicalInputLock.unlock() } }
 		var performed: [String: Any] = ["delivery": delivery]
+		// An input has a single dispatch path. Losing the target after a down must
+		// never produce a refusal that authorizes the caller to replay the action.
+		func runDSH(windowId: UInt32, origin: CGPoint? = nil, typing: Bool = false,
+					check: @escaping (Int) throws -> Void, send: (DSHWindowInput) throws -> Void) throws {
+			guard let owner = record.process, windowId != 0,
+				let current = self.windowInfo(windowId: windowId), current.pid == owner.pid,
+				origin == nil || current.bounds.origin == origin else {
+				throw BridgeFailure(message: "No input sent. Observe the target window again.", code: "stale_look", inputDispatch: "none", delivery: "none")
+			}
+			let route = WindowRoute(owner: owner, windowID: windowId, bounds: WindowBounds(current.bounds))
+			let input = DSHWindowInput(route: route, verifyWindow: { target in
+				try WindowPointerInput.validateWindow(target) { pid, id in
+					guard let current = self.windowInfo(windowId: id), current.pid == pid else {
+						throw BridgeFailure(message: "The target window changed owner.", code: "stale_look")
+					}
+					return WindowBounds(current.bounds)
+				}
+			}, beforeInput: { clicks in
+				guard self.clientConnected(client) else { throw BridgeFailure(message: "Input cancelled.", code: "cancelled") }
+				try self.requireCurrentView(record, action: action, target: target, agent: overlay.runId)
+				try check(clicks)
+				try self.requireInputGap("pid")
+			})
+			do {
+				try send(input)
+				if input.dispatched { performed["inputProvider"] = "deepseek-harness" }
+			} catch {
+				if input.dispatched {
+					if typing {
+						throw BridgeFailure(message: "Text delivery stopped after input began. Inspect the draft. Do not resend it.", code: "partial_text_input")
+					}
+					throw BridgeFailure(message: "Input stopped after an event was sent. Inspect the result before continuing. Do not repeat it.", code: "press_delivery_uncertain")
+				}
+				if var failure = error as? BridgeFailure {
+					failure.inputDispatch = "none"
+					failure.delivery = "none"
+					throw failure
+				}
+				let cause = (error as? NativeFailure)?.code
+				let code: String
+				switch cause {
+				case "SESSION_LOCKED": code = "screen_locked"
+				case "WINDOW_CHANGED", "WINDOW_UNAVAILABLE", "STALE_APP": code = "stale_look"
+				case "INVALID_ARGUMENT": code = "invalid_args"
+				case "KEYBOARD_WINDOW_UNAVAILABLE": code = "keyboard_window_unavailable"
+				default: code = "input_failed"
+				}
+				throw BridgeFailure(message: "No window input sent. Check the target and observe it again.", code: code, inputDispatch: "none", delivery: "none")
+			}
+		}
+
+		func windowKeys(_ keys: [String], verifyFocus: @escaping () throws -> Void) throws {
+			let sequence = try dshKeys(keys)
+			try runDSH(windowId: inputWindowId, check: { _ in
+				try self.verifyKeyboardWindow(pid: pid, windowId: inputWindowId)
+				try verifyFocus()
+			}) { try $0.send(sequence) }
+		}
+		func windowText(_ text: String, windowId: UInt32, verifyFocus: @escaping () throws -> Void) throws {
+			if useDSH {
+				try validateLiteralText(text)
+				try runDSH(windowId: windowId, typing: true, check: { _ in try verifyFocus() }) { try $0.type(text) }
+			} else {
+				try postCommittedWindowText(text, pid: pid, windowId: windowId, delivery: delivery, verifyFocus: verifyFocus)
+			}
+		}
 		let addressScope: AddressScope? = {
 			guard delivery == "hid", params["preserveFocus"] as? Bool == true, let run = overlay.runId,
 				NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.google.Chrome" else { return nil }
@@ -3087,6 +3241,7 @@ final class Bridge {
 			guard let stored = resolved else {
 				throw BridgeFailure(message: "Element reference is stale", code: "stale_ref")
 			}
+			if useDSH { try requireControl(stored) }
 			if refound { performed["refound"] = true }
 			element = stored
 		} else if let xNumber = target["x"] as? NSNumber, let yNumber = target["y"] as? NSNumber {
@@ -3232,9 +3387,33 @@ final class Bridge {
 		/// ⚠️命中测试的根**必须是目标 App**,不能用 systemWide:目标窗口在后台时,那个屏幕坐标上压着的
 		/// 是别人的窗口,systemWide 会把别人窗口里的控件返回给我们 —— 那一下就点到别的 App 上了。
 		/// 再加一道窗口子树校验:同一个 App 开多个窗口时,同样会点错窗口。
+		func control(_ operation: DSHControlInput, _ targetElement: AXUIElement, before: () throws -> Void = {}) throws -> AXError {
+			do {
+				let status = try operation.deliver(to: targetElement) {
+					try requireControl(targetElement)
+					try self.requireCurrentView(record, action: action, target: target, agent: overlay.runId)
+					try requireUnlockedScreen()
+					try before()
+				}
+				if status == .success { performed["inputProvider"] = "deepseek-harness" }
+				return status
+			} catch is NativeFailure {
+				throw BridgeFailure(message: "The control is disabled or could not be checked. No input sent.", code: "stale_control", inputDispatch: "none", delivery: "none")
+			}
+		}
 		func press(_ element: AXUIElement) throws -> Bool {
 			let wasActive = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-			let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
+			let result: AXError
+			if useDSH {
+				result = try control(.press, element) {
+					if let rawPoint {
+						guard frameForElement(element)?.contains(rawPoint) == true else {
+							throw BridgeFailure(message: "The button has moved. Inspect its new position before clicking.", code: "stale_control", inputDispatch: "none", delivery: "none")
+						}
+						try checkRecipient(rawPoint)
+					}
+				}
+			} else { result = AXUIElementPerformAction(element, kAXPressAction as CFString) }
 			if !wasActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
 				ForegroundActivity.shared.tookForeground(targetPid: pid, runId: overlay.runId)
 			}
@@ -3250,7 +3429,11 @@ final class Bridge {
 			let status = AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(point.x), Float(point.y), &hitRef)
 			guard status == .success, let hit = hitRef else { return false }
 			if onDesktop {
-				guard let root = windowElement(pid: pid, windowId: record.windowId), isElement(hit, descendantOf: root) else { return false }
+				if useDSH {
+					guard ownsControl(hit) else { return false }
+				} else {
+					guard let root = windowElement(pid: pid, windowId: record.windowId), isElement(hit, descendantOf: root) else { return false }
+				}
 			} else {
 				// AXWindows can omit the inactive window even when the hit element reports its own AXWindow.
 				guard let window = copyAttribute(hit, attribute: kAXWindowAttribute as CFString).flatMap(asAXElement) ?? exactWindow(pid: pid, id: record.windowId),
@@ -3380,6 +3563,18 @@ final class Bridge {
 			if delivery == "hid" { try preflight(point); try requireUncovered(point) }
 			try requireCurrentView()
 			try checkRecipient(point)
+			func pointer(_ send: (DSHWindowInput) throws -> Void) throws {
+				guard let window else {
+					throw BridgeFailure(message: "Cannot address this window. No input sent.", code: "window_not_found", inputDispatch: "none", delivery: "none")
+				}
+				try runDSH(windowId: window.id, origin: window.origin, check: { clicks in
+					if let element { try requireControl(element) }
+					if let element, self.frameForElement(element)?.contains(point) != true {
+						throw BridgeFailure(message: "The control moved or disappeared. Inspect the window again.", code: "stale_control")
+					}
+					try checkRecipient(point, clicksSent: clicks)
+				}, send: send)
+			}
 			switch action {
 			case "press", "click":
 				let clickCount = max(1, min(3, (params["clickCount"] as? NSNumber)?.intValue ?? 1))
@@ -3404,16 +3599,26 @@ final class Bridge {
 						throw BridgeFailure(message: "The window moved, lost focus, or is covered. Click sequence stopped. Check the original window before continuing.", code: "stale_recovery")
 					}
 				}
-				try postMouseClick(at: point, pid: pid, button: mouseButton(params["button"] as? String ?? "left"), clickCount: clickCount, delivery: delivery, window: window, beforeDown: verifyClickTarget)
+				let button = mouseButton(params["button"] as? String ?? "left")
+				if useDSH {
+					let name = button == .center ? "middle" : (button == .right ? "right" : "left")
+					try pointer { try $0.click(at: point, button: name, count: clickCount) }
+				} else {
+					try postMouseClick(at: point, pid: pid, button: button, clickCount: clickCount, delivery: delivery, window: window, beforeDown: verifyClickTarget)
+				}
 			case "moveMouse":
 				cue(.move, at: point)
-				try postMouseMove(to: point, pid: pid, delivery: delivery, window: window)
+				if useDSH { try pointer { try $0.move(to: point) } }
+				else { try postMouseMove(to: point, pid: pid, delivery: delivery, window: window) }
 			case "scroll":
 				let scrollX = (params["scrollX"] as? NSNumber)?.intValue ?? 0
 				let scrollY = (params["scrollY"] as? NSNumber)?.intValue ?? 0
 				cue(.scroll(dx: scrollX, dy: scrollY), at: point)
-				if delivery == "hid" { WindowTouches.shared.willScroll(window: record.windowId) }
-				try postScrollWheel(at: point, deltaX: scrollX, deltaY: scrollY, pid: pid, delivery: delivery, window: window)
+				if useDSH { try pointer { try $0.scroll(at: point, x: scrollX, y: scrollY) } }
+				else {
+					if delivery == "hid" { WindowTouches.shared.willScroll(window: record.windowId) }
+					try postScrollWheel(at: point, deltaX: scrollX, deltaY: scrollY, pid: pid, delivery: delivery, window: window)
+				}
 			case "drag":
 				guard let rawPath = params["path"] as? [[String: Any]], rawPath.count >= 2 else {
 					throw BridgeFailure(message: "drag requires path", code: "invalid_args")
@@ -3425,7 +3630,12 @@ final class Bridge {
 					return lookPoint(record: record, x: x, y: y)
 				}
 				cue(.drag(points: points), at: points.first ?? point)
-				try postMouseDrag(points: points, pid: pid, delivery: delivery, window: window, inputWindowId: inputWindowId)
+				if useDSH {
+					guard points.first == point else { throw BridgeFailure(message: "Drag must begin at its target.", code: "invalid_args") }
+					try pointer { try $0.drag(points) }
+				} else {
+					try postMouseDrag(points: points, pid: pid, delivery: delivery, window: window, inputWindowId: inputWindowId)
+				}
 			default:
 				throw BridgeFailure(message: "Action \(action) cannot use coordinate grounding", code: "invalid_args")
 			}
@@ -3525,7 +3735,8 @@ final class Bridge {
 					selectionGrounding = "ax"
 					if !(accepted && settles(wholeValueSelected)) {
 						try requireKeyboardTarget()
-						try postKeyPress(keys: ["cmd", "a"], pid: pid, delivery: delivery, windowId: inputWindowId)
+						if useDSH { try windowKeys(["cmd", "a"], verifyFocus: requireKeyboardTarget) }
+						else { try postKeyPress(keys: ["cmd", "a"], pid: pid, delivery: delivery, windowId: inputWindowId) }
 						guard settles(wholeValueSelected) else {
 							throw BridgeFailure(message: "Nothing was typed. The field's existing text could not be selected for replacement. Observe the field again before editing it.", code: "keyboard_selection_changed")
 						}
@@ -3539,12 +3750,13 @@ final class Bridge {
 				if text.isEmpty {
 					// Clear with a single Delete on the selection. A Unicode event with an empty string types "a".
 					try requireKeyboardTarget()
-					try postKey("delete", flags: [], pid: pid, delivery: delivery, windowId: inputWindowId)
+					if useDSH { try windowKeys(["delete"], verifyFocus: requireKeyboardTarget) }
+					else { try postKey("delete", flags: [], pid: pid, delivery: delivery, windowId: inputWindowId) }
 					performed["textMethod"] = "delete-selection"
 				} else if let boundWindow {
 					// Checks the window and the field before every chunk; a failure after the first chunk is partial_text_input.
 					do {
-						try postCommittedWindowText(text, pid: pid, windowId: boundWindow, delivery: delivery, verifyFocus: requireKeyboardTarget)
+						try windowText(text, windowId: boundWindow, verifyFocus: requireKeyboardTarget)
 					} catch let failure as BridgeFailure where failure.code == "partial_text_input" {
 						throw partial
 					}
@@ -3566,16 +3778,26 @@ final class Bridge {
 				return finish(["outcome": value == text ? "worked" : "didnt", "performed": performed, "evidence": ["value": value]])
 			}
 			var targetElement = element
-			var status = AXUIElementSetAttributeValue(targetElement, kAXValueAttribute as CFString, text as CFTypeRef)
-			if status != .success, let refreshed = refreshElement() {
-				targetElement = refreshed
+			var status: AXError
+			if useDSH {
+				status = try control(.replace(text), targetElement)
+				guard status == .success else {
+					throw BridgeFailure(message: "The application did not acknowledge the replacement. Inspect the field and do not repeat it.", code: "text_delivery_uncertain")
+				}
+			} else {
 				status = AXUIElementSetAttributeValue(targetElement, kAXValueAttribute as CFString, text as CFTypeRef)
+				if status != .success, let refreshed = refreshElement() {
+					targetElement = refreshed
+					status = AXUIElementSetAttributeValue(targetElement, kAXValueAttribute as CFString, text as CFTypeRef)
+				}
 			}
 			if status == .success {
 				performed["grounding"] = "description"
 				performed["delivery"] = "ax"
 				cueField(targetElement, viaAx: true)
-				let value = stringAttribute(targetElement, attribute: kAXValueAttribute as CFString) ?? ""
+				let reported = stringAttribute(targetElement, attribute: kAXValueAttribute as CFString)
+				if useDSH, reported == nil { return finish(["outcome": "unknown", "performed": performed]) }
+				let value = reported ?? ""
 				if value != text && policy != "foreground" {
 					throw BridgeFailure(message: "The background accessibility value write was accepted but did not take effect", code: "foreground_required")
 				}
@@ -3595,14 +3817,21 @@ final class Bridge {
 				let app = AXUIElementCreateApplication(pid)
 				let focus = try focusedElementForText(app)
 				if focus == nil { try requireReadableFocus() }
-				let changed = BridgeFailure(message: "No text sent. The requested control no longer has focus in this window. Observe the intended field and its caret before typing.", code: "keyboard_field_changed")
+				let changed = BridgeFailure(message: "No text sent. The requested control no longer has focus in this window. Observe the intended field and its caret before typing.", code: "keyboard_field_changed", inputDispatch: useDSH ? "none" : nil, delivery: "none")
 				if let element, focus.map({ sameElement($0, element) }) != true { throw changed }
+				if useDSH || boolArg(request, "verifyTextScreenshot") == true {
+					if let previous = expectedField, focus.map({ sameElement($0, previous) }) != true { throw changed }
+					if useDSH && expectedField == nil && focus != nil && element == nil { throw changed }
+				}
 				if boolArg(request, "verifyTextScreenshot") == true {
-					if let previous = record.focusedElement, focus.map({ sameElement($0, previous) }) != true { throw changed }
-					try verifyTextScreenshot(record, client: client, reportUnsent: wireProtocol == .dshObservation && delivery == "pid")
+					try verifyTextScreenshot(record, client: client, reportUnsent: wireProtocol.usesDSHObservation && delivery == "pid")
 				}
 				func verifyFocus() throws {
 					guard self.clientConnected(client) else { throw BridgeFailure(message: "Caller disconnected before text delivery.", code: "cancelled") }
+					if let owner = record.process {
+						guard (try? NativePlatform.verify(owner)) != nil else { throw changed }
+						try self.requireUnlockedScreen()
+					}
 					try self.verifyKeyboardWindow(pid: pid, windowId: inputWindowId)
 					if delivery == "hid" { try self.requireFrontmostForKeys(pid: pid) }
 					switch (focus, try self.focusedElementForText(app)) {
@@ -3614,9 +3843,20 @@ final class Bridge {
 				try verifyFocus()
 				try requireCurrentView()
 				let observedSelection = focus.flatMap { current in
-					record.focusedElement.map { sameElement($0, current) } == true ? record.textSelection : nil
+					expectedField.map { sameElement($0, current) } == true ? (clicked == nil ? record.textSelection : clicked?.selection) : nil
 				}
-				if let focus, let verified = try insertSelectedText(text, in: focus, pid: pid, windowId: inputWindowId, namedField: element != nil, observedSelection: observedSelection, verifyFocus: verifyFocus) {
+				var firstPair = true
+				func checkSelection() throws {
+					guard useDSH, let focus, let observedSelection else { return }
+					guard let now = self.selectedTextRange(focus), now.location == observedSelection.location,
+						now.length == observedSelection.length else {
+						throw BridgeFailure(message: "No text sent. The selection changed. Observe the intended caret again.", code: "keyboard_selection_changed", inputDispatch: "none", delivery: "none")
+					}
+				}
+				func insert(_ field: AXUIElement, _ value: String) throws -> AXError {
+					try control(.insert(value), field) { try verifyFocus(); try checkSelection() }
+				}
+				if let focus, let verified = try insertSelectedText(text, in: focus, pid: pid, windowId: inputWindowId, namedField: element != nil, observedSelection: observedSelection, write: useDSH ? insert : nil, verifyFocus: verifyFocus) {
 					cueField(focus, viaAx: true)
 					performed["grounding"] = "description"
 					performed["delivery"] = "ax"
@@ -3628,7 +3868,10 @@ final class Bridge {
 				// The receiver decides how to interpret it; delivery alone cannot confirm the edit.
 				try validateLiteralText(text)
 				try acquirePhysicalInputIfNeeded()
-				try postCommittedWindowText(text, pid: pid, windowId: inputWindowId, delivery: delivery, verifyFocus: verifyFocus)
+				try windowText(text, windowId: inputWindowId) {
+					try verifyFocus()
+					if firstPair { try checkSelection(); firstPair = false }
+				}
 				performed["grounding"] = element == nil ? "coordinates" : "description"
 				performed["textMethod"] = "window-unicode"
 				return finish(["outcome": "unknown", "performed": performed])
@@ -3673,7 +3916,9 @@ final class Bridge {
 				throw BridgeFailure(message: "keypress requires keys", code: "invalid_args")
 			}
 			try acquirePhysicalInputIfNeeded()
-			if let element {
+			// A background key must not silently undo a focus change to make its
+			// verification pass. DSH sends the chord to the already focused control.
+			if let element, !useDSH {
 				let focused = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
 				if focused == .success { performed["focused"] = true }
 				let normalizedKeys = keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -3694,7 +3939,26 @@ final class Bridge {
 			try requireCurrentView()
 			if let scope = addressScope, let result = try chromeAddressKeys(keys, scope: scope, client: client) { return finish(result) }
 			do {
-				try postKeyPress(keys: keys, pid: pid, delivery: delivery, windowId: delivery == "hid" ? inputWindowId : keyWindow)
+				if useDSH {
+					let app = AXUIElementCreateApplication(pid)
+					let expected = try focusedElementForText(app)
+					let changed = BridgeFailure(message: "No key sent. The focused control changed. Inspect the original window.", code: "focus_lost_before_key", inputDispatch: "none", delivery: "none")
+					if let previous = expectedField {
+						guard expected.map({ sameElement($0, previous) }) == true else { throw changed }
+					} else if expected != nil { throw changed }
+					if let element {
+						guard let expected, sameElement(expected, element) || isElement(expected, descendantOf: element) else { throw changed }
+					}
+					try windowKeys(keys) {
+						switch (expected, try self.focusedElementForText(app)) {
+						case (nil, nil): break
+						case let (before?, now?) where self.sameElement(before, now): break
+						default: throw changed
+						}
+					}
+				} else {
+					try postKeyPress(keys: keys, pid: pid, delivery: delivery, windowId: delivery == "hid" ? inputWindowId : keyWindow)
+				}
 			} catch let failure as BridgeFailure where ["user_active", "keyboard_window_changed", "foreground_unavailable"].contains(failure.code) && keys.count == 1 &&
 				["return", "enter"].contains(keys[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
 				// A single Return has no checks after its key pair.
@@ -3773,6 +4037,7 @@ final class Bridge {
 		var stoppedAt: Int?
 		// 先到再点:整批为等光标最多多花 2.0 s,用完后面的步骤照旧边飞边点。
 		let arrivalBudget = ArrivalBudgetBox()
+		var clicked: ClickedField?
 		for (index, action) in actions.enumerated() {
 			var deferred = action
 			deferred["deferRootDelta"] = true
@@ -3781,9 +4046,20 @@ final class Bridge {
 				if let value = request[key] { deferred[key] = value }
 			}
 			do {
-				let step = try recordedAct(deferred, client: client, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol, mayWait: index == 0)
+				let step = try recordedAct(deferred, client: client, arrivalBudget: arrivalBudget, wireProtocol: wireProtocol, mayWait: index == 0, clicked: clicked)
 				steps.append(step)
 				if (step["outcome"] as? String) == "didnt" { stoppedAt = index; break }
+				if wireProtocol.usesDSHInput, index + 1 < actions.count,
+					["click", "press"].contains(action["action"] as? String ?? "") {
+					// A later click invalidates the first click's field, even if it was
+					// handled by AX or is followed by another non-keyboard action.
+					clicked = ClickedField(element: nil, selection: nil)
+					if ["typeText", "keypress"].contains(actions[index + 1]["action"] as? String ?? ""),
+						let delivered = step["performed"] as? [String: Any], delivered["delivery"] as? String == "pid",
+						let record = lookRecord(for: lookId) {
+						clicked = clickedField(action, record: record)
+					}
+				}
 				if index + 1 < actions.count, step["outcome"] as? String == "unknown",
 					let performed = step["performed"] as? [String: Any], performed["textMethod"] != nil {
 					stoppedAt = index
@@ -5974,7 +6250,7 @@ final class Bridge {
 
 	// nil means the control does not support direct insertion and no write was attempted.
 	// A successful AX write replaces only the selection (or inserts at the caret).
-	private func insertSelectedText(_ text: String, in field: AXUIElement, pid: Int32, windowId: UInt32, namedField: Bool, observedSelection: CFRange?, verifyFocus: () throws -> Void) throws -> Bool? {
+	private func insertSelectedText(_ text: String, in field: AXUIElement, pid: Int32, windowId: UInt32, namedField: Bool, observedSelection: CFRange?, write: ((AXUIElement, String) throws -> AXError)? = nil, verifyFocus: () throws -> Void) throws -> Bool? {
 		guard let role = stringAttribute(field, attribute: kAXRoleAttribute as CFString) else {
 			throw BridgeFailure(message: "No text sent. The focused control could not be identified.", code: "keyboard_field_changed")
 		}
@@ -6024,7 +6300,10 @@ final class Bridge {
 			selection.location == current.location, selection.length == current.length else {
 			throw BridgeFailure(message: "No text sent. The caret or selection could not be matched to the observation. Observe the intended selection again.", code: "keyboard_selection_changed")
 		}
-		guard AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success else {
+		let status: AXError
+		if let write { status = try write(field, text) }
+		else { status = AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) }
+		guard status == .success else {
 			// AX messaging can time out after the application has already edited its text.
 			throw BridgeFailure(message: "The application did not acknowledge the text edit. Inspect the draft before editing further. Do not repeat this insertion.", code: "text_delivery_uncertain")
 		}
@@ -6081,6 +6360,35 @@ final class Bridge {
 		postEvent(up, pid: pid, delivery: delivery)
 	}
 
+	// Keep Tangu's accepted names and physical key codes. DSH also knows keys the
+	// client cannot request, and its "Del" is forward delete, not backspace.
+	private func dshKeys(_ keys: [String]) throws -> [DSHWindowInput.Key] {
+		func key(_ raw: String, flags: CGEventFlags) throws -> DSHWindowInput.Key {
+			guard let code = keyCode(raw) else {
+				if raw.count == 1 && flags.isEmpty {
+					try validateLiteralText(raw)
+					return .literal(raw)
+				}
+				throw BridgeFailure(message: "Unsupported window key.", code: "invalid_args", inputDispatch: "none", delivery: "none")
+			}
+			let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+			let aliases = ["del": "Backspace", "page down": "PageDown", "arrow_left": "ArrowLeft", "arrow_right": "ArrowRight",
+				"arrow_up": "ArrowUp", "arrow_down": "ArrowDown", "+": "=", "~": "`", "\"": "'"]
+			let name = aliases[normalized] ?? normalized
+			guard (try? KeyboardInput.keyCode(name)) == code else {
+				throw BridgeFailure(message: "Window key mapping changed.", code: "invalid_args", inputDispatch: "none", delivery: "none")
+			}
+			let modifiers: [(CGEventFlags, String)] = [(.maskCommand, "command"), (.maskControl, "ctrl"), (.maskShift, "shift"), (.maskAlternate, "alt")]
+			return .press(name, modifiers.compactMap { flags.contains($0.0) ? $0.1 : nil })
+		}
+		if let chord = keyChord(keys) { return [try key(chord.key, flags: chord.flags)] }
+		return try keys.map { raw in
+			let parts = raw.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+			if let chord = keyChord(parts) { return try key(chord.key, flags: chord.flags) }
+			return try key(raw, flags: [])
+		}
+	}
+
 	private func postKeyPress(keys: [String], pid: Int32, delivery: String = "hid", windowId: UInt32? = nil) throws {
 		if delivery == "hid" { try requireFrontmostForKeys(pid: pid) }
 		if delivery == "hid" { physicalInputLock.lock(); ForegroundActivity.shared.enter() }
@@ -6129,46 +6437,13 @@ final class Bridge {
 	}
 
 	private func validateLiteralText(_ text: String, allowTextLayout: Bool = false) throws {
-		if text.unicodeScalars.contains(where: {
-			if allowTextLayout && [9, 10, 13, 0x2028, 0x2029].contains($0.value) { return false }
-			return $0.value < 0x20 || (0x7F...0x9F).contains($0.value) || $0.value == 0x2028 ||
-				$0.value == 0x2029 || (0xF700...0xF8FF).contains($0.value)
-		}) {
+		if DSHWindowInput.containsCommand(text, allowTextLayout: allowTextLayout) {
 			throw BridgeFailure(message: "No text sent. This window may interpret control characters as commands. Use a writable text field or enter a single-line draft.", code: "unsafe_text_control")
 		}
 	}
 
-	// Keep short drafts together and let long drafts stop between bounded payloads.
-	// A single oversized grapheme (e.g. many combining marks) still fits by splitting
-	// only that cluster at Unicode scalar boundaries. Never split a surrogate pair.
-	private func windowTextChunks(_ text: String) -> [String] {
-		let limit = 32
-		var chunks: [String] = []
-		var chunk = ""
-		var units = 0
-		func append(_ fragment: String, units count: Int) {
-			if units + count > limit {
-				chunks.append(chunk)
-				chunk = ""
-				units = 0
-			}
-			chunk.append(fragment)
-			units += count
-		}
-		for character in text {
-			let fragment = String(character)
-			let count = fragment.utf16.count
-			if count <= limit { append(fragment, units: count) }
-			else {
-				for scalar in fragment.unicodeScalars { append(String(scalar), units: scalar.value > 0xFFFF ? 2 : 1) }
-			}
-		}
-		if !chunk.isEmpty { chunks.append(chunk) }
-		return chunks
-	}
-
 	private func postCommittedWindowText(_ text: String, pid: Int32, windowId: UInt32, delivery: String, verifyFocus: () throws -> Void) throws {
-		for (index, chunk) in windowTextChunks(text).enumerated() {
+		for (index, chunk) in DSHWindowInput.textChunks(text).enumerated() {
 			do {
 				guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
 					let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {

@@ -12,10 +12,13 @@ MIT notices live in [native/macos/dsh](native/macos/dsh). Keep that directory by
 | macOS windows of one running process | DSH process identity, AXAccess batches and AXRootDiscovery for attached sheets. A request reads each window once and reuses that metadata for pairing and display. |
 | macOS window observations and accessibility waits | DSH batch reads, child recovery, bounded traversal and CFEqual identity. Forsion retains its reference format, focus, scroll, protected-field and webpage refresh rules. |
 | macOS window pictures | DSH WindowCapture, process verification and WindowGeometry. Text and click guards recheck each grid with the capture path that produced it. The helper composes same-app popups with its dedicated capture path. |
-| Input, verification and live preview | Existing Forsion and PI-derived paths retain window-bound keys, draft checks, approvals, stop, overlay alignment and receipt handling. |
+| macOS background pointer events | DSH WindowPointerInput and PIDEventPoster construct and route window-local clicks, wheel events, movement and drag paths. |
+| macOS background text and keys | DSH KeyChord and KeyboardInput resolve, generate and balance events. PIDEventPoster targets the process. Tangu binds the window and confirms the field. |
+| macOS background control actions | DSH AXAccess performs AXPress and writes AXSelectedText or AXValue when the helper selects those operations. Tangu chooses the target and verifies edits. |
+| Foreground takeover, explicit HID and app-specific paths | Existing Forsion and PI-derived paths. Voice, approvals, live preview, draft and submission checks remain with Forsion. |
 | Windows and Linux | Existing native backends behind the same platform interface. No change in system grants. |
 
-For protocol 27, an explicit process ID scopes `listWindows` and `listRoots`. The AX window list,
+From protocol 27 onward, an explicit process ID scopes `listWindows` and `listRoots`. The AX window list,
 its attributes and attached sheets share 1.5 seconds. The extra ScreenCaptureKit check for
 unlisted windows on other Spaces keeps its separate two-second limit. Browsing menu elements
 has a separate 500 ms budget. A locked session, changed process, failed supplemental listing
@@ -25,13 +28,58 @@ denial. A newly opening window with no picture can still be read again. The lock
 empty window list shares the lookup deadline. Window lists never include text values or selections. Global discovery still
 uses the existing candidate filter, including accessory applications and localized names.
 
-The next replacement candidates are desktop-wide discovery and action targeting. Compare them against
-the native alignment, wrong-recipient, draft, interruption and delivery tests before switching each
-path. Keep the voice loop, product permissions and UI independent of the driver. An update of
-the driver never changes the selected model.
+## Window input in protocol 28
+
+The macOS helper also returns exact display names declared by each running bundle. Preserve
+the optional names in the platform adapter and the process filter in `src/vendor/bridge.ts`.
+Voice uses the complete catalog to pick one visible, well-paired window. A hidden, unnamed
+CG-only auxiliary window may coexist with a verified main window. A second visible window,
+a dialog or an incomplete scan requires the caller to clarify or wait.
+
+Forsion checks the intended navigation label and local feedback on a fresh capture.
+An unconfirmed voice click cannot be replayed in the foreground or at a slightly shifted point
+on an unchanged target. Keep the per-turn guard in the native action path. A requested
+detail image takes precedence over the automatic missed-link crop. Submission warnings
+apply to both paths.
+
+The helper records the process start time with each observation. A stale process, reused
+window, different protocol or changed owner requires a fresh observation. Legacy clients
+keep their negotiated behavior. A step that sends DSH input reports
+`performed.inputProvider = "deepseek-harness"`. The application may still ignore a posted
+event. The result keeps the delivery method and the verification evidence separately.
+
+[The window adapter](native/macos/dsh_input.swift) runs inside the signed helper. It uses
+upstream code for event construction, timing, button and modifier release, and PID delivery.
+The build adapts the following interfaces to the existing Tangu contract.
+
+* The pointer takes local points relative to the actual recipient, including a pictured popup.
+  Check the process, lock, bounds, client, user input and recipient after the tracking move
+  and before each press. Query the selected window directly for its bounds. The wheel uses
+  signed pixel deltas including a zero primer. Clicks accept one to three presses.
+  Drag keeps the supplied path and releases at the last point on cancellation.
+* A key pair must carry the same window number on both events. Verify the focused window
+  and control before each down. Keep Tangu key names, including `del` for backspace. Resolve
+  the entire key sequence before the first key. DSH releases pressed modifiers in reverse order.
+* The text operation can replace a verified AX selection. The event path checks the original
+  selection when available and sends up to 32 UTF-16 units per pair. It keeps graphemes intact
+  where they fit. Only explicit key actions can send Return or Tab. A click in the same batch
+  can establish a new field when the observed window and click location match that field.
+* AX dispatch uses a separate subset of AXAccess. Validate targets before dispatch. Only
+  an explicitly unsupported AX press can fall back to a pointer click. A missing edit
+  acknowledgement, lost connection after input or partial draft cannot authorize a replay.
+  A cancelled gesture joins the release before the helper returns.
+
+Desktop-wide discovery, foreground HID, application-specific shortcuts and AX scrolling
+still use the existing adapters. A driver update leaves the voice model and settings alone.
+
+An exact window ID can identify a visible window even when its layer excludes it from
+geometry matching. The per-process catalog uses WindowServer's visibility bit for that ID.
+The client can compare two exact draft pictures even if the catalog does not confirm
+visibility. Only a visible window can reuse the previous click for typing. Test this with
+`npm run check:desktop-delivery` and, under the GUI lock, `npm run check:repeat-send`.
 
 The build reads only local sources. [scripts/dsh-native.mjs](scripts/dsh-native.mjs) compiles whole
-modules where possible and selects named read-only declarations from the larger Swift files. It
+modules where possible and selects named declarations from the larger Swift files. It
 rejects missing or ambiguous declarations. It connects AXAccess to a deadline and an explicit list
 of non-value attributes. The adapter reads AXValue only after checking the field and never requests
 AXSelectedText in the batch. No DSH server, extra daemon or session screenshot directory is needed.
@@ -97,7 +145,18 @@ checks the exact result and verifies that a stale grid blocks further input. The
 sockets, creates inactive windows and sends no input. Verify the fast button, slow tree, slow
 preflight, semantic privacy, fused fallback, and pixel-only path. Recheck live voice interruption
 and delivery against isolated fixtures. Roll back the plugin, matching helper and launcher together.
-Existing external sockets must receive a matching helper explicitly.
+Run `npm run check:dsh-input` with the same lock and helper. Two inactive AppKit windows
+share a title. Check the event destination and text, the button count, both wheel directions,
+a click followed by typing, a moved caret and an intervening change of focus. The fixture
+relays each correctly addressed key to its own window once because neither window can become
+key. The separate search fixture exercises its own keyboard handling. For the last three
+checks the windows overlap exactly. A click and a button press must reach only the chosen
+window. A button reference from the other window must be refused. The `--baseline` flag
+records gaps with a protocol 27 helper and skips the deliberately mismatched reference.
+
+An externally managed socket requires a matching signed helper and executable path.
+The automatic setup path leaves it alone. Run `npm run check:helper-protocol` and
+`npm run check:helper-refresh` to check upgrades and stale external daemons.
 
 ## PI compatibility and Forsion additions
 
@@ -676,7 +735,7 @@ Accessibility/Screen-Recording (TCC) grants to them.
 > stays put, everything else goes to `~/Applications` (no admin needed). Users whose `/Applications`
 > is not writable will be asked to re-grant TCC once, because the path moved.
 
-**macOS helper protocol.** The current client requests protocol 27. A picture-only look skips
+**macOS helper protocol.** The current client requests protocol 28. Protocol 27 introduced DSH window observation. A picture-only look skips
 the outline for live control and ordinary non-browser pixel requests. A covered browser still
 gets its web refresh on ordinary observations. A semantic request with no image and no OCR
 cannot trigger a capture, including for a CG-only root. An incomplete tree reports its coverage.
@@ -869,14 +928,14 @@ Permissions deliberately still require the user: granting Accessibility/Screen R
 security setting. `guideMissingPermissions()` pre-registers the app in the Privacy panes and opens the
 right pane (once per kind per process, or a retrying agent spams System Settings).
 
-### Known residual: same-app window pairing
-`backgroundPressAtPoint` scopes its hit-test to the target app and then requires the hit to sit inside
-the AX subtree of `windowElement(pid:windowId:)`. That last step relies on upstream's greedy
-title/geometry pairing between CG window ids and AX windows, which has no tie-break for two windows of
-one app with the same title **and** near-identical overlapping frames. In that (rare) case the press
-can land in the front window instead of the one the screenshot came from. The `ref` path has exactly
-the same exposure — fixing it means real AX↔CG window identity, which needs private API
-(`_AXUIElementGetWindow`). Deliberately not done; noted so nobody assumes the subtree check is airtight.
+### Same-app window pairing
+Discovery prefers an exact WindowServer ID and can still use title and geometry to list
+unmatched windows. Two overlapping windows may have the same title and frame. Protocol 28
+requires an exact owner for a background control action. The helper checks the control's AX
+window number or its ancestry under a verified window. If the ID cannot be established, a
+reference is refused. A coordinate hit that cannot be verified as an AX button can still
+use the independently verified window-local pointer route. The helper rechecks the button's
+frame immediately before a coordinate-based AX press. Older protocols retain their behavior.
 
 ### Bundle layout
 ```

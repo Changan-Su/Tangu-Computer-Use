@@ -1,6 +1,6 @@
 import { actReason, reconcileActResult, withActOutcome } from './actOutcome.ts';
 import { targetIsFrontmost } from './vendor/actions.ts';
-import { checkDraftRecovery, clickReceipt, recoveryExhausted } from './backgroundRecovery.ts';
+import { checkDraftRecovery, clickReceipt, guardVoiceClick, recoveryExhausted } from './backgroundRecovery.ts';
 /**
  * 上游与 Tangu 的工具通过同一套执行策略注册。翻译要点:
  *   - parameters:上游 typebox schema 手翻成纯 JSON Schema 字面量(零依赖,不引 typebox)。
@@ -14,6 +14,8 @@ import { checkDraftRecovery, clickReceipt, recoveryExhausted } from './backgroun
 import { browserRegions } from './vendor/contract.ts';
 import { assertPublicHttpUrl } from './publicUrl.ts';
 import { macAppIdentifiers, macAppPathPids, macScreenLocked } from './macosApp.ts';
+import { matchingRunningApps } from './macRunningNames.ts';
+import { runningWindow } from './runningWindow.ts';
 import { windowsAppCatalog, windowsAppName, windowsInstalledMatches, windowsProcessMatches } from './windowsApp.ts';
 import { win32 } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -464,14 +466,11 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
   const apps = () => discovery.listApps(voice ? readSignal(tcx.signal) : tcx.signal);
   const running = await apps();
   if (voice) tcx.signal?.throwIfAborted();
-  const byName = running.filter(a => a.appName.toLowerCase() === appName.toLowerCase());
-  if (voice?.runningOnly) {
-    const matches = bundleId ? running.filter(a => a.bundleId === bundleId) : byName;
-    if (matches.length !== 1 || absolute || foregroundRoot) return unavailable('No unique running app.');
-    const found = await spec_executeFind(pctx, { ...tcx, signal: readSignal(tcx.signal) }, appName, '', discovery.find, matches[0].pid);
-    const window = found?.windows[0];
-    if (found?.windows.length !== 1 || !window?.windowId || window.pid !== matches[0].pid) return unavailable('No unique running window.');
-    return `- ${window.windowRef}`;
+  const byName = !absolute && !bundleId ? matchingRunningApps(running, appName)
+    : running.filter(a => a.appName.toLowerCase() === appName.toLowerCase());
+  const matches = bundleId ? running.filter(a => a.bundleId === bundleId) : byName;
+  if (voice && (matches.length > 1 || (voice.runningOnly && (!matches.length || foregroundRoot)))) {
+    return unavailable('No unique running app.');
   }
   if (!bundleId && !app.startsWith('/') && new Set(byName.map(a => a.bundleId)).size > 1)
     return unavailable('Several running apps have that name. Choose a bundleId: ' + byName.map(a => a.bundleId).join(', '));
@@ -489,10 +488,9 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
         discovery.find('', { pid: owner.pid }, readSignal(tcx.signal), undefined, pctx),
       ]);
       tcx.signal?.throwIfAborted();
-      if (installed.length > 1 || (installed.length && installed[0] !== owner.bundleId)) return unavailable('No unique app.');
-      const [window] = details.windows;
-      if (details.hasMore || details.windows.length !== 1 || !window.windowId || window.pid !== owner.pid ||
-          window.bundleId !== owner.bundleId || window.app !== owner.appName || window.windowTitle.toLowerCase() !== key) {
+      if (installed.length > 1 || (installed.length && installed[0] !== owner.bundleId)) return unavailable('No unique running app.');
+      const window = runningWindow(owner, details);
+      if (details.windows.length !== 1 || !window || window.windowTitle.toLowerCase() !== key) {
         return unavailable('No unique running window.');
       }
       return `- ${window.windowRef}`;
@@ -504,20 +502,23 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
       tcx.signal?.throwIfAborted();
       return [];
     });
-    if (matches.length > 1) return unavailable('Several installed apps have that name. Choose a bundleId: ' + matches.join(', '));
+    if (matches.length > 1) return unavailable(voice ? 'No unique running app.' : 'Several installed apps have that name. Choose a bundleId: ' + matches.join(', '));
     bundleId = matches[0] ?? '';
   }
   if (pathPids.length > 1) return unavailable('Several processes use that app path. Choose a window with find_roots.');
-  const mine = (a: { appName: string; bundleId?: string; pid: number }) => absolute ? pathPids.includes(a.pid) : bundleId ? a.bundleId === bundleId : a.appName.toLowerCase() === appName.toLowerCase();
-  let wasRunning = running.some(mine);
-  if (!bundleId && !wasRunning && !app.startsWith('/')) {
+  const mine = (a: { appName: string; bundleId?: string; pid: number }) => absolute ? pathPids.includes(a.pid) : bundleId ? a.bundleId === bundleId : matchingRunningApps([a], appName).length > 0;
+  const owners = bundleId || absolute ? running.filter(mine) : byName;
+  if (voice && owners.length > 1) return unavailable('No unique running app.');
+  let voiceOwner = voice ? owners[0] : undefined;
+  let wasRunning = owners.length > 0;
+  if (!voice && !bundleId && !wasRunning && !app.startsWith('/')) {
     // Some running bundles expose an executable name while the user knows the
     // window title. A title alone is insufficient to identify its owner.
     const namedOwners = running.filter(a => nameTokens(a.appName).includes(app.toLowerCase()));
     // A title-only WindowServer query misses windows on other Spaces. Verify the window title inside a unique potential owner.
-    const query = namedOwners.length === 1 ? { pid: namedOwners[0].pid } : { text: app, kind: 'window' as const };
-    const candidates = await discovery.find('', query, voice ? readSignal(tcx.signal) : tcx.signal, undefined, pctx);
-    const exact = candidates.details.windows.filter(w => w.windowTitle.localeCompare(app, undefined, { sensitivity: 'accent' }) === 0);
+    const candidates = namedOwners.length === 1
+      ? await discovery.find('', { pid: namedOwners[0].pid }, tcx.signal, undefined, pctx) : undefined;
+    const exact = candidates?.details.windows.filter(w => w.windowTitle.localeCompare(app, undefined, { sensitivity: 'accent' }) === 0) ?? [];
     const owners = new Set(exact.map(w => w.bundleId));
     const ownerNames = exact[0] ? nameTokens(exact[0].app) : [];
     if (owners.size === 1 && exact[0]?.bundleId && ownerNames.includes(app.toLowerCase())) {
@@ -555,15 +556,28 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
   while (Date.now() - started < 12_000) {
     tcx.signal?.throwIfAborted();
     if (absolute && !pathPids.length) pathPids = await macAppPathPids(app, tcx.signal);
-    if (!wasRunning && !launchSignalled && tcx.runId && Date.now() - started < 2000) {
-      const launched = (await apps()).find(a => mine(a) && a.isFrontmost);
-      if (launched) {
-        launchSignalled = await reportLaunchForeground(launched.pid);
+    const reportLaunch = !wasRunning && !launchSignalled && tcx.runId && Date.now() - started < 2000;
+    if (!wasRunning && (voice || reportLaunch)) {
+      const current = await apps();
+      if (voice) {
+        tcx.signal?.throwIfAborted();
+        const candidates = bundleId ? current.filter(mine) : matchingRunningApps(current, appName);
+        if (candidates.length > 1) return unavailable('No unique running app.');
+        voiceOwner = candidates[0];
+        if (!voiceOwner) {
+          await sleep(400);
+          continue;
+        }
+      }
+      if (reportLaunch) {
+        const launched = current.find(a => mine(a) && a.isFrontmost);
+        if (launched) launchSignalled = await reportLaunchForeground(launched.pid);
       }
     }
     const lookup = voice ? { ...tcx, signal: readSignal(tcx.signal) } : tcx;
     const found = !absolute || pathPids.length === 1
-      ? await spec_executeFind(pctx, lookup, appName, bundleId, discovery.find, pathPids[0]) : undefined;
+      ? await spec_executeFind(pctx, lookup, appName, bundleId, discovery.find, voiceOwner?.pid ?? pathPids[0]) : undefined;
+    if (voice) tcx.signal?.throwIfAborted();
     // A running app gets another look from the listening loop. Only a cold start needs to wait here.
     if (voice && (!found || (wasRunning && !found.windows.length))) {
       // An older helper may report an empty list while locked. Share this read's deadline.
@@ -578,6 +592,7 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
         const target = { pid: window.pid, windowId: window.windowId };
         const receipt = clickReceipt(target);
         checkDraftRecovery(target, receipt?.point);
+        guardVoiceClick(target);
         if (receipt) {
           if (!receipt.verifiedWindow) throw recoveryExhausted('Original window identity unavailable. Stop the blocked step.');
           if (receipt.phase === 'blocked' || receipt.phase === 'sent') throw recoveryExhausted('Recovery was already attempted. No further input was sent. Report the blocked step.');
@@ -626,10 +641,9 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
         return `[foreground] Brought ${name} ${foregroundRoot} forward.`;
       }
       if (found.windows.length) {
-        if (voice) {
-          const [window] = found.windows;
-          if (found.windows.length !== 1 || !window.windowId) return unavailable('No unique window.');
-          return `- ${window.windowRef}`;
+        if (voiceOwner) {
+          const window = runningWindow(voiceOwner, found.details);
+          return window ? `- ${window.windowRef}` : unavailable('No unique running window.');
         }
         const running = await apps();
         const fm = running.find((a) => a.isFrontmost);
@@ -668,15 +682,13 @@ export async function runEnsureApp(args: Record<string, any>, tcx: ToolContext, 
 }
 
 /** Exact app identities keep the first captured window tied to the requested application. */
-type DiscoveredWindow = { pid: number; windowRef: string; nativeWindowRef?: string; windowId?: number; isOnscreen?: boolean };
-
-async function spec_executeFind(pctx: ExtensionContext, tcx: ToolContext, app: string, bundleId: string, find: typeof executeFind, pid?: number): Promise<{ text: string; windows: DiscoveredWindow[] } | undefined> {
+async function spec_executeFind(pctx: ExtensionContext, tcx: ToolContext, app: string, bundleId: string, find: typeof executeFind, pid?: number) {
   try {
     const params = pid ? { pid } : bundleId ? { bundleId } : { app };
     const r = await find('', params, tcx.signal, undefined, pctx);
-    const windows = (r.details as { windows?: DiscoveredWindow[] } | undefined)?.windows ?? [];
+    const windows = r.details?.windows ?? [];
     // 不走 render:那边会在「没有 root」时附一句「去调 ensure_app」,而这里就是 ensure_app 自己。
-    return { text: r.content.map((block) => block.type === 'text' ? block.text : '').join('\n') + selfWindowNote(r.details), windows };
+    return { text: r.content.map((block) => block.type === 'text' ? block.text : '').join('\n') + selfWindowNote(r.details), windows, details: r.details };
   } catch (error) {
     // A partial catalog cannot establish a unique window. Do not turn it into a launch wait.
     if (windowReadFailure(error)) throw error;
@@ -743,6 +755,9 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
   // Live control runs on Live steps, so it brings them along.
   const liveControl = () => supportsLiveSteps() && store.getScopeSettings(PLUGIN_ID, 'global')[CONTROL_SETTING] === true;
   const liveSteps = () => liveControl() || (supportsLiveSteps() && store.getScopeSettings(PLUGIN_ID, 'global')[LIVE_SETTING] === true);
+  // The host can execute another command from the same batch after a failed goal.
+  // A new spoken instruction gets its own user-turn signal, even in the same run.
+  const stoppedTurns = new WeakMap<AbortSignal, string>();
   const gate = (spec: ToolSpec) => (profile: AppProfile): boolean =>
     !!profile.capabilities.hostExec
     && store.isPluginEnabledSync(PLUGIN_ID)
@@ -776,6 +791,8 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       let delivery = '';
       try { return await (async (): Promise<string> => {
       turn?.throwIfAborted();
+      const stopped = context.userTurnSignal && stoppedTurns.get(context.userTurnSignal);
+      if (stopped && spec.sideEffect !== 'read') throw recoveryExhausted(stopped);
       const signal = turn && context.signal ? AbortSignal.any([turn, context.signal]) : turn ?? context.signal;
       const tcx = signal === context.signal ? context : { ...context, signal };
       if (spec.name === 'live_session') {
@@ -901,13 +918,17 @@ export function buildToolProvider(store: PluginStore, validateUrl = legacyBrowse
       }
       return prefix + presentLiveViewOnce(spec.name, tcx, text);
       })(); } catch (error) {
+        if ((listens || spokenTask(context)) && context.userTurnSignal && !context.userTurnSignal.aborted &&
+            (error as { code?: string })?.code === 'computer_use_recovery_exhausted') {
+          stoppedTurns.set(context.userTurnSignal, (error as Error).message);
+        }
         if (turn?.aborted && !context.signal?.aborted) {
           const report = delivery || (error instanceof Error && (args.goal !== undefined || error.message.includes('[Live steps:')) ? error.message : '');
           throw new Error('The user turn has changed. Observe the current state before requesting another Computer Use action.' + (report ? ' ' + report : ''));
         }
         throw error;
       } finally { unwatch(); }
-    })),
+    }, spec.name !== 'live_session' && args.goal === undefined && spokenTask(context) ? context.userTurnSignal : undefined)),
   });
 
   const build = (live: boolean, control = false) => ({ standard: toolSpecs(false, false, live, control), compact: toolSpecs(true, false, live, control), panels: toolSpecs(true, true, live, control) });

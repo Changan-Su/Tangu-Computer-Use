@@ -23,6 +23,7 @@ import { decodeScreenshot } from './pixelInspection.ts';
 import { currentOverlayRunId } from './overlayState.ts';
 import { executeAct, executeObserve, type UiAction } from './vendor/bridge.ts';
 import { isMissingBackgroundPoint } from './vendor/actions.ts';
+import { nativeCaptureStart } from './vendor/outline.ts';
 import { HelperTransportError, macosHelper } from './vendor/platform/macos/helper.ts';
 
 export const secretLabel = /\b(password|passcode|pin|secret|verification code|api key|otp)\b|密码|密钥|验证码|口令/i;
@@ -45,7 +46,10 @@ const CARET_WIDTH = 6;
 const NAME = { halfHeight: 18, halfWidth: 110 };
 
 /** Injected by the offline check. */
-export const liveTiming = { freshMs: 300, freshWaitMs: 2000, slowLookMs: 1200, pollMs: 100, quietMs: 800, quietWaitMs: 8000 };
+export const liveTiming = { freshMs: 300, freshWaitMs: 2000, pollMs: 100, quietMs: 800, quietWaitMs: 8000 };
+interface Activity { active: boolean; used?: boolean; since?: number; windows?: number[] }
+const validWindows = (ids: unknown): ids is number[] =>
+  Array.isArray(ids) && ids.every(id => Number.isSafeInteger(id) && id > 0);
 export const liveRuntime = {
   readVoiceScreen,
   observe: (root: string, ctx: ExtensionContext, signal?: AbortSignal) => executeObserve('', { root, mode: 'pixels' }, signal, undefined, ctx),
@@ -55,10 +59,12 @@ export const liveRuntime = {
    * `since` is the id of an observation, or the time an earlier answer gave for it: the helper keeps only the last few
    * observations. Throws when the helper cannot tell.
    */
-  userOnWindow: async (target: { pid: number; windowId: number }, since?: string | number): Promise<{ active: boolean; used?: boolean; since?: number }> => {
-    const answer = await macosHelper.command<{ active: boolean; used?: boolean; since?: number }>('userInput', { ...target, runId: currentOverlayRunId(),
+  userOnWindow: async (target: { pid: number; windowId: number }, since?: string | number, withWindows = false): Promise<Activity> => {
+    const answer = await macosHelper.command<Activity>('userInput', { ...target, runId: currentOverlayRunId(),
+      ...(withWindows ? { windows: true, voiceSession: true } : {}),
       ...(typeof since === 'string' ? { lookId: since } : { since }) }, { timeoutMs: 1000 });
-    if (since !== undefined && (typeof answer.used !== 'boolean' || typeof answer.since !== 'number')) throw new Error('The helper cannot tell whether this window was used.');
+    if (typeof answer.active !== 'boolean' || (since !== undefined && (typeof answer.used !== 'boolean' || !Number.isFinite(answer.since) ||
+        (typeof since === 'number' && answer.since !== since)))) throw new Error('The helper cannot tell whether this window was used.');
     return answer;
   },
   /** Ids of the app's windows on screen, without menus and small panels. undefined = the helper cannot tell. */
@@ -68,7 +74,7 @@ export const liveRuntime = {
       ...(voice ? { voiceSession: true, voiceLookId: typeof voice === 'string' ? voice : undefined } : {}),
     }, { timeoutMs: 1000 });
     if (!voice) return windows;
-    return Array.isArray(windows) && windows.every(id => Number.isSafeInteger(id) && id > 0) ? windows : undefined;
+    return validWindows(windows) ? windows : undefined;
   },
   now: () => Date.now(),
 };
@@ -160,7 +166,7 @@ interface Details {
   pixelsOnly?: boolean;
   root?: { ref?: string };
   target?: { pid?: number; windowId?: number; bundleId?: string };
-  capture?: { stateId?: string; timestamp?: number };
+  capture?: { stateId?: string; timestamp?: number; [nativeCaptureStart]?: number };
   lookId?: string;
   execution?: Execution;
 }
@@ -169,7 +175,7 @@ interface Execution {
   frameChange?: string;
   error?: { code?: string; message?: string };
   rootDelta?: Array<{ change?: string; pid?: number }>;
-  performed?: { inputDispatch?: string };
+  performed?: { inputDispatch?: string; verification?: string; delivery?: string };
   steps?: Execution[];
 }
 /** The ordinary path reports the receipt on the step, a headless batch also on the whole call. */
@@ -274,7 +280,13 @@ export function parseLiveSteps(actions: unknown): LiveStep[] {
 const label = (s: LiveStep, i: number): string => `${i + 1} (${isCheck(s) ? 'check' : s.action}${'x' in s && s.x !== undefined ? ` at ${s.x},${s.y}` : ''})`;
 
 /** `reason`: why the rest was dropped. `uncertain`: a step may have been sent. `opened`: a step opened another window. `taken`: wait for the user before continuing. */
-export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean; opened: boolean; canFinish: boolean; unconfirmedSubmit: boolean }
+export interface LiveRun {
+  note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean;
+  opened: boolean; canFinish: boolean; unconfirmedSubmit: boolean;
+  quietClick?: { x: number; y: number };
+  targetMoved?: boolean;
+  pictureUnavailable?: boolean;
+}
 export interface LiveFeed {
   voice?: boolean;
   deadline?: number;
@@ -283,7 +295,10 @@ export interface LiveFeed {
   tail: () => Promise<void>;
   sent: (index: number) => void;
   dispatch?: (at: number) => void;
-  sameWindows?: () => Promise<boolean>;
+  /** Timings only. These describe the most recent pre-input read when optional live tracing is enabled. */
+  pictureTiming?: { reads: number; beforeCaptureMs?: number; atReadMs?: number; finalPollMs?: number; atCheckMs?: number };
+  sameWindows?: (current: number[]) => Promise<boolean>;
+  requestedTrackPress?: (step: LiveStep) => boolean;
   requireSameStart?: boolean;
   recheck?: Promise<{ started: number; result: AgentToolResult } | undefined>;
   uncertain?: (index: number) => void;
@@ -308,18 +323,30 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
   let last = undefined as AgentToolResult | undefined, frame = undefined as Frame | undefined, stateId = '', at = 0;
   let touched = false as boolean, others = false as boolean, misses = 0 as number, watching = true;
   let since: string | number = seen.lookId;
-  /** false = no answer. */
-  const poll = async (): Promise<boolean> => {
+  const poll = async (withWindows = false): Promise<Activity | undefined> => {
     try {
-      const answer = await liveRuntime.userOnWindow(target, since);
+      const answer = await liveRuntime.userOnWindow(target, since, withWindows);
       misses = 0;
       since = answer.since!;
       if (answer.active) touched = true;
       if (answer.used) others = true;
       if (touched || others) halt.abort(new Error('Someone else is using this window.'));
-      return true;
-    } catch { misses++; return false; }
+      return answer;
+    } catch { misses++; return undefined; }
   };
+  // Resolving the window and waiting in the helper's queue precede the capture. Only the native
+  // voice path can identify that boundary. A receipt time or parsed fallback cannot refresh pixels.
+  const startedAt = (result: AgentToolResult, began: number): number => {
+    const stamp = feed?.voice ? (result.details as Details | undefined)?.capture?.[nativeCaptureStart] : undefined;
+    const end = now(), start = stamp !== undefined && stamp >= began && stamp <= end ? stamp : began;
+    if (feed?.pictureTiming) {
+      feed.pictureTiming.reads++;
+      feed.pictureTiming.beforeCaptureMs = start - began;
+      feed.pictureTiming.atReadMs = end - start;
+    }
+    return start;
+  };
+  const recent = (when: number) => { const age = now() - when; return age >= 0 && age <= liveTiming.freshMs; };
   const take = (result: AgentToolResult, when: number): Frame | undefined => {
     const next = seenOf(result);
     if (!next || next.pid !== seen.pid || next.windowId !== seen.windowId) return undefined;
@@ -331,35 +358,43 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     if (next.image.data !== decoded.data) decoded = next.image.data === seen.image.data ? { data: seen.image.data, frame: before } : { data: next.image.data, frame: decode(next.image) };
     return frame = decoded.frame;
   };
-  const observe = async (cancel?: AbortSignal) => { const when = now(); return take(await liveRuntime.observe(seen.root, ctx, cancel), when); };
+  const observe = async (cancel?: AbortSignal) => {
+    const began = now(), result = await liveRuntime.observe(seen.root, ctx, cancel);
+    return take(result, startedAt(result, began));
+  };
   let lookMs = 0, recheck = feed?.recheck;
   const fresh = async (until: number) => {
     if (recheck) {
       const early = await recheck;
       recheck = undefined;
       // The usual comparisons below still run. A slow or failed read gets no special trust.
-      if (early && now() - early.started <= liveTiming.freshMs && !take(early.result, early.started)) return false;
+      if (early) {
+        const when = startedAt(early.result, early.started);
+        if (recent(when) && !take(early.result, when)) return false;
+      }
     }
-    while (!frame || now() - at > liveTiming.freshMs) {
+    while (!frame || !recent(at)) {
       if (now() > until || signal.aborted) return signal.aborted;
       try {
-        const earlier = frame, began = now(), next = await observe(signal);
+        const began = now();
+        const read = feed?.sameWindows ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, Math.ceil(until - began)))]) : signal;
+        const next = await observe(read);
         if (!next) return false;
         lookMs = now() - began;
-        // A busy Mac can need longer than `freshMs` for each picture. Two equal ones in a row show a window at rest.
-        if (earlier && lookMs > liveTiming.freshMs && lookMs <= liveTiming.slowLookMs && !cellsChanged(earlier, next, NOISE)) return true;
       }
       catch (error) {
         if (signal.aborted) return true;
         if ((error as { code?: string })?.code === 'computer_use_recovery_exhausted') throw error;
-        await sleep(liveTiming.pollMs);
+        await sleep(Math.min(liveTiming.pollMs, Math.max(0, until - now())));
       }
     }
-    return true;
+    return now() <= until;
   };
 
   const sent: string[] = [];
   let index = 0, reason = '', uncertain = false, newWindow = false, canFinish = false, check: CheckStep | undefined;
+  let quietClick: LiveRun['quietClick'];
+  let targetMoved = false, pictureUnavailable = false;
   // A stable header can anchor more typing after a send scrolls the chat. It cannot authorize a submit.
   const anchors: CheckStep[] = [];
   let header: CheckStep | undefined;
@@ -419,25 +454,37 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       // A slow answer can make `frame` too old, so then both are done again.
       const until = now() + liveTiming.freshWaitMs;
       do {
-        if (!await fresh(until)) { reason = `no fresh screenshot of this window was available to compare with (the last look took ${Math.round(lookMs)} ms)`; break; }
-        if (!signal.aborted && feed?.sameWindows && !await feed.sameWindows()) {
+        if (!await fresh(until)) {
+          pictureUnavailable = true;
+          reason = `no fresh screenshot of this window was available to compare with (the last look took ${Math.round(lookMs)} ms)`;
+          break;
+        }
+        if (signal.aborted) break;
+        const withWindows = !!feed?.sameWindows, polled = now();
+        const answer = await poll(withWindows) ?? (now() <= until && !signal.aborted ? await poll(withWindows) : undefined);
+        if (feed?.pictureTiming) {
+          feed.pictureTiming.finalPollMs = now() - polled;
+          feed.pictureTiming.atCheckMs = now() - at;
+        }
+        if (signal.aborted) break;
+        if (!answer) { reason = 'the helper could not tell whether someone else used this window'; break; }
+        if (feed?.sameWindows && (!validWindows(answer.windows) || !await feed.sameWindows(answer.windows))) {
           newWindow = true;
           reason = 'the app opened another window or its windows could not be verified';
           break;
         }
-        if (!signal.aborted && !await poll() && !await poll()) { reason = 'the helper could not tell whether someone else used this window'; break; }
-      } while (!signal.aborted && now() - at > liveTiming.freshMs);
+      } while (!signal.aborted && !recent(at));
       if (reason) break;
       if (reason = interrupted()) break;
-      if (!compatibleSize(before, frame!)) { reason = 'the window changed size'; break; }
+      if (!compatibleSize(before, frame!)) { targetMoved = true; reason = 'the window changed size'; break; }
       // Nothing has been sent since `settled`, so a change of this size came from somewhere else, or a page is still loading.
-      if (cellsChanged(settled ?? before, frame!, NOISE) >= PAGE_CHANGED) { reason = 'the window shows something else now'; break; }
+      if (cellsChanged(settled ?? before, frame!, NOISE) >= PAGE_CHANGED) { targetMoved = true; reason = 'the window shows something else now'; break; }
       const { x, y } = step;
       const typing = step.action === 'typeText' || step.action === 'keypress';
       const name = typing ? covering() ?? header : check;
       // The spot can look the same on the page that an earlier step opened.
       if (pointing(step) && sent.length && cellsChanged(before, frame!, NOISE) >= PAGE_CHANGED) { reason = 'an earlier action changed the window'; break; }
-      if (pointing(step) && pointChanged(before, frame!, x!, y!)) { reason = 'the screen changed at that point'; break; }
+      if (pointing(step) && pointChanged(before, frame!, x!, y!)) { targetMoved = true; reason = 'the screen changed at that point'; break; }
       // A Send label does not replace the recipient check that precedes it.
       if (anchors.some(anchor => anchor !== name && nameChanged(before, frame!, anchor))) { reason = 'a checked label changed since the screenshot'; break; }
       if (name && nameChanged(before, frame!, name)) { reason = `the place that showed "${name.shown.slice(0, 80)}" changed since the screenshot`; break; }
@@ -448,6 +495,11 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       const input: UiAction = { ...step, ...(point ? mapPoint(point, before, picture) : {}),
         ...(step.scrollX !== undefined ? { scrollX: Math.round(step.scrollX * picture.width / before.width) } : {}),
         ...(step.scrollY !== undefined ? { scrollY: Math.round(step.scrollY * picture.height / before.height) } : {}) };
+      if (now() > until || (feed?.sameWindows && !recent(at))) {
+        pictureUnavailable = true;
+        reason = 'no fresh screenshot was available at the time of input';
+        break;
+      }
       const drafted = [draft, drafts.has(windowKey)] as const;
       const writer = writes(step) ? Symbol() : undefined;
       if (writer) { draft = true; drafts.set(windowKey, writer); cap(drafts, 200); }
@@ -521,6 +573,22 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       }
       const captured = take(result, timestamp ?? now());
       if (!captured) last = result;
+      // A meter ticking elsewhere is no evidence that a navigation click took effect.
+      // Remember the original location even if the new screenshot used a different scale.
+      quietClick = undefined;
+      if (feed?.sameWindows && step.action === 'click' && !sendClick && captured &&
+          (single?.outcome !== 'worked' || single.performed?.verification === 'pixels') &&
+          compatibleSize(picture, captured) && cellsChanged(picture, captured, NOISE) < PAGE_CHANGED) {
+        const px = input.x!, py = input.y!;
+        // The caller can request two presses of Next Track. Playback can change away from that button.
+        // Each press still needs its own reviewed step, a dispatch receipt and a fresh changed frame.
+        const counted = feed.requestedTrackPress?.(step) && single?.performed?.delivery === 'pid' &&
+          !error && !execution?.rootDelta?.length && execution?.frameChange === 'changed' &&
+          single.outcome !== 'didnt' && execution.outcome !== 'didnt' && cellsChanged(picture, captured, REPAINTED) > 0;
+        if (!counted && changedWidth(picture, captured, px - 24, py - 16, px + 24, py + 16) <= CARET_WIDTH) {
+          quietClick = { x: step.x!, y: step.y! };
+        }
+      }
       if ((submits(step) || sendClick) && (!captured || cellsChanged(picture, captured, REPAINTED) === 0)) unconfirmedSubmit = true;
       let next = steps.slice(index + 1).find((s) => !isCheck(s));
       if (!next && feed && !signal.aborted && captured && execution && execution.outcome !== 'didnt' && !execution.error && !execution.steps?.[0]?.error && !execution.rootDelta?.length) {
@@ -535,6 +603,11 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       }
       // Clicking a field that already has the caret changes nothing on screen. The typed text is looked for before any Return.
       const focusing = step.action === 'click' && (step.clickCount ?? 1) === 1 && (step.button ?? 'left') === 'left' && next?.action === 'typeText';
+      if (quietClick && next && !focusing) {
+        reason = 'the click had no visible confirmation. Inspect the current picture before continuing';
+        index++;
+        break;
+      }
       const failed = error?.message ?? error?.code ?? (execution?.outcome === 'didnt' && !focusing ? `action ${index + 1} had no effect` : '');
       const opened = execution?.rootDelta?.some((d) => d.pid === seen.pid && d.change === 'appeared');
       if (failed || opened) caret = undefined;
@@ -573,10 +646,14 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       taken = !free;
       parts.push(free ? touched ? 'The user has stopped.' : 'Nobody is using it now.' : 'The user is still using this window. Ask them to say when it is free.');
     }
-    // The model plans its next steps on this picture, so take it after everything has settled.
-    const current = await observe(stop).catch(() => undefined);
-    if (!taken) parts.push(current ? 'The attached screenshot is current. Continue from it and do not repeat a step that was sent.'
-      : 'No current screenshot could be taken. Observe the window before anything else, and do not repeat a step that was sent.');
+    // No plan follows a voice capture timeout. Do not start another unbounded read to explain the stop.
+    if (pictureUnavailable && feed?.sameWindows && !taken && !turn?.aborted) {
+      if (!last) throw new PictureUnavailable(parts.join(' '));
+    } else {
+      const current = await observe(stop).catch(() => undefined);
+      if (!taken) parts.push(current ? 'The attached screenshot is current. Continue from it and do not repeat a step that was sent.'
+        : 'No current screenshot could be taken. Observe the window before anything else, and do not repeat a step that was sent.');
+    }
   }
   if (!last && feed && (touched || others)) throw new WindowTouched(parts.join(' '));
   if (!last) throw new Error(parts.join(' '));
@@ -586,10 +663,12 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     carets.set(final.stateId, carried);
     cap(carets, 24);
   }
-  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow, canFinish, unconfirmedSubmit };
+  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow,
+    canFinish: canFinish && !quietClick, unconfirmedSubmit, quietClick, pictureUnavailable, targetMoved: targetMoved && !sent.length };
 }
 
 export class WindowTouched extends Error {}
+export class PictureUnavailable extends Error {}
 
 /** Keep the error and say what came before it. */
 function withReport(error: unknown, sent: string[], steps: LiveStep[], index: number): unknown {

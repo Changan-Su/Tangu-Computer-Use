@@ -27,7 +27,7 @@ type Args = { first: string; app?: string; root?: string };
 export const spokenTask = (ctx: SessionContext): boolean => ctx.liveInput?.voice === true && !sessionProblem({ first: '-' }, ctx);
 
 export const SESSION_CAPABILITIES = { hostModel: true, liveInput: true, directVoice: true } as const;
-export const SESSION_PROMPT = 'With a voice hint, call live_session immediately for app work. Set app if known. Copy the caller’s words into first. It listens and speaks. Do not repeat its answers. In typed chat use ensure_app with goal.';
+export const SESSION_PROMPT = 'With a voice hint, call live_session immediately for app work. Set app if known. Copy the caller’s words into first. It listens and speaks. Do not repeat its answers. If it cannot verify the window, stop and ask for clarification. Never retry through ordinary clicks, foreground recovery or a shell. In typed chat use ensure_app with goal.';
 
 export function sessionProblem(args: Record<string, unknown>, ctx: SessionContext): string | undefined {
   const t = sessionText(typeof args.first === 'string' ? args.first : '');
@@ -335,7 +335,7 @@ export class SessionSafety {
     if (!query) return '';
     if (this.awaitingSearchName(seen) && messageRequest(goal)?.recipient) {
       if (this.noted.has('focus')) return '';
-      return 'Already clicked Search. If Search visibly has focus, type only the requested full name. Otherwise ask. Do not click again or press Return.';
+      return 'Already clicked Search. A field can gain focus without changing pages. If Search visibly has focus, type only the requested full name. Otherwise ask. Do not click again or press Return.';
     }
     if (!query.name) return 'Search may still have focus. Do not type or press keys until you have verified and clicked the intended field.';
     const request = messageRequest(goal);
@@ -612,6 +612,7 @@ export class SessionSafety {
     if (!risk && step.action === 'click' && !label && (about === 'pay' || about === 'remove')) {
       return { note: 'Nothing was clicked. This task deletes or pays, so write a check with the text on the control before every click.' };
     }
+    if (!risk && this.pressingNext) return { requestedTrackPress: true };
     if (!risk) return spoken && searchName ? { endReply: true } : contact;
     if (risk === 'secret') {
       if (field === 'secret') this.protectedField = { window: windowKey(seen), label: checked };
@@ -683,6 +684,23 @@ export class SessionSafety {
     const question = button || draft ? words.blind : words[risk].replace('{target}', () => this.redact(checked));
     if (!button && !draft) this.offered = { risk, signature, seen, question };
     return { ask: question };
+  }
+
+  /** Align only explicitly named navigation. The resulting point still goes through every check in review. */
+  navigationPoint(seen: Seen, label: CheckStep, goal: string, screen: VoiceScreen) {
+    const key = windowKey(seen);
+    if (this.drafts.has(key) || this.priorDraft.has(key) || this.typed.has(key) || this.searches.has(key) ||
+        this.unconfirmed.has(key) || this.approved || riskOf(goal) || riskOf(label.shown) || negative.test(goal) ||
+        messageRequest(goal) || namedDraft(goal) || fieldLabel.test(label.shown) || searchLabel.test(label.shown) ||
+        nextTrack.test(label.shown) || screen.nearSubmit(label.x, label.y)) return;
+    const task = goal.split('\nCorrection: ').at(-1)!;
+    const destination = /(?:打开|进入|查看|切换到|\b(?:open|view|go to|switch to)\b)\s*["'“「《]?([^"'”」》,，。.!！?？;；\n]+)/i.exec(task)?.[1];
+    const shown = label.shown.trim().toLowerCase();
+    if (!destination || !shown || !task.toLowerCase().includes(shown)) return;
+    const point = screen.navigationPoint?.(label);
+    if (point === undefined) return;
+    const object = destination.trim().toLowerCase();
+    return object === shown || object.endsWith('的' + shown) ? point : false;
   }
 }
 

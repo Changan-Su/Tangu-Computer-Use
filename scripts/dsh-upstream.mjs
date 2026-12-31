@@ -22,6 +22,8 @@ const swift = [
   'AXAccess', 'AXObservedChildren', 'AXTreeProjection', 'AXTextFormatter', 'AXTreeDifference',
   'Protocol', 'Runtime', 'AXWorker', 'NativePlatform', 'WindowCapture', 'ScreenshotTrace',
   'WindowGeometry', 'WindowSpaces',
+  'DesktopInputActivity', 'HeldInputs', 'KeyChord', 'KeyboardInput', 'PIDEventPoster',
+  'PointerObstruction', 'RequestAdmission', 'SystemKeyboardInput', 'SystemPointerInput', 'WindowPointerInput',
 ];
 const sources = new Map([
   ...swift.map(name => [`${name}.swift`, `${native}/Sources/CuaNative/${name}.swift`]),

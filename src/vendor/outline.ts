@@ -107,8 +107,12 @@ export interface LookWindow {
 	subrole: string;
 }
 
+/** Private to the live executor. The parser's fallback timestamp cannot establish when pixels were taken. */
+export const nativeCaptureStart = Symbol("nativeCaptureStart");
+
 export interface LookResponse {
 	lookId: string;
+	[nativeCaptureStart]?: number;
 	observation?: NativeObservation;
 	capturedAt: number;
 	window: LookWindow;

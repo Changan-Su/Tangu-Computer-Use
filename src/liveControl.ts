@@ -7,6 +7,7 @@
  * The model sees one picture at a time, so `note` is its only memory of screens it has left.
  */
 import { asksToSend, messageRequest, namedDraft } from './messageRequest.ts';
+import { sessionText } from './i18n.ts';
 import type { VoiceScreen } from './voiceScreen.ts';
 import { LineActionParser } from './skydive/parser.ts';
 import { appendFileSync } from 'node:fs';
@@ -14,14 +15,14 @@ import type { ToolContext } from '@forsion/tangu-agent';
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import { finishLiveDetail, type UiAction } from './vendor/bridge.ts';
 import { isMissingBackgroundPoint } from './vendor/actions.ts';
-import { type CheckStep, carriedPoint, cellsChanged, isCheck, liveRuntime, NO_FOCUS, WindowTouched, secretLabel, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type Frame, type LiveFeed, type LiveStep, type Seen } from './liveSteps.ts';
+import { type CheckStep, carriedPoint, cellsChanged, isCheck, liveRuntime, liveTiming, NO_FOCUS, PictureUnavailable, WindowTouched, secretLabel, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type Frame, type LiveFeed, type LiveStep, type Seen } from './liveSteps.ts';
 
 export const CONTROL_SETTING = 'live_control';
 export const controlLimits = { turns: 24, ms: 95_000, replyMs: 40_000, steps: 10, same: 3, visits: 3, notes: 20, noteChars: 240, waitMs: 600 };
 type Ask = NonNullable<ToolContext['askModel']>;
 // Only discovery and observation may be retried. An input needs its original receipt.
-export function readSignal(signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(2500);
+export function readSignal(signal?: AbortSignal, timeoutMs = 2500): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
@@ -41,6 +42,7 @@ type Exit = { action: 'done' | 'stop' | 'say' | 'app' | 'handoff' | 'bye' | 'unc
 export type Command = LiveStep | { action: 'header'; text: string } | { action: 'wait' } | { action: 'note'; text: string } | Exit;
 export interface VoiceDecision {
   endReply?: boolean;
+  requestedTrackPress?: true;
   note?: string;
   ask?: string;
   uncertain?: boolean;
@@ -66,7 +68,10 @@ export interface VoiceTurn {
   titleCheck?(shown: string, screen: VoiceScreen): CheckStep | undefined;
   confirmedAction?(seen: Seen, last?: LiveStep): string | undefined;
   retrySearch?(answer: string, screen: VoiceScreen): boolean;
+  awaitingSearchName?(seen: Seen): boolean;
+  navigationPoint?(label: CheckStep, screen: VoiceScreen): { x: number; y: number } | false | undefined;
   confirm(step: LiveStep, checks: CheckStep[], screen?: VoiceScreen): VoiceDecision | undefined;
+  settleSamples?(): Promise<void> | undefined;
   finishThinking(): 'done' | 'stop' | undefined;
   afterAction(seen: Seen, signature: string, advanced: boolean): boolean;
 }
@@ -145,12 +150,16 @@ function refusal(command: Command, withheld: VoiceDecision['withheld'] | 'verify
   return { withheld, refusedAction } as const;
 }
 
+export function traceWindowStop(timing: VoiceTiming | undefined, stage: 'find' | 'look', reason: string) {
+  if (timing) trace({ ...timing, stage, reason, withheld: 'window' });
+}
+
 /** The optional text column contains only commands recorded after dispatch. */
 function trace(row: {
   firstMs: number; dispatchAt?: number; stepsMs?: number; totalMs?: number; steps?: string[];
   withheld?: ReturnType<typeof refusal>['withheld'] | 'guard' | 'search' | 'focus' | 'point' | 'freshness' | 'dispatch';
   refusedAction?: ReturnType<typeof refusal>['refusedAction'];
-}, sent?: string[]) {
+} | (VoiceTiming & { stage: 'find' | 'look'; reason: string; withheld: 'window' }), sent?: string[]) {
   const file = process.env.PI_CU_LIVE_TRACE;
   if (!file) return;
   const text = process.env.PI_CU_LIVE_TRACE_TEXT === '1' ? sent : undefined;
@@ -242,6 +251,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   /** Pictures since the last typed text. Coming back to one of them means that the loop goes back and forth. */
   let visited: Array<{ frame: Frame; times: number }> = [];
   let seen = start, note = '', last: AgentToolResult | undefined, same = 0, previous = '', waits = 0, refused = 0, wake = () => {};
+  let unverified: { x: number; y: number; frame: Frame } | undefined;
+  let missedTargets = 0, unresolvedLabels = 0;
+  const noProgress = (): Exit => ({ action: 'say', host: true, text: sessionText(goal).noProgress });
   const windows = (initial?: string): Promise<number[] | undefined> =>
     liveRuntime.windows({ pid: start.pid, windowId: start.windowId }, spoken ? initial ?? true : undefined).catch(() => undefined);
   // Never adopt a dialog that opened while the model was reading the first picture.
@@ -265,11 +277,11 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   }
   for (const s of ending) s.addEventListener('abort', () => wake(), { once: true, signal: over });
   const windowChanged = (): Exit => ({ action: 'windowChanged', text: '' });
-  const windowAdded = async () => {
+  const windowAdded = async (latest?: number[]) => {
     const initial = await known;
     if (!initial || (spoken && !initial.has(start.windowId))) return undefined;
     if (!voice && !initial.size) return false;
-    const current = await windows();
+    const current = latest ?? await windows();
     if (spoken && !current?.includes(start.windowId)) return undefined;
     return current?.some(id => !initial.has(id));
   };
@@ -360,6 +372,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     };
     const tracing = voice && !!process.env.PI_CU_LIVE_TRACE;
     const timing = tracing && turns === 0 ? voice.timing : undefined;
+    const pictureTiming = tracing && spoken ? { reads: 0 } : undefined;
     const requestAt = timing?.preview?.requestAt ?? (tracing ? now() : 0);
     let firstTextAt = timing?.preview?.firstTextAt, dispatchAt: number | undefined;
     const requestSignal = AbortSignal.any([cut.signal, over, ...ending]);
@@ -381,9 +394,14 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         if (mayRecheck && !requestSignal.aborted && !parser.broken &&
             (head || /^\s*(?:click|double|scroll|type|key|check|header)\b/i.test(parser.rest))) {
           mayRecheck = false;
-          const started = now();
-          recheck = liveRuntime.observe(seen.root, ctx, readSignal(requestSignal))
-            .then(result => ({ result, started }), () => undefined);
+          const check = async () => {
+            if (requestSignal.aborted) return;
+            const started = now();
+            const result = await liveRuntime.observe(seen.root, ctx, readSignal(requestSignal, liveTiming.freshWaitMs));
+            return { result, started };
+          };
+          const pending = voice?.settleSamples?.();
+          recheck = (pending ? pending.then(check) : check()).catch(() => undefined);
         }
         wake();
       },
@@ -414,7 +432,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const asked = now(), first = await next(), thought = now() - asked;
     // firstMs measures the wait for a parsed command. A held reply may already have text at the final.
     const times = () => tracing ? {
-      ...timing, preview: !!timing?.preview, requestAt, dispatchAt, recognitionMs, recheck: !!recheck,
+      ...timing, preview: !!timing?.preview, requestAt, dispatchAt, recognitionMs, recheck: !!recheck, pictureTiming,
       firstTextMs: firstTextAt === undefined ? undefined : firstTextAt - requestAt,
       textToDispatchMs: firstTextAt === undefined || dispatchAt === undefined ? undefined : dispatchAt - firstTextAt,
     } : {};
@@ -497,6 +515,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     waits = 0;
     const steps: LiveStep[] = [];
     let checks: CheckStep[] = [];
+    let requestedTrackPress: LiveStep | undefined;
     let withheld: VoiceDecision['withheld'];
     let replan: string | undefined;
     let denied: ReturnType<typeof refusal> | undefined;
@@ -528,6 +547,20 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         }
       }
       const label = checks.at(-1);
+      if (spoken && label && screen && checks.length === 1 && !draftText && !taken && !replacement &&
+          s.action === 'click' && (s.clickCount ?? 1) === 1 && label.x === s.x && label.y === s.y) {
+        const point = voice?.navigationPoint?.(label, screen);
+        if (point === false) {
+          held = 'Nothing was clicked. The named target was ambiguous or not at that point. Locate the exact label on the latest image or ask the caller.';
+          if (++unresolvedLabels >= 2) terminal = { action: 'say', host: true, text: sessionText(goal).whichControl };
+          return;
+        }
+        if (point) {
+          // The check in steps and the pointer must refer to the same pixels.
+          Object.assign(label, point);
+          s = { ...s, ...point };
+        }
+      }
       if (!voice) {
         if (s.action === 'click') protectedField = checks.some(c => secretLabel.test(c.shown));
         if ((s.action === 'typeText' || /\+v$/i.test(s.keys?.[0] ?? '')) &&
@@ -564,7 +597,16 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       }
       if (review?.note) { held = review.note; return; }
       if (review?.ask) { terminal = { action: 'say', text: review.ask, host: true }; return; }
+      if (unverified && s.action === 'click') {
+        const prior = carriedPoint(unverified, unverified.frame, from);
+        if (!prior || Math.hypot(prior.x - s.x!, prior.y - s.y!) <= 28) {
+          withheld = 'repeat';
+          terminal = noProgress();
+          return;
+        }
+      }
       if (spoken && review?.endReply) endReplyAt = steps.length;
+      if (spoken && review?.requestedTrackPress) requestedTrackPress = s;
       taken++;
       if (s.action === 'click' || s.action === 'scroll' || submits(s)) checks = [];
       return s;
@@ -593,7 +635,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
           await look().catch(() => false) && seen.image.data === start.image.data &&
           seen.image.mimeType === start.image.mimeType && await sameField() && !voice.blocked()) {
         replacement = replan;
-        note = CARET_HINT;
+        note = CARET_HINT + '\nUse only the final corrected message. If the active chat title is clear, use these three lines in one reply. Otherwise ask.\ntype <exact corrected text>\nheader <full name from active title>\nkey return';
         continue;
       }
       return terminal;
@@ -636,7 +678,8 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         deadline,
         more: async () => placed(await more()), tail: async () => { await more(true); },
         voice: !!voice, sent, uncertain, frameOf, cancel: () => cut.abort(), requireSameStart: !!replacement,
-        sameWindows: spoken ? async () => await windowAdded() === false : undefined, recheck,
+        sameWindows: spoken ? async current => await windowAdded(current) === false : undefined, recheck, pictureTiming,
+        requestedTrackPress: step => step === requestedTrackPress,
         dispatch: tracing ? at => { dispatchAt ??= at; } : undefined,
       });
     } catch (error) {
@@ -647,11 +690,14 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       const noPoint = spoken ? isMissingBackgroundPoint(error) : message.includes(NO_POINT);
       if (spoken && tracing && !turn?.aborted && !stop?.aborted) {
         const withheld = noPoint ? 'point' : message.includes(NO_FOCUS) ? 'focus'
-          : message.includes('No fresh picture after input') ? 'freshness' : 'dispatch';
+          : error instanceof PictureUnavailable || message.includes('No fresh picture after input') ? 'freshness' : 'dispatch';
         trace({ firstMs: thought, ...times(), dispatchAt: log.length > sentFrom ? dispatchAt : undefined,
           withheld, steps: steps.map(s => s.action) }, log.slice(sentFrom));
       }
       if (replacement) return { action: 'uncertain', text: '' };
+      if (spoken && !turn?.aborted && !stop?.aborted && error instanceof PictureUnavailable) {
+        return { action: 'say', text: sessionText(goal).noPicture, host: true };
+      }
       // Refused before any input for a reason the loop can correct itself.
       if (!correction && !stop?.aborted && ++refused <= 2 && (message.startsWith('No input sent, because') || message.includes(NO_FOCUS) || noPoint)) {
         note = noPoint ? 'Nothing was sent: no text field has the caret. Click the text field first, then write the keys or text.' : message.replace(/ Nothing was sent, so this screenshot.*$/, '');
@@ -661,7 +707,8 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       throw error;
     }
     cut.abort();
-    trace({ firstMs: thought, ...times(), ...denied, stepsMs: now() - asked - thought, steps: steps.map(s => s.action) }, log.slice(sentFrom));
+    trace({ firstMs: thought, ...times(), ...(run.pictureUnavailable ? { withheld: 'freshness' as const } : denied),
+      stepsMs: now() - asked - thought, steps: steps.map(s => s.action) }, log.slice(sentFrom));
     const key = steps.map(words).join('\n');
     same = key === previous ? same + 1 : 1; previous = key;
     const followed = follow(run.result, from);
@@ -680,6 +727,15 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       continue;
     }
     if (run.uncertain) return turn?.aborted ? steered('stopped. ' + run.note) : back('stopped. ' + run.note);
+    if (sentFrom < log.length) { missedTargets = 0; unresolvedLabels = 0; }
+    if (spoken && !turn?.aborted && !run.opened) {
+      // The executor already spent its capture budget. Planning again cannot make that image fresh.
+      if (run.pictureUnavailable) return { action: 'say', text: sessionText(goal).noPicture, host: true };
+      const unsentClick = run.reason && sentFrom === log.length && steps.some(s => s.action === 'click');
+      if ((run.targetMoved || unsentClick) && ++missedTargets >= 2) {
+        return { action: 'say', text: run.targetMoved ? sessionText(goal).moving : sessionText(goal).whichControl, host: true };
+      }
+    }
     if (correction && !submitted) return back('stopped. ' + (held || correction));
     correction = mismatch ? held : undefined;
     // Equal wheel distances can uncover different rows. Only a single acknowledged scroll into
@@ -703,6 +759,16 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     }
     if (terminal?.action === 'stop') return voice ? terminal : back(`stopped: ${terminal.text || 'no reason given'}.`);
     if (!followed) return back(`stopped because the window was replaced or gives no screenshot. ${run.note}`);
+    // Discard a completion or follow-up guess authored before the model saw the response.
+    if (run.quietClick) {
+      if (unverified) return noProgress();
+      unverified = { ...run.quietClick, frame: from };
+      // Keep the repeat guard. A search field has its own focus check and need not navigate.
+      note = voice?.awaitingSearchName?.(seen) ? held || '' :
+        'The click was delivered but the target and page show no clear response. Verify on the latest image. Do not repeat it, double-click, or guess nearby coordinates. If the result is unclear, ask the caller.';
+      continue;
+    }
+    if (sentFrom < log.length) unverified = undefined;
     // Report only acknowledged input with a changed picture. The final window check still applies.
     const receipt = spoken && !run.reason && run.canFinish && voice.confirmedAction?.(seen, steps.at(-1));
     if (receipt) terminal = { action: 'say', text: receipt, host: true };

@@ -40,6 +40,54 @@ export class VoiceScreen {
       Math.abs(x - b.x) <= b.width / 2 + 48).map(b => b.text);
   }
 
+  /** Some square covers repeat their centered title as a left-aligned caption.
+   * Require both visible edges and a gap before the caption. Never move a point between them. */
+  private onCaptionedCover(hits: Label[], x: number, y: number): boolean {
+    const { width, height, pixels } = this;
+    if (!pixels || pixels.length !== width * height * 4 || hits.length !== 2) return false;
+    const [title, caption] = hits[0].y < hits[1].y ? hits : [hits[1], hits[0]];
+    const h = Math.max(title.height, caption.height), gap = caption.y - title.y;
+    const left = caption.x - caption.width / 2, side = (title.x - left) * 2;
+    const right = left + side, bottom = title.y + gap / 2, top = bottom - side;
+    if (h < 8 || gap < 1.5 * h || gap > 3.5 * h || side < 4 * h || side > 10 * h ||
+        Math.min(title.height, caption.height) < 0.6 * h || Math.max(title.width, caption.width) > side - h ||
+        left < h || right >= width - h || top < 0 || caption.y + h >= height) return false;
+    const inside = x > left + h / 2 && x < right - h / 2 && y > top + h / 2 && y < bottom - h / 2;
+    const onCaption = Math.abs(x - caption.x) <= (caption.width + h) / 2 && x >= left && x < right &&
+      Math.abs(y - caption.y) <= caption.height / 2;
+    if ((!inside && !onCaption) || this.labels.some(b => !hits.includes(b) && b.y > title.y &&
+        b.y < caption.y && b.x > left && b.x < right)) return false;
+    const index = (u: number, v: number) => 4 * (Math.round(v) * width + Math.round(u));
+    for (const direction of [-1, 1]) {
+      const edge = title.x + direction * side / 2;
+      const border = (v: number) => contrast(pixels, index(edge + direction * h / 3, v), index(edge - direction * h * 0.65, v));
+      if ([top + h, top + side / 2, title.y].some(v => border(v) < 45) ||
+          [bottom + h / 2, caption.y + h * 0.75].some(v => border(v) > 30)) return false;
+    }
+    return true;
+  }
+
+  /** Refine a small miss beside one printed label. A competing row or a distant match never supplies a point. */
+  navigationPoint({ x, y, shown }: CheckStep): { x: number; y: number } | false | undefined {
+    const name = sameText(shown);
+    const hits = this.labels.filter(b => sameText(b.text) === name);
+    if (!hits.length) return; // An icon or unreadable text supplies no new evidence.
+    if (hits.length > 2 || hits.some(box => !this.entire(box, name))) return false;
+    if (hits.length === 2) return this.onCaptionedCover(hits, x, y) ? { x, y } : false;
+    const [box] = hits;
+    const dx = Math.abs(x - box.x), dy = Math.abs(y - box.y);
+    if (dx <= box.width / 2 && dy <= box.height / 2) return;
+    const pad = Math.min(12, box.height / 2);
+    if (dy > box.height / 2 + pad || dx > box.width / 2 + pad ||
+        this.labels.some(b => b !== box && Math.abs(x - b.x) <= b.width / 2 + pad && Math.abs(y - b.y) <= b.height / 2 + pad)) return false;
+    // Long labels can span a row. Move at most one line height on either axis.
+    const move = Math.min(24, box.height);
+    const aim = { x: Math.round(Math.max(x - move, Math.min(x + move, box.x))), y: Math.round(box.y) };
+    if (Math.abs(y - aim.y) > move || aim.x >= this.width || aim.y >= this.height ||
+        Math.abs(aim.x - box.x) >= box.width / 2 || Math.abs(aim.y - box.y) >= box.height / 2) return false;
+    return aim;
+  }
+
   // Vision can split "Sakura Lee" into two observations. Neither half proves a full name.
   private entire(b: Label, name: string, icon?: Label): boolean {
     return sameText(b.text) === name && !this.labels.some(other => other !== b && other !== icon &&

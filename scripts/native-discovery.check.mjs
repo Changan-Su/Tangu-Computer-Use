@@ -9,16 +9,130 @@ import { pathToFileURL } from 'node:url';
 if (process.platform === 'win32') await import('./windows-app-discovery.check.mjs');
 if (process.platform !== 'darwin') process.exit(0);
 const dir = mkdtempSync(path.join(tmpdir(), 'cu-native-discovery-'));
+process.env.TANGU_HOME = dir;
+process.env.PI_CU_SOCKET_PATH = path.join(dir, 'no-helper.sock');
 try {
   const probe = path.join(dir, 'voice-app-names');
   execFileSync('xcrun', ['swiftc', '-parse-as-library', 'native/macos/voice_app_names.swift',
     'native/macos/voice_app_names_tests.swift', '-o', probe], { stdio: 'inherit' });
   execFileSync(probe, [], { stdio: 'inherit' });
   const file = path.join(dir, 'discovery.mjs');
-  await build({ stdin: { contents: "export {runEnsureApp} from './src/tools.ts'; export {withOverlayRun} from './src/overlayState.ts'; export {rememberClick, clickReceipt} from './src/backgroundRecovery.ts'", resolveDir: process.cwd() }, outfile: file, platform: 'node', bundle: true, format: 'esm',
+  await build({ stdin: { contents: `
+    export { runEnsureApp } from './src/tools.ts';
+    export { withOverlayRun } from './src/overlayState.ts';
+    export { rememberClick, clickReceipt } from './src/backgroundRecovery.ts';
+    export { macosHelper } from './src/vendor/platform/macos/helper.ts';
+    export { currentPlatformBackend } from './src/vendor/platform/index.ts';
+    export { executeFind } from './src/vendor/bridge.ts';
+  `, resolveDir: process.cwd() }, outfile: file, platform: 'node', bundle: true, format: 'esm',
     alias: { '@earendil-works/pi-coding-agent': path.resolve('src/pi-compat.ts') },
     banner: {js:"import { createRequire } from 'node:module';const require = createRequire(import.meta.url);"} });
-  const { runEnsureApp, withOverlayRun, rememberClick, clickReceipt } = await import(pathToFileURL(file).href);
+  const { runEnsureApp, withOverlayRun, rememberClick, clickReceipt, macosHelper, currentPlatformBackend, executeFind } =
+    await import(pathToFileURL(file).href);
+  const owner = { pid: 19, bundleId: 'test.local', appName: 'Fixture', appNames: ['示例应用'] };
+  const main = {
+    pid: owner.pid, app: owner.appName, bundleId: owner.bundleId, windowRef: '@r21', windowId: 21,
+    kind: 'window', role: 'AXWindow', subrole: 'AXStandardWindow', windowTitle: 'Document', zOrder: 0,
+    isMain: true, isOnscreen: true, isMinimized: false, isFocused: false, isModal: false, sheetCount: 0,
+    pairing: { confidence: 'exact', score: 100 },
+  };
+  const hidden = {
+    ...main, windowRef: '@r36', windowId: 36, windowTitle: '(untitled)', zOrder: 9999,
+    isMain: false, isOnscreen: false, nativeWindowRef: 'cgwindow:19:36',
+    subrole: undefined, pairing: undefined, sheetCount: undefined,
+  };
+  for (const runningOnly of [true, false]) {
+    const voice = { runningOnly };
+    const query = async (windows, args = { app: 'Fixture' }, extra = {}, apps = [owner], signal) => {
+      const discovery = {
+        listApps: async () => apps,
+        identifiers: async () => assert.fail('A running name or bundle needs no installed app scan'),
+        find: async (_, filter) => {
+          assert.deepEqual(filter, { pid: owner.pid });
+          const details = { windows, totalMatches: windows.length, returned: windows.length, hasMore: false, ...extra };
+          return { details, content: [{ type: 'text', text: '- @r999 window Fake (main)' }] };
+        },
+        activate: async () => assert.fail('No foreground activation'),
+        observe: async () => assert.fail('The caller picks up the verified root'),
+      };
+      return runEnsureApp({ ...args, mode: 'roots' }, { signal }, { cwd: dir, foregroundAllowed: false }, discovery, voice);
+    };
+    assert.equal(await query([hidden, main]), '- @r21');
+    assert.equal(await query([main, hidden], { app: '示例应用' }), '- @r21');
+    assert.equal(await query([main], { bundleId: owner.bundleId }), '- @r21');
+    assert.equal(await query([{ ...main, isMain: false }]), '- @r21');
+    assert.equal(await query([{ ...main, pairing: { confidence: 'high', score: 50 } }]), '- @r21');
+    const ambiguous = 'No unique running window.';
+    for (const change of [
+      { isOnscreen: true }, { isMain: true }, { isFocused: true }, { isMinimized: true }, { isModal: true },
+      { windowTitle: 'Other' }, { zOrder: 1 }, { windowId: 0 }, { pid: 20 }, { bundleId: 'other' },
+      { kind: 'sheet' }, { nativeWindowRef: 'cgwindow:19:21' }, { pairing: { confidence: 'low', score: 0 } },
+    ]) {
+      assert.equal(await query([main, { ...hidden, ...change }]), ambiguous, JSON.stringify(change));
+    }
+    for (const change of [
+      { isOnscreen: false }, { isModal: true }, { sheetCount: 1 }, { windowId: undefined },
+      { pairing: { confidence: 'low', score: 0 } }, { kind: 'menu' }, { isMinimized: true },
+    ]) {
+      assert.equal(await query([{ ...main, ...change }]), ambiguous, JSON.stringify(change));
+    }
+    assert.equal(await query([{ ...main, isMain: false }, hidden]), ambiguous);
+    assert.equal(await query([main, { ...main, isMain: false, windowRef: '@r22', windowId: 22 }]), ambiguous);
+    for (const extra of [{ hasMore: true }, { totalMatches: 2 }, { returned: 0 }]) {
+      assert.equal(await query([main], undefined, extra), ambiguous);
+    }
+    const duplicate = { ...owner, pid: 20 };
+    for (const args of [{ app: 'Fixture' }, { app: '示例应用' }, { bundleId: owner.bundleId }]) {
+      assert.equal(await query([main], args, {}, [owner, duplicate]), 'No unique running app.');
+    }
+    assert.equal(await query([main], { app: '示例应用' }, {}, [owner, { ...duplicate, appName: '示例应用' }]), 'No unique running app.');
+    await assert.rejects(query([main], undefined, {}, [owner], AbortSignal.abort()), { name: 'AbortError' });
+  }
+  // Exercise the same parser and catalog as the live path. A CG-only window has no AX flags or pairing.
+  const command = macosHelper.command, ready = currentPlatformBackend.ensureReady;
+  try {
+    const visible = {
+      kind: 'window', role: 'AXWindow', windowId: 21, windowRef: 'w21', title: 'Document',
+      isMain: true, isOnscreen: true, metadata: { pairing: main.pairing, sheetCount: 0 },
+    };
+    const auxiliary = {
+      kind: 'window', role: 'AXWindow', windowId: 36, windowRef: 'cgwindow:19:36',
+      isOnscreen: false, zOrder: 9999, title: '',
+    };
+    let roots = [visible, auxiliary];
+    macosHelper.command = async (cmd, args) => {
+      if (cmd === 'listApps') return [owner];
+      assert.equal(cmd, 'listRoots');
+      assert.equal(args.pid, owner.pid);
+      return { roots };
+    };
+    currentPlatformBackend.ensureReady = async (_, state) => state;
+    const discovery = { listApps: currentPlatformBackend.listApps, find: executeFind };
+    const ctx = { cwd: dir, foregroundAllowed: false };
+    const resolve = () => runEnsureApp({ app: '示例应用', mode: 'roots' }, {}, ctx, discovery, { runningOnly: true });
+    const found = await executeFind('', { pid: owner.pid }, undefined, undefined, ctx);
+    const [target, extra] = found.details.windows;
+    assert.equal(target.windowId, visible.windowId);
+    assert.equal(extra.nativeWindowRef, auxiliary.windowRef);
+    assert.equal(extra.windowTitle, '(untitled)');
+    assert.equal(await resolve(), `- ${target.windowRef}`);
+    let scans = 0;
+    const normal = await runEnsureApp({app:'示例应用', mode:'roots'}, {}, ctx, {
+      ...discovery, identifiers: async () => { scans++; return []; }, screenLocked: async () => false,
+    });
+    assert.match(normal, /@r\d+/);
+    assert.equal(scans, 0, 'The running bundle already declared this localized name');
+    roots = [{ ...visible, isMain: false }];
+    assert.equal(await resolve(), `- ${target.windowRef}`);
+    roots = [{ ...visible, metadata: { pairing: { confidence: 'low', score: 0 } } }];
+    assert.equal(await resolve(), 'No unique running window.');
+    roots = [{ ...visible, metadata: { ...visible.metadata, sheetCount: 1 } }];
+    assert.equal(await resolve(), 'No unique running window.');
+  } finally {
+    macosHelper.command = command;
+    currentPlatformBackend.ensureReady = ready;
+  }
+  console.log('PASS voice selects one verified running window and rejects ambiguous catalogs');
   for (const code of ['window_not_found', 'root_not_found']) {
     for (const deliver of [true, false]) {
       const roots = [], captures = [];

@@ -4,7 +4,10 @@ import Foundation
 struct VoiceAppNamesTests {
 	static func main() throws {
 		let fm = FileManager.default
-		let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+		let temp = ProcessInfo.processInfo.environment["TMPDIR"] ?? fm.temporaryDirectory.path
+		guard let directory = realpath(temp, nil) else { throw CocoaError(.fileReadUnknown) }
+		defer { free(directory) }
+		let root = String(cString: directory) + "/" + UUID().uuidString
 		defer { try? fm.removeItem(atPath: root) }
 		let apps = root + "/Apps"
 		let running = root + "/Running.app"
@@ -20,6 +23,33 @@ struct VoiceAppNamesTests {
 			try VoiceAppNames.matches("Paper", direct: running, running: [running], roots: [apps])
 		}
 		try plist(running + "/Contents/Info.plist", ["CFBundleIdentifier": "test.running"])
+		let sample = root + "/Example.app"
+		let resources = sample + "/Contents/Resources"
+		let metadata = sample + "/Contents/Info.plist"
+		func aliases(_ path: String = sample, id: String = "test.sample") -> [String] {
+			VoiceAppNames.runningNames(at: URL(fileURLWithPath: path), bundleId: id)
+		}
+		try plist(metadata, ["CFBundleIdentifier": "test.sample", "CFBundleName": "Mail",
+			"CFBundleDisplayName": "Example Mail", "CFBundleExecutable": "unrelated"])
+		try write(resources + "/zh.lproj/InfoPlist.strings", "\"CFBundleDisplayName\" = \"邮件\";".data(using: .utf16)!)
+		try plist(resources + "/zh-Hans.lproj/InfoPlist.strings", ["CFBundleName": "Mail", "CFBundleDisplayName": "邮箱"])
+		try write(resources + "/en.lproj/InfoPlist.strings", Data("\"CFBundleName\" = \"Letters\";".utf8))
+		try plist(resources + "/other.lproj/InfoPlist.strings", ["CFBundleName": "unrelated"])
+		let declared = ["Example Mail", "Letters", "Mail", "邮件", "邮箱"].sorted()
+		precondition(aliases() == declared)
+		precondition(aliases(id: "test.mismatch").isEmpty)
+		precondition(aliases(id: "").isEmpty)
+		let external = root + "/outside/InfoPlist.strings"
+		try plist(external, ["CFBundleIdentifier": "test.sample", "CFBundleName": "outside"])
+		try fm.createDirectory(atPath: resources + "/English.lproj", withIntermediateDirectories: true)
+		try fm.createSymbolicLink(atPath: resources + "/English.lproj/InfoPlist.strings", withDestinationPath: external)
+		try fm.createSymbolicLink(atPath: resources + "/zh-Hant.lproj", withDestinationPath: root + "/outside")
+		try fm.createSymbolicLink(atPath: root + "/Alias.app", withDestinationPath: sample)
+		precondition(aliases(root + "/Alias.app").isEmpty)
+		precondition(aliases() == declared)
+		try fm.removeItem(atPath: metadata)
+		try fm.createSymbolicLink(atPath: metadata, withDestinationPath: external)
+		precondition(aliases().isEmpty)
 		let strings = running + "/Contents/Resources/en.LPROJ/InfoPlist.strings"
 		try write(strings, Data("\"CFBundleDisplayName\" = \"PAPER.app\";".utf8))
 		var found = try VoiceAppNames.matches("Paper", direct: nil, running: [running], roots: [apps])

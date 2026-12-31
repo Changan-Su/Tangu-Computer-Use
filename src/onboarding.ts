@@ -21,6 +21,7 @@ import { macosHelperIsCurrent } from '../scripts/macos-bundle.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { helperInstalled, helperExecutablePath, isSupportedPlatform } from './helperState.ts';
+import { usingExternalHelperSocket } from './vendor/platform/macos/helper.ts';
 
 const SETUP_TIMEOUT_MS = 180_000;
 
@@ -119,6 +120,8 @@ export function autoInstallFailed(): boolean {
  */
 export async function ensureHelperCurrent(signal?: AbortSignal): Promise<string | undefined> {
   if (!isSupportedPlatform()) return undefined;
+  // The socket owner manages its app. The client checks the daemon's protocol and executable separately.
+  if (process.platform === 'darwin' && usingExternalHelperSocket) return undefined;
   const missing = !helperInstalled();
   if (!missing && !helperNeedsUpdate()) return undefined;
   install ??= runSetup().then(

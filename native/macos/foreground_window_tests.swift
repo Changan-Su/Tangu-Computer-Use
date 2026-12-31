@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 
 // Compiled by scripts/foreground-window.check.mjs. NSWindows are never ordered on screen.
-struct BridgeFailure: Error { let message: String; let code: String }
+// INSERT_BRIDGE_FAILURE
 
 final class Receiver: NSObject {
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 220, height: 90),
@@ -34,6 +34,7 @@ final class Receiver: NSObject {
     private let physicalInputLock = NSRecursiveLock()
     private static let windowNumberField = CGEventField(rawValue: 51)!
     private func requireUnlockedScreen() throws {}
+    private func requireReadableFocus() throws {}
     // Shadow the accessibility reads, including AXUIElementCreateApplication.
     private func AXUIElementCreateApplication(_ pid: Int32) -> Receiver { focused }
     private func copyAttribute(_ app: Receiver, attribute: CFString) -> Receiver? {
@@ -67,6 +68,19 @@ final class Receiver: NSObject {
             try postKeyPress(keys: ["return"], pid: 41, delivery: "hid", windowId: intended.id)
         }
         check(intended.id > 0 && intended.id != sibling.id && !intended.window.isVisible && !sibling.window.isVisible, "isolated AppKit window ids")
+        let names = ["del", "forward_delete", "page down", "arrow_left", "arrow_right", "return", "esc", "+", "~", "\""]
+        let codes = try dshKeys(names).map { item -> CGKeyCode in
+            guard case let .press(name, flags) = item, flags.isEmpty else { preconditionFailure("unexpected modifier") }
+            return try KeyboardInput.keyCode(name)
+        }
+        check(codes == [51, 117, 121, 123, 124, 36, 53, 24, 50, 39], "Tangu key names retain their physical codes")
+        for keys in [["meta", "shift", "a"], ["cmd+shift+a"]] {
+            let strokes = try dshKeys(keys)
+            guard strokes.count == 1, case .press("a", ["command", "shift"]) = strokes[0] else { preconditionFailure("unexpected chord") }
+        }
+        refused("invalid_args") { _ = try dshKeys(["return", "KP_Enter"]) }
+        refused("unsafe_text_control") { _ = try dshKeys(["\n"]) }
+        check(intended.downs == 0, "both chord formats work and unapproved keys stop before dispatch")
         elapsed = 0.02
         for _ in 0..<10 { refused("user_active", enter) }
         elapsed = 2

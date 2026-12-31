@@ -1,5 +1,5 @@
 import { getComputerUseConfig } from "../../config.ts";
-import { parseLookResponse, type LookResponse } from "../../outline.ts";
+import { nativeCaptureStart, parseLookResponse, type LookResponse } from "../../outline.ts";
 import { toBoolean, toFiniteNumber, toOptionalString } from "../coerce.ts";
 import type { ComputerUsePlatformBackend, FramePoints, HelperActResult, PlatformActRequest, PlatformApp, PlatformFocusWindowResult, PlatformFrontmostResult, PlatformObserveRequest, PlatformReadTextRequest, PlatformReadTextResponse, PlatformRoot, PlatformRootKind, PlatformRootQuery, PlatformTarget, PlatformWaitForRequest, PlatformWaitForResponse } from "../types.ts";
 import { macosHelper } from "./helper.ts";
@@ -14,8 +14,12 @@ function parseApps(result: unknown): PlatformApp[] {
 			const pid = Math.trunc(toFiniteNumber((raw as any)?.pid, NaN));
 			if (!Number.isFinite(pid) || pid <= 0) return undefined;
 			const appName = toOptionalString((raw as any)?.appName) ?? "Unknown App";
+			const appNames = Array.isArray(raw?.appNames)
+				? raw.appNames.filter((name: unknown) => typeof name === "string" && name.trim())
+				: [];
 			return {
 				appName,
+				...(appNames.length ? { appNames } : {}),
 				bundleId: toOptionalString((raw as any)?.bundleId),
 				pid,
 				isFrontmost: toBoolean((raw as any)?.isFrontmost),
@@ -117,7 +121,9 @@ export const macosBackend: Pick<ComputerUsePlatformBackend, "listApps" | "listRo
 			const image = await macosHelper.command("windowImage", { windowId, expectedPid: request.target.pid, maxDimension: request.maxDimension }, options);
 			return parseLookResponse({ lookId: "sample-only", window: { windowId, rootRef: windowRef }, image });
 		}
-		return parseLookResponse(await macosHelper.command("look", {
+		const pixels = request.screenshotOnly && request.includeImage && !request.scopeRef && request.readText === "never";
+		const started = Date.now();
+		const raw = await macosHelper.command<{ capturedAt?: unknown; window?: { windowId?: unknown } }>("look", {
 			baseLookId: request.baseLookId,
 			windowId: request.target.windowId || undefined,
 			expectedPid: request.target.pid,
@@ -126,12 +132,27 @@ export const macosBackend: Pick<ComputerUsePlatformBackend, "listApps" | "listRo
 			readText: request.readText,
 			scopeRef: request.scopeRef,
 			includeImage: request.includeImage,
-			...(request.screenshotOnly && request.includeImage && !request.scopeRef && request.readText === "never" ? { screenshotOnly: true } : {}),
+			...(pixels ? { screenshotOnly: true } : {}),
 			flushWeb: request.flushWeb,
 			outlineMs: request.outlineMs,
 			...(request.voiceSession ? { voiceSession: true } : {}),
 			...(request.preserveLiveTarget ? { preserveLiveTarget: true } : {}),
-		}, options));
+		}, options);
+		const received = Date.now();
+		const look = parseLookResponse(raw);
+		if (request.voiceSession && pixels) {
+			// The helper checks expectedPid and records Unix seconds immediately before taking the picture.
+			// Never promote a parsed default, a different window or a timestamp outside this request.
+			const { pid, windowId } = request.target;
+			const at = typeof raw?.capturedAt === "number" ? Math.floor(raw.capturedAt * 1000) : NaN;
+			if (!pid || !Number.isSafeInteger(pid) || pid <= 0 || !windowId || !Number.isSafeInteger(windowId) || windowId <= 0 ||
+				raw?.window?.windowId !== windowId || look.window.windowId !== windowId ||
+				!Number.isSafeInteger(at) || at < started || at > received) {
+				throw new Error("Cannot verify the window and capture time of this voice screenshot.");
+			}
+			look[nativeCaptureStart] = at;
+		}
+		return look;
 	},
 
 	// Forsion patch (helper protocol 20): withOverlayActExtras() fills in the overlay fields (clickAfterArrival, colours, runId)
