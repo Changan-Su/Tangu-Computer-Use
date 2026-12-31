@@ -55,7 +55,7 @@ try {
     if (command === 'windowImage') { samples.push(args); return reply.image ?? image; }
     if (command === 'look') {
       looks.push(args);
-      return { lookId: 'look-' + ++serial, window: target, outline: tree(), image: args.includeImage ? image : undefined,
+      return { lookId: 'look-' + ++serial, capturedAt: Date.now() / 1000, window: target, outline: tree(), image: args.includeImage ? image : undefined,
         readText: { requested: args.readText, executed: false }, ...reply };
     }
     if (command === 'act') { sent.push(args); return { outcome: 'unknown', performed: { delivery: 'ax' } }; }
