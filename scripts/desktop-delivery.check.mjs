@@ -125,6 +125,9 @@ try {
   async function check(name, test) {
     if (chatShare || !name.includes(only)) return;
     casesRun++;
+    // Some cases start with discovery and a default-mode capture, bypassing observe().
+    fixture.requests.length = 0;
+    fixture.activations.length = 0;
     try { await withOverlayRun(name, test); console.log('PASS ' + name); }
     catch (error) { failures.push(error); console.error('FAIL ' + name, error); }
   }
