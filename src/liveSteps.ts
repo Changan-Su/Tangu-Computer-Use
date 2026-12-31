@@ -169,7 +169,7 @@ interface Execution {
   frameChange?: string;
   error?: { code?: string; message?: string };
   rootDelta?: Array<{ change?: string; pid?: number }>;
-  performed?: { inputDispatch?: string };
+  performed?: { inputDispatch?: string; verification?: string };
   steps?: Execution[];
 }
 /** The ordinary path reports the receipt on the step, a headless batch also on the whole call. */
@@ -274,7 +274,12 @@ export function parseLiveSteps(actions: unknown): LiveStep[] {
 const label = (s: LiveStep, i: number): string => `${i + 1} (${isCheck(s) ? 'check' : s.action}${'x' in s && s.x !== undefined ? ` at ${s.x},${s.y}` : ''})`;
 
 /** `reason`: why the rest was dropped. `uncertain`: a step may have been sent. `opened`: a step opened another window. `taken`: wait for the user before continuing. */
-export interface LiveRun { note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean; opened: boolean; canFinish: boolean; unconfirmedSubmit: boolean }
+export interface LiveRun {
+  note: string; result: AgentToolResult; reason: string; uncertain: boolean; taken: boolean; touched: boolean;
+  opened: boolean; canFinish: boolean; unconfirmedSubmit: boolean;
+  quietClick?: { x: number; y: number };
+  targetMoved?: boolean;
+}
 export interface LiveFeed {
   voice?: boolean;
   deadline?: number;
@@ -360,6 +365,8 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
 
   const sent: string[] = [];
   let index = 0, reason = '', uncertain = false, newWindow = false, canFinish = false, check: CheckStep | undefined;
+  let quietClick: LiveRun['quietClick'];
+  let targetMoved = false;
   // A stable header can anchor more typing after a send scrolls the chat. It cannot authorize a submit.
   const anchors: CheckStep[] = [];
   let header: CheckStep | undefined;
@@ -429,15 +436,15 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       } while (!signal.aborted && now() - at > liveTiming.freshMs);
       if (reason) break;
       if (reason = interrupted()) break;
-      if (!compatibleSize(before, frame!)) { reason = 'the window changed size'; break; }
+      if (!compatibleSize(before, frame!)) { targetMoved = true; reason = 'the window changed size'; break; }
       // Nothing has been sent since `settled`, so a change of this size came from somewhere else, or a page is still loading.
-      if (cellsChanged(settled ?? before, frame!, NOISE) >= PAGE_CHANGED) { reason = 'the window shows something else now'; break; }
+      if (cellsChanged(settled ?? before, frame!, NOISE) >= PAGE_CHANGED) { targetMoved = true; reason = 'the window shows something else now'; break; }
       const { x, y } = step;
       const typing = step.action === 'typeText' || step.action === 'keypress';
       const name = typing ? covering() ?? header : check;
       // The spot can look the same on the page that an earlier step opened.
       if (pointing(step) && sent.length && cellsChanged(before, frame!, NOISE) >= PAGE_CHANGED) { reason = 'an earlier action changed the window'; break; }
-      if (pointing(step) && pointChanged(before, frame!, x!, y!)) { reason = 'the screen changed at that point'; break; }
+      if (pointing(step) && pointChanged(before, frame!, x!, y!)) { targetMoved = true; reason = 'the screen changed at that point'; break; }
       // A Send label does not replace the recipient check that precedes it.
       if (anchors.some(anchor => anchor !== name && nameChanged(before, frame!, anchor))) { reason = 'a checked label changed since the screenshot'; break; }
       if (name && nameChanged(before, frame!, name)) { reason = `the place that showed "${name.shown.slice(0, 80)}" changed since the screenshot`; break; }
@@ -521,6 +528,17 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       }
       const captured = take(result, timestamp ?? now());
       if (!captured) last = result;
+      // A meter ticking elsewhere is no evidence that a navigation click took effect.
+      // Remember the original location even if the new screenshot used a different scale.
+      quietClick = undefined;
+      if (feed?.sameWindows && step.action === 'click' && !sendClick && captured &&
+          (single?.outcome !== 'worked' || single.performed?.verification === 'pixels') &&
+          compatibleSize(picture, captured) && cellsChanged(picture, captured, NOISE) < PAGE_CHANGED) {
+        const px = input.x!, py = input.y!;
+        if (changedWidth(picture, captured, px - 24, py - 16, px + 24, py + 16) <= CARET_WIDTH) {
+          quietClick = { x: step.x!, y: step.y! };
+        }
+      }
       if ((submits(step) || sendClick) && (!captured || cellsChanged(picture, captured, REPAINTED) === 0)) unconfirmedSubmit = true;
       let next = steps.slice(index + 1).find((s) => !isCheck(s));
       if (!next && feed && !signal.aborted && captured && execution && execution.outcome !== 'didnt' && !execution.error && !execution.steps?.[0]?.error && !execution.rootDelta?.length) {
@@ -535,6 +553,11 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
       }
       // Clicking a field that already has the caret changes nothing on screen. The typed text is looked for before any Return.
       const focusing = step.action === 'click' && (step.clickCount ?? 1) === 1 && (step.button ?? 'left') === 'left' && next?.action === 'typeText';
+      if (quietClick && next && !focusing) {
+        reason = 'the click had no visible confirmation. Inspect the current picture before continuing';
+        index++;
+        break;
+      }
       const failed = error?.message ?? error?.code ?? (execution?.outcome === 'didnt' && !focusing ? `action ${index + 1} had no effect` : '');
       const opened = execution?.rootDelta?.some((d) => d.pid === seen.pid && d.change === 'appeared');
       if (failed || opened) caret = undefined;
@@ -586,7 +609,7 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
     carets.set(final.stateId, carried);
     cap(carets, 24);
   }
-  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow, canFinish, unconfirmedSubmit };
+  return { note: parts.join(' '), result: last, reason, uncertain, taken, touched: touched || others, opened: newWindow, canFinish: canFinish && !quietClick, unconfirmedSubmit, quietClick, targetMoved: targetMoved && !sent.length };
 }
 
 export class WindowTouched extends Error {}

@@ -27,7 +27,7 @@ type Args = { first: string; app?: string; root?: string };
 export const spokenTask = (ctx: SessionContext): boolean => ctx.liveInput?.voice === true && !sessionProblem({ first: '-' }, ctx);
 
 export const SESSION_CAPABILITIES = { hostModel: true, liveInput: true, directVoice: true } as const;
-export const SESSION_PROMPT = 'With a voice hint, call live_session immediately for app work. Set app if known. Copy the caller’s words into first. It listens and speaks. Do not repeat its answers. In typed chat use ensure_app with goal.';
+export const SESSION_PROMPT = 'With a voice hint, call live_session immediately for app work. Set app if known. Copy the caller’s words into first. It listens and speaks. Do not repeat its answers. If it cannot verify the window, stop and ask for clarification. Never retry through ordinary clicks, foreground recovery or a shell. In typed chat use ensure_app with goal.';
 
 export function sessionProblem(args: Record<string, unknown>, ctx: SessionContext): string | undefined {
   const t = sessionText(typeof args.first === 'string' ? args.first : '');
@@ -683,6 +683,22 @@ export class SessionSafety {
     const question = button || draft ? words.blind : words[risk].replace('{target}', () => this.redact(checked));
     if (!button && !draft) this.offered = { risk, signature, seen, question };
     return { ask: question };
+  }
+
+  /** Align only explicitly named navigation. The resulting point still goes through every check in review. */
+  navigationPoint(seen: Seen, label: CheckStep, goal: string, screen: VoiceScreen) {
+    const key = windowKey(seen);
+    if (this.drafts.has(key) || this.priorDraft.has(key) || this.typed.has(key) || this.searches.has(key) ||
+        this.unconfirmed.has(key) || this.approved || riskOf(goal) || riskOf(label.shown) || negative.test(goal) ||
+        messageRequest(goal) || namedDraft(goal) || fieldLabel.test(label.shown) || searchLabel.test(label.shown) ||
+        nextTrack.test(label.shown) || screen.nearSubmit(label.x, label.y)) return;
+    const task = goal.split('\nCorrection: ').at(-1)!;
+    const destination = /(?:打开|进入|查看|切换到|\b(?:open|view|go to|switch to)\b)\s*["'“「《]?([^"'”」》,，。.!！?？;；\n]+)/i.exec(task)?.[1];
+    const shown = label.shown.trim().toLowerCase();
+    if (!destination || !shown || !task.toLowerCase().includes(shown)) return;
+    const point = screen.navigationPoint?.(label);
+    if (point === undefined) return;
+    return destination.trim().toLowerCase() === shown ? point : false;
   }
 }
 

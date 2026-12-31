@@ -63,7 +63,10 @@ try {
               },
               isBrowserApp: (_app, id) => id === 'com.google.Chrome',
               isChromeFamilyApp: () => false,
-              listApps: async () => [{ ...target, isFrontmost: fixture.front.pid === target.pid }],
+              listApps: async () => {
+                if (fixture.appError) throw fixture.appError;
+                return [{ ...target, isFrontmost: fixture.front.pid === target.pid }];
+              },
               listRoots: async () => fixture.sheet ? [target, fixture.sheet] : [target],
               waitFor: async request => fixture.semanticWait(request),
               getFrontmost: async () => fixture.front,
@@ -116,11 +119,11 @@ try {
   const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : '';
   const chatShare = process.argv.includes('--chat') ? process.argv[process.argv.indexOf('--chat') + 1].split('/').map(Number) : undefined;
   const shares = 6;
-  const chatRuns = chatShare ? [] : Array.from({ length: shares }, (_, i) => new Promise((resolve) => {
+  const chatRuns = chatShare || only ? [] : Array.from({ length: shares }, (_, i) => new Promise((resolve) => {
     execFile(process.execPath, [fileURLToPath(import.meta.url), '--chat', `${i}/${shares}`], { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => resolve({ error, output: stdout + stderr }));
   }));
   async function check(name, test) {
-    if (chatShare) return;
+    if (chatShare || !name.includes(only)) return;
     casesRun++;
     try { await withOverlayRun(name, test); console.log('PASS ' + name); }
     catch (error) { failures.push(error); console.error('FAIL ' + name, error); }
@@ -142,6 +145,74 @@ try {
     return { root, stateId: frame.details.capture.stateId, frame };
   }
   const act = (stateId, actions) => executeAct('', { stateId, actions }, undefined, undefined, pctx);
+
+  await check('voice window: localized running name agrees with find_roots without weakening bundle or PID', async () => {
+    fixture.target.appNames = ['播放器', 'Fixture Player'];
+    const query = async params => (await executeFind('', params, undefined, undefined, pctx)).details.windows.map(w => w.pid);
+    try {
+      assert.deepEqual(await query({app:'播放器'}), [23]);
+      assert.deepEqual(await query({app:'fixture player', bundleId:'test.local', pid:23}), [23]);
+      assert.deepEqual(await query({app:'播放器', bundleId:'different'}), []);
+      assert.deepEqual(await query({app:'播放器', pid:24}), []);
+      assert.deepEqual(await query({app:'Player'}), []);
+    } finally { delete fixture.target.appNames; }
+  });
+
+  await check('voice window: failed goal excludes further input from the same turn even in a mixed batch', async () => {
+    const tools = buildToolProvider({ getScopeSettings: () => ({live_control:true}), isPluginEnabledSync: () => true }).tools();
+    const ensure = tools.find(t => t.name === 'ensure_app'), action = tools.find(t => t.name === 'act_ui');
+    const ctx = { ...tcx('voice-window'), userTurnId:'a', userTurnSignal:new AbortController().signal, cwd:dir,
+      liveInput:{voice:true, said:['Open Fixture'], open:() => ({next:() => new Promise(() => {}),close() {}})},
+      askModel:async () => assert.fail('unexpected plan'), say:async () => assert.fail('unexpected speech') };
+    const { stateId } = await observe('test.local');
+    const exhausted = {code:'computer_use_recovery_exhausted'};
+    fixture.appError = Object.assign(new Error('private detail'), {code:'read_failed'});
+    try { await assert.rejects(ensure.execute({app:'Fixture',goal:'Open Fixture'},ctx), exhausted); }
+    finally { delete fixture.appError; }
+    await assert.rejects(action.execute({stateId,actions:[click]},ctx), exhausted);
+    assert.deepEqual(fixture.requests, []);
+    await action.execute({stateId,actions:[click]}, {...ctx, userTurnId:'b',userTurnSignal:new AbortController().signal});
+    assert.equal(fixture.requests.length, 1);
+  });
+
+  for (const mode of ['drift', 'raise', 'two alternatives', 'new page', 'new instruction']) {
+    const runId = 'voice direct: ' + mode;
+    await check(runId, async () => {
+      const tools = buildToolProvider({ getScopeSettings: () => ({live_control:true}), isPluginEnabledSync: () => true }).tools();
+      const ensure = tools.find(t => t.name === 'ensure_app'), action = tools.find(t => t.name === 'act_ui');
+      const ctx = { ...tcx(runId), userTurnSignal:new AbortController().signal, cwd:dir, liveInput:{voice:true,open(){}}, say(){}, askModel(){} };
+      const run = (stateId, x) => action.execute({stateId, actions:[{action:'click', x, y:230}]},ctx);
+      const { framePoints } = fixture.target;
+      const earlier = {...framePoints};
+      const picture = data => ({width:1600,height:1140,jpegBase64:'Zg==',grid:{cols:80,rows:57,cell:20,data:data.toString('base64')}});
+      const grid = Buffer.alloc(80 * 57, 180);
+      Object.assign(framePoints,{x:-147,y:-1050,w:1600,h:1140});
+      fixture.waitImage = picture(grid);
+      fixture.clickOutcome = 'unknown';
+      try {
+        const {root,stateId} = await observe('test.local');
+        const next = async () => (await executeObserve('', {root,mode:'visual'}, undefined, undefined, pctx)).details.capture.stateId;
+        const blocked = {code:'computer_use_recovery_exhausted'};
+        await run(stateId, 465);
+        assert.equal(fixture.requests.length, 1);
+        if (mode === 'raise') {
+          await assert.rejects(ensure.execute({bundleId:'test.local',foregroundRoot:root},ctx), blocked);
+          assert.equal(fixture.activations.length, 0);
+        } else {
+          grid.fill(0, 80 * 55, 80 * 56); // A meter far below the button.
+          if (mode === 'new page') grid.fill(0);
+          fixture.waitImage = picture(grid);
+          if (mode === 'new instruction') ctx.userTurnSignal = new AbortController().signal;
+          if (mode.startsWith('new ')) await run(await next(), 480);
+          else if (mode === 'two alternatives') {
+            await run(await next(), 795);
+            await assert.rejects(run(await next(), 960), blocked);
+          } else await assert.rejects(run(await next(), 480), blocked);
+        }
+        assert.equal(fixture.requests.length, mode === 'raise' || mode === 'drift' ? 1 : 2);
+      } finally { Object.assign(framePoints, earlier); fixture.waitImage = undefined; }
+    });
+  }
 
   const nativeScale = 'native window coordinates survive magnify, clicks and foreground recovery';
   await check(nativeScale, async () => {
@@ -546,7 +617,8 @@ try {
     } finally { delete fixture.waitImage; delete fixture.replies; }
   });
 
-  await check('a missed link returns the full screenshot and an annotated detail of distinct actual ink', async () => {
+  const missedLink = 'a missed link returns the full screenshot and an annotated detail of distinct actual ink';
+  await check(missedLink, async () => {
     fixture.clickOutcome = 'unknown';
     fixture.repaint = false;
     const original = linkFrame();
@@ -573,6 +645,14 @@ try {
       for (const [x,y] of anchors) assert.deepEqual(pixel(full,x,y),[30,95,180]);
       assert.ok(anchors.some(([,y]) => y >= 34));
       assert.equal(images(await fresh()).length,2);
+      const collected = [];
+      const tools = buildToolProvider({ getScopeSettings: () => ({}), isPluginEnabledSync: () => true }).tools();
+      const inspect = tools.find(tool => tool.name === 'observe_ui');
+      const explicit = await inspect.execute({ root, magnify:{ x:20, y:15, width:46, height:32 } },
+        { ...tcx(missedLink, image => collected.push(image)), cwd: dir });
+      assert.equal(collected.length, 2);
+      assert.equal(collected[1].name, 'detail-2x.png');
+      assert.doesNotMatch(String(explicit), /underlined text at full-image coordinates/);
       fixture.waitImage = linkFrame(true); // One changed pixel outside the crop invalidates it.
       assert.equal(images(await fresh()).length,1);
       assert.equal(fixture.requests.length,1);

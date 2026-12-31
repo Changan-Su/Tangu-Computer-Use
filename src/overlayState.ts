@@ -49,12 +49,15 @@ export function resetOverlayStyle(): void {
   cachedReducedMotion = undefined;
 }
 
-const runScope = new AsyncLocalStorage<{ runId?: string }>();
+const runScope = new AsyncLocalStorage<{ runId?: string; directVoiceTurn?: AbortSignal }>();
 
 /** 在这一轮(runId)的上下文里跑 fn:里面发出去的每条 act / actBatch 都带这个 runId。 */
-export function withOverlayRun<T>(runId: string | undefined, fn: () => T): T {
-  return runScope.run({ runId: typeof runId === 'string' && runId ? runId : undefined }, fn);
+export function withOverlayRun<T>(runId: string | undefined, fn: () => T, directVoiceTurn?: AbortSignal): T {
+  return runScope.run({ runId: typeof runId === 'string' && runId ? runId : undefined, directVoiceTurn }, fn);
 }
+
+/** Ordinary tool calls in a voice turn share this signal. A listening session handles its own utterances. */
+export const directVoiceTurn = () => runScope.getStore()?.directVoiceTurn;
 
 export function currentOverlayRunId(): string | undefined {
   return runScope.getStore()?.runId;

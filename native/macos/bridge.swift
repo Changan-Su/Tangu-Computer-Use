@@ -1535,6 +1535,10 @@ final class Bridge {
 			]
 			if let bundleId = app.bundleIdentifier {
 				data["bundleId"] = bundleId
+				if cgEntries == nil, app.activationPolicy == .regular, let bundle = app.bundleURL {
+					let names = VoiceAppNames.runningNames(at: bundle, bundleId: bundleId)
+					if !names.isEmpty { data["appNames"] = names }
+				}
 			}
 			return data
 		}

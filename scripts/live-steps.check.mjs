@@ -510,6 +510,7 @@ await test('no signal about the user means no input', async () => {
 async function withExecutor(testRun) {
   reset(bubbles);
   const window = { appName: 'Chatter', bundleId: 'test.chatter', pid: 5, windowId, kind: 'window', rootRef: `cgwindow:5:${windowId}`, title: 'Chatter',
+    role:'AXWindow', isModal:false, isMinimized:false, metadata:{pairing:{confidence:'exact',score:100},sheetCount:0},
     framePoints: { x: 0, y: 0, w: W, h: H }, isOnscreen: true, scaleFactor: 1 };
   let looks = 0; const asked = [];
   Object.assign(m.currentPlatformBackend, { name: 'macos', ensureReady: async (_, ready) => ready, isBrowserApp: () => false, isChromeFamilyApp: () => false,
@@ -1074,6 +1075,9 @@ await test('live session: capability checks precede setup and the main prompt fo
   settings.live_control = true;
   if (process.platform !== 'darwin') return assert.equal(prompt(), original);
   assert.match(prompt(), /voice hint.*live_session.*typed chat.*ensure_app.*goal/i);
+  assert.ok(prompt().indexOf('live_session') < prompt().indexOf('ensure_app'));
+  assert.doesNotMatch(prompt(), /Start with ensure_app and act_ui/);
+  assert.match(prompt(), /cannot verify the window.*stop.*ordinary/i);
   assert.equal(definition.promptSection({ execMode: 'sandbox' }), '');
   const tool = definition.toolProvider.tools().find(t => t.name === 'live_session');
   const fail = () => assert.fail('missing capability must have no side effects');
@@ -1212,7 +1216,8 @@ await test('first input: check installed names while querying the unique running
   if (process.platform !== 'darwin') return;
   reset();
   const owner = { appName: 'PaperDesktop', pid: 52, bundleId: 'org.example.paper' };
-  const window = { app: owner.appName, pid: owner.pid, bundleId: owner.bundleId, windowTitle: 'Paper', windowId: 11, windowRef: '@r3' };
+  const window = { app: owner.appName, pid: owner.pid, bundleId: owner.bundleId, windowTitle: 'Paper', windowId: 11, windowRef: '@r3',
+    kind:'window', role:'AXWindow', isOnscreen:true, isModal:false, isMinimized:false, pairing:{confidence:'exact',score:100}, sheetCount:0 };
   let lists = 0, scans = 0, finds = 0, windows = [window], more = false, apps = [owner], installed = [];
   let scanning = false, looking = false, overlap = false;
   const discovery = {
@@ -1234,7 +1239,7 @@ await test('first input: check installed names while querying the unique running
       overlap ||= scanning;
       looking = false;
       assert.deepEqual(query, { pid: owner.pid });
-      return { details: { windows, hasMore: more }, content: [] };
+      return { details: { windows, hasMore: more, totalMatches:windows.length, returned:windows.length }, content: [] };
     },
   };
   const find = runningOnly => m.runEnsureApp({ app: 'Paper', mode: 'roots' }, {}, { foregroundAllowed: false }, discovery, { runningOnly });
@@ -1864,9 +1869,11 @@ await test('live session: instant preparation accepts only an exact running app 
   assert.equal(m.matchInstantPartialPrep('请帮我打开备忘录。'), 'Notes');
   if (process.platform === 'darwin') {
     const app = { appName: 'Notes', pid: 123 };
+    const details = { hasMore:false, totalMatches:1, returned:1, windows:[{ pid:app.pid, app:app.appName, windowRef:'@r2', windowId:2,
+      kind:'window', role:'AXWindow', isOnscreen:true, isModal:false, isMinimized:false, pairing:{confidence:'exact',score:100}, sheetCount:0 }] };
     const voice = { runningOnly: false };
     const discovery = { listApps: async () => [app], find: async () => ({
-      details: { windows: [{ pid: app.pid, windowRef: '@r2', windowId: 2 }] },
+      details,
       content: [{ type: 'text', text: '- @r9 unrelated title' }],
     }) };
     const resolved = await m.runEnsureApp({ app: 'Notes', mode: 'roots' }, {}, {}, discovery, voice);
@@ -1875,7 +1882,7 @@ await test('live session: instant preparation accepts only an exact running app 
     for (const apps of [[], [app, app], [app]]) {
       const discovery = { listApps: async () => apps, find: async (_, query) => {
         assert.deepEqual(query, { pid: 123 });
-        return { details: { windows: [{ pid: 123, windowRef: '@r2', windowId: 2 }] }, content: [] };
+        return { details, content: [] };
       } };
       const found = await m.runEnsureApp({ app: 'Notes', mode: 'roots' }, {}, { foregroundAllowed: false }, discovery, { runningOnly: true });
       assert.deepEqual(m.shownRoots(found), apps.length === 1 ? ['@r2'] : []);
@@ -1933,7 +1940,7 @@ await test('live session: a partial stop cancels the current step without planni
 });
 await test('live session: no window list, ambiguous roots and a replaced target cannot authorize clicks', async () => {
   await session([], async ({ running, asked }) => {
-    assert.match(await running, /verify/);
+    await assert.rejects(running, { code: 'computer_use_recovery_exhausted', message:/verify/ });
     assert.equal(asked.length, 0);
   }, { app: 'Notes', ensure: () => { throw new Error('unavailable'); } });
   await session(['click 100 220 Input', 'click 100 220 Input'], async ({ running, spoken, send }) => {
@@ -1945,16 +1952,26 @@ await test('live session: no window list, ambiguous roots and a replaced target 
     await running;
   });
   await session([], async ({ running, asked }) => {
-    assert.match(await running, /verify/);
+    await assert.rejects(running, { code: 'computer_use_recovery_exhausted', message:/verify/ });
     assert.equal(asked.length, 0);
   }, { app: 'Notes', ensure: () => '- @r1 A\n- @r2 B' });
   await session(['say Ready', 'click 100 220 Input'], async ({ running, spoken, send }) => {
     await until(() => spoken.length);
     windowId++;
     send('next');
-    assert.match(await running, /verify/);
+    await assert.rejects(running, { code: 'computer_use_recovery_exhausted', message:/verify/ });
     assert.equal(names(), '');
   });
+});
+await test('voice window: a follow-up must not drift from the original window to a replacement in the same app', async () => {
+  await session(['say Ready', 'click 100 220 Input', 'bye'], async ({ running, spoken, send, switches }) => {
+    await until(() => spoken.length);
+    windowId++;
+    send('next');
+    await assert.rejects(running, { code:'computer_use_recovery_exhausted', message:/verify/ });
+    assert.equal(names(), '');
+    assert.equal(switches.length, 1);
+  }, {first:'Open Notes', app:'Notes'});
 });
 await test('live session: parser stops at an invalid command and never executes unsupported verbs', async () => {
   for (const command of ['run_bash echo', 'open_url https://invalid', 'circle 1 1 1', 'key cmd+tab', 'click 99999 200', 'type draftsay stop', 'say ""']) {
@@ -2068,6 +2085,27 @@ await test('live session: keep the opening prefix, roll older turns in blocks an
   assert.deepEqual(latest.images.map(t => t.split(',').at(-1)), ['76', '77', '78', '79']);
   memory.messagesWithEphemeralUser('LOW_THINK_REFLECT', 'never save', { image: { data: 'preview' } });
   assert.deepEqual(query(), latest);
+});
+for (const changed of [false, true]) await test('voice capture: pending sample yields to the pre-click look, target changed ' + changed, async () => {
+  let pending = false, overlaps = 0;
+  await session([async q => {
+    await until(() => pending);
+    q.onText('click 100 220 Library\n');
+  }, 'say Checked.'], async state => {
+    m.sessionTiming.thinkFrameMs = 5;
+    m.currentPlatformBackend.observe = async request => {
+      pending = true;
+      await delay(65);
+      if (changed) world.page = other;
+      pending = false;
+      return { window:request.target, image:{ jpegBase64:picture(chat()) } };
+    };
+    await until(() => state.spoken.length);
+    state.send('end');
+    await state.running;
+    assert.equal(overlaps, 0, 'A sample still held the system capture slot');
+    assert.equal(names(), changed ? '' : 'click');
+  }, { first:'Open Library', scene:{onObserve() { if (pending) overlaps++; }} });
 });
 await test('live session: first post-action frame is fresh, motion is chronological and a slow review never blocks', () =>
   session([async q => {
@@ -2361,23 +2399,41 @@ for (const [code, english, chinese] of [
     for (const [first, reply] of [['Open Notes', english], ['打开 Notes', chinese]]) {
       let attempts = 0;
       await session(['bye'], async ({ running, switches, observations, asked }) => {
-        const result = await running;
+        await assert.rejects(running, error => {
+          assert.equal(error.code, 'computer_use_recovery_exhausted');
+          assert.match(error.message, reply);
+          assert.doesNotMatch(error.message, /private detail/);
+          return true;
+        });
         assert.equal(attempts, 1, 'Do not choose a window on the next read after a definite failure');
         assert.equal(switches.length, 1);
         assert.deepEqual([observations.length, asked.length, names()], [0, 0, '']);
-        assert.match(result, reply);
-        assert.doesNotMatch(result, /private detail/);
       }, { first, app: 'Notes', ensure: () => {
         if (++attempts === 1) throw new m.HelperCommandError('private detail', code);
         return '- @r2 Notes';
       } });
     }
     await session(['bye'], async ({ running, observations, asked }) => {
-      assert.match(await running, english);
+      await assert.rejects(running, { code: 'computer_use_recovery_exhausted', message: english });
       assert.deepEqual([observations.length, asked.length, names()], [1, 0, '']);
     }, { scene: { onObserve() { throw new m.HelperCommandError('private detail', code); } } });
   });
 }
+await test('voice window: an ambiguous directory cannot silently become a different window on retry', async () => {
+  for (const reason of ['No unique running app.', 'No unique running window.']) {
+    let lists = 0;
+    await session(['bye'], async ({ running, observations, asked }) => {
+      await assert.rejects(running, { code: 'computer_use_recovery_exhausted', message: /确认|确定/ });
+      assert.deepEqual([lists, observations.length, asked.length, names()], [1, 0, 0, '']);
+    }, { first: '打开 Notes', app: 'Notes', ensure: () => ++lists === 1 ? reason : '- @r2 Notes' });
+  }
+});
+await test('voice window: missing pictures close the tool turn after bounded read-only retries', async () => {
+  await session([], async ({ running, switches, observations, asked }) => {
+    await assert.rejects(running, { code: 'computer_use_recovery_exhausted', message: /verify the current window/i });
+    assert.deepEqual([switches.length, observations.length, asked.length, names()], [3, 0, 0, '']);
+  }, { first: 'Open Notes', app: 'Notes', ensure: () => 'No observable window yet.' });
+});
 await test('live session: stop beats a late window read failure', async () => {
   await session([], async ({ running, send, switches, observations, asked }) => {
     await until(() => switches.length === 1);
@@ -2515,6 +2571,86 @@ const stopAfterAnswer = async ({ running, send, spoken }) => {
 };
 const scrollList = 'scroll 600 330 320';
 const listPage = offset => chat(Array.from({ length: 7 }, (_, i) => [340 + offset * 55, 108 + i * 58, 150, 28, 50]));
+await test('voice aim: two stale targets stop without spending another plan or sending a click', async () => {
+  const displaced = () => {
+    world.page = world.page === other ? chat() : other;
+    return 'click 460 230 Library';
+  };
+  await session([displaced, displaced, 'click 475 230 Library', 'say Wrong'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual([names(), state.asked.length], ['', 2]);
+    assert.match(state.spoken[0], /changed/i);
+  }, {first:'Open Library'});
+});
+await test('voice aim: a stable new picture allows a corrected point after one stale target', async () => {
+  await session([() => { world.page = other; return 'click 460 230 Library'; }, 'click 475 230 Library', 'say Found'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(world.sent.map(s => [s.x,s.y]), [[475,230]]);
+    assert.equal(state.spoken[0], 'Found');
+  }, {first:'Open Library'});
+});
+const unverifiedPointer = { outcome:'unknown', frameChange:'changed', steps:[{outcome:'unknown', performed:{delivery:'pid', grounding:'coordinates'}}] };
+const movingMeter = {
+  execution:unverifiedPointer,
+  onSend: (_, k) => { world.page = chat([[680, 620, k * 60, 6, 25]]); },
+};
+await test('voice aim: a distant progress meter does not authorize a second click nearby', async () => {
+  await session(['click 345 320 Library', 'click 366 314 Library\nsay Wrong', 'say Wrong'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click');
+    assert.equal(state.asked.length, 2);
+    assert.doesNotMatch(state.spoken[0], /Wrong/);
+  }, {first:'Open Library', scene:movingMeter});
+});
+await test('voice aim: an unverified click cannot claim completion in the same reply based on a distant repaint', async () => {
+  await session(['click 345 320 Library\nsay Done', 'say Still on the list.'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(state.spoken, ['Still on the list.']);
+    assert.equal(names(), 'click');
+  }, {first:'Open Library', scene:movingMeter});
+});
+await test('voice aim: no more guesses after two unconfirmed targets on a static page', async () => {
+  await session(['click 345 320 Library', 'click 140 190 Browse', 'click 330 318 Library', 'say Wrong'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click click');
+    assert.equal(state.asked.length, 2);
+    assert.doesNotMatch(state.spoken[0], /Wrong/);
+  }, {first:'Open Library', scene:movingMeter});
+});
+await test('voice aim: allow another target if the page really opened', async () => {
+  await session(['click 345 320 Library', 'click 366 314 Album', 'say Opened.'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), 'click click');
+    assert.deepEqual(state.spoken, ['Opened.']);
+  }, {first:'Open an album in Library', scene:{execution:unverifiedPointer, onSend:() => {world.page = other;}}});
+});
+await test('voice aim: anchor a slight miss to the only nearby printed navigation label', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('每日推荐', 350, 220, 90, 20)]);
+  await session(['click 354 204 每日推荐', 'say 打开了。'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(world.sent.map(({x,y}) => [x,y]), [[350,220]]);
+  }, {first:'打开每日推荐。',scene:{...bubbles, screen}});
+});
+for (const [goal, label] of [['打开每日推荐。','每日'], ['Open Playlist.', 'Play'], ['打开歌单。查看歌单详情。', '详情']]) {
+  await test('voice aim: a partial navigation name does not authorize correction to ' + label, async () => {
+    const screen = new m.VoiceScreen(W, H, [ink(label, 350, 220, 90, 20)]);
+    await session(['click 354 204 ' + label, 'say Unclear.'], async state => {
+      await stopAfterAnswer(state);
+      assert.equal(names(), '');
+    }, { first:goal, scene:{...bubbles, screen} });
+  });
+}
+for (const [description, labels] of [
+  ['a neighboring row', [ink('收藏', 350, 201, 60, 16), ink('每日推荐', 350, 220, 90, 16)]],
+  ['a distant label', [ink('每日推荐', 550, 288, 90, 20)]],
+  ['two identical labels', [ink('每日推荐', 350, 220, 90, 20), ink('每日推荐', 350, 180, 90, 20)]],
+]) await test('voice aim: never guess across ' + description, async () => {
+  const screen = new m.VoiceScreen(W, H, labels);
+  await session(['click 354 204 每日推荐', 'say 没有点。'], async state => {
+    await stopAfterAnswer(state);
+    assert.equal(names(), '');
+  }, {first:'打开每日推荐。',scene:{...bubbles, screen}});
+});
 await test('voice scroll: equal distances on different list pages still let the caller reach a later item', async () => {
   await session([scrollList, scrollList, scrollList, 'click 455 230 Song', 'say Found.'], async state => {
     await stopAfterAnswer(state);

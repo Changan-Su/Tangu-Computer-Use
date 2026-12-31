@@ -4,13 +4,34 @@ import { paintedControlBounds } from './controlBounds.ts';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import type { PictureGrid, LookImage, LookResponse, OutlineRect } from './vendor/outline.ts';
 import type { HelperActResult, PlatformActRequest } from './vendor/platform/types.ts';
-import { currentOverlayRunId } from './overlayState.ts';
+import { currentOverlayRunId, directVoiceTurn } from './overlayState.ts';
+import { pictureChangedNear } from './vendor/view.ts';
 import { actReason, finishNativeStep, nativeRefusedBeforeInput } from './actOutcome.ts';
 
 interface WindowIdentity { pid: number; windowId: number }
 interface Point { x: number; y: number }
 interface Receipt extends WindowIdentity { point: Point; picture?: PictureGrid; frameHash?: string; verifiedWindow: boolean; freshCapture?: { stateId: string; timestamp: number }; retries: number; repeatRefused?: boolean; phase: 'background' | 'raising' | 'foreground' | 'sent' | 'blocked'; expires: number }
 const receipts = new Map<string, Receipt>();
+const voiceClicks = new WeakMap<AbortSignal, Receipt[]>();
+
+/** Keep unresolved voice clicks across re-observations and tool boundaries, including a request to raise the window. */
+export function guardVoiceClick(window: WindowIdentity, point?: Point, image?: LookImage): void {
+  const turn = directVoiceTurn();
+  if (!turn) return;
+  const attempts = voiceClicks.get(turn);
+  if (!attempts) return;
+  const live = attempts.filter(prior => prior.expires > Date.now() && (
+    prior.pid !== window.pid || prior.windowId !== window.windowId || !image ||
+    !pictureChangedNear(prior.picture, image.grid, { x: prior.point.x * image.width, y: prior.point.y * image.height, w: 1, h: 1 })
+  ));
+  voiceClicks.set(turn, live);
+  const pending = live.filter(item => item.pid === window.pid && item.windowId === window.windowId);
+  if (pending.length && (!point || !image || pending.length >= 2 || pending.some(item =>
+    Math.hypot((item.point.x - point.x) * image.width, (item.point.y - point.y) * image.height) <=
+      Math.min(28, Math.max(10, 0.02 * Math.max(image.width, image.height)))))) {
+    throw recoveryExhausted('No further input sent. The earlier click in this window is unconfirmed. Report the last confirmed step and ask the caller before trying again.');
+  }
+}
 
 function receiptKey(window: WindowIdentity): string | undefined {
   const run = currentOverlayRunId();
@@ -217,7 +238,10 @@ export function rememberClick(window: WindowIdentity, point: Point, picture: Pic
   const prior = clickReceipt(window);
   const retries = prior?.phase === 'background' && sameClick(prior.point, point) ? prior.retries + 1 : 1;
   receipts.delete(id);
-  receipts.set(id, { pid: window.pid, windowId: window.windowId, point, picture, frameHash, verifiedWindow, retries, phase: 'background', expires: Date.now() + 120_000 });
+  const receipt: Receipt = { pid: window.pid, windowId: window.windowId, point, picture, frameHash, verifiedWindow, retries, phase: 'background', expires: Date.now() + 120_000 };
+  receipts.set(id, receipt);
+  const turn = directVoiceTurn();
+  if (turn) voiceClicks.set(turn, [...(voiceClicks.get(turn) ?? []).slice(-7), receipt]);
   if (receipts.size > 128) receipts.delete(receipts.keys().next().value!);
 }
 

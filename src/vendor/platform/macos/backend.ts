@@ -14,8 +14,12 @@ function parseApps(result: unknown): PlatformApp[] {
 			const pid = Math.trunc(toFiniteNumber((raw as any)?.pid, NaN));
 			if (!Number.isFinite(pid) || pid <= 0) return undefined;
 			const appName = toOptionalString((raw as any)?.appName) ?? "Unknown App";
+			const appNames = Array.isArray(raw?.appNames)
+				? raw.appNames.filter((name: unknown) => typeof name === "string" && name.trim())
+				: [];
 			return {
 				appName,
+				...(appNames.length ? { appNames } : {}),
 				bundleId: toOptionalString((raw as any)?.bundleId),
 				pid,
 				isFrontmost: toBoolean((raw as any)?.isFrontmost),

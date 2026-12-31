@@ -40,6 +40,26 @@ export class VoiceScreen {
       Math.abs(x - b.x) <= b.width / 2 + 48).map(b => b.text);
   }
 
+  /** Refine a small miss beside one printed label. A competing row or a distant match never supplies a point. */
+  navigationPoint({ x, y, shown }: CheckStep): { x: number; y: number } | false | undefined {
+    const name = sameText(shown);
+    const hits = this.labels.filter(b => sameText(b.text) === name);
+    if (!hits.length) return; // An icon or unreadable text supplies no new evidence.
+    const [box] = hits;
+    if (hits.length !== 1 || !this.entire(box, name)) return false;
+    const dx = Math.abs(x - box.x), dy = Math.abs(y - box.y);
+    if (dx <= box.width / 2 && dy <= box.height / 2) return;
+    const pad = Math.min(12, box.height / 2);
+    if (dy > box.height / 2 + pad || dx > box.width / 2 + pad ||
+        this.labels.some(b => b !== box && Math.abs(x - b.x) <= b.width / 2 + pad && Math.abs(y - b.y) <= b.height / 2 + pad)) return false;
+    // Long labels can span a row. Move at most one line height on either axis.
+    const move = Math.min(24, box.height);
+    const aim = { x: Math.round(Math.max(x - move, Math.min(x + move, box.x))), y: Math.round(box.y) };
+    if (Math.abs(y - aim.y) > move || aim.x >= this.width || aim.y >= this.height ||
+        Math.abs(aim.x - box.x) >= box.width / 2 || Math.abs(aim.y - box.y) >= box.height / 2) return false;
+    return aim;
+  }
+
   // Vision can split "Sakura Lee" into two observations. Neither half proves a full name.
   private entire(b: Label, name: string, icon?: Label): boolean {
     return sameText(b.text) === name && !this.labels.some(other => other !== b && other !== icon &&

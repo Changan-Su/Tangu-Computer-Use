@@ -7,6 +7,7 @@
  * The model sees one picture at a time, so `note` is its only memory of screens it has left.
  */
 import { asksToSend, messageRequest, namedDraft } from './messageRequest.ts';
+import { sessionText } from './i18n.ts';
 import type { VoiceScreen } from './voiceScreen.ts';
 import { LineActionParser } from './skydive/parser.ts';
 import { appendFileSync } from 'node:fs';
@@ -66,7 +67,9 @@ export interface VoiceTurn {
   titleCheck?(shown: string, screen: VoiceScreen): CheckStep | undefined;
   confirmedAction?(seen: Seen, last?: LiveStep): string | undefined;
   retrySearch?(answer: string, screen: VoiceScreen): boolean;
+  navigationPoint?(label: CheckStep, screen: VoiceScreen): { x: number; y: number } | false | undefined;
   confirm(step: LiveStep, checks: CheckStep[], screen?: VoiceScreen): VoiceDecision | undefined;
+  settleSamples?(): Promise<void> | undefined;
   finishThinking(): 'done' | 'stop' | undefined;
   afterAction(seen: Seen, signature: string, advanced: boolean): boolean;
 }
@@ -145,12 +148,16 @@ function refusal(command: Command, withheld: VoiceDecision['withheld'] | 'verify
   return { withheld, refusedAction } as const;
 }
 
+export function traceWindowStop(timing: VoiceTiming | undefined, stage: 'find' | 'look', reason: string) {
+  if (timing) trace({ ...timing, stage, reason, withheld: 'window' });
+}
+
 /** The optional text column contains only commands recorded after dispatch. */
 function trace(row: {
   firstMs: number; dispatchAt?: number; stepsMs?: number; totalMs?: number; steps?: string[];
   withheld?: ReturnType<typeof refusal>['withheld'] | 'guard' | 'search' | 'focus' | 'point' | 'freshness' | 'dispatch';
   refusedAction?: ReturnType<typeof refusal>['refusedAction'];
-}, sent?: string[]) {
+} | (VoiceTiming & { stage: 'find' | 'look'; reason: string; withheld: 'window' }), sent?: string[]) {
   const file = process.env.PI_CU_LIVE_TRACE;
   if (!file) return;
   const text = process.env.PI_CU_LIVE_TRACE_TEXT === '1' ? sent : undefined;
@@ -242,6 +249,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   /** Pictures since the last typed text. Coming back to one of them means that the loop goes back and forth. */
   let visited: Array<{ frame: Frame; times: number }> = [];
   let seen = start, note = '', last: AgentToolResult | undefined, same = 0, previous = '', waits = 0, refused = 0, wake = () => {};
+  let unverified: { x: number; y: number; frame: Frame } | undefined;
+  let displaced = 0;
+  const noProgress = (): Exit => ({ action: 'say', host: true, text: sessionText(goal).noProgress });
   const windows = (initial?: string): Promise<number[] | undefined> =>
     liveRuntime.windows({ pid: start.pid, windowId: start.windowId }, spoken ? initial ?? true : undefined).catch(() => undefined);
   // Never adopt a dialog that opened while the model was reading the first picture.
@@ -381,9 +391,14 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         if (mayRecheck && !requestSignal.aborted && !parser.broken &&
             (head || /^\s*(?:click|double|scroll|type|key|check|header)\b/i.test(parser.rest))) {
           mayRecheck = false;
-          const started = now();
-          recheck = liveRuntime.observe(seen.root, ctx, readSignal(requestSignal))
-            .then(result => ({ result, started }), () => undefined);
+          const check = async () => {
+            if (requestSignal.aborted) return;
+            const started = now();
+            const result = await liveRuntime.observe(seen.root, ctx, readSignal(requestSignal));
+            return { result, started };
+          };
+          const pending = voice?.settleSamples?.();
+          recheck = (pending ? pending.then(check) : check()).catch(() => undefined);
         }
         wake();
       },
@@ -528,6 +543,19 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         }
       }
       const label = checks.at(-1);
+      if (spoken && label && screen && checks.length === 1 && !draftText && !taken && !replacement &&
+          s.action === 'click' && (s.clickCount ?? 1) === 1 && label.x === s.x && label.y === s.y) {
+        const point = voice?.navigationPoint?.(label, screen);
+        if (point === false) {
+          held = 'Nothing was clicked. The named target was ambiguous or not at that point. Locate the exact label on the latest image or ask the caller.';
+          return;
+        }
+        if (point) {
+          // The check in steps and the pointer must refer to the same pixels.
+          Object.assign(label, point);
+          s = { ...s, ...point };
+        }
+      }
       if (!voice) {
         if (s.action === 'click') protectedField = checks.some(c => secretLabel.test(c.shown));
         if ((s.action === 'typeText' || /\+v$/i.test(s.keys?.[0] ?? '')) &&
@@ -564,6 +592,14 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       }
       if (review?.note) { held = review.note; return; }
       if (review?.ask) { terminal = { action: 'say', text: review.ask, host: true }; return; }
+      if (unverified && s.action === 'click') {
+        const prior = carriedPoint(unverified, unverified.frame, from);
+        if (!prior || Math.hypot(prior.x - s.x!, prior.y - s.y!) <= 28) {
+          withheld = 'repeat';
+          terminal = noProgress();
+          return;
+        }
+      }
       if (spoken && review?.endReply) endReplyAt = steps.length;
       taken++;
       if (s.action === 'click' || s.action === 'scroll' || submits(s)) checks = [];
@@ -680,6 +716,10 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       continue;
     }
     if (run.uncertain) return turn?.aborted ? steered('stopped. ' + run.note) : back('stopped. ' + run.note);
+    if (sentFrom < log.length) displaced = 0;
+    if (spoken && run.targetMoved && !turn?.aborted && ++displaced >= 2) {
+      return { action: 'say', text: sessionText(goal).moving, host: true };
+    }
     if (correction && !submitted) return back('stopped. ' + (held || correction));
     correction = mismatch ? held : undefined;
     // Equal wheel distances can uncover different rows. Only a single acknowledged scroll into
@@ -703,6 +743,14 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     }
     if (terminal?.action === 'stop') return voice ? terminal : back(`stopped: ${terminal.text || 'no reason given'}.`);
     if (!followed) return back(`stopped because the window was replaced or gives no screenshot. ${run.note}`);
+    // Discard a completion or follow-up guess authored before the model saw the response.
+    if (run.quietClick) {
+      if (unverified) return noProgress();
+      unverified = { ...run.quietClick, frame: from };
+      note = 'The click was delivered but the target and page show no clear response. Verify on the latest image. Do not repeat it, double-click, or guess nearby coordinates. If the result is unclear, ask the caller.';
+      continue;
+    }
+    if (sentFrom < log.length) unverified = undefined;
     // Report only acknowledged input with a changed picture. The final window check still applies.
     const receipt = spoken && !run.reason && run.canFinish && voice.confirmedAction?.(seen, steps.at(-1));
     if (receipt) terminal = { action: 'say', text: receipt, host: true };

@@ -4,6 +4,38 @@ import os
 /// A running window title may also be the localized name of another installed app.
 /// Read the files on every request. Launch Services alone only knows some locales.
 enum VoiceAppNames {
+	/// Use only the running application's own declarations. No installed-app or locale directory scan.
+	static func runningNames(at bundle: URL, bundleId: String) -> [String] {
+		guard !bundleId.isEmpty, bundle.isFileURL, (bundle.host ?? "").isEmpty,
+			bundle.pathExtension.lowercased() == "app" else { return [] }
+		let contents = bundle.path + "/Contents/"
+		func fields(_ relativePath: String) -> [String: Any]? {
+			let fd = open(contents + relativePath, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
+			guard fd >= 0 else { return nil }
+			defer { close(fd) }
+			var info = stat()
+			guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+				info.st_size > 0, info.st_size <= 1 << 20,
+				let bytes = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: Int(info.st_size)),
+				bytes.count == info.st_size else { return nil }
+			return try? PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any]
+		}
+		guard let info = fields("Info.plist"), info["CFBundleIdentifier"] as? String == bundleId else { return [] }
+		var names = Set<String>()
+		func collect(_ fields: [String: Any]) {
+			for key in ["CFBundleName", "CFBundleDisplayName"] {
+				guard let name = fields[key] as? String, !name.isEmpty, name.utf8.count <= 512,
+					!name.contains(where: \.isNewline) else { continue }
+				names.insert(name)
+			}
+		}
+		collect(info)
+		for locale in ["en", "English", "en-US", "zh", "zh-Hans", "zh-Hant", "zh_CN", "zh-CN", "zh_TW", "zh-TW"] {
+			if let localized = fields("Resources/\(locale).lproj/InfoPlist.strings") { collect(localized) }
+		}
+		return names.sorted()
+	}
+
 	static func identifiers(_ name: String) throws -> [String] {
 		let ws = NSWorkspace.shared
 		return try matches(name, direct: ws.fullPath(forApplication: name),

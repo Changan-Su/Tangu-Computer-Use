@@ -1,8 +1,9 @@
 import { actReason, beginActDispatch, expectActSteps, finishActStep, finishNativeStep } from "../actOutcome.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { clickReceipt, frameFingerprint, guardDraftSubmission, guardNativeRecovery, noteMissingFocus, hasLiveDraft, hasUnconfirmedSubmitAt, noteTextShown, isPausedForUser, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
+import { clickReceipt, frameFingerprint, guardDraftSubmission, guardNativeRecovery, guardVoiceClick, noteMissingFocus, hasLiveDraft, hasUnconfirmedSubmitAt, noteTextShown, isPausedForUser, forgetClick, recoveryExhausted, rememberClick, sameClick } from "../backgroundRecovery.ts";
 import { currentOverlayRunId, reportLaunchForeground } from "../overlayState.ts";
 import { windowsAppName, windowsSearchNames } from "../windowsApp.ts";
+import { matchingRunningApps } from "../macRunningNames.ts";
 import { browserConversation, browserOwner, launchManagedBrowser, closeManagedBrowsers } from "../managedBrowser.ts";
 import { randomUUID } from "node:crypto";
 import { inspectMissedLink } from "../clickInspection.ts";
@@ -1150,14 +1151,14 @@ function adoptWindowCapture(target: ResolvedTarget, look: LookResponse, baseTarg
 }
 
 /** Offer visual evidence only for an unresolved single click on the identical, verified window frame. */
-function screenshotClickInspection(result: CaptureResult): { text: string; crop?: string } | undefined {
+function screenshotClickInspection(result: CaptureResult, explicitDetail: boolean): { text: string; crop?: string } | undefined {
 	const image = result.look.image;
 	const receipt = clickReceipt(result.target);
 	if (!image || receipt?.phase !== "background" || !receipt.verifiedWindow || !exactObservedWindow(result.look, result.target)) return;
 	if (hasUnconfirmedSubmitAt(result.target, receipt.point)) {
 		return {text:" If that click was Send or Submit, use this image to check for acceptance. A pending indicator or unchanged draft leaves the result unknown. Report the attempted submission and missing confirmation, then finish without another input."};
 	}
-	if (hasLiveDraft(result.target) || !receipt.frameHash || frameFingerprint(image) !== receipt.frameHash) return;
+	if (explicitDetail || hasLiveDraft(result.target) || !receipt.frameHash || frameFingerprint(image) !== receipt.frameHash) return;
 	if (pictureChangedNear(receipt.picture, image.grid, {x:0,y:0,w:image.width,h:image.height}, 0) === true) return;
 	const point = {x:Math.round(receipt.point.x * image.width), y:Math.round(receipt.point.y * image.height)};
 	try { return inspectMissedLink(image, point); }
@@ -1175,6 +1176,7 @@ async function buildToolResult(
 	_signal?: AbortSignal,
 	imageMode: ImageMode = operationState().currentImageMode ?? "auto",
 	base?: { stateId: string; outline: Outline },
+	explicitDetail = false,
 ): Promise<AgentToolResult<ComputerUseDetails>> {
 	const state = operationState();
 	if (state.pixelsOnly) {
@@ -1183,7 +1185,7 @@ async function buildToolResult(
 		const opened = (execution.rootDelta ?? []).filter(delta => delta.change === "appeared" && delta.pid === result.target.pid && delta.ref);
 		const nextWindows = opened.map(delta => `New root: ${delta.kind} (${delta.ref}). Use observe_ui with this root and mode "pixels" to inspect its screenshot before another click.`);
 		const typing = state.backgroundTextPoint ? PIXEL_TYPING_GUIDANCE : "";
-		const inspection = screenshotClickInspection(result);
+		const inspection = screenshotClickInspection(result, explicitDetail);
 		const message = `Screenshot only for ${result.target.windowRef ?? result.target.appName}. State ${result.capture.stateId}.` + PIXEL_ACTION_GUIDANCE + typing + (inspection?.text ?? "") + (nextWindows.length ? "\n" + nextWindows.join("\n") : "");
 		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64},
 			...(inspection?.crop ? [{type:"image" as const, mimeType:"image/png", data:inspection.crop}] : [])],
@@ -1264,7 +1266,7 @@ async function buildToolResult(
 	const content: AgentToolResult<ComputerUseDetails>["content"] = [{ type: "text", text: `${coverage}${summary}${deltaText ? `\n${deltaText}` : ""}${consoleText}${noteText}${outlineText}${fallbackText}` }];
 	if (fallbackReason && result.look.image?.jpegBase64) {
 		content.push({ type: "image", data: result.look.image.jpegBase64, mimeType: result.look.image.mimeType ?? "image/jpeg" });
-		const inspection = screenshotClickInspection(result);
+		const inspection = screenshotClickInspection(result, explicitDetail);
 		if (inspection) {
 			content.push({ type: "text", text: inspection.text });
 			if (inspection.crop) content.push({ type: "image", mimeType: "image/png", data: inspection.crop });
@@ -1506,6 +1508,7 @@ async function helperAct(
 	const point = macos && pointer && action.action !== "scroll" && "x" in action.target && look.image
 		? { x: action.target.x / look.image.width, y: action.target.y / look.image.height } : undefined;
 	let receipt = clickReceipt(target);
+	if (point) guardVoiceClick(target, point, look.image);
 	if (receipt?.phase === "blocked") throw recoveryExhausted("No input sent. The exact window could not be recovered. Report the blocked step.");
 	if (receipt?.phase === "raising") throw new Error("No input sent. Recovery for this window is unavailable. Stop and report the blocked step.");
 	if (receipt && receipt.phase !== "foreground" && point && look.image && "x" in action.target
@@ -1727,7 +1730,11 @@ async function windowDetailsForFind(query: FindParams, config: ReturnType<typeof
 		for (const root of roots) if (root.pid !== undefined) noteContact(root.pid); // Forsion patch, see UPSTREAM.md
 		return collectBroadWindowDetails(roots, config);
 	}
-	const apps = (await listApps(signal)).filter((app) => appMatchesWindowQuery(app, query));
+	const running = await listApps(signal);
+	const named = currentPlatformBackend.name === "macos" && query.app
+		? matchingRunningApps(running, query.app) : undefined;
+	const filter = named ? { ...query, app: undefined } : query;
+	const apps = (named ?? running).filter((app) => appMatchesWindowQuery(app, filter));
 	return await collectWindowDetails(apps, config, signal);
 }
 
@@ -2385,7 +2392,8 @@ async function performObserve(params: ObserveParams, signal?: AbortSignal, prese
 		state.pixelsOnly = true;
 	}
 	const summary = `Observed ${mode} ${captureResult.target.windowRef ? `${captureResult.target.windowRef} ` : ""}${captureResult.target.appName} — ${captureResult.target.windowTitle}. Returned the latest outline state.`;
-	return await buildToolResult("observe_ui", summary, captureResult, executionTrace("look", "stealth"), signal, imageMode);
+	return await buildToolResult("observe_ui", summary, captureResult, executionTrace("look", "stealth"), signal, imageMode,
+		undefined, "magnify" in params && params.magnify !== undefined);
 }
 
 function currentOutlineOrThrow(stateId?: string): Outline {

@@ -43,6 +43,7 @@ export interface PlatformRootQuery {
 
 export interface PlatformApp {
 	appName: string;
+	appNames?: string[];
 	bundleId?: string;
 	pid: number;
 	isFrontmost?: boolean;

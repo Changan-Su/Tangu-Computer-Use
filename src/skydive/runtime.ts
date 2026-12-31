@@ -1,12 +1,13 @@
 // Ported from MiniSkydive (Apache-2.0), src/skydive_agent/agent/runtime.py@ea82529, changed for Forsion.
 import type { ToolContext } from '@forsion/tangu-agent';
 import type { ExtensionContext } from '../pi-compat.ts';
-import { named, controlLimits, rateLimited, readSignal, runLiveControl, seeWindow, startRoot, windowReadFailure, type VoiceTiming, type VoiceTurn } from '../liveControl.ts';
+import { named, controlLimits, rateLimited, readSignal, runLiveControl, seeWindow, startRoot, traceWindowStop, windowReadFailure, type VoiceTiming, type VoiceTurn } from '../liveControl.ts';
 import type { Ensure, SessionSafety, Stream } from '../liveSession.ts';
 import { asksToSend, spokenMessagePause } from '../messageRequest.ts';
 import { cellsChanged, liveRuntime, seenOf, toFrame, type Frame, type Seen } from '../liveSteps.ts';
 import { currentPlatformBackend } from '../vendor/platform/index.ts';
 import { sessionText } from '../i18n.ts';
+import { recoveryExhausted } from '../backgroundRecovery.ts';
 import { SharedKVCacheMemory } from './memory.ts';
 import { PostActionReflector } from './reflector.ts';
 import { matchInstantPartialPrep } from './parser.ts';
@@ -105,13 +106,15 @@ function recordFramesDuringThink(target: Seen, previous: Frame, memory: SharedKV
   const frames: Seen['image'][] = [];
   let lastSample = target.image.data;
   let remaining = 5;
+  let closing = false, pending: Promise<void> | undefined;
+  const start = () => { pending = sample(); };
   const sample = async () => {
     try {
       const { window, image } = await currentPlatformBackend.observe({
         target: { pid: target.pid, windowId: target.windowId },
         sampleOnly: true, readText: 'never', includeImage: true, maxDimension: 640, flushWeb: false,
       }, { signal: active, timeoutMs: 1000 });
-      if (active.aborted || window.windowId !== target.windowId || !image?.jpegBase64) return;
+      if (closing || active.aborted || window.windowId !== target.windowId || !image?.jpegBase64) return;
       // A small sample can look identical to the full window but have different JPEG bytes.
       if (image.jpegBase64 !== lastSample) {
         const shot = { data: image.jpegBase64, mimeType: image.mimeType ?? 'image/jpeg' };
@@ -122,13 +125,19 @@ function recordFramesDuringThink(target: Seen, previous: Frame, memory: SharedKV
           previous = next;
         }
       }
-      if (--remaining) timer = setTimeout(sample, sessionTiming.thinkFrameMs);
+      if (--remaining) timer = setTimeout(start, sessionTiming.thinkFrameMs);
     } catch { /* A failed sample contributes no evidence. */ }
   };
-  let timer = setTimeout(sample, sessionTiming.thinkFrameMs);
+  let timer = setTimeout(start, sessionTiming.thinkFrameMs);
   active.addEventListener('abort', () => clearTimeout(timer), { once: true });
-  return () => {
-    cut.abort();
+  const settle = () => {
+    closing = true;
+    clearTimeout(timer);
+    // The helper has one capture slot. Cancelling the socket does not release a pending system capture.
+    return pending;
+  };
+  const finish = () => {
+    if (!closing) cut.abort();
     if (signal.aborted) return;
     const count = Math.min(3, frames.length);
     for (let i = 0; i < count; i++) {
@@ -136,6 +145,7 @@ function recordFramesDuringThink(target: Seen, previous: Frame, memory: SharedKV
       memory.appendFrame({ root: target.root, image: frames[index] });
     }
   };
+  return { settle, finish };
 }
 
 export class SkyDiveRuntime {
@@ -441,36 +451,51 @@ export class SkyDiveRuntime {
       const expected = candidate ?? this.target;
       let seen: Seen | undefined;
       if (timing) timing.attempts++;
+      let stage: 'find' | 'look' = app ? 'find' : 'look';
+      const stopWindow = (reason: string, message: string) => {
+        signal.throwIfAborted();
+        traceWindowStop(timing, stage, reason);
+        // The host must not follow a failed spoken goal with ordinary clicks.
+        if (this.live?.voice) throw recoveryExhausted(message);
+        return message;
+      };
       try {
         let root: string | undefined = expected?.root ?? this.root ?? '';
         if (app) {
           const requested = named(this.asked, app) || matchInstantPartialPrep(this.asked) === app;
           const start = timing && liveRuntime.now();
-          try { root = startRoot(await this.ensure(app, signal, !requested)); }
+          let found: string;
+          try { found = await this.ensure(app, signal, !requested); }
           finally { if (timing) timing.findMs += liveRuntime.now() - start!; }
+          if (found === 'No unique running window.') return stopWindow('ambiguous_window', t.chooseWindow);
+          if (found === 'No unique running app.' || found === 'No unique app.') return stopWindow('ambiguous_app', t.chooseApp);
+          root = startRoot(found);
         }
         signal.throwIfAborted();
         if (root !== undefined) {
+          stage = 'look';
           const start = timing && liveRuntime.now();
           try { seen = await seeWindow(root, this.ctx, readSignal(signal)); }
           finally { if (timing) timing.lookMs += liveRuntime.now() - start!; }
         }
       } catch (error) {
         signal.throwIfAborted();
+        if ((error as { code?: string })?.code === 'computer_use_recovery_exhausted') throw error;
         switch (windowReadFailure(error)) {
-          case 'screen_locked': return t.locked;
-          case 'permission_denied': return t.permission;
-          case 'read_failed': return t.picture;
+          case 'screen_locked': return stopWindow('screen_locked', t.locked);
+          case 'permission_denied': return stopWindow('permission_denied', t.permission);
+          case 'read_failed': return stopWindow('read_failed', t.picture);
         }
       }
       signal.throwIfAborted();
-      if (!seen || (!app && expected && !sameWindow(seen, expected))) {
-        // A window that is still opening or was replaced gives no picture for a moment. No input depends on this look.
-        if (++unseen > 2) return t.picture;
-        if (!candidate) app ??= this.app;
+      // A missing frame can be transient. A different window cannot inherit this task.
+      if (seen && !app && expected && !sameWindow(seen, expected)) return stopWindow('window_changed', t.picture);
+      if (!seen) {
+        if (++unseen > 2) return stopWindow('unavailable', t.picture);
         await pause(sessionTiming.lookAgainMs, signal);
         continue;
       }
+      unseen = 0;
       if (app) { this.app = app; app = undefined; this.memory.append('App', this.app); }
       const selected = candidate && prepared?.app;
       if (selected) { this.app = selected; this.memory.append('App', selected); }
@@ -487,14 +512,14 @@ export class SkyDiveRuntime {
       signal.throwIfAborted();
 
       let planningFrame: Frame;
-      let finishFrames: (() => void) | undefined;
+      let samples: ReturnType<typeof recordFramesDuringThink> | undefined;
       let reflector: PostActionReflector | undefined;
       let postAction = false;
       const plan: Ask = async request => {
         const model = reuse ?? this.ask;
         reuse = undefined;
         let streamed = false;
-        finishFrames = recordFramesDuringThink(this.target!, planningFrame, this.memory, request.signal!);
+        samples = recordFramesDuringThink(this.target!, planningFrame, this.memory, request.signal!);
         const prompt = first ? firstPlan(request) : request;
         first = false;
         const response = model({ ...prompt, onText: delta => { streamed = true; request.onText?.(delta); } });
@@ -518,8 +543,9 @@ export class SkyDiveRuntime {
             (this.safety.searchHint(frame, this.asked) || this.safety.messageHint(frame, this.asked));
           return this.memory.fastAction(frame, size, next ? [hint, next].filter(Boolean).join(' ') : hint);
         },
+        settleSamples: () => samples?.settle(),
         finishThinking: () => {
-          finishFrames?.();
+          samples?.finish();
           const review = reflector?.finish();
           reflector = undefined;
           if (review?.next_action_plan) this.memory.append('Review', this.safety.redact(review.next_action_plan));
@@ -542,6 +568,7 @@ export class SkyDiveRuntime {
         titleCheck: (shown, screen) => this.safety.titleCheck(this.target!, shown, this.asked, screen),
         confirmedAction: (frame, last) => this.safety.confirmedAction(frame, this.asked, last),
         retrySearch: (answer, screen) => this.safety.retrySearch(this.target!, answer, this.asked, screen),
+        navigationPoint: (label, screen) => this.safety.navigationPoint(this.target!, label, this.asked, screen),
         confirm: (step, checks, screen) => this.safety.review(this.target!, step, checks, this.asked, this.live?.voice, screen),
         afterAction: (frame, signature, advanced) => {
           this.target = frame;
@@ -564,6 +591,7 @@ export class SkyDiveRuntime {
       try { run = await runLiveControl(seen, this.goal + this.safety.approvedQuestion, this.ctx, plan, this.stop, turn, voice); }
       catch (error) {
         signal.throwIfAborted();
+        if ((error as { code?: string })?.code === 'computer_use_recovery_exhausted') throw error;
         problem = (error as Error)?.message ?? String(error);
       }
       signal.throwIfAborted();

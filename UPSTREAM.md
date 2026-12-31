@@ -30,6 +30,18 @@ uses the existing candidate filter, including accessory applications and localiz
 
 ## Window input in protocol 28
 
+The macOS helper also returns exact display names declared by each running bundle. Preserve
+the optional names in the platform adapter and the process filter in `src/vendor/bridge.ts`.
+Voice uses the complete catalog to pick one visible, well-paired window. A hidden, unnamed
+CG-only auxiliary window may coexist with a verified main window. A second visible window,
+a dialog or an incomplete scan requires the caller to clarify or wait.
+
+Forsion checks the intended navigation label and local feedback on a fresh capture.
+An unconfirmed voice click cannot be replayed in the foreground or at a slightly shifted point
+on an unchanged target. Keep the per-turn guard in the native action path. A requested
+detail image takes precedence over the automatic missed-link crop. Submission warnings
+apply to both paths.
+
 The helper records the process start time with each observation. A stale process, reused
 window, different protocol or changed owner requires a fresh observation. Legacy clients
 keep their negotiated behavior. A step that sends DSH input reports
