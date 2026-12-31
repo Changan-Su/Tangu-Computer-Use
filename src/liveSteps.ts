@@ -169,7 +169,7 @@ interface Execution {
   frameChange?: string;
   error?: { code?: string; message?: string };
   rootDelta?: Array<{ change?: string; pid?: number }>;
-  performed?: { inputDispatch?: string; verification?: string };
+  performed?: { inputDispatch?: string; verification?: string; delivery?: string };
   steps?: Execution[];
 }
 /** The ordinary path reports the receipt on the step, a headless batch also on the whole call. */
@@ -289,6 +289,7 @@ export interface LiveFeed {
   sent: (index: number) => void;
   dispatch?: (at: number) => void;
   sameWindows?: () => Promise<boolean>;
+  requestedTrackPress?: (step: LiveStep) => boolean;
   requireSameStart?: boolean;
   recheck?: Promise<{ started: number; result: AgentToolResult } | undefined>;
   uncertain?: (index: number) => void;
@@ -535,7 +536,12 @@ export async function runLiveSteps(seen: Seen, steps: LiveStep[], ctx: Extension
           (single?.outcome !== 'worked' || single.performed?.verification === 'pixels') &&
           compatibleSize(picture, captured) && cellsChanged(picture, captured, NOISE) < PAGE_CHANGED) {
         const px = input.x!, py = input.y!;
-        if (changedWidth(picture, captured, px - 24, py - 16, px + 24, py + 16) <= CARET_WIDTH) {
+        // The caller can request two presses of Next Track. Playback can change away from that button.
+        // Each press still needs its own reviewed step, a dispatch receipt and a fresh changed frame.
+        const counted = feed.requestedTrackPress?.(step) && single?.performed?.delivery === 'pid' &&
+          !error && !execution?.rootDelta?.length && execution?.frameChange === 'changed' &&
+          single.outcome !== 'didnt' && execution.outcome !== 'didnt' && cellsChanged(picture, captured, REPAINTED) > 0;
+        if (!counted && changedWidth(picture, captured, px - 24, py - 16, px + 24, py + 16) <= CARET_WIDTH) {
           quietClick = { x: step.x!, y: step.y! };
         }
       }

@@ -612,6 +612,7 @@ export class SessionSafety {
     if (!risk && step.action === 'click' && !label && (about === 'pay' || about === 'remove')) {
       return { note: 'Nothing was clicked. This task deletes or pays, so write a check with the text on the control before every click.' };
     }
+    if (!risk && this.pressingNext) return { requestedTrackPress: true };
     if (!risk) return spoken && searchName ? { endReply: true } : contact;
     if (risk === 'secret') {
       if (field === 'secret') this.protectedField = { window: windowKey(seen), label: checked };

@@ -42,6 +42,7 @@ type Exit = { action: 'done' | 'stop' | 'say' | 'app' | 'handoff' | 'bye' | 'unc
 export type Command = LiveStep | { action: 'header'; text: string } | { action: 'wait' } | { action: 'note'; text: string } | Exit;
 export interface VoiceDecision {
   endReply?: boolean;
+  requestedTrackPress?: true;
   note?: string;
   ask?: string;
   uncertain?: boolean;
@@ -513,6 +514,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     waits = 0;
     const steps: LiveStep[] = [];
     let checks: CheckStep[] = [];
+    let requestedTrackPress: LiveStep | undefined;
     let withheld: VoiceDecision['withheld'];
     let replan: string | undefined;
     let denied: ReturnType<typeof refusal> | undefined;
@@ -603,6 +605,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         }
       }
       if (spoken && review?.endReply) endReplyAt = steps.length;
+      if (spoken && review?.requestedTrackPress) requestedTrackPress = s;
       taken++;
       if (s.action === 'click' || s.action === 'scroll' || submits(s)) checks = [];
       return s;
@@ -631,7 +634,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
           await look().catch(() => false) && seen.image.data === start.image.data &&
           seen.image.mimeType === start.image.mimeType && await sameField() && !voice.blocked()) {
         replacement = replan;
-        note = CARET_HINT;
+        note = CARET_HINT + '\nUse only the final corrected message. If the active chat title is clear, use these three lines in one reply. Otherwise ask.\ntype <exact corrected text>\nheader <full name from active title>\nkey return';
         continue;
       }
       return terminal;
@@ -675,6 +678,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         more: async () => placed(await more()), tail: async () => { await more(true); },
         voice: !!voice, sent, uncertain, frameOf, cancel: () => cut.abort(), requireSameStart: !!replacement,
         sameWindows: spoken ? async () => await windowAdded() === false : undefined, recheck,
+        requestedTrackPress: step => step === requestedTrackPress,
         dispatch: tracing ? at => { dispatchAt ??= at; } : undefined,
       });
     } catch (error) {

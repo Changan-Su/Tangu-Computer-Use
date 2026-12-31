@@ -4409,6 +4409,28 @@ await test('voice guard: only two explicit, acknowledged Next Track clicks may r
     }, { first: '连按两次下一首', said: [said], scene: bubbles });
   }
 });
+for (const mode of ['same reply', 'two replies', 'one requested', 'unchanged', 'same pixels', 'lost', 'dialog', 'different control']) {
+  await test('voice track count: pixel delivery with a stationary button, ' + mode, async () => {
+    const press = 'check 554 641 下一首\nclick 554 641';
+    const second = mode === 'different control' ? 'click 580 641 Pause' : press;
+    const first = mode === 'one requested' ? '按底栏的下一首。' : '在 Melody 里连按两次下一首。';
+    const plan = mode === 'two replies' ? [press, press] : [press + '\n' + second + '\n' + press];
+    const scene = { onSend(a, k) {
+      if (mode !== 'unchanged' && mode !== 'same pixels') bubbles.onSend(a, k);
+      if (mode === 'dialog') world.windows = [windowId, windowId + 1];
+      const performed = { delivery:'pid', verification:'pixels', ...(mode === 'lost' ? {inputDispatch:'unknown'} : {}) };
+      world.execution = { outcome:'unknown', frameChange:mode === 'unchanged' ? 'similar' : 'changed',
+        steps:[{outcome:'unknown', performed}] };
+    } };
+    await session([...plan, 'say Paused'], async state => {
+      await stopAfterAnswer(state);
+      const pair = mode === 'same reply' || mode === 'two replies';
+      assert.equal(names(), pair ? 'click click' : 'click');
+      if (pair) assert.deepEqual(state.spoken, ['已按了两次“下一首”。']);
+      else assert.doesNotMatch(state.spoken.join(' '), /已按了两次/);
+    }, { first, scene });
+  });
+}
 await test('voice guard: preserve literal space, refuse to merge commands into user text', async () => {
   await session(['type   hello  \nsay OK'], async state => {
     await stopAfterAnswer(state);
@@ -5144,6 +5166,7 @@ function refusedPreviewCases() {
     'wrong final title': { plan: 'type 我坐地铁\n' + returnTo('Meilin'), inputs: draft },
     'new plan failed': { plan: () => { throw new Error('Service temporarily unavailable'); } },
     'wrong preview text': { change: short, preview: wrong, plan, inputs },
+    'corrected text and independent header': { change: short, preview: wrong, plan: 'type 我坐地铁\nheader Mei\nkey return', inputs },
     'preview repeats old draft': { preview: send('到站了。'), plan, inputs },
     'preview still follows the list': { preview: send('去等车'), plan, inputs },
     'second text mismatch': { change: short, preview: wrong, plan: wrong },
@@ -5189,6 +5212,7 @@ for (const [scenario, spec] of Object.entries(refusedPreviewCases())) {
         assert.match(state.asked[3].text, /previous message may have gone out[\s\S]*Correction: "等一下/);
         assert.doesNotMatch(state.asked[3].text, /我坐公交/);
         assert.match(planHint(state.asked[3]), /still has the caret/);
+        assert.match(planHint(state.asked[3]), /type <[^>]+>\s+header <[^>]+>\s+key return/);
       }
       if (spec.inputs?.at(-1) === 'RETURN') {
         assert.deepEqual(at(3), at(1));
