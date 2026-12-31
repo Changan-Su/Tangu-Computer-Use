@@ -24,6 +24,7 @@ import { applyOutputEnvelope, boundToolError, clearStoredOutputs, isBrowserOutpu
 import { AGENT_TOOL_NAMES, type ActParams, type EvaluateBrowserParams, type ExpandUiParams, type ImageMode, type InspectUiParams, type LaunchBrowserParams, type FindParams, type NavigateBrowserParams, type ObserveParams, type ObserveTargetParams, type ReadTextParams, type RootSelector, type SearchUiParams, type UiAction, type WaitForParams } from "./contract.ts";
 import { toFiniteNumber } from "./platform/coerce.ts";
 import { currentPlatformBackend } from "./platform/index.ts";
+import { nativeCaptureStart } from "./outline.ts";
 import type { FramePoints, HelperActPerformed, HelperActResult, NativeInputDelivery, PlatformActRequest, PlatformApp as HelperApp, PlatformDiagnostics, PlatformFrontmostResult as FrontmostResult, PlatformRoot as HelperWindow } from "./platform/types.ts";
 import type { PermissionStatus } from "./permissions.ts";
 import { ResourceScheduler } from "./runtime.ts";
@@ -125,6 +126,7 @@ interface ComputerUseDetails {
 		height: number;
 		scaleFactor: number;
 		timestamp: number;
+		[nativeCaptureStart]?: number;
 		coordinateSpace: "window-relative-screenshot-pixels";
 		/** windows of the same app drawn over the target in this screenshot */
 		overlays?: number;
@@ -1190,7 +1192,8 @@ async function buildToolResult(
 		return { content:[{type:"text", text:message}, {type:"image", mimeType:image.mimeType ?? "image/jpeg", data:image.jpegBase64},
 			...(inspection?.crop ? [{type:"image" as const, mimeType:"image/png", data:inspection.crop}] : [])],
 			details:{tool, pixelsOnly:true, ...(result.outline.observation && { observation:result.outline.observation }), root:{ref:result.target.windowRef || result.target.appName}, target:{app:result.target.appName, bundleId:result.target.bundleId, pid:result.target.pid, windowId:result.target.windowId, windowTitle:result.target.windowTitle, windowRef:result.target.windowRef},
-				capture:{...result.capture, coordinateSpace:"window-relative-screenshot-pixels"}, view:"full", activation:result.activation,
+				capture:{...result.capture, coordinateSpace:"window-relative-screenshot-pixels",
+					...(result.look[nativeCaptureStart] !== undefined && { [nativeCaptureStart]:result.look[nativeCaptureStart] })}, view:"full", activation:result.activation,
 				lookId:result.look.lookId, // Forsion patch, see UPSTREAM.md (Live steps)
 				execution, config:getComputerUseConfig()} };
 	}

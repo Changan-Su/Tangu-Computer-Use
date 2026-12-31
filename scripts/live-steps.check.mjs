@@ -31,7 +31,7 @@ try {
   appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src/liveSession.ts'))}; export { default as plugin } from ${JSON.stringify(path.join(root, 'src/index.ts'))};`);
   appendFileSync(entry, `export { runEnsureApp } from ${JSON.stringify(path.join(root, 'src/tools.ts'))};`);
   appendFileSync(entry, `export { prepareAction } from ${JSON.stringify(path.join(root, 'src/vendor/actions.ts'))};`);
-  for (const file of ['vendor/platform/macos/helper', 'vendor/view', 'skydive/skydiveSession', 'macosApp', 'voiceScreen']) {
+  for (const file of ['vendor/platform/macos/helper', 'vendor/platform/macos/backend', 'vendor/outline', 'vendor/view', 'skydive/skydiveSession', 'macosApp', 'voiceScreen']) {
     appendFileSync(entry, `export * from ${JSON.stringify(path.join(root, 'src', file + '.ts'))};`);
   }
   for (const file of ['memory', 'reflector', 'runtime', 'parser', 'prompts']) {
@@ -85,12 +85,13 @@ const realRuntime = { ...m.liveRuntime };
 // A busy machine must not decide the result. How old a picture may be is tested with its own clock below.
 const freshMs = m.liveTiming.freshMs = process.argv.includes('--real-clock') ? 300 : 60_000;
 m.liveTiming.quietMs = 150; m.liveTiming.pollMs = 20; m.liveTiming.quietWaitMs = 600;
-m.liveRuntime.userOnWindow = async (_target, since) => {
+m.liveRuntime.userOnWindow = async (_target, since, withWindows) => {
   if (world.noSignal) throw new Error('unknown command');
   const from = typeof since === 'string' ? observedAt.get(since) : since;
   if (since !== undefined && from === undefined) throw new Error('The helper no longer has this observation.');
   await world.onAsk?.();
-  return { active: world.busy, used: (world.usedAt ?? -1) >= from, since: from };
+  return { active: world.busy, used: (world.usedAt ?? -1) >= from, since: from,
+    ...(withWindows ? { windows: await m.liveRuntime.windows(_target, true) } : {}) };
 };
 m.liveRuntime.windows = async target => world.windows ?? [target.windowId];
 // Synthetic pages draw rectangles instead of glyphs. Test the recognizer's geometry separately below.
@@ -490,6 +491,66 @@ await test('a step waits for a picture that is recent enough, and is not sent wi
     }
   } finally { m.liveRuntime.now = now; m.liveTiming.freshMs = freshMs; }
 });
+for (const [name, queue, age, poll, early, stamp, sent] of [
+  ['queued before the screenshot', 500, 100, 10, false, true, 'click'],
+  ['preview read queued before the screenshot', 500, 100, 10, true, true, 'click'],
+  ['slow after the screenshot', 0, 600, 0, false, true, ''],
+  ['slow window query', 100, 150, 220, false, true, ''],
+  ['read over the total budget', 2050, 50, 0, false, true, ''],
+  ['last poll over the total budget', 1840, 60, 110, false, true, ''],
+  ['timestamp without a native start', 500, 100, 10, false, false, ''],
+]) await test('voice freshness: ' + name, async () => {
+  const previous = { ...m.liveRuntime }, timings = { ...m.liveTiming };
+  let clock = 10000, reads = 0;
+  reset();
+  const seen = see();
+  const observe = async () => {
+    reads++;
+    clock += queue;
+    const out = result();
+    out.details.capture.timestamp = clock;
+    if (stamp) out.details.capture[m.nativeCaptureStart] = clock;
+    clock += age;
+    return out;
+  };
+  Object.assign(m.liveTiming, { freshMs: 300, pollMs: 400, freshWaitMs: 2000 });
+  Object.assign(m.liveRuntime, { now: () => clock, observe });
+  try {
+    const started = clock;
+    const feed = { voice: true, frameOf: m.toFrame, sent() {}, cancel() {}, tail: async () => {}, more: async () => undefined,
+      sameWindows: async () => { clock += poll; return true; },
+      recheck: early ? observe().then(result => ({ result, started })) : undefined };
+    const out = await m.runLiveSteps(seen, m.parseLiveSteps([click]), {}, undefined, undefined, feed);
+    assert.equal(names(), sent);
+    if (sent) assert.equal(reads, 1);
+    else {
+      assert.ok(out.pictureUnavailable);
+      assert.equal(reads, Math.ceil(2000 / (queue + age + (age <= 300 && stamp ? poll : 0))));
+    }
+  } finally { Object.assign(m.liveRuntime, previous); Object.assign(m.liveTiming, timings); }
+});
+await test('voice freshness: abort a stalled read without starting a final read for a stopped plan', async () => {
+  const previous = { ...m.liveRuntime }, timings = { ...m.liveTiming };
+  let clock = 1000, reads = 0, bounded = false;
+  reset();
+  m.liveTiming.freshWaitMs = 20;
+  m.liveRuntime.now = () => clock;
+  m.liveRuntime.observe = async (_root, _ctx, signal) => {
+    reads++;
+    if (signal && !signal.aborted) await new Promise(resolve => {
+      const timer = setTimeout(resolve, 300);
+      signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+    bounded = !!signal?.aborted;
+    clock += 21;
+    throw new Error('unavailable');
+  };
+  const feed = { voice: true, frameOf: m.toFrame, sameWindows: async () => true, sent: () => assert.fail(), cancel() {} };
+  try {
+    await assert.rejects(m.runLiveSteps(see(), m.parseLiveSteps([click]), {}, undefined, undefined, feed), m.PictureUnavailable);
+    assert.deepEqual([names(), reads, bounded], ['', 1, true]);
+  } finally { Object.assign(m.liveRuntime, previous); Object.assign(m.liveTiming, timings); }
+});
 await test('a malformed action stops the call before anything is sent', async () => {
   reset(); assert.throws(() => m.parseLiveSteps([click, { action: 'keypress', keys: 'return' }]), /needs keys/);
 });
@@ -529,6 +590,77 @@ async function withExecutor(testRun) {
     });
   } finally { Object.assign(m.liveRuntime, { observe, act, userOnWindow }); }
 }
+await test('voice freshness: only a timed native voice picture of the requested window is trusted', () =>
+  withExecutor(async (root, ctx) => {
+    const { command } = m.macosHelper, { observe } = m.currentPlatformBackend;
+    const now = Date.now;
+    let clock = now(), change = {};
+    try {
+      m.currentPlatformBackend.observe = m.macosBackend.observe;
+      m.macosHelper.command = async (name, args) => {
+        assert.equal(args.expectedPid, 5);
+        assert.equal(args.windowId, windowId);
+        const image = { width: W, height: H, mimeType: 'image/jpeg', jpegBase64: picture(world.page) };
+        if (name === 'windowImage') return image;
+        assert.equal(name, 'look');
+        assert.equal(args.screenshotOnly, true);
+        clock += 500;
+        const capturedAt = clock / 1000;
+        clock += 100;
+        return { lookId: 'native-voice', window: { windowId }, outline: { role: 'AXWindow' }, image, capturedAt, ...change };
+      };
+      Date.now = () => clock;
+      const voice = await m.liveRuntime.observe(root, { ...ctx, livePace: true, voiceSession: true });
+      assert.equal(voice.details.capture[m.nativeCaptureStart], clock - 100);
+      assert.equal(voice.details.capture.timestamp, clock - 100);
+      assert.equal(JSON.parse(JSON.stringify(voice.details.capture))[m.nativeCaptureStart], undefined);
+      const request = { target: { pid: 5, windowId }, voiceSession: true, includeImage: true, screenshotOnly: true, readText: 'never' };
+      for (const opts of [{ sampleOnly: true }, { voiceSession: false }]) {
+        const look = await m.macosBackend.observe({ ...request, ...opts });
+        assert.equal(look[m.nativeCaptureStart], undefined);
+      }
+      for (const damage of [() => ({ window: { windowId: windowId + 1 } }), () => ({ window: { windowId: String(windowId) } }),
+        ...[undefined, NaN, Infinity, null].map(capturedAt => () => ({ capturedAt })),
+        () => ({ capturedAt: (clock - 1) / 1000 }), () => ({ capturedAt: (clock + 601) / 1000 }),
+        () => ({ capturedAt: String((clock + 500) / 1000) })]) {
+        change = damage();
+        await assert.rejects(m.macosBackend.observe(request), /Cannot verify the window/);
+      }
+    } finally { Date.now = now; m.currentPlatformBackend.observe = observe; m.macosHelper.command = command; }
+  }));
+await test('voice freshness: final poll checks current windows and touch history in one request', async () => {
+  const { command } = m.macosHelper, previous = { ...m.liveRuntime };
+  const ids = [];
+  try {
+    m.liveRuntime.userOnWindow = realRuntime.userOnWindow;
+    m.liveRuntime.windows = () => assert.fail('no second window query at dispatch');
+    for (const [which, expected] of [['same', 'click'], ['new', ''], ['absent', ''], ['bad', ''], ['missing', ''], ['used', '']]) {
+      reset();
+      const seen = see(), requests = [];
+      const current = { same: [windowId], new: [windowId, 9999], absent: [], bad: [windowId, -1], used: [windowId] };
+      m.macosHelper.command = async (name, args) => {
+        assert.equal(name, 'userInput');
+        requests.push(args);
+        const used = !!args.windows && which === 'used';
+        return { active: false, used, since: 91.75, windows: current[which] };
+      };
+      const feed = { voice: true, frameOf: m.toFrame, sent() {}, cancel() {}, tail: async () => {}, more: async () => undefined,
+        sameWindows: async windows => { ids.push(which); return windows.length === 1 && windows[0] === windowId; } };
+      const out = await m.runLiveSteps(seen, m.parseLiveSteps([click]), {}, undefined, undefined, feed);
+      assert.equal(names(), expected, which);
+      if (which === 'used') assert.equal(out.touched, true);
+      else if (!expected) assert.equal(out.opened, true);
+      assert.equal(requests[0].lookId, seen.lookId);
+      const combined = requests.filter(row => row.windows);
+      assert.equal(combined.length, 1);
+      assert.equal(combined[0].voiceSession, true);
+      assert.equal(combined[0].voiceLookId, undefined);
+      assert.equal(combined[0].since, 91.75);
+      assert.equal(combined[0].windowId, windowId);
+    }
+    assert.deepEqual(ids, ['same', 'new', 'absent']);
+  } finally { Object.assign(m.liveRuntime, previous); m.macosHelper.command = command; }
+});
 await test('voice window: a slow outline cannot give old pixels a newer capture time', () =>
   withExecutor(async (root, ctx) => {
     const capture = m.currentPlatformBackend.observe, started = Date.now() - 2400;

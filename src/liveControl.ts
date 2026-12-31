@@ -15,14 +15,14 @@ import type { ToolContext } from '@forsion/tangu-agent';
 import type { AgentToolResult, ExtensionContext } from './pi-compat.ts';
 import { finishLiveDetail, type UiAction } from './vendor/bridge.ts';
 import { isMissingBackgroundPoint } from './vendor/actions.ts';
-import { type CheckStep, carriedPoint, cellsChanged, isCheck, liveRuntime, NO_FOCUS, WindowTouched, secretLabel, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type Frame, type LiveFeed, type LiveStep, type Seen } from './liveSteps.ts';
+import { type CheckStep, carriedPoint, cellsChanged, isCheck, liveRuntime, liveTiming, NO_FOCUS, PictureUnavailable, WindowTouched, secretLabel, rememberShown, runLiveSteps, seenOf, shownFor, toFrame, type Frame, type LiveFeed, type LiveStep, type Seen } from './liveSteps.ts';
 
 export const CONTROL_SETTING = 'live_control';
 export const controlLimits = { turns: 24, ms: 95_000, replyMs: 40_000, steps: 10, same: 3, visits: 3, notes: 20, noteChars: 240, waitMs: 600 };
 type Ask = NonNullable<ToolContext['askModel']>;
 // Only discovery and observation may be retried. An input needs its original receipt.
-export function readSignal(signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(2500);
+export function readSignal(signal?: AbortSignal, timeoutMs = 2500): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
@@ -277,11 +277,11 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   }
   for (const s of ending) s.addEventListener('abort', () => wake(), { once: true, signal: over });
   const windowChanged = (): Exit => ({ action: 'windowChanged', text: '' });
-  const windowAdded = async () => {
+  const windowAdded = async (latest?: number[]) => {
     const initial = await known;
     if (!initial || (spoken && !initial.has(start.windowId))) return undefined;
     if (!voice && !initial.size) return false;
-    const current = await windows();
+    const current = latest ?? await windows();
     if (spoken && !current?.includes(start.windowId)) return undefined;
     return current?.some(id => !initial.has(id));
   };
@@ -372,6 +372,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     };
     const tracing = voice && !!process.env.PI_CU_LIVE_TRACE;
     const timing = tracing && turns === 0 ? voice.timing : undefined;
+    const pictureTiming = tracing && spoken ? { reads: 0 } : undefined;
     const requestAt = timing?.preview?.requestAt ?? (tracing ? now() : 0);
     let firstTextAt = timing?.preview?.firstTextAt, dispatchAt: number | undefined;
     const requestSignal = AbortSignal.any([cut.signal, over, ...ending]);
@@ -396,7 +397,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
           const check = async () => {
             if (requestSignal.aborted) return;
             const started = now();
-            const result = await liveRuntime.observe(seen.root, ctx, readSignal(requestSignal));
+            const result = await liveRuntime.observe(seen.root, ctx, readSignal(requestSignal, liveTiming.freshWaitMs));
             return { result, started };
           };
           const pending = voice?.settleSamples?.();
@@ -431,7 +432,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     const asked = now(), first = await next(), thought = now() - asked;
     // firstMs measures the wait for a parsed command. A held reply may already have text at the final.
     const times = () => tracing ? {
-      ...timing, preview: !!timing?.preview, requestAt, dispatchAt, recognitionMs, recheck: !!recheck,
+      ...timing, preview: !!timing?.preview, requestAt, dispatchAt, recognitionMs, recheck: !!recheck, pictureTiming,
       firstTextMs: firstTextAt === undefined ? undefined : firstTextAt - requestAt,
       textToDispatchMs: firstTextAt === undefined || dispatchAt === undefined ? undefined : dispatchAt - firstTextAt,
     } : {};
@@ -677,7 +678,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         deadline,
         more: async () => placed(await more()), tail: async () => { await more(true); },
         voice: !!voice, sent, uncertain, frameOf, cancel: () => cut.abort(), requireSameStart: !!replacement,
-        sameWindows: spoken ? async () => await windowAdded() === false : undefined, recheck,
+        sameWindows: spoken ? async current => await windowAdded(current) === false : undefined, recheck, pictureTiming,
         requestedTrackPress: step => step === requestedTrackPress,
         dispatch: tracing ? at => { dispatchAt ??= at; } : undefined,
       });
@@ -689,11 +690,14 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       const noPoint = spoken ? isMissingBackgroundPoint(error) : message.includes(NO_POINT);
       if (spoken && tracing && !turn?.aborted && !stop?.aborted) {
         const withheld = noPoint ? 'point' : message.includes(NO_FOCUS) ? 'focus'
-          : message.includes('No fresh picture after input') ? 'freshness' : 'dispatch';
+          : error instanceof PictureUnavailable || message.includes('No fresh picture after input') ? 'freshness' : 'dispatch';
         trace({ firstMs: thought, ...times(), dispatchAt: log.length > sentFrom ? dispatchAt : undefined,
           withheld, steps: steps.map(s => s.action) }, log.slice(sentFrom));
       }
       if (replacement) return { action: 'uncertain', text: '' };
+      if (spoken && !turn?.aborted && !stop?.aborted && error instanceof PictureUnavailable) {
+        return { action: 'say', text: sessionText(goal).noPicture, host: true };
+      }
       // Refused before any input for a reason the loop can correct itself.
       if (!correction && !stop?.aborted && ++refused <= 2 && (message.startsWith('No input sent, because') || message.includes(NO_FOCUS) || noPoint)) {
         note = noPoint ? 'Nothing was sent: no text field has the caret. Click the text field first, then write the keys or text.' : message.replace(/ Nothing was sent, so this screenshot.*$/, '');
