@@ -2631,6 +2631,39 @@ await test('voice aim: anchor a slight miss to the only nearby printed navigatio
     assert.deepEqual(world.sent.map(({x,y}) => [x,y]), [[350,220]]);
   }, {first:'打开每日推荐。',scene:{...bubbles, screen}});
 });
+for (const mode of ['cover', 'caption', 'no tile', 'adjacent tile', 'two tiles', 'another row']) {
+  await test('voice aim: repeated cover and caption text with ' + mode, async () => {
+    const pixels = Buffer.alloc(W * H * 4, 23);
+    const tile = (x,y) => {
+      for (let dy = 0; dy < 120; dy++) pixels.fill(201, 4*((y+dy)*W+x), 4*((y+dy)*W+x+120));
+    };
+    const labels = [ink('Favorites', 350, 230, 58, 16),ink('Favorites',320,264,60,16)];
+    if (mode !== 'no tile') tile(290,130);
+    if (mode === 'two tiles') tile(290,256);
+    if (mode === 'another row') labels.push(ink('Other', 350, 247, 70, 12));
+    const screen = new m.VoiceScreen(W,H,labels,pixels);
+    const point = mode === 'adjacent tile' ? [472,185] : mode === 'caption' ? [323,265] : [351,185];
+    await session(['click ' + point.join(' ') + ' Favorites', 'say Checked.'], async state => {
+      await stopAfterAnswer(state);
+      assert.deepEqual(world.sent.map(s => [s.x,s.y]), ['cover','caption'].includes(mode) ? [point] : []);
+    }, {first:'Open Favorites.', scene:{...bubbles, screen}});
+  });
+}
+await test('voice aim: a qualified destination still names the complete navigation label', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('每日推荐', 350, 220, 90, 20)]);
+  await session(['click 354 204 每日推荐', 'say 打开了。'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(world.sent.map(({x,y}) => [x,y]), [[350,220]]);
+  }, {first:'打开 Melody 的每日推荐，播放第三首歌。', scene:{...bubbles, screen}});
+});
+await test('voice aim: two unresolved navigation proposals ask the caller without further guesses', async () => {
+  const screen = new m.VoiceScreen(W, H, [ink('Library', 350, 220), ink('Library', 350, 360)]);
+  await session(['click 354 204 Library', 'click 350 220 Library', 'click 350 360 Library', 'say Done.'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual([names(), state.asked.length], ['', 2]);
+    assert.match(state.spoken[0], /which/i);
+  }, {first:'Open Library.', scene:{...bubbles, screen}});
+});
 for (const [goal, label] of [['打开每日推荐。','每日'], ['Open Playlist.', 'Play'], ['打开歌单。查看歌单详情。', '详情']]) {
   await test('voice aim: a partial navigation name does not authorize correction to ' + label, async () => {
     const screen = new m.VoiceScreen(W, H, [ink(label, 350, 220, 90, 20)]);

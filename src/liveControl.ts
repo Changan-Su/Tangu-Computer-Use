@@ -250,7 +250,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
   let visited: Array<{ frame: Frame; times: number }> = [];
   let seen = start, note = '', last: AgentToolResult | undefined, same = 0, previous = '', waits = 0, refused = 0, wake = () => {};
   let unverified: { x: number; y: number; frame: Frame } | undefined;
-  let displaced = 0;
+  let displaced = 0, unresolvedLabels = 0;
   const noProgress = (): Exit => ({ action: 'say', host: true, text: sessionText(goal).noProgress });
   const windows = (initial?: string): Promise<number[] | undefined> =>
     liveRuntime.windows({ pid: start.pid, windowId: start.windowId }, spoken ? initial ?? true : undefined).catch(() => undefined);
@@ -548,6 +548,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
         const point = voice?.navigationPoint?.(label, screen);
         if (point === false) {
           held = 'Nothing was clicked. The named target was ambiguous or not at that point. Locate the exact label on the latest image or ask the caller.';
+          if (++unresolvedLabels >= 2) terminal = { action: 'say', host: true, text: sessionText(goal).whichControl };
           return;
         }
         if (point) {
@@ -716,7 +717,7 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
       continue;
     }
     if (run.uncertain) return turn?.aborted ? steered('stopped. ' + run.note) : back('stopped. ' + run.note);
-    if (sentFrom < log.length) displaced = 0;
+    if (sentFrom < log.length) { displaced = 0; unresolvedLabels = 0; }
     if (spoken && run.targetMoved && !turn?.aborted && ++displaced >= 2) {
       return { action: 'say', text: sessionText(goal).moving, host: true };
     }

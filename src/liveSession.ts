@@ -698,7 +698,8 @@ export class SessionSafety {
     if (!destination || !shown || !task.toLowerCase().includes(shown)) return;
     const point = screen.navigationPoint?.(label);
     if (point === undefined) return;
-    return destination.trim().toLowerCase() === shown ? point : false;
+    const object = destination.trim().toLowerCase();
+    return object === shown || object.endsWith('的' + shown) ? point : false;
   }
 }
 
