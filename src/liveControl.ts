@@ -67,6 +67,7 @@ export interface VoiceTurn {
   titleCheck?(shown: string, screen: VoiceScreen): CheckStep | undefined;
   confirmedAction?(seen: Seen, last?: LiveStep): string | undefined;
   retrySearch?(answer: string, screen: VoiceScreen): boolean;
+  awaitingSearchName?(seen: Seen): boolean;
   navigationPoint?(label: CheckStep, screen: VoiceScreen): { x: number; y: number } | false | undefined;
   confirm(step: LiveStep, checks: CheckStep[], screen?: VoiceScreen): VoiceDecision | undefined;
   settleSamples?(): Promise<void> | undefined;
@@ -748,7 +749,9 @@ async function control(over: AbortSignal, start: Seen, goal: string, ctx: Extens
     if (run.quietClick) {
       if (unverified) return noProgress();
       unverified = { ...run.quietClick, frame: from };
-      note = 'The click was delivered but the target and page show no clear response. Verify on the latest image. Do not repeat it, double-click, or guess nearby coordinates. If the result is unclear, ask the caller.';
+      // Keep the repeat guard. A search field has its own focus check and need not navigate.
+      note = voice?.awaitingSearchName?.(seen) ? '' :
+        'The click was delivered but the target and page show no clear response. Verify on the latest image. Do not repeat it, double-click, or guess nearby coordinates. If the result is unclear, ask the caller.';
       continue;
     }
     if (sentFrom < log.length) unverified = undefined;

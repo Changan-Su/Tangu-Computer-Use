@@ -568,6 +568,7 @@ export class SkyDiveRuntime {
         titleCheck: (shown, screen) => this.safety.titleCheck(this.target!, shown, this.asked, screen),
         confirmedAction: (frame, last) => this.safety.confirmedAction(frame, this.asked, last),
         retrySearch: (answer, screen) => this.safety.retrySearch(this.target!, answer, this.asked, screen),
+        awaitingSearchName: frame => this.safety.awaitingSearchName(frame),
         navigationPoint: (label, screen) => this.safety.navigationPoint(this.target!, label, this.asked, screen),
         confirm: (step, checks, screen) => this.safety.review(this.target!, step, checks, this.asked, this.live?.voice, screen),
         afterAction: (frame, signature, advanced) => {

@@ -4501,6 +4501,18 @@ function hanSearch() {
   };
 }
 const searchClick = 'click 180 60 Search', searchHan = searchClick + '\ntype Han';
+await test('voice search: a quiet search click checks the field rather than demanding a page change', async () => {
+  const scene = { ...hanSearch(), execution:unverifiedPointer };
+  const advance = scene.onSend;
+  scene.onSend = (s,n) => { if (n > 1) advance(s,n); };
+  await session([searchClick, 'type Han', 'say Paused'], async state => {
+    await stopAfterAnswer(state);
+    assert.deepEqual(sentItems(), ['click', 'Han']);
+    assert.match(state.asked[1].text, /already clicked search.*visibly has focus.*only the requested full name.*otherwise ask/i);
+    assert.doesNotMatch(state.asked[1].text, /page show no clear response|it has the caret now/i);
+    assert.deepEqual([world.sent[1].x, world.sent[1].y], [180,60]);
+  }, { first:'Send Han Friday', scene });
+});
 const limitSearch = () => { throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 1 }); };
 await test('voice search retry: a limit after a Search click leaves no target for background typing', async () => {
   for (const [first, answer] of [['Send Han Friday', /clicked Search.*did not type.*busy/i], ['给 Han 发消息，周五见。', /点过搜索框.*没输入.*忙/]]) {

@@ -335,7 +335,7 @@ export class SessionSafety {
     if (!query) return '';
     if (this.awaitingSearchName(seen) && messageRequest(goal)?.recipient) {
       if (this.noted.has('focus')) return '';
-      return 'Already clicked Search. If Search visibly has focus, type only the requested full name. Otherwise ask. Do not click again or press Return.';
+      return 'Already clicked Search. A field can gain focus without changing pages. If Search visibly has focus, type only the requested full name. Otherwise ask. Do not click again or press Return.';
     }
     if (!query.name) return 'Search may still have focus. Do not type or press keys until you have verified and clicked the intended field.';
     const request = messageRequest(goal);
